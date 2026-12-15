@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -372,6 +373,7 @@ def api_app(app_state, monkeypatch):
     repository, samples, _, _ = app_state
     queue = SQLiteJobQueue(':memory:')
     api = FastAPI()
+    api.state.job_queue = queue
     api.include_router(router)
     api.include_router(jobs_router)
     api.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
@@ -423,6 +425,64 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
+    queue = api_app.state.job_queue
+    visible = queue.enqueue(
+        'page_enrichment',
+        {'document_id': 'book-1', 'page_numbers': [3, 8], 'graph_scope': 'books-graph', 'corpus_id': 'books'},
+    )
+    queue.enqueue(
+        'document_ingest',
+        {'document_id': 'other-book', 'graph_scope': 'other-graph', 'corpus_id': 'other'},
+    )
+
+    response = await client.get('/api/v1/jobs?status=queued&job_type=page_enrichment')
+
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {
+            'job_id': str(visible.job_id),
+            'job_type': 'page_enrichment',
+            'task_id': None,
+            'document_id': 'book-1',
+            'status': 'queued',
+            'progress': 0,
+            'stage': None,
+            'error': None,
+            'result': None,
+            'cancellation_requested': False,
+            'page_numbers': [3, 8],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_job_list_scans_past_other_scopes_to_fill_requested_page(client, api_app):
+    queue = api_app.state.job_queue
+    queue.enqueue(
+        'document_ingest',
+        {'document_id': 'book-1', 'graph_scope': 'books-graph', 'corpus_id': 'books'},
+        now=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    for index in range(105):
+        queue.enqueue(
+            'document_ingest',
+            {
+                'document_id': f'other-book-{index}',
+                'graph_scope': 'other-graph',
+                'corpus_id': 'other',
+            },
+            now=datetime(2026, 1, 2, tzinfo=UTC) + timedelta(seconds=index),
+        )
+
+    response = await client.get('/api/v1/jobs?limit=1')
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 1
+    assert response.json()[0]['document_id'] == 'book-1'
 
 
 @pytest.mark.asyncio

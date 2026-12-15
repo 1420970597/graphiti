@@ -57,6 +57,22 @@ def test_job_and_events_persist_after_reopening_database(tmp_path):
     assert events[-1].detail == {'completed_chunks': 2, 'total_chunks': 5}
 
 
+def test_list_jobs_returns_recent_jobs_with_status_and_type_filters(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    queue.enqueue('document_ingest', {'document_id': 'doc-2', 'graph_scope': 'books'})
+    queued = queue.enqueue(
+        'page_enrichment',
+        {'document_id': 'doc-1', 'page_numbers': [1, 2], 'graph_scope': 'books'},
+    )
+    claimed = _claim(queue, 'worker-a')
+
+    assert [job.job_id for job in queue.list_jobs(statuses={JobStatus.QUEUED})] == [queued.job_id]
+    assert queue.list_jobs(statuses={JobStatus.RUNNING}, job_type='document_ingest') == [claimed]
+    assert queue.list_jobs(statuses={JobStatus.RUNNING}, job_type='page_enrichment') == []
+    assert queue.list_jobs(limit=1) == [claimed]
+    assert queue.list_jobs(limit=1, offset=1)[0].job_id == queued.job_id
+
+
 def test_concurrent_connections_atomically_claim_a_job_once(tmp_path):
     database_path = str(tmp_path / 'jobs.db')
     setup_queue = SQLiteJobQueue(database_path)

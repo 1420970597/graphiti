@@ -70,6 +70,16 @@ export const generationApi = {
 }
 
 export const jobsApi = {
+  list({ status = [], jobType = '', limit = 100 } = {}) {
+    const parameters = new URLSearchParams()
+    for (const value of (Array.isArray(status) ? status : [status])) {
+      if (value) parameters.append('status', value)
+    }
+    if (jobType) parameters.set('job_type', jobType)
+    if (limit) parameters.set('limit', String(limit))
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/jobs${query}`)
+  },
   get(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}`)
   },

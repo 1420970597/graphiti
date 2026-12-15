@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from graph_service.business.auth import (
@@ -17,6 +17,7 @@ from graph_service.business.jobs import (
     Job,
     JobEvent,
     JobNotFoundError,
+    JobStatus,
     SQLiteJobQueue,
 )
 from graph_service.business.models import TaskStatus
@@ -38,6 +39,7 @@ class JobResponse(BaseModel):
     error: str | None = None
     result: dict[str, Any] | None = None
     cancellation_requested: bool = False
+    page_numbers: list[int] | None = None
 
 
 @lru_cache
@@ -53,6 +55,40 @@ def _get_document_store():
     from graph_service.business.documents_router import get_document_store
 
     return get_document_store()
+
+
+@router.get('/jobs', response_model=list[JobResponse])
+async def list_jobs(
+    queue: JobQueueDep,
+    principal: BusinessPrincipalDep,
+    status_filter: Annotated[list[JobStatus] | None, Query(alias='status')] = None,
+    job_type: str | None = Query(default=None, min_length=1, max_length=100),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> list[JobResponse]:
+    visible: list[JobResponse] = []
+    offset = 0
+    page_size = min(1000, max(limit, 100))
+    while len(visible) < limit:
+        jobs = queue.list_jobs(
+            statuses=set(status_filter) if status_filter else None,
+            job_type=job_type,
+            limit=page_size,
+            offset=offset,
+        )
+        if not jobs:
+            break
+        for job in jobs:
+            try:
+                _require_access(job, principal)
+            except HTTPException as error:
+                if error.status_code == 404:
+                    continue
+                raise
+            visible.append(_response(job))
+            if len(visible) == limit:
+                break
+        offset += len(jobs)
+    return visible
 
 
 @router.get('/jobs/{job_id}', response_model=JobResponse)
@@ -142,6 +178,7 @@ def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
 
 
 def _response(job: Job) -> JobResponse:
+    page_numbers = job.payload.get('page_numbers')
     return JobResponse(
         job_id=job.job_id,
         job_type=job.job_type,
@@ -153,4 +190,5 @@ def _response(job: Job) -> JobResponse:
         error=job.error,
         result=job.result,
         cancellation_requested=job.cancellation_requested,
+        page_numbers=page_numbers if isinstance(page_numbers, list) else None,
     )

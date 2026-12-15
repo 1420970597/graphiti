@@ -256,6 +256,25 @@ function App() {
     return () => { active = false }
   }, [])
 
+  useEffect(() => {
+    if (!tokenPresent) return undefined
+    let active = true
+    jobsApi.list({ limit: 100 }).then((remoteJobs) => {
+      if (!active || !Array.isArray(remoteJobs)) return
+      setJobs((current) => {
+        const localById = new Map(current.map((job) => [job.job_id, job]))
+        const merged = remoteJobs.map((job) => ({ ...localById.get(job.job_id), ...job }))
+        for (const job of current) {
+          if (!merged.some((item) => item.job_id === job.job_id)) merged.push(job)
+        }
+        return merged.slice(0, 100)
+      })
+    }).catch(() => {
+      // Local records still support polling when the recovery endpoint is unavailable.
+    })
+    return () => { active = false }
+  }, [tokenPresent])
+
   const activeJobKey = jobs.filter(isActiveJob).map((job) => job.job_id).join(',')
 
   useEffect(() => {

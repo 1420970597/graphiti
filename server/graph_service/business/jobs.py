@@ -254,6 +254,42 @@ class SQLiteJobQueue:
             raise JobNotFoundError('job not found')
         return self._job_from_row(row)
 
+    def list_jobs(
+        self,
+        *,
+        statuses: set[JobStatus] | None = None,
+        job_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Job]:
+        """Return recent jobs for service-side recovery and operational views."""
+        if not 1 <= limit <= 1000:
+            raise ValueError('limit must be between 1 and 1000')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        if job_type is not None and (not job_type or len(job_type) > 100):
+            raise ValueError('job_type must contain 1 to 100 characters')
+
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if statuses:
+            ordered_statuses = sorted(statuses, key=lambda item: item.value)
+            clauses.append(f"status IN ({','.join('?' for _ in ordered_statuses)})")
+            parameters.extend(status.value for status in ordered_statuses)
+        if job_type is not None:
+            clauses.append('job_type = ?')
+            parameters.append(job_type)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        parameters.append(limit)
+        parameters.append(offset)
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT * FROM business_jobs'
+                f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
+                parameters,
+            ).fetchall()
+        return [self._job_from_row(row) for row in rows]
+
     def claim_next(
         self,
         worker_id: str,
