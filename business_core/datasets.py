@@ -281,7 +281,7 @@ class SftShareGptExporter:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v1'
+    schema_version = 'grpo.parquet.v2'
 
     @classmethod
     def to_rows(
@@ -363,8 +363,10 @@ class GrpoExporter:
                 ('kind', pa.string()),
                 ('source_id', pa.string()),
                 ('document_id', pa.string()),
+                ('source_title', pa.string()),
                 ('page_start', pa.int64()),
                 ('page_end', pa.int64()),
+                ('field_path', pa.string()),
                 ('excerpt', pa.string()),
             ]
         )

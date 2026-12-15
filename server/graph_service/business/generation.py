@@ -265,6 +265,7 @@ class GenerationService:
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
             scenario_context = _scenario_context(snapshot)
+            scenario_evidence = scenario_field_evidence(snapshot)
             goal_evidence = {
                 goal: await self._retrieve(
                     scope,
@@ -334,7 +335,7 @@ class GenerationService:
                         answer=answer,
                         instruction=request.instruction,
                         scenario_context=scenario_context,
-                        evidence=evidence,
+                        evidence=[*evidence, *scenario_evidence],
                         coverage_units=[goal],
                         status=DatasetStatus.NEEDS_REVIEW,
                         provenance=GenerationProvenance(
@@ -357,6 +358,7 @@ class GenerationService:
                             'graph_scope': scope,
                             'generated_at': utc_now().isoformat(),
                             'simulated': True,
+                            'scenario_evidence_version': 'snapshot-fields.v1',
                             'think_template_snapshot': request.think_template,
                             'answer_template_snapshot': request.answer_template,
                         },
@@ -543,6 +545,40 @@ async def score_candidates(
     return sample.model_copy(
         update={'rubric': request.rubric, 'completions': scored, 'chosen': None, 'rejected': None}
     )
+
+
+def scenario_field_evidence(snapshot: ScenarioSnapshot) -> list[EvidenceRef]:
+    """Return stable, exact references for every value supplied from a scenario snapshot."""
+    references: list[EvidenceRef] = []
+
+    def visit(value: Any, path: str) -> None:
+        if isinstance(value, dict) and value:
+            for key, child in sorted(value.items(), key=lambda item: str(item[0])):
+                escaped_key = str(key).replace('~', '~0').replace('/', '~1')
+                visit(child, f'{path}/{escaped_key}')
+            return
+        if isinstance(value, list) and value:
+            for index, child in enumerate(value):
+                visit(child, f'{path}/{index}')
+            return
+
+        field_path = path or '/'
+        if len(field_path) > 500:
+            raise ValueError('scenario snapshot contains a field path exceeding 500 characters')
+        references.append(
+            EvidenceRef(
+                kind='scenario_field',
+                source_id=(
+                    f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
+                    f'{_content_digest(field_path)}'
+                ),
+                field_path=field_path,
+                excerpt=json.dumps(value, ensure_ascii=False, sort_keys=True),
+            )
+        )
+
+    visit(snapshot.data, '')
+    return references
 
 
 def _scoring_prompt(sample: DatasetSample, rubric: Rubric, candidate: ScoringCandidateInput) -> str:

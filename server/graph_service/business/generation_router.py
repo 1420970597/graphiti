@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Annotated
 from uuid import UUID
 
@@ -35,6 +36,7 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
+    scenario_field_evidence,
     score_candidates,
 )
 from graph_service.business.router import BusinessRepositoryDep
@@ -109,26 +111,32 @@ async def generate_task_samples(
 @router.get('/samples', response_model=list[DatasetSample])
 async def list_samples(
     repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
 ) -> list[DatasetSample]:
     samples = repository.list(task_id=task_id, status=sample_status)
-    return [sample for sample in samples if _sample_visible(sample, principal, document_store)]
+    return [
+        sample
+        for sample in samples
+        if _sample_visible(sample, principal, document_store, business_repository)
+    ]
 
 
 @router.get('/samples/{sample_id}', response_model=DatasetSample)
 async def get_sample(
     sample_id: str,
     repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
-    _require_sample_scope(sample, principal, document_store)
+    _require_sample_scope(sample, principal, document_store, business_repository)
     return sample
 
 
@@ -141,6 +149,7 @@ async def score_sample(
     sample_id: str,
     request: ScoreCandidatesRequest,
     repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
     settings: ZepEnvDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
@@ -148,7 +157,7 @@ async def score_sample(
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
-    _require_sample_scope(sample, principal, document_store)
+    _require_sample_scope(sample, principal, document_store, business_repository)
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
     try:
@@ -180,13 +189,14 @@ async def review_sample(
     sample_id: str,
     review: SampleReview,
     repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
-    _require_sample_scope(sample, principal, document_store)
+    _require_sample_scope(sample, principal, document_store, business_repository)
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))
@@ -211,11 +221,16 @@ async def review_sample(
 async def export_dataset(
     request: ExportRequest,
     repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
 ) -> Response:
     samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
-    samples = [sample for sample in samples if _sample_visible(sample, principal, document_store)]
+    samples = [
+        sample
+        for sample in samples
+        if _sample_visible(sample, principal, document_store, business_repository)
+    ]
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
     if any(sample.metadata.get('simulated') is not True for sample in samples):
@@ -270,12 +285,53 @@ async def export_dataset(
 
 
 def _require_sample_scope(
-    sample: DatasetSample, principal: BusinessPrincipal, document_store: DocumentStore
+    sample: DatasetSample,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+    business_repository: BusinessRepositoryDep,
 ) -> None:
     graph_scope = sample.metadata.get('graph_scope')
     if not isinstance(graph_scope, str):
         raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
     require_graph_scope(principal, graph_scope)
+    scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
+    if (
+        scenario_references
+        or sample.scenario_context
+        or sample.metadata.get('scenario_evidence_version')
+    ):
+        try:
+            scenario_id = UUID(sample.scenario_id)
+            scenario_version = int(sample.scenario_version)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=403, detail='sample scenario reference is invalid'
+            ) from error
+        snapshot = business_repository.get_snapshot(scenario_id, scenario_version)
+        if (
+            snapshot is None
+            or not snapshot.simulated
+            or sample.provenance.scenario_snapshot_id
+            != f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+        ):
+            raise HTTPException(status_code=403, detail='sample scenario snapshot is invalid')
+        expected_context = json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True)
+        if sample.scenario_context and sample.scenario_context != expected_context:
+            raise HTTPException(status_code=403, detail='sample scenario context is invalid')
+        expected = scenario_field_evidence(snapshot)
+        expected_by_path = {reference.field_path: reference for reference in expected}
+        for reference in scenario_references:
+            if expected_by_path.get(reference.field_path) != reference:
+                raise HTTPException(
+                    status_code=403, detail='sample scenario field provenance is invalid'
+                )
+        if (
+            sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1'
+            and {reference.field_path for reference in scenario_references} != set(expected_by_path)
+        ):
+            raise HTTPException(
+                status_code=403, detail='sample scenario field provenance is incomplete'
+            )
     for evidence in sample.evidence:
         if evidence.kind == 'scenario_field' and evidence.field_path:
             continue
@@ -291,10 +347,13 @@ def _require_sample_scope(
 
 
 def _sample_visible(
-    sample: DatasetSample, principal: BusinessPrincipal, document_store: DocumentStore
+    sample: DatasetSample,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+    business_repository: BusinessRepositoryDep,
 ) -> bool:
     try:
-        _require_sample_scope(sample, principal, document_store)
+        _require_sample_scope(sample, principal, document_store, business_repository)
     except HTTPException:
         return False
     return bool(sample.evidence)

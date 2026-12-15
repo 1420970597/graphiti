@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -27,6 +28,7 @@ from graph_service.business.generation import (
     GenerationService,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
+    scenario_field_evidence,
 )
 from graph_service.business.generation_router import (
     get_dataset_sample_repository,
@@ -158,7 +160,13 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert sample.provenance.graph_version.startswith('evidence-sha256:')
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
-    assert all(ref.source_title == 'Public book' for ref in sample.evidence)
+    assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v1'
+    assert {ref.field_path for ref in sample.evidence if ref.kind == 'scenario_field'} == {
+        ref.field_path for ref in scenario_field_evidence(snapshot)
+    }
+    assert all(
+        ref.source_title == 'Public book' for ref in sample.evidence if ref.kind != 'scenario_field'
+    )
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
 
 
@@ -400,6 +408,39 @@ async def test_samples_and_exports_require_corpus_access(client, app_state, api_
 
 
 @pytest.mark.asyncio
+async def test_sample_access_rejects_forged_scenario_field_reference(client, app_state):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    field_index = next(
+        index
+        for index, reference in enumerate(sample.evidence)
+        if reference.kind == 'scenario_field'
+    )
+    evidence = list(sample.evidence)
+    evidence[field_index] = evidence[field_index].model_copy(update={'field_path': '/forged/path'})
+    samples.create_many([sample.model_copy(update={'evidence': evidence})])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == 'sample scenario field provenance is invalid'
+
+
+@pytest.mark.asyncio
+async def test_sample_access_rejects_scenario_context_outside_snapshot(client, app_state):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'scenario_context': '{"invented":"value"}'}
+    )
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == 'sample scenario context is invalid'
+
+
+@pytest.mark.asyncio
 async def test_review_rejects_preferences_without_teacher_scored_candidates(client, app_state):
     _, samples, _, task = app_state
     sample = approved_sample(str(task.task_id)).model_copy(
@@ -423,26 +464,43 @@ async def test_review_rejects_preferences_without_teacher_scored_candidates(clie
     assert restored.chosen is None
 
 
-def approved_sample(task_id: str, *, with_grpo: bool = False, with_dpo: bool = False):
+def approved_sample(
+    task_id: str,
+    *,
+    with_grpo: bool = False,
+    with_dpo: bool = False,
+    snapshot=None,
+):
+    scenario_id = str(snapshot.scenario_id) if snapshot else 'scenario-1'
+    scenario_version = str(snapshot.snapshot_version) if snapshot else '1'
+    evidence = [
+        EvidenceRef(
+            kind='graph_edge',
+            source_id='edge-1',
+            document_id='book-1',
+            page_start=8,
+            page_end=8,
+            excerpt='证据',
+        )
+    ]
+    if snapshot:
+        evidence.extend(scenario_field_evidence(snapshot))
+    metadata = {'simulated': True, 'graph_scope': 'books-graph'}
+    if snapshot:
+        metadata['scenario_evidence_version'] = 'snapshot-fields.v1'
     return DatasetSample(
         sample_id=str(uuid4()),
         task_id=task_id,
-        scenario_id='scenario-1',
-        scenario_version='1',
+        scenario_id=scenario_id,
+        scenario_version=scenario_version,
         question='模拟问题？',
         think='依据模板整理的分析。',
         answer='模拟训练答案。',
         instruction='基于证据回答',
-        evidence=[
-            EvidenceRef(
-                kind='graph_edge',
-                source_id='edge-1',
-                document_id='book-1',
-                page_start=8,
-                page_end=8,
-                excerpt='证据',
-            )
-        ],
+        scenario_context=(
+            json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True) if snapshot else ''
+        ),
+        evidence=evidence,
         rubric=(
             Rubric(version='rubric-v1', dimensions={'evidence': '证据一致性'})
             if with_grpo or with_dpo
@@ -477,15 +535,14 @@ def approved_sample(task_id: str, *, with_grpo: bool = False, with_dpo: bool = F
         status=DatasetStatus.APPROVED,
         provenance=GenerationProvenance(
             graph_version='evidence-sha256:fixture',
-            scenario_snapshot_id='scenario-1:1',
+            scenario_snapshot_id=f'{scenario_id}:{scenario_version}',
             model_id='test-model',
             prompt_version='question.v1;think.v1;answer.v1',
             generator_version='single-turn.v1',
             schema_version='dataset.sample.v1',
         ),
         metadata={
-            'simulated': True,
-            'graph_scope': 'books-graph',
+            **metadata,
             **(
                 {
                     'preference_source': 'teacher_scored_candidates_human_selected',
@@ -699,10 +756,16 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
 
 @pytest.mark.asyncio
 async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state):
-    _, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True)
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True, snapshot=snapshot)
     samples.create_many([sample])
     assert GrpoExporter.to_parquet_bytes([sample])[:4] == b'PAR1'
+    scenario_ref = next(ref for ref in sample.evidence if ref.kind == 'scenario_field')
+    parquet_row = GrpoExporter.to_rows([sample])[0]
+    assert any(
+        ref['field_path'] == scenario_ref.field_path and ref['source_title'] is None
+        for ref in parquet_row['evidence_refs']
+    )
 
     grpo_export = await client.post(
         '/api/v1/datasets/export', json={'format': 'grpo', 'task_id': str(task.task_id)}
@@ -712,7 +775,7 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v1'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v2'
     assert grpo_export.content[:4] == b'PAR1'
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content
