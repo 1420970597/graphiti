@@ -218,6 +218,7 @@ function App() {
   const [scoreError, setScoreError] = useState('')
   const [reviewSaving, setReviewSaving] = useState(false)
   const [reviewError, setReviewError] = useState('')
+  const [reviewReason, setReviewReason] = useState('')
   const [chosenCompletion, setChosenCompletion] = useState('')
   const [rejectedCompletion, setRejectedCompletion] = useState('')
   const [candidateInputs, setCandidateInputs] = useState([
@@ -1025,11 +1026,16 @@ function App() {
   async function submitSampleReview(status, chosen = '', rejected = '') {
     if (!selectedSample) return
     const actionLabel = status === 'approved' ? '批准并允许进入合规导出候选集' : '拒绝样本'
+    const reason = reviewReason.trim()
+    if (status === 'rejected' && !reason) {
+      setReviewError('拒绝样本必须填写原因。')
+      return
+    }
     if (!window.confirm(`确认${actionLabel}？操作将写入审核状态并保留样本的证据与来源信息。`)) return
     setReviewSaving(true)
     setReviewError('')
     try {
-      const values = { status }
+      const values = { status, ...(reason ? { reason } : {}) }
       if (chosen && rejected) {
         const chosenCandidate = selectedSample.completions?.find((item) => item.completion_id === chosen)
         const rejectedCandidate = selectedSample.completions?.find((item) => item.completion_id === rejected)
@@ -1041,6 +1047,7 @@ function App() {
       }
       const result = await samplesApi.review(selectedSample.sample_id, values)
       setSelectedSample(result)
+      setReviewReason('')
       await reloadSamples()
       setToast(status === 'approved' ? '样本已批准' : '样本已拒绝')
     } catch (error) {
@@ -1526,8 +1533,10 @@ function App() {
             </section>
             <section className="review-subpanel"><div className="panel-heading"><div><h3>人工审核</h3><p>只允许人工明确更新样本状态。</p></div></div>
               {candidateOptions.length >= 2 && <div className="form-two-col"><DropdownField label="DPO chosen 候选" value={chosenCompletion || '__none__'} onValueChange={(value) => setChosenCompletion(value === '__none__' ? '' : value)} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /><DropdownField label="DPO rejected 候选" value={rejectedCompletion || '__none__'} onValueChange={(value) => setRejectedCompletion(value === '__none__' ? '' : value)} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /></div>}
+              <Field label="拒绝原因（拒绝时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="记录证据不足、格式不符或其他退回理由" /></Field>
+              {selectedSample.review_reason && <div className="secondary-text">上次审核原因：{selectedSample.review_reason}</div>}
               {reviewError && <Callout variant="danger" title="审核状态未更新" description={reviewError} />}
-              <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved'} onClick={() => submitSampleReview('approved', chosenCompletion, rejectedCompletion)} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected'} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
+              <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved'} onClick={() => submitSampleReview('approved', chosenCompletion, rejectedCompletion)} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected' || !reviewReason.trim()} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
             </section>
           </div>
         </div>}

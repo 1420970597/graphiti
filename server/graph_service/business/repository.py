@@ -90,6 +90,7 @@ class BusinessRepository:
                 actor TEXT NOT NULL,
                 action TEXT NOT NULL,
                 object_ref TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
                 method TEXT NOT NULL,
                 status_code INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
@@ -106,6 +107,13 @@ class BusinessRepository:
             END;
             """
         )
+        audit_columns = {
+            row['name'] for row in self._connection.execute('PRAGMA table_info(audit_events)')
+        }
+        if 'details_json' not in audit_columns:
+            self._connection.execute(
+                "ALTER TABLE audit_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'"
+            )
         self._connection.execute(
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)',
             (utc_now().isoformat(),),
@@ -139,6 +147,10 @@ class BusinessRepository:
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)',
             (utc_now().isoformat(),),
         )
+        self._connection.execute(
+            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)',
+            (utc_now().isoformat(),),
+        )
         self._connection.commit()
 
     def close(self) -> None:
@@ -152,6 +164,8 @@ class BusinessRepository:
         object_ref: str,
         method: str,
         status_code: int,
+        commit: bool = True,
+        details: dict[str, object] | None = None,
     ) -> None:
         now = utc_now().isoformat()
         previous = self._connection.execute(
@@ -166,17 +180,29 @@ class BusinessRepository:
             'status_code': status_code,
             'created_at': now,
             'previous_hash': previous_hash,
+            'details': details or {},
         }
         event_hash = hashlib.sha256(
             json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
         ).hexdigest()
         self._connection.execute(
             'INSERT INTO audit_events '
-            '(actor, action, object_ref, method, status_code, created_at, previous_hash, event_hash) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            (actor, action, object_ref, method, status_code, now, previous_hash, event_hash),
+            '(actor, action, object_ref, details_json, method, status_code, created_at, '
+            'previous_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                actor,
+                action,
+                object_ref,
+                json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
+                method,
+                status_code,
+                now,
+                previous_hash,
+                event_hash,
+            ),
         )
-        self._connection.commit()
+        if commit:
+            self._connection.commit()
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()

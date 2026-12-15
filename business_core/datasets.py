@@ -260,6 +260,7 @@ class DatasetSample(BaseModel):
     provenance: GenerationProvenance
     chosen: str | None = None
     rejected: str | None = None
+    review_reason: str | None = Field(default=None, max_length=2_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode='after')

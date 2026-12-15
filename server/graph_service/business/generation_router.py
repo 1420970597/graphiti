@@ -237,6 +237,13 @@ async def review_sample(
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))
+        reason = review.reason.strip() if review.reason is not None else None
+        values.pop('reason', None)
+        if review.status is DatasetStatus.REJECTED and not reason:
+            raise DatasetValidationError('rejected samples require a review reason')
+        values['review_reason'] = (
+            reason if review.status is DatasetStatus.REJECTED else sample.review_reason
+        )
         updated = DatasetSample.model_validate(values)
         if updated.status is DatasetStatus.APPROVED:
             if updated.metadata.get('simulated') is not True:
@@ -246,9 +253,33 @@ async def review_sample(
             _set_preference_provenance(updated)
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
-        return repository.update_review(updated)
+        database = business_repository._connection
+        database.execute('BEGIN IMMEDIATE')
+        try:
+            persisted = repository.update_review(
+                updated, expected_status=sample.status, commit=False
+            )
+            business_repository.record_audit(
+                actor=principal.subject,
+                action=f'dataset_sample_review_{updated.status.value}',
+                object_ref=updated.sample_id,
+                method='PATCH',
+                status_code=200,
+                commit=False,
+                details={
+                    'status': updated.status.value,
+                    'reason': reason if updated.status is DatasetStatus.REJECTED else None,
+                },
+            )
+            database.commit()
+        except BaseException:
+            database.rollback()
+            raise
+        return persisted
     except (ValidationError, DatasetValidationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.post(

@@ -231,6 +231,46 @@ def test_audit_log_is_append_only_and_hash_linked(repository):
         repository._connection.execute('DELETE FROM audit_events')
 
 
+def test_audit_details_migration_preserves_legacy_events(tmp_path):
+    database_path = tmp_path / 'legacy-business.db'
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        'CREATE TABLE audit_events ('
+        'event_id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, '
+        'object_ref TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL, '
+        'created_at TEXT NOT NULL, previous_hash TEXT NOT NULL, event_hash TEXT NOT NULL UNIQUE)'
+    )
+    connection.execute(
+        "INSERT INTO audit_events VALUES (1, 'old-actor', 'old-action', 'sample-1', 'PATCH', "
+        "200, '2026-01-01T00:00:00+00:00', '', 'legacy-hash')"
+    )
+    connection.commit()
+    connection.close()
+
+    repository = BusinessRepository(str(database_path))
+    try:
+        (legacy,) = repository._connection.execute(
+            'SELECT details_json FROM audit_events WHERE event_id = 1'
+        ).fetchone()
+        repository.record_audit(
+            actor='reviewer',
+            action='review',
+            object_ref='sample-1',
+            method='PATCH',
+            status_code=200,
+            details={'status': 'rejected', 'reason': 'source missing'},
+        )
+        current = repository._connection.execute(
+            'SELECT details_json, previous_hash FROM audit_events WHERE event_id = 2'
+        ).fetchone()
+
+        assert legacy == '{}'
+        assert current['details_json'] == '{"reason":"source missing","status":"rejected"}'
+        assert current['previous_hash'] == 'legacy-hash'
+    finally:
+        repository.close()
+
+
 def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
     database_path = tmp_path / 'business.db'
     repository = BusinessRepository(str(database_path))

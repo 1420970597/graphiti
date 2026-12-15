@@ -60,6 +60,7 @@ class SampleReview(BaseModel):
     status: DatasetStatus
     chosen: str | None = None
     rejected: str | None = None
+    reason: str | None = Field(default=None, max_length=2_000)
 
 
 class ScoringCandidateInput(BaseModel):
@@ -242,20 +243,33 @@ class DatasetSampleRepository:
         ).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 
-    def update_review(self, sample: DatasetSample) -> DatasetSample:
+    def update_review(
+        self,
+        sample: DatasetSample,
+        *,
+        expected_status: DatasetStatus | None = None,
+        commit: bool = True,
+    ) -> DatasetSample:
+        where_status = ' AND status = ?' if expected_status is not None else ''
+        values: tuple[str, ...] = (
+            sample.status.value,
+            sample.model_dump_json(),
+            utc_now().isoformat(),
+            sample.sample_id,
+        )
+        if expected_status is not None:
+            values += (expected_status.value,)
         cursor = self.connection.execute(
             'UPDATE dataset_samples SET status = ?, payload = ?, updated_at = ? '
-            'WHERE sample_id = ?',
-            (
-                sample.status.value,
-                sample.model_dump_json(),
-                utc_now().isoformat(),
-                sample.sample_id,
-            ),
+            f'WHERE sample_id = ?{where_status}',
+            values,
         )
         if cursor.rowcount != 1:
+            if expected_status is not None:
+                raise ValueError('dataset sample review status changed during review')
             raise KeyError('dataset sample not found')
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
         return sample
 
     def recover_interrupted_tasks(self, business_repository: BusinessRepository) -> int:

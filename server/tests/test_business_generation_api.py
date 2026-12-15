@@ -837,6 +837,85 @@ async def test_review_rejects_preferences_without_teacher_scored_candidates(clie
     assert restored.chosen is None
 
 
+@pytest.mark.asyncio
+async def test_rejected_review_requires_reason_persists_reason_and_audits(client, app_state):
+    repository, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    missing_reason = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.REJECTED.value},
+    )
+    assert missing_reason.status_code == 422
+    assert samples.get(sample.sample_id).status is DatasetStatus.NEEDS_REVIEW
+
+    rejected = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.REJECTED.value, 'reason': '证据不足，退回补充来源'},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()['status'] == DatasetStatus.REJECTED.value
+    assert rejected.json()['review_reason'] == '证据不足，退回补充来源'
+
+    audit = repository._connection.execute(
+        'SELECT action, object_ref, details_json FROM audit_events '
+        'WHERE object_ref = ? ORDER BY event_id',
+        (sample.sample_id,),
+    ).fetchall()
+    assert [(row['action'], row['object_ref']) for row in audit] == [
+        ('dataset_sample_review_rejected', sample.sample_id)
+    ]
+    assert json.loads(audit[0]['details_json']) == {
+        'reason': '证据不足，退回补充来源',
+        'status': 'rejected',
+    }
+
+    approved = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+    assert approved.status_code == 200
+    assert approved.json()['review_reason'] == '证据不足，退回补充来源'
+
+
+@pytest.mark.asyncio
+async def test_review_and_audit_roll_back_together_when_audit_write_fails(
+    client, app_state, monkeypatch
+):
+    repository, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    original_record_audit = repository.record_audit
+
+    def fail_audit_write(**kwargs):
+        original_record_audit(**kwargs)
+        raise RuntimeError('audit store unavailable')
+
+    monkeypatch.setattr(repository, 'record_audit', fail_audit_write)
+    with pytest.raises(RuntimeError, match='audit store unavailable'):
+        await client.patch(
+            f'/api/v1/samples/{sample.sample_id}/review',
+            json={'status': DatasetStatus.REJECTED.value, 'reason': '证据不足'},
+        )
+
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.status is DatasetStatus.NEEDS_REVIEW
+    assert restored.review_reason is None
+    assert (
+        repository._connection.execute(
+            'SELECT 1 FROM audit_events WHERE object_ref = ?', (sample.sample_id,)
+        ).fetchone()
+        is None
+    )
+
+
 def approved_sample(
     task_id: str,
     *,
