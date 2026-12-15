@@ -1,0 +1,267 @@
+{
+  "schema_version": "1.0",
+  "source": "spec/llm_training_data_preparation_requirements.md",
+  "requirements": [
+    {
+      "id": "FR-01",
+      "type": "functional",
+      "title": "文档登记与解析",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/document_store.py", "server/graph_service/business/documents_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_documents_api.py"],
+      "gaps": "整本书 OCR、对象存储和大规模恢复仍待验收"
+    },
+    {
+      "id": "FR-02",
+      "type": "functional",
+      "title": "图片与图表内容处理",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/page_enrichment.py", "server/graph_service/business/documents_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_pdf_visual_detection.py"],
+      "gaps": "已有页级视觉任务和页面预览，区域级引用与全书验收待完成"
+    },
+    {
+      "id": "FR-03",
+      "type": "functional",
+      "title": "跨文档图谱",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/graph_ingestion.py", "server/graph_service/business/provenance.py", "server/graph_service/business/graph_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_graph_ingestion.py", "server/tests/test_business_provenance.py"],
+      "gaps": "跨书实体消歧、人工合并拆分和整本图谱验收待完成"
+    },
+    {
+      "id": "FR-04",
+      "type": "functional",
+      "title": "图谱检索",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/graph_router.py", "server/graph_service/business/provenance.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_graph_api.py", "server/tests/test_business_provenance.py"],
+      "gaps": "主题、子图和场景联合检索的覆盖矩阵仍待补齐"
+    },
+    {
+      "id": "FR-05",
+      "type": "functional",
+      "title": "模拟数据与场景库",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/models.py", "server/graph_service/business/repository.py", "server/graph_service/business/router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_api.py"],
+      "gaps": "模板审核、差异比较和完整领域单位校验待完成"
+    },
+    {
+      "id": "FR-06",
+      "type": "functional",
+      "title": "问题生成与覆盖",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py", "server/tests/test_business_worker.py"],
+      "gaps": "已有目标命中和停止原因，完整覆盖矩阵与按缺口迭代待完成"
+    },
+    {
+      "id": "FR-07",
+      "type": "functional",
+      "title": "Think 生成",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/models.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "模板管理、参数 provenance 和逐结论证据校验待增强"
+    },
+    {
+      "id": "FR-08",
+      "type": "functional",
+      "title": "答案生成",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py", "server/tests/test_business_provenance.py"],
+      "gaps": "军事公文模板遵从、引用完整性和无依据断言检查待增强"
+    },
+    {
+      "id": "FR-09",
+      "type": "functional",
+      "title": "教师评分与偏好数据",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "独立奖励模型路由和评分校准流程待完成"
+    },
+    {
+      "id": "FR-10",
+      "type": "functional",
+      "title": "数据审核与导出",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/exports.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "批量审核、导出预览和外部训练框架读取验证待扩展"
+    },
+    {
+      "id": "FR-11",
+      "type": "functional",
+      "title": "可重现性",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/provenance.py", "server/graph_service/business/exports.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_provenance.py", "server/tests/test_business_generation_api.py"],
+      "gaps": "完整不可变证据包快照和所有采样参数记录待完成"
+    },
+    {
+      "id": "FR-12",
+      "type": "functional",
+      "title": "任务与错误管理",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/jobs.py", "server/graph_service/business/worker.py", "server/graph_service/business/jobs_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_jobs.py", "server/tests/test_business_worker.py"],
+      "gaps": "多副本高可用队列与生产恢复演练待完成"
+    },
+    {
+      "id": "FR-13",
+      "type": "functional",
+      "title": "统一页面规范",
+      "status": "partial",
+      "implementation": ["frontend/src/openui-runtime.jsx", "frontend/src/styles.css", "frontend/src/main.jsx"],
+      "tests": ["frontend/package.json"],
+      "gaps": "无障碍、键盘操作和完整浏览器验收待完成"
+    },
+    {
+      "id": "FR-14",
+      "type": "functional",
+      "title": "B/S 架构与模块化",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/router.py", "docker-compose.business.yml", "docker-compose.dev.yml"],
+      "tests": ["server/tests/test_api_contracts.py"],
+      "gaps": "正式环境部署、恢复和对象存储拓扑待完成"
+    },
+    {
+      "id": "AC-01",
+      "type": "acceptance",
+      "title": "PDF 文本与 OCR 页码可定位",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/document_store.py", "server/graph_service/business/page_enrichment.py", "server/graph_service/business/documents_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_documents_api.py", "server/tests/test_business_pdf_visual_detection.py"],
+      "gaps": "扫描 PDF 全书验收待完成"
+    },
+    {
+      "id": "AC-02",
+      "type": "acceptance",
+      "title": "视觉内容保留页码来源",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/page_enrichment.py", "server/graph_service/business/documents_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_pdf_visual_detection.py"],
+      "gaps": "区域级引用待完成"
+    },
+    {
+      "id": "AC-03",
+      "type": "acceptance",
+      "title": "两书跨文档关系可查询",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/graph_ingestion.py", "server/graph_service/business/graph_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_graph_ingestion.py", "server/tests/test_business_graph_api.py"],
+      "gaps": "正式跨书黄金语料和人工消歧待完成"
+    },
+    {
+      "id": "AC-04",
+      "type": "acceptance",
+      "title": "关系至少有一个来源片段",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/provenance.py", "server/graph_service/business/graph_ingestion.py", "server/graph_service/business/graph_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_provenance.py"],
+      "gaps": "历史图谱迁移和区域来源待完成"
+    },
+    {
+      "id": "AC-05",
+      "type": "acceptance",
+      "title": "固定场景生成覆盖报告",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "全图覆盖矩阵待完成"
+    },
+    {
+      "id": "AC-06",
+      "type": "acceptance",
+      "title": "场景模板生命周期与版本",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/repository.py", "server/graph_service/business/router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_api.py"],
+      "gaps": "审核和差异比较待完成"
+    },
+    {
+      "id": "AC-07",
+      "type": "acceptance",
+      "title": "模板实例化与字段约束",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/models.py", "server/graph_service/business/repository.py", "server/graph_service/business/router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_api.py"],
+      "gaps": "完整领域单位和引用校验待完成"
+    },
+    {
+      "id": "AC-08",
+      "type": "acceptance",
+      "title": "所有页面统一 OpenUI",
+      "status": "partial",
+      "implementation": ["frontend/src/openui-runtime.jsx", "frontend/src/main.jsx"],
+      "tests": ["frontend/package.json"],
+      "gaps": "浏览器辅助技术验收待完成"
+    },
+    {
+      "id": "AC-09",
+      "type": "acceptance",
+      "title": "Think 与答案可审阅",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "逐条证据展示和模板校验待完成"
+    },
+    {
+      "id": "AC-10",
+      "type": "acceptance",
+      "title": "四种格式通过读取验证",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/exports.py", "server/graph_service/business/generation_router.py"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": "目标训练框架实读和大批次边界待完成"
+    },
+    {
+      "id": "AC-11",
+      "type": "acceptance",
+      "title": "首期仅导出单轮样本",
+      "status": "done",
+      "implementation": ["server/graph_service/business/generation.py", "server/graph_service/business/exports.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_generation_api.py"],
+      "gaps": ""
+    },
+    {
+      "id": "AC-12",
+      "type": "acceptance",
+      "title": "审核和证据门禁阻止非法导出",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/generation_router.py", "server/graph_service/business/provenance.py"],
+      "tests": ["server/tests/test_business_generation_api.py", "server/tests/test_business_provenance.py"],
+      "gaps": "正式审批责任人流程待补充"
+    },
+    {
+      "id": "AC-13",
+      "type": "acceptance",
+      "title": "任务恢复与导出 manifest",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/jobs.py", "server/graph_service/business/exports.py", "server/graph_service/business/jobs_router.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_jobs.py", "server/tests/test_business_generation_api.py"],
+      "gaps": "生产恢复演练待完成"
+    },
+    {
+      "id": "AC-14",
+      "type": "acceptance",
+      "title": "模拟标记、来源声明和审计贯穿导出",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/models.py", "server/graph_service/business/exports.py", "server/graph_service/business/repository.py", "server/graph_service/business/generation_router.py", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_api.py", "server/tests/test_business_generation_api.py"],
+      "gaps": "来源禁用导出与删除流程待完成"
+    },
+    {
+      "id": "AC-15",
+      "type": "acceptance",
+      "title": "浏览器工作流和 API 权限一致",
+      "status": "partial",
+      "implementation": ["server/graph_service/business/auth.py", "frontend/src/api.js", "frontend/src/main.jsx"],
+      "tests": ["server/tests/test_business_api.py", "server/tests/test_api_contracts.py"],
+      "gaps": "完整角色矩阵和辅助技术检查待完成"
+    }
+  ]
+}
