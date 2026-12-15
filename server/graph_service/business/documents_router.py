@@ -20,7 +20,17 @@ from business_core.documents import (
     sha256_bytes,
 )
 from business_core.parsers import PyMuPdfPageParser
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.concurrency import run_in_threadpool
 from graphiti_core.embedder.client import EMBEDDING_DIM
 from graphiti_core.llm_client.errors import RefusalError
@@ -235,6 +245,39 @@ async def get_document(
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
     return document
+
+
+@router.get('/documents/{document_id}/pages/{page_number}/image')
+async def get_document_page_image(
+    document_id: str,
+    page_number: int,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> Response:
+    """Render one stored PDF page after enforcing the document's scope."""
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    if page_number < 1 or page_number > document.page_count:
+        raise HTTPException(status_code=404, detail='PDF page not found')
+    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
+    if pdf_bytes is None:
+        raise HTTPException(status_code=410, detail='stored PDF is missing')
+    try:
+        _, page_png, _ = await run_in_threadpool(
+            PyMuPdfPageParser().render_page, pdf_bytes, page_number
+        )
+    except (IndexError, ValueError) as error:
+        raise HTTPException(status_code=404, detail='PDF page not found') from error
+    except Exception as error:
+        raise HTTPException(status_code=502, detail='PDF page rendering failed') from error
+    return Response(
+        content=page_png,
+        media_type='image/png',
+        headers={'Cache-Control': 'private, max-age=300'},
+    )
 
 
 @router.post(

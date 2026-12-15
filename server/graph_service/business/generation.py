@@ -113,6 +113,19 @@ class ExportRequest(BaseModel):
     format: str = Field(pattern='^(alpaca|sharegpt|grpo|dpo)$')
     task_id: str | None = None
     include_think: bool = True
+    sample_ids: list[str] = Field(default_factory=list, max_length=500)
+    scenario_id: UUID | None = None
+    scenario_snapshot_version: int | None = Field(default=None, ge=1)
+    coverage_units: list[str] = Field(default_factory=list, max_length=100)
+    corpus_ids: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator('sample_ids', 'coverage_units', 'corpus_ids')
+    @classmethod
+    def normalize_filter_values(cls, value: list[str]) -> list[str]:
+        normalized = [item.strip() for item in value if item.strip()]
+        if len(normalized) != len(set(normalized)):
+            raise ValueError('export filter values must be unique')
+        return normalized
 
 
 class OpenAICompatibleGenerator:

@@ -1144,6 +1144,43 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
 
 
 @pytest.mark.asyncio
+async def test_export_supports_sample_scenario_coverage_and_corpus_filters(client, app_state):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'coverage_units': ['关系识别', '跨文档关联']}
+    )
+    samples.create_many([sample])
+
+    exported = await client.post(
+        '/api/v1/datasets/export',
+        json={
+            'format': 'alpaca',
+            'task_id': str(task.task_id),
+            'sample_ids': [sample.sample_id],
+            'scenario_id': str(snapshot.scenario_id),
+            'scenario_snapshot_version': snapshot.snapshot_version,
+            'coverage_units': ['跨文档关联'],
+            'corpus_ids': ['books'],
+        },
+    )
+
+    assert exported.status_code == 200, exported.text
+    manifest = (await client.get('/api/v1/datasets/exports')).json()[0]
+    assert manifest['sample_ids'] == [sample.sample_id]
+    assert manifest['filters']['sample_ids'] == [sample.sample_id]
+    assert manifest['filters']['scenario_id'] == str(snapshot.scenario_id)
+    assert manifest['filters']['scenario_snapshot_version'] == snapshot.snapshot_version
+    assert manifest['filters']['coverage_units'] == ['跨文档关联']
+    assert manifest['filters']['corpus_ids'] == ['books']
+
+    empty = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'sample_ids': ['missing-sample']},
+    )
+    assert empty.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_export_manifest_history_repeat_download_and_scope_filtering(
     client, app_state, api_app
 ):

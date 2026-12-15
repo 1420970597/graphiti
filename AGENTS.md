@@ -17,13 +17,15 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 - Before editing, inspect `git status --short`, the current branch, and the relevant diff. Preserve existing user changes and keep unrelated work out of the task.
 - Use a task branch for new implementation work when the worktree permits it. Do not move or discard existing uncommitted changes to create a branch.
 - Make small, task-scoped commits with imperative messages after the relevant checks pass. Stage explicit paths, inspect the staged diff, and do not amend, rebase, or force-push user commits.
-- Do not push unless requested. Before any fetch or push, verify that `origin` is `https://github.com/1420970597/graphiti`.
+- The authoritative remote is `https://github.com/1420970597/graphiti`. Verify `origin` before every fetch or push.
+- During active business development, push completed task-scoped commits to the current task branch after container checks pass. Never force-push or overwrite another contributor's commits.
 - Run `git diff --check` and inspect `git status --short` before handing work back.
 
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.
 - Build the development image with `docker compose -f docker-compose.dev.yml build app-dev`. Run repository checks with `docker compose -f docker-compose.dev.yml run --rm app-dev make <target>`.
 - Run linters, test commands, and application processes inside containers. Host commands may manage Git and Docker, inspect logs, or edit files, but must not launch project Python services or tests directly.
+- Business web services must listen on `0.0.0.0` inside their containers and Compose page mappings must use an explicit `0.0.0.0:HOST:CONTAINER` binding so users can inspect the pages from the host or an authorized network.
 - Run deployment builds from the checked-out source with Docker/Compose. Every business service must have an explicit image build, health check, configuration/secrets contract, and persistent storage declarations where needed.
 - Keep development and production Compose configurations separate. Do not deploy development bind mounts, test credentials, debug tools, or the reference server's unauthenticated routes to production.
 - The B/S business application does not include `mcp_server` in its runtime or deployment topology. Keep this independent Graphiti reference integration isolated unless product requirements explicitly add an MCP client workflow.

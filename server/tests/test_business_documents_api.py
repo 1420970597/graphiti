@@ -191,6 +191,14 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
         'structure_complete': True,
     }
 
+    page_image = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/1/image')
+    assert page_image.status_code == 200
+    assert page_image.headers['content-type'] == 'image/png'
+    assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
+
+    missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
+    assert missing_page.status_code == 404
+
 
 @pytest.mark.asyncio
 async def test_ingestion_is_blocked_when_integrity_report_has_missing_pages(
@@ -342,6 +350,7 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     )
     filtered_list = await client.get('/api/v1/documents')
     denied_get = await client.get(f'/api/v1/documents/{document_id}')
+    denied_image = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
     denied_enrich = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
     app.dependency_overrides[get_graphiti] = lambda: None
     try:
@@ -367,6 +376,7 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     assert filtered_list.status_code == 200
     assert filtered_list.json() == []
     assert denied_get.status_code == 403
+    assert denied_image.status_code == 403
     assert denied_enrich.status_code == 403
     assert denied_ingest.status_code == 403
     assert denied_corpus_filter.status_code == 403

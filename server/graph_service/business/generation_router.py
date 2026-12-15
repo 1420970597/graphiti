@@ -26,6 +26,7 @@ from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
+    require_corpus_scope,
     require_graph_scope,
     require_roles,
 )
@@ -264,9 +265,37 @@ async def export_dataset(
     graphiti: ZepGraphitiDep,
 ) -> Response:
     samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
+    sample_ids = set(request.sample_ids)
+    requested_corpora = set(request.corpus_ids)
+    for corpus_id in requested_corpora:
+        require_corpus_scope(principal, corpus_id)
+    if sample_ids:
+        samples = [sample for sample in samples if sample.sample_id in sample_ids]
+    if request.scenario_id is not None:
+        samples = [sample for sample in samples if sample.scenario_id == str(request.scenario_id)]
+    if request.scenario_snapshot_version is not None:
+        samples = [
+            sample
+            for sample in samples
+            if sample.scenario_version == str(request.scenario_snapshot_version)
+        ]
+    if request.coverage_units:
+        requested_units = set(request.coverage_units)
+        samples = [
+            sample for sample in samples if requested_units.intersection(sample.coverage_units)
+        ]
     visible: list[DatasetSample] = []
     for sample in samples:
         if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
+            if requested_corpora:
+                sample_corpora = {
+                    document.corpus_id
+                    for evidence in sample.evidence
+                    if evidence.document_id is not None
+                    and (document := document_store.get(evidence.document_id)) is not None
+                }
+                if not requested_corpora.intersection(sample_corpora):
+                    continue
             visible.append(sample)
     samples = visible
     if not samples:
@@ -376,6 +405,11 @@ async def export_dataset(
             'format': request.format,
             'include_think': request.include_think,
             'status': DatasetStatus.APPROVED.value,
+            'sample_ids': request.sample_ids,
+            'scenario_id': str(request.scenario_id) if request.scenario_id else None,
+            'scenario_snapshot_version': request.scenario_snapshot_version,
+            'coverage_units': request.coverage_units,
+            'corpus_ids': request.corpus_ids,
         },
         graph_scopes={
             scope

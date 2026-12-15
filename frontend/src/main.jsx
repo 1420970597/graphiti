@@ -1341,6 +1341,7 @@ function App() {
             enrichmentJobs={jobs.filter((job) => job.job_type === PAGE_ENRICHMENT_JOB_TYPE && job.document_id === documentDetail.document_id)}
             onCancelJob={cancelJob}
             onEnrichPages={enrichPages}
+            onLoadPageImage={documentsApi.pageImage}
           />}
         </Modal>}
         {documentDialogOpen && <Modal title="登记公开资料 PDF" description="来源、授权依据和语料范围会随文档保留。" onClose={() => setDocumentDialogOpen(false)}>
@@ -1626,10 +1627,13 @@ function DocumentDetailView({
   enrichmentJobs,
   onCancelJob,
   onEnrichPages,
+  onLoadPageImage,
 }) {
   const [selectedPageNumbers, setSelectedPageNumbers] = useState([])
   const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
   const [enrichmentError, setEnrichmentError] = useState('')
+  const [pageImageUrl, setPageImageUrl] = useState('')
+  const [pageImageState, setPageImageState] = useState({ loading: false, error: '' })
   useEffect(() => {
     setSelectedPageNumbers([])
     setEnrichmentError('')
@@ -1648,6 +1652,35 @@ function DocumentDetailView({
   const pageStart = pageOffset * pagesPerView
   const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
   const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
+
+  useEffect(() => {
+    let active = true
+    let objectUrl = ''
+    if (!selectedPage) {
+      setPageImageUrl('')
+      setPageImageState({ loading: false, error: '' })
+      return undefined
+    }
+    setPageImageState({ loading: true, error: '' })
+    onLoadPageImage(document.document_id, selectedPage.page_number).then(({ blob }) => {
+      objectUrl = URL.createObjectURL(blob)
+      if (!active) {
+        URL.revokeObjectURL(objectUrl)
+        return
+      }
+      setPageImageUrl(objectUrl)
+      setPageImageState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (active) {
+        setPageImageUrl('')
+        setPageImageState({ loading: false, error: error.message })
+      }
+    })
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [document.document_id, onLoadPageImage, selectedPage?.page_number])
   const ingestionLocked = document.ingest_status !== 'not_started'
   const canEnrich = !ingestionLocked && !loading
   const activeJobs = enrichmentJobs.filter(isActiveJob)
@@ -1812,6 +1845,12 @@ function DocumentDetailView({
       <div className="page-content-columns">
         <article className="page-content-block"><h4>页面文本</h4><pre>{selectedPage.text || '本页未提取到可显示文本。'}</pre></article>
         <article className="page-content-block"><h4>图像描述</h4><pre>{selectedPage.image_description || '本页尚无图像描述。'}</pre></article>
+      </div>
+      <div className="page-image-preview-block">
+        <div className="page-content-block-heading"><h4>原始页面预览</h4><span>来自已登记 PDF 的第 {selectedPage.page_number} 页</span></div>
+        {pageImageState.loading && <div className="loading-state">正在加载页面预览…</div>}
+        {pageImageState.error && <Callout variant="warning" title="页面预览不可用" description={pageImageState.error} />}
+        {!pageImageState.loading && !pageImageState.error && pageImageUrl && <img className="page-image-preview" src={pageImageUrl} alt={`第 ${selectedPage.page_number} 页原始页面预览`} />}
       </div>
       {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
     </section>}

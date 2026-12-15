@@ -208,6 +208,9 @@ export const documentsApi = {
   get(documentId) {
     return request(`/documents/${encodeURIComponent(documentId)}`)
   },
+  pageImage(documentId, pageNumber) {
+    return requestBlob(`/documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`)
+  },
   async upload(file, metadata) {
     const parameters = new URLSearchParams(metadata)
     const token = sessionStorage.getItem('graphitiBusinessToken')

@@ -186,6 +186,11 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .page-content-block { min-width: 0; }
 .page-content-block h4 { margin: 0 0 6px; color: #526063; font-size: 10px; font-weight: 600; }
 .page-content-block pre { max-height: 340px; overflow: auto; margin: 0; padding: 11px; border: 1px solid #e6ece8; border-radius: 4px; background: #f8faf9; color: #364346; font-family: inherit; font-size: 10px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.page-image-preview-block { display: grid; gap: 10px; margin-top: 18px; }
+.page-content-block-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.page-content-block-heading h4 { margin: 0; }
+.page-content-block-heading span { color: var(--muted); font-size: 10px; }
+.page-image-preview { display: block; width: min(100%, 720px); max-height: 720px; object-fit: contain; object-position: top left; border: 1px solid #e6ece8; background: #f8faf9; }
 .page-layout-regions { display: flex; flex-wrap: wrap; gap: 7px; }
 .selected-page-content > .openui-callout { margin-top: 0; }
 .form-grid { display: grid; gap: 13px; }
