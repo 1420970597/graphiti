@@ -20,6 +20,10 @@ from graph_service.business.models import (
 )
 
 
+class IdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is reused for different task input."""
+
+
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
@@ -303,7 +307,19 @@ class BusinessRepository:
                 (request.idempotency_key,),
             ).fetchone()
             if existing:
-                return self.get_task(UUID(existing['task_id']))  # type: ignore[return-value]
+                task = self.get_task(UUID(existing['task_id']))
+                if task is None:
+                    raise RuntimeError('idempotency record references a missing task')
+                if (
+                    task.task_type != request.task_type
+                    or task.scenario_id != request.scenario_id
+                    or task.scenario_snapshot_version != request.scenario_snapshot_version
+                    or task.graph_scope != request.graph_scope
+                ):
+                    raise IdempotencyConflictError(
+                        'idempotency key has already been used with different task input'
+                    )
+                return task
         if not self.get_snapshot(request.scenario_id, request.scenario_snapshot_version):
             raise ValueError('scenario snapshot not found')
         task_id = uuid4()

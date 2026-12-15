@@ -12,7 +12,7 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
-from graph_service.business.repository import BusinessRepository
+from graph_service.business.repository import BusinessRepository, IdempotencyConflictError
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
@@ -99,6 +99,8 @@ def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
 
     first = repository.create_task(request)
     duplicate = repository.create_task(request)
+    with pytest.raises(IdempotencyConflictError, match='different task input'):
+        repository.create_task(request.model_copy(update={'task_type': 'different'}))
     completed = repository.update_task(first.task_id, TaskStatus.COMPLETED, 100)
 
     assert duplicate.task_id == first.task_id
@@ -192,20 +194,22 @@ async def test_task_api_freezes_scenario_reference(client):
         json={'template_id': template_id, 'template_version': 1},
     )
     snapshot = snapshot_response.json()
-    task_response = await client.post(
-        '/api/v1/tasks',
-        json={
-            'task_type': 'question_generation',
-            'scenario_id': snapshot['scenario_id'],
-            'scenario_snapshot_version': snapshot['snapshot_version'],
-            'graph_scope': 'corpus-1',
-            'idempotency_key': str(uuid4()),
-        },
+    task_payload = {
+        'task_type': 'question_generation',
+        'scenario_id': snapshot['scenario_id'],
+        'scenario_snapshot_version': snapshot['snapshot_version'],
+        'graph_scope': 'corpus-1',
+        'idempotency_key': str(uuid4()),
+    }
+    task_response = await client.post('/api/v1/tasks', json=task_payload)
+    conflicting_response = await client.post(
+        '/api/v1/tasks', json={**task_payload, 'task_type': 'answer_generation'}
     )
 
     assert task_response.status_code == 201
     assert task_response.json()['status'] == TaskStatus.QUEUED.value
     assert task_response.json()['scenario_snapshot_version'] == 1
+    assert conflicting_response.status_code == 409
 
 
 @pytest.mark.asyncio

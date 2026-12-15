@@ -23,7 +23,7 @@ from graph_service.business.models import (
     TaskUpdate,
     TemplateStatus,
 )
-from graph_service.business.repository import BusinessRepository
+from graph_service.business.repository import BusinessRepository, IdempotencyConflictError
 from graph_service.config import get_settings
 
 router = APIRouter(
@@ -167,12 +167,10 @@ async def create_dataset_task(
     require_graph_scope(principal, request.graph_scope)
     try:
         task = repository.create_task(request)
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    if task.graph_scope != request.graph_scope:
-        raise HTTPException(
-            status_code=409, detail='idempotency key belongs to a different task scope'
-        )
     return task
 
 
