@@ -12,7 +12,7 @@
 docker compose -f docker-compose.dev.yml up -d web-dev business-api
 ```
 
-浏览器访问 `http://localhost:5173/`。本地开发令牌为 `local-development-token`，只存在于开发 Compose 配置中。图谱服务使用 Graphiti 的 Neo4j 驱动，执行摄取前还要启动集成数据库：
+开发页面绑定 `0.0.0.0:5173`，可通过 Docker 主机地址访问 `http://<host-address>:5173/`。本地开发令牌为 `local-development-token`，只存在于开发 Compose 配置中，因此开发 Compose 应仅运行在受信任网络。图谱服务使用 Graphiti 的 Neo4j 驱动，执行摄取前还要启动集成数据库：
 
 ```sh
 docker compose -f docker-compose.dev.yml --profile integration up -d neo4j
@@ -30,7 +30,7 @@ docker compose -f docker-compose.dev.yml --profile integration up -d neo4j
 docker compose --env-file .env.business -f docker-compose.business.yml up --build -d
 ```
 
-前端仅发布到宿主机回环地址的 8080 端口。若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS 并限制访问来源。API 不发布宿主机端口，Neo4j 只加入内部网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
+前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS 并限制访问来源；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
 
 所有业务 API 要求 bearer token，未配置 token 映射时请求失败关闭。API 容器以非 root 用户运行，文件系统只读，只有 `/data` 持久卷可写。生产环境镜像、Compose 配置与开发热重载配置分离。
 

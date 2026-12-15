@@ -25,7 +25,7 @@ Start the frontend and business API from the repository root:
 docker compose -f docker-compose.dev.yml up web-dev business-api
 ```
 
-The Vite development server is available at `http://localhost:5173`. Its `/api` proxy targets the `business-api` Compose service. To build in the development container:
+The Vite development server binds to `0.0.0.0:5173` and is available from the Docker host at `http://<host-address>:5173`. Its `/api` proxy targets the `business-api` Compose service. The development token is intended for trusted development networks only. To build in the development container:
 
 ```sh
 docker compose -f docker-compose.dev.yml run --rm web-dev npm ci
