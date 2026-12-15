@@ -1,0 +1,49 @@
+services:
+  app-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      GRAPHITI_TELEMETRY_ENABLED: "false"
+      PYTHONPATH: /workspace
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: testpass
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: "6379"
+    command: ["sleep", "infinity"]
+
+  neo4j:
+    image: neo4j:5.26-community
+    profiles: [integration]
+    environment:
+      NEO4J_AUTH: neo4j/testpass
+      NEO4J_PLUGINS: '["apoc"]'
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    volumes:
+      - neo4j_dev_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p testpass 'RETURN 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  falkordb:
+    image: falkordb/falkordb:latest
+    profiles: [integration]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  neo4j_dev_data:
