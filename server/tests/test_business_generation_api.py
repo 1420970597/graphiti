@@ -24,12 +24,14 @@ from httpx import ASGITransport, AsyncClient
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
+from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
     DatasetSampleRepository,
     GenerationRequest,
     GenerationService,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
+    _unique_questions,
     scenario_field_evidence,
 )
 from graph_service.business.generation_router import (
@@ -61,6 +63,47 @@ EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
 FILE_HASH = 'c' * 64
 CHUNK_TEXT = '公开书籍第 8 页记载了该关系。'
 CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
+
+
+def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads() -> None:
+    business_repository = BusinessRepository(':memory:')
+    export_repository = DatasetExportRepository(business_repository)
+    common = {
+        'actor': 'exporter',
+        'format': 'alpaca',
+        'schema_version': 'alpaca.single-turn.v1',
+        'sample_ids': ['sample-1'],
+        'filters': {'status': 'approved'},
+        'graph_scopes': {'books'},
+        'corpus_ids': {'corpus-1'},
+        'source_document_ids': {'book-1'},
+        'source_document_versions': [],
+        'scenario_snapshot_versions': {'scenario-1:1'},
+        'scenario_snapshot_hashes': [],
+        'template_versions': {'template-1:1'},
+        'code_version': 'test',
+        'validation': {'passed': True},
+        'file_name': 'dataset.jsonl',
+        'media_type': 'application/x-ndjson',
+        'content': b'{}\n',
+    }
+    fresh = new_export_manifest(**common)
+    expired = fresh.model_copy(
+        update={
+            'export_id': uuid4(),
+            'expires_at': datetime.now(UTC) - timedelta(seconds=1),
+        }
+    )
+    revoked = fresh.model_copy(update={'export_id': uuid4()})
+    export_repository.create(fresh, b'fresh')
+    export_repository.create(expired, b'expired')
+    export_repository.create(revoked, b'revoked')
+    export_repository.revoke(revoked.export_id, actor='admin', reason='撤回授权')
+
+    assert export_repository.purge_expired() == 2
+    assert export_repository.get(fresh.export_id) is not None
+    assert export_repository.get(expired.export_id) is None
+    assert export_repository.get(revoked.export_id) is None
 
 
 class FakeGraphiti:
@@ -136,6 +179,7 @@ class FakeDocumentStore:
             file_name='public-book.pdf',
             file_sha256=FILE_HASH,
             ingest_status='completed',
+            parser_version='test-parser-v1',
             page_count=8,
             chunks=[chunk],
         )
@@ -185,6 +229,16 @@ def generation_request(snapshot) -> GenerationRequest:
         answer_template='按训练公文结构生成答案。',
         instruction='仅使用给定图谱与模拟场景。',
     )
+
+
+def test_question_deduplication_normalizes_punctuation_and_compares_across_goals():
+    unique, duplicate_count = _unique_questions(
+        ['甲乙之间有什么关系？', '甲乙之间有什么关系。', '甲丙之间有什么关系？'],
+        existing_questions=['甲乙之间有什么关系'],
+    )
+
+    assert unique == ['甲丙之间有什么关系？']
+    assert duplicate_count == 2
 
 
 @pytest.mark.asyncio
@@ -344,6 +398,47 @@ async def test_generation_reports_each_goal_and_skips_goals_without_evidence(app
 
 
 @pytest.mark.asyncio
+async def test_generation_reports_duplicate_and_unsupported_questions(app_state):
+    repository, samples, snapshot, task = app_state
+
+    class MissingQuestionEvidenceGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('无证据问题'):
+                self.group_ids.append(group_ids)
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    outputs = iter(
+        [
+            '["有证据的问题？", "无证据问题是什么？"]',
+            '依据图谱证据整理。',
+            '模拟分析结果。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=MissingQuestionEvidenceGraph(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(update={'question_count': 2})
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert result.question_count == 1
+    assert result.unsupported_question_count == 1
+    assert result.coverage[0].unsupported_question_count == 1
+    assert result.coverage[0].supported_sample_count == 1
+
+
+@pytest.mark.asyncio
 async def test_generation_requires_budget_for_each_coverage_goal(app_state):
     repository, samples, snapshot, task = app_state
     service = GenerationService(
@@ -432,7 +527,12 @@ async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
     queue = api_app.state.job_queue
     visible = queue.enqueue(
         'page_enrichment',
-        {'document_id': 'book-1', 'page_numbers': [3, 8], 'graph_scope': 'books-graph', 'corpus_id': 'books'},
+        {
+            'document_id': 'book-1',
+            'page_numbers': [3, 8],
+            'graph_scope': 'books-graph',
+            'corpus_id': 'books',
+        },
     )
     queue.enqueue(
         'document_ingest',
@@ -1041,6 +1141,134 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     assert b'<think>' in sft_export.content
     assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v1'
     assert b'conversations' in sharegpt_export.content
+
+
+@pytest.mark.asyncio
+async def test_export_manifest_history_repeat_download_and_scope_filtering(
+    client, app_state, api_app
+):
+    _, samples, snapshot, task = app_state
+    samples.create_many([approved_sample(str(task.task_id), snapshot=snapshot)])
+
+    exported = await client.post(
+        '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
+    )
+    export_id = exported.headers['x-dataset-export-id']
+    history = await client.get('/api/v1/datasets/exports')
+    manifest = history.json()[0]
+    downloaded = await client.get(f'/api/v1/datasets/exports/{export_id}/download')
+
+    assert exported.status_code == 200
+    assert history.status_code == 200
+    assert manifest['export_id'] == export_id
+    assert manifest['format'] == 'alpaca'
+    assert manifest['schema_version'] == 'alpaca.single-turn.v1'
+    assert manifest['sample_count'] == 1
+    assert manifest['filters']['task_id'] == str(task.task_id)
+    assert manifest['graph_scopes'] == ['books-graph']
+    assert manifest['corpus_ids'] == ['books']
+    assert manifest['source_document_ids'] == ['book-1']
+    assert manifest['source_document_versions'] == [
+        {
+            'document_id': 'book-1',
+            'corpus_id': 'books',
+            'graph_scope': 'books-graph',
+            'file_sha256': FILE_HASH,
+            'parser_version': 'test-parser-v1',
+        }
+    ]
+    assert manifest['scenario_snapshot_versions'] == [
+        f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+    ]
+    assert manifest['scenario_snapshot_hashes'][0]['snapshot'] == (
+        f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+    )
+    assert len(manifest['scenario_snapshot_hashes'][0]['sha256']) == 64
+    assert manifest['template_versions'] == [f'{snapshot.template_id}:1']
+    assert manifest['validation']['passed'] is True
+    assert manifest['validation'] == {
+        'passed': True,
+        'approved_only': True,
+        'simulated_only': True,
+        'source_provenance_verified': True,
+        'schema_validated': True,
+    }
+    assert manifest['file_sha256'] == hashlib.sha256(exported.content).hexdigest()
+    assert downloaded.status_code == 200
+    assert downloaded.content == exported.content
+    assert downloaded.headers['x-dataset-schema-version'] == manifest['schema_version']
+
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='restricted-user',
+        roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+        graph_scopes={'another-graph'},
+        corpus_ids={'another-corpus'},
+    )
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+    assert (await client.get(f'/api/v1/datasets/exports/{export_id}/download')).status_code == 404
+
+    audit_actions = [
+        row['action']
+        for row in app_state[0]
+        ._connection.execute(
+            'SELECT action FROM audit_events WHERE object_ref = ? ORDER BY event_id',
+            (export_id,),
+        )
+        .fetchall()
+    ]
+    assert audit_actions == [
+        'dataset_export_created',
+        'dataset_export_downloaded',
+        'dataset_export_downloaded',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_export_can_be_revoked_and_download_is_denied(client, app_state, api_app):
+    _, samples, _, task = app_state
+    samples.create_many([approved_sample(str(task.task_id))])
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    export_id = exported.headers['x-dataset-export-id']
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='export-admin',
+        roles={BusinessRole.DATA_ADMIN},
+    )
+
+    revoked = await client.post(
+        f'/api/v1/datasets/exports/{export_id}/revoke', json={'reason': '授权范围已撤回'}
+    )
+    denied = await client.get(f'/api/v1/datasets/exports/{export_id}/download')
+    manifest = (await client.get('/api/v1/datasets/exports')).json()[0]
+
+    assert revoked.status_code == 200
+    assert revoked.json()['revoked_by'] == 'export-admin'
+    assert revoked.json()['revocation_reason'] == '授权范围已撤回'
+    assert denied.status_code == 410
+    assert manifest['revoked_at'] is not None
+
+
+@pytest.mark.asyncio
+async def test_export_download_is_denied_after_manifest_expiry(client, app_state):
+    repository, samples, _, task = app_state
+    samples.create_many([approved_sample(str(task.task_id))])
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    export_id = exported.headers['x-dataset-export-id']
+    payload = json.loads(
+        repository._connection.execute(
+            'SELECT payload FROM dataset_exports WHERE export_id = ?', (export_id,)
+        ).fetchone()['payload']
+    )
+    payload['expires_at'] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    repository._connection.execute(
+        'UPDATE dataset_exports SET payload = ? WHERE export_id = ?',
+        (json.dumps(payload), export_id),
+    )
+    repository._connection.commit()
+
+    denied = await client.get(f'/api/v1/datasets/exports/{export_id}/download')
+
+    assert denied.status_code == 410
+    assert denied.json()['detail'] == 'dataset export has expired'
 
 
 @pytest.mark.asyncio

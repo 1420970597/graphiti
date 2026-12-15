@@ -29,9 +29,13 @@ class GraphEntity(BaseModel):
 class GraphEvidence(BaseModel):
     episode_id: str
     document_id: str | None = None
+    chunk_id: str | None = None
     source_title: str | None = None
     page_start: int | None = None
     page_end: int | None = None
+    parser_version: str | None = None
+    enrichment_model_ids: list[str] = Field(default_factory=list)
+    ingest_job_id: str | None = None
     excerpt: str
 
 
@@ -108,12 +112,19 @@ async def search_graph(
                         if reference is None:
                             episode_cache[episode_id] = None
                         else:
+                            ingest_job_id = (episode.episode_metadata or {}).get('ingest_job_id')
                             episode_cache[episode_id] = GraphEvidence(
                                 episode_id=episode.uuid,
                                 document_id=reference.document_id,
+                                chunk_id=reference.chunk_id,
                                 source_title=reference.source_title,
                                 page_start=reference.page_start,
                                 page_end=reference.page_end,
+                                parser_version=reference.parser_version,
+                                enrichment_model_ids=list(reference.enrichment_model_ids),
+                                ingest_job_id=(
+                                    ingest_job_id if isinstance(ingest_job_id, str) else None
+                                ),
                                 excerpt=reference.excerpt[:1_000],
                             )
                     if episode_cache[episode_id] is None:

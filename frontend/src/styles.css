@@ -202,6 +202,10 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .compact-metrics { margin-top: 10px; }
 .compact-metrics .metric { min-height: 84px; }
 .compact-metrics .metric strong { font-size: 17px; overflow-wrap: anywhere; }
+.export-history-actions { display: flex; align-items: center; gap: 3px; white-space: nowrap; }
+.export-file-hash { display: block; max-width: 180px; color: var(--muted); font-size: 9px; overflow-wrap: anywhere; }
+.export-manifest-modal { width: min(760px, 100%); }
+.export-manifest-json { max-height: 60vh; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 5px; background: #f7faf8; color: #364346; font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .provenance-line { margin-top: 10px; color: #637173; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 .toolbar-count { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .graph-search-toolbar { align-items: flex-end; }

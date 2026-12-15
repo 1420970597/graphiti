@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from typing import Annotated
 from uuid import UUID
 
@@ -13,11 +15,12 @@ from business_core.datasets import (
     SftAlpacaExporter,
     SftShareGptExporter,
     validate_dpo_preference,
+    validate_export_content,
     validate_sample,
 )
 from business_core.documents import EvidenceRef
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -28,6 +31,11 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.exports import (
+    DatasetExportManifest,
+    DatasetExportRepository,
+    new_export_manifest,
+)
 from graph_service.business.generation import (
     DatasetSampleRepository,
     ExportRequest,
@@ -40,6 +48,7 @@ from graph_service.business.generation import (
 )
 from graph_service.business.jobs import IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
+from graph_service.business.models import utc_now
 from graph_service.business.provenance import verified_stored_episode_reference
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep
@@ -58,6 +67,17 @@ def get_dataset_sample_repository(
 
 DatasetSampleRepositoryDep = Annotated[
     DatasetSampleRepository, Depends(get_dataset_sample_repository)
+]
+
+
+def get_dataset_export_repository(
+    business_repository: BusinessRepositoryDep,
+) -> DatasetExportRepository:
+    return DatasetExportRepository(business_repository)
+
+
+DatasetExportRepositoryDep = Annotated[
+    DatasetExportRepository, Depends(get_dataset_export_repository)
 ]
 
 
@@ -239,6 +259,7 @@ async def export_dataset(
     repository: DatasetSampleRepositoryDep,
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
+    export_repository: DatasetExportRepositoryDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> Response:
@@ -291,14 +312,244 @@ async def export_dataset(
 
     if isinstance(content, str):
         content = content.encode('utf-8')
+    try:
+        validate_export_content(request.format, content)
+    except DatasetValidationError as error:
+        raise HTTPException(
+            status_code=500, detail=f'generated export failed validation: {error}'
+        ) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=501, detail=str(error)) from error
+    source_document_ids = {
+        reference.document_id
+        for sample in samples
+        for reference in sample.evidence
+        if reference.kind != 'scenario_field' and reference.document_id is not None
+    }
+    source_documents = {
+        document_id: document
+        for document_id in source_document_ids
+        if (document := document_store.get(document_id)) is not None
+    }
+    corpus_ids = {document.corpus_id for document in source_documents.values()}
+    source_document_versions = [
+        {
+            'document_id': document.document_id,
+            'corpus_id': document.corpus_id,
+            'graph_scope': document.group_id,
+            'file_sha256': document.file_sha256,
+            'parser_version': document.parser_version,
+        }
+        for document in sorted(source_documents.values(), key=lambda item: item.document_id)
+    ]
+    scenario_snapshot_versions: set[str] = set()
+    scenario_snapshot_hashes: list[dict[str, str]] = []
+    template_versions: set[str] = set()
+    for sample in samples:
+        snapshot_key = f'{sample.scenario_id}:{sample.scenario_version}'
+        scenario_snapshot_versions.add(snapshot_key)
+        try:
+            snapshot = business_repository.get_snapshot(
+                UUID(sample.scenario_id), int(sample.scenario_version)
+            )
+        except (TypeError, ValueError):
+            snapshot = None
+        if snapshot is not None:
+            template_versions.add(f'{snapshot.template_id}:{snapshot.template_version}')
+            snapshot_json = json.dumps(
+                snapshot.data, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+            )
+            scenario_snapshot_hashes.append(
+                {
+                    'snapshot': snapshot_key,
+                    'sha256': hashlib.sha256(snapshot_json.encode()).hexdigest(),
+                }
+            )
+    file_name = f'dataset.{extension}'
+    manifest = new_export_manifest(
+        actor=principal.subject,
+        format=request.format,
+        schema_version=schema_version,
+        sample_ids=[sample.sample_id for sample in samples],
+        filters={
+            'task_id': request.task_id,
+            'format': request.format,
+            'include_think': request.include_think,
+            'status': DatasetStatus.APPROVED.value,
+        },
+        graph_scopes={
+            scope
+            for sample in samples
+            if isinstance((scope := sample.metadata.get('graph_scope')), str)
+        },
+        corpus_ids=corpus_ids,
+        source_document_ids=source_document_ids,
+        source_document_versions=source_document_versions,
+        scenario_snapshot_versions=scenario_snapshot_versions,
+        scenario_snapshot_hashes=sorted(
+            scenario_snapshot_hashes, key=lambda item: item['snapshot']
+        ),
+        template_versions=template_versions,
+        code_version=(os.getenv('BUSINESS_CODE_VERSION') or os.getenv('VCS_REF') or None),
+        validation={
+            'passed': True,
+            'approved_only': True,
+            'simulated_only': True,
+            'source_provenance_verified': True,
+            'schema_validated': True,
+        },
+        file_name=file_name,
+        media_type=media_type,
+        content=content,
+    )
+    export_repository.create(manifest, content)
+    business_repository.record_audit(
+        actor=principal.subject,
+        action='dataset_export_created',
+        object_ref=str(manifest.export_id),
+        method='POST',
+        status_code=200,
+    )
+    business_repository.record_audit(
+        actor=principal.subject,
+        action='dataset_export_downloaded',
+        object_ref=str(manifest.export_id),
+        method='POST',
+        status_code=200,
+    )
     return Response(
         content=content,
         media_type=media_type,
         headers={
-            'Content-Disposition': f'attachment; filename="dataset.{extension}"',
+            'Content-Disposition': f'attachment; filename="{file_name}"',
             'X-Dataset-Schema-Version': schema_version,
+            'X-Dataset-Export-ID': str(manifest.export_id),
         },
     )
+
+
+@router.get(
+    '/datasets/exports',
+    response_model=list[DatasetExportManifest],
+    dependencies=[
+        Depends(
+            require_roles('reviewer', 'data_preparer', 'data_admin', 'system_admin', 'read_only')
+        )
+    ],
+)
+async def list_dataset_exports(
+    export_repository: DatasetExportRepositoryDep,
+    principal: BusinessPrincipalDep,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[DatasetExportManifest]:
+    visible = [
+        manifest
+        for manifest in export_repository.list()
+        if _dataset_export_visible(manifest, principal)
+    ]
+    return visible[offset : offset + limit]
+
+
+@router.get(
+    '/datasets/exports/{export_id}/download',
+    dependencies=[Depends(require_roles('data_preparer', 'data_admin', 'system_admin'))],
+)
+async def download_dataset_export(
+    export_id: UUID,
+    export_repository: DatasetExportRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> Response:
+    stored = export_repository.get(export_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail='dataset export not found')
+    manifest, content = stored
+    _require_dataset_export_access(manifest, principal)
+    now = utc_now()
+    if manifest.revoked_at is not None:
+        raise HTTPException(status_code=410, detail='dataset export has been revoked')
+    if manifest.expires_at <= now:
+        raise HTTPException(status_code=410, detail='dataset export has expired')
+    if hashlib.sha256(content).hexdigest() != manifest.file_sha256:
+        raise HTTPException(status_code=500, detail='dataset export integrity check failed')
+    business_repository.record_audit(
+        actor=principal.subject,
+        action='dataset_export_downloaded',
+        object_ref=str(manifest.export_id),
+        method='GET',
+        status_code=200,
+    )
+    return Response(
+        content=content,
+        media_type=manifest.media_type,
+        headers={
+            'Content-Disposition': f'attachment; filename="{manifest.file_name}"',
+            'X-Dataset-Schema-Version': manifest.schema_version,
+            'X-Dataset-Export-ID': str(manifest.export_id),
+        },
+    )
+
+
+class DatasetExportRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post(
+    '/datasets/exports/{export_id}/revoke',
+    response_model=DatasetExportManifest,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def revoke_dataset_export(
+    export_id: UUID,
+    request: DatasetExportRevokeRequest,
+    export_repository: DatasetExportRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> DatasetExportManifest:
+    stored = export_repository.get(export_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail='dataset export not found')
+    manifest, _ = stored
+    _require_dataset_export_access(manifest, principal)
+    try:
+        revoked = export_repository.revoke(
+            export_id, actor=principal.subject, reason=request.reason
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if revoked is None:
+        raise HTTPException(status_code=404, detail='dataset export not found')
+    business_repository.record_audit(
+        actor=principal.subject,
+        action='dataset_export_revoked',
+        object_ref=str(export_id),
+        method='POST',
+        status_code=200,
+    )
+    return revoked
+
+
+def _dataset_export_visible(manifest: DatasetExportManifest, principal: BusinessPrincipal) -> bool:
+    if principal.can_access_all_scopes:
+        return True
+    return bool(
+        manifest.graph_scopes
+        and principal.graph_scopes is not None
+        and set(manifest.graph_scopes).issubset(principal.graph_scopes)
+        and manifest.corpus_ids
+        and principal.corpus_ids is not None
+        and set(manifest.corpus_ids).issubset(principal.corpus_ids)
+    )
+
+
+def _require_dataset_export_access(
+    manifest: DatasetExportManifest, principal: BusinessPrincipal
+) -> None:
+    if not _dataset_export_visible(manifest, principal):
+        raise HTTPException(status_code=404, detail='dataset export not found')
 
 
 def _require_sample_scope(

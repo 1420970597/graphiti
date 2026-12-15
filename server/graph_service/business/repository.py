@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -17,11 +18,16 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
     utc_now,
+    validate_scenario_payload,
 )
 
 
 class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is reused for different task input."""
+
+
+class TemplateVersionConflictError(ValueError):
+    """Raised when a scenario template changed since an edit was opened."""
 
 
 class BusinessRepository:
@@ -31,6 +37,7 @@ class BusinessRepository:
         self.database_path = database_path
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._connection = sqlite3.connect(database_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA foreign_keys = ON')
@@ -229,28 +236,45 @@ class BusinessRepository:
         return self._template_from_row(row) if row else None
 
     def create_template_version(
-        self, template_id: UUID, request: ScenarioTemplateCreate
+        self,
+        template_id: UUID,
+        request: ScenarioTemplateCreate,
+        *,
+        expected_version: int | None = None,
     ) -> ScenarioTemplate:
-        current = self.get_template(template_id)
-        if current is None:
-            raise KeyError('scenario template not found')
-        version = current.version + 1
-        now = utc_now()
-        payload = request.model_dump(exclude={'template_id'})
-        self._connection.execute(
-            'INSERT INTO scenario_templates VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(template_id),
-                version,
-                TemplateStatus.DRAFT.value,
-                json.dumps(payload),
-                now.isoformat(),
-                now.isoformat(),
-                None,
-            ),
-        )
-        self._connection.commit()
-        return self.get_template(template_id, version)  # type: ignore[return-value]
+        if request.template_id is not None and request.template_id != template_id:
+            raise ValueError('template_id cannot be changed when creating a template version')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                current = self.get_template(template_id)
+                if current is None:
+                    raise KeyError('scenario template not found')
+                if expected_version is not None and current.version != expected_version:
+                    raise TemplateVersionConflictError(
+                        f'scenario template changed from version {expected_version} '
+                        f'to version {current.version}'
+                    )
+                version = current.version + 1
+                now = utc_now()
+                payload = request.model_dump(exclude={'template_id'})
+                self._connection.execute(
+                    'INSERT INTO scenario_templates VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(template_id),
+                        version,
+                        TemplateStatus.DRAFT.value,
+                        json.dumps(payload),
+                        now.isoformat(),
+                        now.isoformat(),
+                        None,
+                    ),
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+            return self.get_template(template_id, version)  # type: ignore[return-value]
 
     def set_template_status(
         self, template_id: UUID, version: int, status: TemplateStatus
@@ -292,6 +316,13 @@ class BusinessRepository:
         if set(request.overrides) - allowed_overrides:
             raise ValueError('scenario override contains a non-editable field')
         data.update(request.overrides)
+        validate_scenario_payload(
+            initial_situation=data.get('initial_situation', {}),
+            forces=data.get('forces', []),
+            objectives=data.get('objectives', []),
+            constraints=data.get('constraints', []),
+            parameters=data.get('parameters', {}),
+        )
         now = utc_now()
         self._connection.execute(
             'INSERT INTO scenario_snapshots '

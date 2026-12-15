@@ -101,6 +101,7 @@ class FakeGraphiti:
                 'parser_version': 'test-parser-v1',
                 'enrichment_model_ids': [],
                 'business_ingestion_status': 'completed',
+                'ingest_job_id': 'ingest-job-1',
             },
             content=CHUNK_TEXT,
         )
@@ -175,9 +176,13 @@ async def test_graph_search_returns_relation_provenance(client):
     assert payload['relations'][0]['evidence'][0] == {
         'episode_id': EPISODE_ID,
         'document_id': 'document-1',
+        'chunk_id': CHUNK_ID,
         'source_title': 'Public fleet manual',
         'page_start': 7,
         'page_end': 8,
+        'parser_version': 'test-parser-v1',
+        'enrichment_model_ids': [],
+        'ingest_job_id': 'ingest-job-1',
         'excerpt': 'Verified source excerpt',
     }
     assert fake_graphiti.search_args is not None

@@ -12,6 +12,11 @@ from business_core.datasets import (
     Rubric,
     SftAlpacaExporter,
     SftShareGptExporter,
+    read_alpaca_jsonl,
+    read_dpo_jsonl,
+    read_grpo_parquet,
+    read_sharegpt_jsonl,
+    validate_export_content,
 )
 from business_core.documents import EvidenceRef
 
@@ -64,6 +69,17 @@ def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
 def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
     record = SftShareGptExporter.to_records([_sample()])[0]
     assert [message['from'] for message in record['conversations']] == ['system', 'human', 'gpt']
+
+
+def test_jsonl_readers_round_trip_real_export_bytes() -> None:
+    sample = _sample()
+    alpaca = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    sharegpt = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+
+    assert read_alpaca_jsonl(alpaca)[0]['metadata']['sample_id'] == sample.sample_id
+    assert read_sharegpt_jsonl(sharegpt)[0]['conversations'][-1]['from'] == 'gpt'
+    validate_export_content('alpaca', alpaca)
+    validate_export_content('sharegpt', sharegpt)
 
 
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
@@ -180,6 +196,10 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
         table.schema.field('completions').type.value_type.field('reward').type.field('total').type
     )
 
+    rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([sample]))
+    assert rows[0]['sample_id'] == sample.sample_id
+    validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
+
 
 def test_rubric_rejects_non_finite_weights_and_thresholds() -> None:
     with pytest.raises(ValueError, match='finite and non-negative'):
@@ -236,3 +256,35 @@ def test_dpo_requires_and_exports_preference_pair() -> None:
     )
     with pytest.raises(DatasetValidationError, match='identifiers are inconsistent'):
         DpoExporter.to_records([mismatched])
+
+
+def test_dpo_reader_round_trip_and_rejects_equal_preferences() -> None:
+    sample = _sample(
+        chosen='preferred',
+        rejected='less preferred',
+        rubric=Rubric(version='rubric-reader', dimensions={'quality': 'quality'}),
+        completions=[
+            CandidateCompletion(
+                completion_id='preferred-id',
+                answer='preferred',
+                reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
+            ),
+            CandidateCompletion(
+                completion_id='rejected-id',
+                answer='less preferred',
+                reward=RewardScore(total=0.2, reward_model_version='teacher-v1'),
+            ),
+        ],
+        metadata={
+            'preference_source': 'teacher_scored_candidates_human_selected',
+            'chosen_completion_id': 'preferred-id',
+            'rejected_completion_id': 'rejected-id',
+        },
+    )
+    content = DpoExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_dpo_jsonl(content)[0]['chosen'] == 'preferred'
+    validate_export_content('dpo', content)
+
+    invalid = content.replace(b'less preferred', b'preferred')
+    with pytest.raises(DatasetValidationError, match='chosen and rejected must differ'):
+        read_dpo_jsonl(invalid)

@@ -1151,7 +1151,7 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
     assert refreshed.ingest_status == 'processing'
     assert refreshed.ingest_lease_token == retry_attempt.lease_token
 
-    async def ingest_chunk(*_):
+    async def ingest_chunk(*_, **__):
         return None
 
     monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
@@ -1227,7 +1227,7 @@ async def test_ingestion_claim_uses_latest_chunks_and_fences_page_writes(
     ingestion_started = asyncio.Event()
     release_ingestion = asyncio.Event()
 
-    async def capture_chunk(_graphiti, _document, chunk):
+    async def capture_chunk(_graphiti, _document, chunk, **_):
         captured_chunks.append(chunk.text)
         ingestion_started.set()
         await release_ingestion.wait()

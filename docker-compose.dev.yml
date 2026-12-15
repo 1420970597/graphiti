@@ -28,6 +28,7 @@ services:
       PYTHONPATH: /workspace:/workspace/server
       BUSINESS_DATABASE_PATH: /data/business.db
       BUSINESS_STORAGE_PATH: /data/documents
+      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-development}
       FASTEMBED_CACHE_PATH: /data/models
       EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
       GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
@@ -57,6 +58,7 @@ services:
       PYTHONPATH: /workspace:/workspace/server
       BUSINESS_DATABASE_PATH: /data/business.db
       BUSINESS_STORAGE_PATH: /data/documents
+      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-development}
       FASTEMBED_CACHE_PATH: /data/models
       EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
       GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}

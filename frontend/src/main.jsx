@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, AlertCircle, ArrowRight, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight,
+  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight,
   ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon, Network,
-  PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
+  Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
 } from 'lucide-react'
 import { Button } from '@openuidev/react-ui/Button'
@@ -227,6 +227,11 @@ function App() {
   const [exportTaskId, setExportTaskId] = useState('')
   const [includeThink, setIncludeThink] = useState(true)
   const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+  const [exportHistory, setExportHistory] = useState([])
+  const [exportHistoryState, setExportHistoryState] = useState({ loading: false, error: '', actionId: '' })
+  const [selectedExportManifest, setSelectedExportManifest] = useState(null)
+  const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
+  const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
 
   jobsRef.current = jobs
@@ -457,6 +462,21 @@ function App() {
   }, [page, tokenPresent])
 
   useEffect(() => {
+    if (page !== 'exports' || !tokenPresent) return undefined
+    let active = true
+    setExportHistoryState({ loading: true, error: '', actionId: '' })
+    datasetsApi.listExports().then((result) => {
+      if (active) {
+        setExportHistory(result)
+        setExportHistoryState({ loading: false, error: '', actionId: '' })
+      }
+    }).catch((error) => {
+      if (active) setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
     if (!['documents', 'overview'].includes(page) || !tokenPresent) return undefined
     let active = true
     setDocumentState({ loading: true, error: '' })
@@ -627,6 +647,7 @@ function App() {
     setScenarioError('')
     setScenarioDialog(template ? {
       templateId: template.template_id,
+      expectedVersion: template.version,
       title: `新建「${template.name}」的版本`,
       name: template.name,
       description: template.description ?? '',
@@ -692,8 +713,15 @@ function App() {
     setScenarioSaving(true)
     setScenarioError('')
     try {
-      if (scenarioDialog.templateId) await scenariosApi.createVersion(scenarioDialog.templateId, values)
-      else await scenariosApi.create(values)
+      if (scenarioDialog.templateId) {
+        await scenariosApi.createVersion(
+          scenarioDialog.templateId,
+          values,
+          scenarioDialog.expectedVersion,
+        )
+      } else {
+        await scenariosApi.create(values)
+      }
       setScenarioDialog(null)
       setScenarioSearch('')
       const result = await scenariosApi.list()
@@ -1038,8 +1066,53 @@ function App() {
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       setExportState({ loading: false, error: '', fileName: result.fileName, schemaVersion: result.schemaVersion })
+      await reloadExportHistory()
     } catch (error) {
       setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
+    }
+  }
+
+  async function reloadExportHistory() {
+    setExportHistoryState((current) => ({ ...current, loading: true, error: '' }))
+    try {
+      const result = await datasetsApi.listExports()
+      setExportHistory(result)
+      setExportHistoryState({ loading: false, error: '', actionId: '' })
+    } catch (error) {
+      setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+    }
+  }
+
+  async function downloadExportRecord(manifest) {
+    setExportHistoryState({ loading: false, error: '', actionId: manifest.export_id })
+    try {
+      const result = await datasetsApi.downloadExport(manifest.export_id)
+      const url = URL.createObjectURL(result.blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = result.fileName || manifest.file_name
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setExportHistoryState({ loading: false, error: '', actionId: '' })
+    } catch (error) {
+      setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+    }
+  }
+
+  async function revokeExportRecord(event) {
+    event.preventDefault()
+    if (!exportRevokeTarget || !exportRevokeReason.trim()) return
+    setExportHistoryState({ loading: false, error: '', actionId: exportRevokeTarget.export_id })
+    try {
+      await datasetsApi.revokeExport(exportRevokeTarget.export_id, exportRevokeReason.trim())
+      setExportRevokeTarget(null)
+      setExportRevokeReason('')
+      await reloadExportHistory()
+      setToast('导出记录已撤销')
+    } catch (error) {
+      setExportHistoryState({ loading: false, error: error.message, actionId: '' })
     }
   }
 
@@ -1321,17 +1394,19 @@ function App() {
       </section>)}
       {generationResult && <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>
         <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
-        <DataTable headers={['覆盖目标', '检索证据', '生成问题', '入库样本', '状态']}>
+        <DataTable headers={['覆盖目标', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
           {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
             <TableCell><strong>{item.goal}</strong></TableCell>
             <TableCell>{item.evidence_count}</TableCell>
             <TableCell>{item.generated_question_count}</TableCell>
+            <TableCell>{item.duplicate_question_count ?? 0}</TableCell>
+            <TableCell>{item.unsupported_question_count ?? 0}</TableCell>
             <TableCell>{item.supported_sample_count}</TableCell>
             <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
           </TableRow>)}
-          {!generationResult.coverage?.length && <EmptyRow colSpan={5}>服务端未返回覆盖目标结果。</EmptyRow>}
+          {!generationResult.coverage?.length && <EmptyRow colSpan={7}>服务端未返回覆盖目标结果。</EmptyRow>}
         </DataTable>
         <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope} · 模拟数据 {generationResult.snapshot.simulated ? '已确认' : '未确认'}</div>
       </section>}
@@ -1412,6 +1487,9 @@ function App() {
 
   function renderExports() {
     const tasks = [...new Set(samples.map((item) => item.task_id))]
+    const roles = identity?.roles ?? []
+    const canDownloadExports = roles.some((role) => ['data_preparer', 'data_admin', 'system_admin'].includes(role))
+    const canRevokeExports = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
     const approvedSamples = samples.filter((sample) => sample.status === 'approved' && (!exportTaskId || sample.task_id === exportTaskId))
     const approvedCount = approvedSamples.length
     const invalidDpoCount = approvedSamples.filter((sample) => !sample.chosen || !sample.rejected || sample.chosen === sample.rejected).length
@@ -1431,10 +1509,47 @@ function App() {
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          <div className="form-submit-row"><span>不会创建本地导出记录。文件名和 schema 版本来自下载响应。</span><Button variant="primary" type="submit" disabled={exportState.loading || sampleState.loading || approvedCount === 0 || exportBlocked} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div>
+          <div className="form-submit-row"><span>清单记录样本、来源、场景版本和文件哈希。下载链接有效期为 7 天。</span><Button variant="primary" type="submit" disabled={exportState.loading || sampleState.loading || approvedCount === 0 || exportBlocked} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div>
         </form>
       </section>
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>导出历史</h2><p>已保存的清单及可用下载</p></div><Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={reloadExportHistory} disabled={exportHistoryState.loading}>刷新</Button></div>
+        {exportHistoryState.error && <Callout variant="danger" title="导出记录操作失败" description={exportHistoryState.error} />}
+        <DataTable headers={['导出 ID', '格式 / Schema', '样本', '创建时间', '有效期', '文件 SHA-256', '操作']}>
+          {exportHistoryState.loading && exportHistory.length === 0 && <EmptyRow colSpan={7}>正在读取导出清单…</EmptyRow>}
+          {!exportHistoryState.loading && !exportHistoryState.error && exportHistory.length === 0 && <EmptyRow colSpan={7}>当前授权范围内没有导出记录。</EmptyRow>}
+          {exportHistory.map((manifest) => {
+            const expired = new Date(manifest.expires_at).getTime() <= Date.now()
+            const revoked = Boolean(manifest.revoked_at)
+            const available = !expired && !revoked
+            const busy = exportHistoryState.actionId === manifest.export_id
+            return <TableRow key={manifest.export_id}>
+              <TableCell><strong>{manifest.export_id}</strong><div className="secondary-text">{manifest.actor}</div></TableCell>
+              <TableCell>{manifest.format}<div className="secondary-text">{manifest.schema_version}</div></TableCell>
+              <TableCell>{manifest.sample_count}</TableCell>
+              <TableCell>{new Date(manifest.created_at).toLocaleString('zh-CN')}</TableCell>
+              <TableCell><Tag size="sm" variant={available ? 'success' : 'neutral'} text={revoked ? '已撤销' : expired ? '已过期' : new Date(manifest.expires_at).toLocaleDateString('zh-CN')} /></TableCell>
+              <TableCell><span className="export-file-hash">{manifest.file_sha256}</span></TableCell>
+              <TableCell><div className="export-history-actions">
+                <IconButton icon={<FileText size={14} />} aria-label="查看导出清单" title="查看导出清单" variant="tertiary" onClick={() => setSelectedExportManifest(manifest)} />
+                {canDownloadExports && <IconButton icon={<Download size={14} />} aria-label="下载此导出" title={available ? '下载此导出' : '此导出已过期或撤销'} variant="tertiary" disabled={!available || busy} onClick={() => downloadExportRecord(manifest)} />}
+                {canRevokeExports && available && <IconButton icon={<Ban size={14} />} aria-label="撤销此导出" title="撤销此导出" variant="tertiary" disabled={busy} onClick={() => { setExportRevokeTarget(manifest); setExportRevokeReason('') }} />}
+              </div></TableCell>
+            </TableRow>
+          })}
+        </DataTable>
+        <div className="table-footer">显示 {exportHistory.length} 条清单<span>范围按当前身份权限过滤</span></div>
+      </section>
       <section className="panel"><Callout variant="info" title="服务端安全检查" description="导出服务重新筛选已批准样本，并验证证据引用、模拟数据来源和格式 schema。GRPO 需要服务端安装 Parquet 可选依赖。DPO 导出要求样本具有有效的人类偏好对。" /></section>
+      {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
+        <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
+      </Modal>}
+      {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)}>
+        <form className="form-grid" onSubmit={revokeExportRecord}>
+          <Field label="撤销原因"><TextArea value={exportRevokeReason} onChange={(event) => setExportRevokeReason(event.target.value)} rows={3} minLength={1} maxLength={500} required /></Field>
+          <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setExportRevokeTarget(null)}>取消</Button><Button variant="secondary" type="submit" iconLeft={<Ban size={14} />} disabled={!exportRevokeReason.trim() || exportHistoryState.actionId === exportRevokeTarget.export_id}>确认撤销</Button></div>
+        </form>
+      </Modal>}
     </>
   }
 

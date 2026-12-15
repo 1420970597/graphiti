@@ -25,6 +25,30 @@ async function request(path, options = {}) {
   return response.status === 204 ? null : response.json()
 }
 
+async function requestBlob(path) {
+  const token = sessionStorage.getItem('graphitiBusinessToken')
+  const response = await fetch(`${API_ROOT}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (!response.ok) {
+    let message = `下载失败 (${response.status})`
+    try {
+      const error = await response.json()
+      if (typeof error.detail === 'string') message = error.detail
+    } catch {
+      // Keep the HTTP status message when the response isn't JSON.
+    }
+    throw new Error(message)
+  }
+  const disposition = response.headers.get('Content-Disposition') ?? ''
+  return {
+    blob: await response.blob(),
+    fileName: disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? 'dataset.jsonl',
+    schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
+    exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
+  }
+}
+
 export const scenariosApi = {
   list(search = '', status = '') {
     const parameters = new URLSearchParams()
@@ -36,8 +60,11 @@ export const scenariosApi = {
   create(values) {
     return request('/scenarios/templates', { method: 'POST', body: JSON.stringify(values) })
   },
-  createVersion(templateId, values) {
-    return request(`/scenarios/templates/${templateId}/versions`, {
+  createVersion(templateId, values, expectedVersion) {
+    const parameters = new URLSearchParams()
+    if (expectedVersion) parameters.set('expected_version', String(expectedVersion))
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/scenarios/templates/${templateId}/versions${query}`, {
       method: 'POST',
       body: JSON.stringify(values),
     })
@@ -141,7 +168,20 @@ export const datasetsApi = {
       blob: await response.blob(),
       fileName,
       schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
+      exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
     }
+  },
+  listExports() {
+    return request('/datasets/exports?limit=100')
+  },
+  downloadExport(exportId) {
+    return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`)
+  },
+  revokeExport(exportId, reason) {
+    return request(`/datasets/exports/${encodeURIComponent(exportId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    })
   },
 }
 

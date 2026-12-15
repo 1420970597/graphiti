@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Iterable
 from enum import StrEnum
+from io import BytesIO
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -20,6 +21,154 @@ from business_core.documents import EvidenceRef
 
 class DatasetValidationError(ValueError):
     """Raised when a sample cannot pass a deterministic export gate."""
+
+
+def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any]]:
+    text = content.decode('utf-8') if isinstance(content, bytes) else content
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise DatasetValidationError(f'{format_name} export must contain at least one record')
+    records: list[dict[str, Any]] = []
+    for line_number, line in enumerate(lines, start=1):
+        try:
+            value = json.loads(line)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} is not valid JSON'
+            ) from exc
+        if not isinstance(value, dict):
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} must be a JSON object'
+            )
+        records.append(value)
+    return records
+
+
+def _require_schema_metadata(record: dict[str, Any], *, schema_version: str, index: int) -> None:
+    metadata = record.get('metadata')
+    if not isinstance(metadata, dict) or metadata.get('schema_version') != schema_version:
+        raise DatasetValidationError(
+            f'record {index} metadata.schema_version must be {schema_version}'
+        )
+
+
+def read_alpaca_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+    """Read and validate Alpaca single-turn JSONL exported by this package."""
+
+    records = _read_jsonl(content, format_name='Alpaca')
+    required = {'instruction', 'input', 'output', 'metadata'}
+    for index, record in enumerate(records, start=1):
+        if not required <= record.keys():
+            raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
+        if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
+            raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
+        if not record['output'].strip():
+            raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
+        _require_schema_metadata(record, schema_version=SftAlpacaExporter.schema_version, index=index)
+    return records
+
+
+def read_sharegpt_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+    """Read and validate ShareGPT single-turn JSONL exported by this package."""
+
+    records = _read_jsonl(content, format_name='ShareGPT')
+    for index, record in enumerate(records, start=1):
+        conversations = record.get('conversations')
+        if not isinstance(conversations, list) or len(conversations) not in (2, 3):
+            raise DatasetValidationError(
+                f'ShareGPT record {index} must contain a system, human and gpt turn sequence'
+            )
+        expected = ['human', 'gpt'] if len(conversations) == 2 else ['system', 'human', 'gpt']
+        actual: list[str] = []
+        for message in conversations:
+            if not isinstance(message, dict) or not isinstance(message.get('from'), str):
+                raise DatasetValidationError(f'ShareGPT record {index} has an invalid message')
+            if not isinstance(message.get('value'), str) or not message['value'].strip():
+                raise DatasetValidationError(f'ShareGPT record {index} message value is empty')
+            actual.append(message['from'])
+        if actual != expected:
+            raise DatasetValidationError(
+                f'ShareGPT record {index} turns must be {expected}, got {actual}'
+            )
+        _require_schema_metadata(
+            record, schema_version=SftShareGptExporter.schema_version, index=index
+        )
+    return records
+
+
+def read_dpo_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+    """Read and validate DPO preference JSONL exported by this package."""
+
+    records = _read_jsonl(content, format_name='DPO')
+    required = {'prompt', 'chosen', 'rejected', 'metadata'}
+    for index, record in enumerate(records, start=1):
+        if not required <= record.keys():
+            raise DatasetValidationError(f'DPO record {index} is missing required fields')
+        text_fields = required - {'metadata'}
+        if any(
+            not isinstance(record[field], str) or not record[field].strip()
+            for field in text_fields
+        ):
+            raise DatasetValidationError(f'DPO record {index} text fields must be non-empty strings')
+        if record['chosen'] == record['rejected']:
+            raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
+        _require_schema_metadata(record, schema_version=DpoExporter.schema_version, index=index)
+    return records
+
+
+def read_grpo_parquet(content: bytes) -> list[dict[str, Any]]:
+    """Read and validate the typed GRPO Parquet export."""
+
+    try:
+        import pyarrow.parquet as parquet
+    except ImportError as exc:
+        raise RuntimeError(
+            'GRPO Parquet validation requires the optional pyarrow dependency'
+        ) from exc
+    try:
+        table = parquet.read_table(BytesIO(content))
+    except Exception as exc:
+        raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
+    required = {
+        'sample_id',
+        'prompt',
+        'scenario_id',
+        'scenario_version',
+        'rubric',
+        'completions',
+        'evidence_refs',
+        'provenance',
+        'status',
+    }
+    missing = required - set(table.schema.names)
+    if missing:
+        raise DatasetValidationError(f'GRPO export is missing columns: {sorted(missing)}')
+    rows = table.to_pylist()
+    if not rows:
+        raise DatasetValidationError('GRPO export must contain at least one record')
+    for index, row in enumerate(rows, start=1):
+        if row.get('status') != DatasetStatus.APPROVED.value:
+            raise DatasetValidationError(f'GRPO record {index} must have approved status')
+        if not row.get('sample_id') or not row.get('prompt'):
+            raise DatasetValidationError(f'GRPO record {index} requires sample_id and prompt')
+        if not row.get('rubric') or not row.get('completions'):
+            raise DatasetValidationError(f'GRPO record {index} requires rubric and completions')
+    return rows
+
+
+def validate_export_content(format_name: str, content: bytes) -> None:
+    """Validate serialized content using the corresponding target-format reader."""
+
+    if format_name == 'alpaca':
+        read_alpaca_jsonl(content)
+    elif format_name == 'sharegpt':
+        read_sharegpt_jsonl(content)
+    elif format_name == 'grpo':
+        read_grpo_parquet(content)
+    elif format_name == 'dpo':
+        read_dpo_jsonl(content)
+    else:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
 
 
 class DatasetStatus(StrEnum):

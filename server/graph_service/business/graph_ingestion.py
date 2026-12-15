@@ -48,6 +48,8 @@ async def ingest_document_chunk(
     graphiti: ZepGraphiti,
     document: StoredDocument,
     chunk: DocumentChunk,
+    *,
+    ingestion_job_id: str | None = None,
 ) -> tuple[str, int, int] | None:
     """Ingest one source chunk into a stable, provenance-bearing Graphiti episode."""
     episode_uuid = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
@@ -67,6 +69,8 @@ async def ingest_document_chunk(
         'enrichment_model_ids': list(chunk.enrichment_model_ids),
         'business_ingestion_status': 'processing',
     }
+    if ingestion_job_id is not None:
+        metadata['ingest_job_id'] = ingestion_job_id
 
     try:
         episode = await graphiti.nodes.episode.get_by_uuid(episode_uuid, chunk.group_id)

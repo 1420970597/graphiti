@@ -88,6 +88,8 @@ class CoverageResult(BaseModel):
     goal: str
     evidence_count: int
     generated_question_count: int
+    duplicate_question_count: int
+    unsupported_question_count: int
     supported_sample_count: int
     status: str
 
@@ -98,6 +100,8 @@ class GenerationResult(BaseModel):
     status: TaskStatus
     question_count: int
     retrieved_evidence_count: int
+    duplicate_question_count: int
+    unsupported_question_count: int
     coverage_goals: list[str]
     coverage: list[CoverageResult]
     coverage_note: str
@@ -332,7 +336,8 @@ class GenerationService:
                 raise ValueError('no graph evidence is available in the task graph scope')
             budgets = _allocate_question_budget(request.question_count, covered_goals)
             goal_questions: dict[str, list[str]] = {}
-            questions_used = 0
+            accepted_questions: list[str] = []
+            duplicate_counts = dict.fromkeys(goals, 0)
             for goal in covered_goals:
                 self._check_cancelled()
                 budget = budgets[goal]
@@ -344,25 +349,31 @@ class GenerationService:
                 )
                 questions = _parse_questions(await self.llm_call(question_prompt))
                 self._check_cancelled()
-                goal_questions[goal] = _unique_questions(questions)[:budget]
-                questions_used += len(goal_questions[goal])
+                unique_questions, duplicate_count = _unique_questions(
+                    questions, existing_questions=accepted_questions
+                )
+                goal_questions[goal] = unique_questions[:budget]
+                accepted_questions.extend(goal_questions[goal])
+                duplicate_counts[goal] = duplicate_count
                 self._progress(
                     'generating_questions',
                     min(34, 10 + int(24 * len(goal_questions) / max(1, len(covered_goals)))),
                     {'completed_goals': len(goal_questions), 'total_goals': len(covered_goals)},
                 )
-            if not questions_used:
+            if not accepted_questions:
                 raise ValueError('question-generation model returned no usable questions')
             self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 35)
 
             prepared: list[DatasetSample] = []
             evidence_count = 0
             supported_counts = dict.fromkeys(goals, 0)
+            unsupported_counts = dict.fromkeys(goals, 0)
             for goal in covered_goals:
                 for question in goal_questions[goal]:
                     self._check_cancelled()
                     evidence = await self._retrieve(scope, question, limit=12)
                     if not evidence:
+                        unsupported_counts[goal] += 1
                         continue
                     evidence_count += len(evidence)
                     evidence_context = _evidence_context(evidence)
@@ -457,12 +468,16 @@ class GenerationService:
                 status=TaskStatus.REVIEW,
                 question_count=len(prepared),
                 retrieved_evidence_count=evidence_count,
+                duplicate_question_count=sum(duplicate_counts.values()),
+                unsupported_question_count=sum(unsupported_counts.values()),
                 coverage_goals=request.coverage_goals,
                 coverage=[
                     CoverageResult(
                         goal=goal,
                         evidence_count=len(goal_evidence[goal]),
                         generated_question_count=len(goal_questions.get(goal, [])),
+                        duplicate_question_count=duplicate_counts[goal],
+                        unsupported_question_count=unsupported_counts[goal],
                         supported_sample_count=supported_counts[goal],
                         status=(
                             'no_evidence'
@@ -477,7 +492,8 @@ class GenerationService:
                     for goal in goals
                 ],
                 coverage_note=(
-                    'Coverage reflects per-goal retrieval and generated samples only. '
+                    'Coverage reports configured-goal retrieval, duplicate questions, and '
+                    'questions without supporting evidence. '
                     'This result does not assert exhaustive graph coverage.'
                 ),
             )
@@ -706,15 +722,34 @@ def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
 
 
-def _unique_questions(questions: list[str]) -> list[str]:
-    seen: set[str] = set()
+def _unique_questions(
+    questions: list[str], *, existing_questions: list[str] | None = None
+) -> tuple[list[str], int]:
+    seen = [_normalize_question(question) for question in existing_questions or []]
     unique: list[str] = []
+    duplicate_count = 0
     for question in questions:
-        normalized = question.casefold()
-        if normalized not in seen:
-            seen.add(normalized)
-            unique.append(question)
-    return unique
+        normalized = _normalize_question(question)
+        if not normalized or any(_question_similarity(normalized, prior) >= 0.92 for prior in seen):
+            duplicate_count += 1
+            continue
+        seen.append(normalized)
+        unique.append(question)
+    return unique, duplicate_count
+
+
+def _normalize_question(question: str) -> str:
+    return ''.join(character for character in question.casefold() if character.isalnum())
+
+
+def _question_similarity(left: str, right: str) -> float:
+    if left == right:
+        return 1.0
+    left_pairs = {left[index : index + 2] for index in range(len(left) - 1)}
+    right_pairs = {right[index : index + 2] for index in range(len(right) - 1)}
+    if not left_pairs or not right_pairs:
+        return 0.0
+    return len(left_pairs & right_pairs) / len(left_pairs | right_pairs)
 
 
 def _template_prompt(

@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
+from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
 from graph_service.business.jobs_router import router as jobs_router
@@ -19,6 +20,7 @@ from graph_service.zep_graphiti import initialize_graphiti
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     get_document_store()
+    DatasetExportRepository(get_business_repository()).purge_expired()
     await initialize_graphiti(get_settings())
     yield
 

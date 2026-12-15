@@ -24,7 +24,11 @@ from graph_service.business.models import (
     TaskUpdate,
     TemplateStatus,
 )
-from graph_service.business.repository import BusinessRepository, IdempotencyConflictError
+from graph_service.business.repository import (
+    BusinessRepository,
+    IdempotencyConflictError,
+    TemplateVersionConflictError,
+)
 from graph_service.config import get_settings
 
 router = APIRouter(
@@ -127,12 +131,21 @@ async def get_template(
     dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
 )
 async def create_template_version(
-    template_id: UUID, request: ScenarioTemplateCreate, repository: BusinessRepositoryDep
+    template_id: UUID,
+    request: ScenarioTemplateCreate,
+    repository: BusinessRepositoryDep,
+    expected_version: Annotated[int | None, Query(ge=1)] = None,
 ) -> ScenarioTemplate:
     try:
-        return repository.create_template_version(template_id, request)
+        return repository.create_template_version(
+            template_id, request, expected_version=expected_version
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateVersionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.post(

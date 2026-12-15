@@ -1,4 +1,5 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -13,7 +14,11 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
-from graph_service.business.repository import BusinessRepository, IdempotencyConflictError
+from graph_service.business.repository import (
+    BusinessRepository,
+    IdempotencyConflictError,
+    TemplateVersionConflictError,
+)
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
@@ -84,6 +89,85 @@ def test_template_versions_and_snapshots_are_immutable(repository):
     assert repository.get_snapshot(snapshot.scenario_id, snapshot.snapshot_version).data[
         'initial_situation'
     ] == {'area': 'west'}
+
+
+def test_inactive_template_stops_new_instances_but_preserves_existing_snapshot(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Replayable scenario', simulated=True)
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+            overrides={'initial_situation': {'phase': 'simulated-phase-1'}},
+        )
+    )
+
+    repository.set_template_status(template.template_id, 1, TemplateStatus.INACTIVE)
+
+    with pytest.raises(ValueError, match='published'):
+        repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='public-books',
+            )
+        )
+    replayed = repository.get_snapshot(snapshot.scenario_id, snapshot.snapshot_version)
+    assert replayed is not None
+    assert replayed.data['initial_situation'] == {'phase': 'simulated-phase-1'}
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='public-books',
+        )
+    )
+    assert task.scenario_id == snapshot.scenario_id
+
+
+def test_concurrent_template_edits_with_stale_version_conflict(tmp_path):
+    database_path = str(tmp_path / 'scenario.db')
+    first_repository = BusinessRepository(database_path)
+    template = first_repository.create_template(
+        ScenarioTemplateCreate(name='Concurrent scenario', simulated=True)
+    )
+    second_repository = BusinessRepository(database_path)
+
+    def create_version(repository, name):
+        return repository.create_template_version(
+            template.template_id,
+            ScenarioTemplateCreate(name=name, simulated=True),
+            expected_version=1,
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(create_version, first_repository, 'Edit A'),
+                executor.submit(create_version, second_repository, 'Edit B'),
+            ]
+            outcomes = []
+            for future in futures:
+                try:
+                    outcomes.append(future.result())
+                except TemplateVersionConflictError as error:
+                    outcomes.append(error)
+
+        created = [value for value in outcomes if not isinstance(value, Exception)]
+        conflicts = [value for value in outcomes if isinstance(value, TemplateVersionConflictError)]
+        assert len(created) == 1
+        assert created[0].version == 2
+        assert len(conflicts) == 1
+        current = first_repository.get_template(template.template_id)
+        assert current is not None
+        assert current.version == 2
+    finally:
+        second_repository.close()
+        first_repository.close()
 
 
 def test_snapshot_rejects_overriding_simulation_metadata(repository):
@@ -292,6 +376,110 @@ async def test_scenario_api_rejects_unmarked_and_unpublished_data(client):
     assert unmarked.status_code == 422
     assert created.status_code == 201
     assert unpublished.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_scenario_api_validates_structured_time_and_force_fields(client):
+    invalid_time = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Invalid time',
+            'initial_situation': {
+                'start_time': '2026-01-02T00:00:00Z',
+                'end_time': '2026-01-01T00:00:00Z',
+            },
+            'simulated': True,
+        },
+    )
+    invalid_force = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Invalid force',
+            'forces': [{'id': 'blue', 'units': [{'unit_id': 'u-1', 'quantity': -1}]}],
+            'simulated': True,
+        },
+    )
+    duplicate_force = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Duplicate force',
+            'forces': [{'id': 'blue'}, {'id': 'blue'}],
+            'simulated': True,
+        },
+    )
+
+    assert invalid_time.status_code == 422
+    assert 'start time must not be after end time' in invalid_time.text
+    assert invalid_force.status_code == 422
+    assert 'non-negative number' in invalid_force.text
+    assert duplicate_force.status_code == 422
+    assert 'duplicate force id' in duplicate_force.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_snapshot_revalidates_overrides_and_force_references(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Structured scenario',
+            'initial_situation': {'force_ids': ['blue']},
+            'forces': [{'id': 'blue', 'units': [{'unit_id': 'u-1', 'quantity': 2}]}],
+            'simulated': True,
+        },
+    )
+    assert created.status_code == 201
+    template_id = created.json()['template_id']
+    published = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/publish')
+    assert published.status_code == 200
+
+    invalid_override = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'overrides': {'initial_situation': {'force_ids': ['missing-force']}},
+        },
+    )
+    valid_override = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'overrides': {'initial_situation': {'force_ids': ['blue']}},
+        },
+    )
+
+    assert invalid_override.status_code == 422
+    assert 'unknown force ids' in invalid_override.text
+    assert valid_override.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_scenario_version_api_reports_optimistic_conflicts(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Versioned scenario', 'simulated': True},
+    )
+    template_id = created.json()['template_id']
+    request = {'name': 'Edited scenario', 'simulated': True}
+
+    first = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions',
+        params={'expected_version': 1},
+        json=request,
+    )
+    stale = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions',
+        params={'expected_version': 1},
+        json={**request, 'name': 'Stale edit'},
+    )
+
+    assert first.status_code == 201
+    assert first.json()['version'] == 2
+    assert stale.status_code == 409
+    assert 'changed from version 1 to version 2' in stale.json()['detail']
 
 
 @pytest.mark.asyncio

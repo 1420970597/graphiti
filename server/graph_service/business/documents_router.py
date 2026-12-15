@@ -657,7 +657,9 @@ async def ingest_document_work(
             if check_cancelled:
                 check_cancelled()
             failed_chunk = chunk
-            await ingest_document_chunk(graphiti, document, chunk)
+            await ingest_document_chunk(
+                graphiti, document, chunk, ingestion_job_id=ingestion_job_id
+            )
             if on_progress:
                 on_progress(
                     'ingesting',

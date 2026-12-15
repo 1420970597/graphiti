@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from math import isfinite
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utc_now() -> datetime:
@@ -16,6 +17,139 @@ class TemplateStatus(StrEnum):
     DRAFT = 'draft'
     PUBLISHED = 'published'
     INACTIVE = 'inactive'
+
+
+_TIME_KEYS = {
+    'time',
+    'timestamp',
+    'start_time',
+    'end_time',
+    'valid_from',
+    'valid_to',
+}
+_START_TIME_KEYS = {'start_time', 'valid_from'}
+_END_TIME_KEYS = {'end_time', 'valid_to'}
+
+
+def _parse_scenario_time(value: Any, field_name: str) -> datetime:
+    if isinstance(value, bool):
+        raise ValueError(f'{field_name} must be an ISO-8601 timestamp or a finite number')
+    if isinstance(value, int | float):
+        if not isfinite(float(value)):
+            raise ValueError(f'{field_name} must be finite')
+        return datetime.fromtimestamp(float(value), UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+        except ValueError as error:
+            raise ValueError(f'{field_name} must be an ISO-8601 timestamp') from error
+    raise ValueError(f'{field_name} must be an ISO-8601 timestamp or a finite number')
+
+
+def _validate_time_fields(value: dict[str, Any], context: str) -> None:
+    parsed: dict[str, datetime] = {}
+    for key in _TIME_KEYS.intersection(value):
+        if value[key] is None:
+            raise ValueError(f'{context}.{key} cannot be null')
+        parsed[key] = _parse_scenario_time(value[key], f'{context}.{key}')
+    starts = [parsed[key] for key in _START_TIME_KEYS if key in parsed]
+    ends = [parsed[key] for key in _END_TIME_KEYS if key in parsed]
+    if starts and ends and min(starts) > max(ends):
+        raise ValueError(f'{context} start time must not be after end time')
+
+
+def _validate_non_negative_number(value: Any, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f'{field_name} must be a non-negative number')
+    if not isfinite(float(value)) or value < 0:
+        raise ValueError(f'{field_name} must be a non-negative number')
+
+
+def _identifier(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{field_name} must be a non-empty string')
+    return value.strip()
+
+
+def validate_scenario_payload(
+    *,
+    initial_situation: dict[str, Any],
+    forces: list[dict[str, Any]],
+    objectives: list[str],
+    constraints: list[str],
+    parameters: dict[str, Any],
+) -> None:
+    """Validate optional structured scenario fields without constraining extensions."""
+    _validate_time_fields(initial_situation, 'initial_situation')
+    _validate_time_fields(parameters, 'parameters')
+
+    for field_name, values in (('objectives', objectives), ('constraints', constraints)):
+        for index, value in enumerate(values):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'{field_name}[{index}] must be a non-empty string')
+
+    force_ids: set[str] = set()
+    unit_ids: set[str] = set()
+    for force_index, force in enumerate(forces):
+        context = f'forces[{force_index}]'
+        if not isinstance(force, dict):
+            raise ValueError(f'{context} must be an object')
+        _validate_time_fields(force, context)
+        force_id = _identifier(force.get('id', force.get('force_id')), f'{context}.id')
+        if force_id is not None:
+            if force_id in force_ids:
+                raise ValueError(f'duplicate force id: {force_id}')
+            force_ids.add(force_id)
+
+        for count_key in ('count', 'quantity', 'strength'):
+            if count_key in force and force[count_key] is not None:
+                _validate_non_negative_number(force[count_key], f'{context}.{count_key}')
+
+        units = force.get('units')
+        if units is not None:
+            if not isinstance(units, list):
+                raise ValueError(f'{context}.units must be an array')
+            for unit_index, unit in enumerate(units):
+                unit_context = f'{context}.units[{unit_index}]'
+                if not isinstance(unit, dict):
+                    raise ValueError(f'{unit_context} must be an object')
+                _validate_time_fields(unit, unit_context)
+                unit_id = _identifier(
+                    unit.get('id', unit.get('unit_id')), f'{unit_context}.id'
+                )
+                if unit_id is not None:
+                    if unit_id in unit_ids:
+                        raise ValueError(f'duplicate unit id: {unit_id}')
+                    unit_ids.add(unit_id)
+                for count_key in ('count', 'quantity', 'strength'):
+                    if count_key in unit and unit[count_key] is not None:
+                        _validate_non_negative_number(
+                            unit[count_key], f'{unit_context}.{count_key}'
+                        )
+
+        references = force.get('unit_ids')
+        if references is not None and (
+            not isinstance(references, list)
+            or not all(isinstance(reference, str) and reference.strip() for reference in references)
+        ):
+            raise ValueError(f'{context}.unit_ids must be an array of non-empty strings')
+
+    for key in ('force_ids', 'active_force_ids'):
+        references = initial_situation.get(key)
+        if references is None:
+            continue
+        if not isinstance(references, list) or not all(
+            isinstance(reference, str) and reference.strip() for reference in references
+        ):
+            raise ValueError(f'initial_situation.{key} must be an array of non-empty strings')
+        missing = sorted(set(references) - force_ids)
+        if missing:
+            raise ValueError(
+                f'initial_situation.{key} references unknown force ids: {", ".join(missing)}'
+            )
 
 
 class TaskStatus(StrEnum):
@@ -54,6 +188,17 @@ class ScenarioTemplateInput(BusinessModel):
         if not value:
             raise ValueError('scenario data must be explicitly marked as simulated')
         return value
+
+    @model_validator(mode='after')
+    def validate_structured_data(self) -> ScenarioTemplateInput:
+        validate_scenario_payload(
+            initial_situation=self.initial_situation,
+            forces=self.forces,
+            objectives=self.objectives,
+            constraints=self.constraints,
+            parameters=self.parameters,
+        )
+        return self
 
 
 class ScenarioTemplateCreate(ScenarioTemplateInput):

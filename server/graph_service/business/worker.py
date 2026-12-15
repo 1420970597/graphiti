@@ -199,6 +199,8 @@ class BusinessJobWorker:
                         for ref in sample.evidence
                         if ref.kind != 'scenario_field'
                     ),
+                    'duplicate_question_count': 0,
+                    'unsupported_question_count': 0,
                     'coverage_goals': request.coverage_goals,
                     'coverage': [],
                     'coverage_note': 'Recovered from samples persisted before worker interruption.',
