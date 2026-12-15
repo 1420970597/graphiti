@@ -72,6 +72,9 @@ export const scenariosApi = {
   publish(templateId, version) {
     return request(`/scenarios/templates/${templateId}/versions/${version}/publish`, { method: 'POST' })
   },
+  deactivate(templateId, version) {
+    return request(`/scenarios/templates/${templateId}/versions/${version}/deactivate`, { method: 'POST' })
+  },
 }
 
 export const generationApi = {

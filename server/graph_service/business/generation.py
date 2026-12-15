@@ -86,6 +86,7 @@ class ScoreCandidatesRequest(BaseModel):
 
 class CoverageResult(BaseModel):
     goal: str
+    matched: bool
     evidence_count: int
     generated_question_count: int
     duplicate_question_count: int
@@ -104,6 +105,8 @@ class GenerationResult(BaseModel):
     unsupported_question_count: int
     coverage_goals: list[str]
     coverage: list[CoverageResult]
+    uncovered_goals: list[str]
+    stop_reason: str
     coverage_note: str
 
 
@@ -475,6 +478,36 @@ class GenerationService:
                 95,
                 {'completed_samples': len(prepared), 'target_samples': request.question_count},
             )
+            coverage = [
+                CoverageResult(
+                    goal=goal,
+                    matched=bool(goal_evidence[goal]),
+                    evidence_count=len(goal_evidence[goal]),
+                    generated_question_count=len(goal_questions.get(goal, [])),
+                    duplicate_question_count=duplicate_counts[goal],
+                    unsupported_question_count=unsupported_counts[goal],
+                    supported_sample_count=supported_counts[goal],
+                    status=(
+                        'no_evidence'
+                        if not goal_evidence[goal]
+                        else 'no_questions'
+                        if not goal_questions.get(goal)
+                        else 'no_supported_samples'
+                        if not supported_counts[goal]
+                        else 'covered'
+                    ),
+                )
+                for goal in goals
+            ]
+            uncovered_goals = [item.goal for item in coverage if item.status != 'covered']
+            if uncovered_goals:
+                stop_reason = 'coverage_goals_unresolved'
+            elif len(prepared) >= request.question_count:
+                stop_reason = 'question_budget_exhausted'
+            elif sum(unsupported_counts.values()) or sum(duplicate_counts.values()):
+                stop_reason = 'evidence_or_quality_filters'
+            else:
+                stop_reason = 'model_returned_fewer_questions'
             return GenerationResult(
                 task_id=task_id,
                 sample_ids=[sample.sample_id for sample in prepared],
@@ -483,30 +516,15 @@ class GenerationService:
                 retrieved_evidence_count=evidence_count,
                 duplicate_question_count=sum(duplicate_counts.values()),
                 unsupported_question_count=sum(unsupported_counts.values()),
-                coverage_goals=request.coverage_goals,
-                coverage=[
-                    CoverageResult(
-                        goal=goal,
-                        evidence_count=len(goal_evidence[goal]),
-                        generated_question_count=len(goal_questions.get(goal, [])),
-                        duplicate_question_count=duplicate_counts[goal],
-                        unsupported_question_count=unsupported_counts[goal],
-                        supported_sample_count=supported_counts[goal],
-                        status=(
-                            'no_evidence'
-                            if not goal_evidence[goal]
-                            else 'no_questions'
-                            if not goal_questions.get(goal)
-                            else 'no_supported_samples'
-                            if not supported_counts[goal]
-                            else 'covered'
-                        ),
-                    )
-                    for goal in goals
-                ],
+                coverage_goals=goals,
+                coverage=coverage,
+                uncovered_goals=uncovered_goals,
+                stop_reason=stop_reason,
                 coverage_note=(
                     'Coverage reports configured-goal retrieval, duplicate questions, and '
                     'questions without supporting evidence. '
+                    f'Stop reason: {stop_reason}. '
+                    f'Uncovered configured goals: {json.dumps(uncovered_goals, ensure_ascii=False)}. '
                     'This result does not assert exhaustive graph coverage.'
                 ),
             )

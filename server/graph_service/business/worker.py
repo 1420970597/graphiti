@@ -203,6 +203,8 @@ class BusinessJobWorker:
                     'unsupported_question_count': 0,
                     'coverage_goals': request.coverage_goals,
                     'coverage': [],
+                    'uncovered_goals': [],
+                    'stop_reason': 'recovered_after_worker_interruption',
                     'coverage_note': 'Recovered from samples persisted before worker interruption.',
                 }
                 return result

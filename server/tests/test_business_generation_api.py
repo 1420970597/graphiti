@@ -267,6 +267,9 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
 
     assert result.question_count == 1
     assert 'does not assert exhaustive' in result.coverage_note
+    assert result.coverage[0].matched is True
+    assert result.uncovered_goals == []
+    assert result.stop_reason == 'question_budget_exhausted'
     assert graphiti.group_ids == [['books-graph'], ['books-graph']]
     assert sample is not None
     assert sample.status is DatasetStatus.NEEDS_REVIEW
@@ -391,6 +394,9 @@ async def test_generation_reports_each_goal_and_skips_goals_without_evidence(app
 
     assert [item.status for item in result.coverage] == ['covered', 'no_evidence']
     assert [item.goal for item in result.coverage] == ['covered goal', 'uncovered goal']
+    assert [item.matched for item in result.coverage] == [True, False]
+    assert result.uncovered_goals == ['uncovered goal']
+    assert result.stop_reason == 'coverage_goals_unresolved'
     assert result.coverage[0].supported_sample_count == 1
     assert result.coverage[1].generated_question_count == 0
     sample = samples.list(task_id=str(task.task_id))[0]

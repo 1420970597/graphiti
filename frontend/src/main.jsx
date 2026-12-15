@@ -172,6 +172,7 @@ function App() {
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
   const [scenarioError, setScenarioError] = useState('')
+  const [scenarioAction, setScenarioAction] = useState('')
   const [documents, setDocuments] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
   const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', taskCount: null, sampleCount: null })
@@ -735,6 +736,9 @@ function App() {
   }
 
   async function publishScenario(templateId, version) {
+    if (!window.confirm(`确认发布场景版本 v${version}？发布后才能用于创建模拟场景快照。`)) return
+    const actionKey = `${templateId}:${version}:publish`
+    setScenarioAction(actionKey)
     try {
       await scenariosApi.publish(templateId, version)
       const result = await scenariosApi.list(scenarioSearch.trim())
@@ -742,6 +746,24 @@ function App() {
       setToast(`v${version} 已发布`)
     } catch (error) {
       setToast(`发布失败：${error.message}`)
+    } finally {
+      setScenarioAction('')
+    }
+  }
+
+  async function deactivateScenario(templateId, version) {
+    if (!window.confirm(`确认停用场景版本 v${version}？已有快照和任务不会被修改，但新任务将不能再使用该版本。`)) return
+    const actionKey = `${templateId}:${version}:deactivate`
+    setScenarioAction(actionKey)
+    try {
+      await scenariosApi.deactivate(templateId, version)
+      const result = await scenariosApi.list(scenarioSearch.trim())
+      setScenarios(result.items ?? [])
+      setToast(`v${version} 已停用`)
+    } catch (error) {
+      setToast(`停用失败：${error.message}`)
+    } finally {
+      setScenarioAction('')
     }
   }
 
@@ -1207,9 +1229,34 @@ function App() {
                 <TableCell>{configCount} 项</TableCell>
                 <TableCell>{new Date(scenario.updated_at).toLocaleDateString('zh-CN')}</TableCell>
                 <TableCell><StatusTag status={scenario.status} /></TableCell>
-                <TableCell className="row-actions">{scenario.status === 'draft'
-                  ? <Button variant="secondary" size="small" onClick={() => publishScenario(scenario.template_id, scenario.version)}>发布版本</Button>
-                  : <Button variant="secondary" size="small" onClick={() => openScenarioForm(scenario)}>新建版本</Button>}</TableCell>
+                <TableCell className="row-actions">
+                  {scenario.status === 'draft' && <Button
+                    variant="secondary"
+                    size="small"
+                    disabled={Boolean(scenarioAction)}
+                    onClick={() => publishScenario(scenario.template_id, scenario.version)}
+                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:publish` ? '发布中…' : '发布版本'}</Button>}
+                  {scenario.status === 'published' && <>
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      disabled={Boolean(scenarioAction)}
+                      onClick={() => openScenarioForm(scenario)}
+                    >复制为新版本</Button>
+                    <Button
+                      variant="tertiary"
+                      size="small"
+                      disabled={Boolean(scenarioAction)}
+                      onClick={() => deactivateScenario(scenario.template_id, scenario.version)}
+                    >{scenarioAction === `${scenario.template_id}:${scenario.version}:deactivate` ? '停用中…' : '停用版本'}</Button>
+                  </>}
+                  {scenario.status === 'inactive' && <Button
+                    variant="secondary"
+                    size="small"
+                    disabled={Boolean(scenarioAction)}
+                    onClick={() => openScenarioForm(scenario)}
+                  >复制为新版本</Button>}
+                </TableCell>
               </TableRow>
             })}
             {!scenarioState.loading && !scenarioState.error && scenarios.length === 0 && <EmptyRow colSpan={6}>尚无场景模板。新建模板后可以继续建立版本并发布。</EmptyRow>}
@@ -1397,9 +1444,11 @@ function App() {
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
         <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>
         <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
-        <DataTable headers={['覆盖目标', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
+        <div className="provenance-line">停止原因：{generationResult.stop_reason || '服务端未返回'} · 未覆盖配置目标：{generationResult.uncovered_goals?.length ? generationResult.uncovered_goals.join('、') : '无'}</div>
+        <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
           {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
             <TableCell><strong>{item.goal}</strong></TableCell>
+            <TableCell>{item.matched ? '是' : '否'}</TableCell>
             <TableCell>{item.evidence_count}</TableCell>
             <TableCell>{item.generated_question_count}</TableCell>
             <TableCell>{item.duplicate_question_count ?? 0}</TableCell>
@@ -1407,7 +1456,7 @@ function App() {
             <TableCell>{item.supported_sample_count}</TableCell>
             <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
           </TableRow>)}
-          {!generationResult.coverage?.length && <EmptyRow colSpan={7}>服务端未返回覆盖目标结果。</EmptyRow>}
+          {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
         </DataTable>
         <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope} · 模拟数据 {generationResult.snapshot.simulated ? '已确认' : '未确认'}</div>
       </section>}
