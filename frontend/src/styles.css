@@ -162,7 +162,14 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .document-pages-section > .panel-heading { align-items: center; margin-bottom: 8px; }
 .document-pages-section .panel-heading h3, .selected-page-content .panel-heading h3 { margin: 0; font-size: 12px; }
 .document-pages-section .panel-heading p, .selected-page-content .panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 10px; }
-.document-pages-section .ops-table { min-width: 650px; }
+.document-pages-section .ops-table { min-width: 730px; }
+.page-enrichment-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; }
+.page-enrichment-selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.page-enrichment-job { display: grid; gap: 4px; margin: 10px 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfb; }
+.page-enrichment-job-title { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; color: #364346; font-size: 10px; }
+.page-enrichment-job-title span { color: var(--muted); overflow-wrap: anywhere; text-align: right; }
+.page-enrichment-job .job-progress { margin-top: 2px; }
+.document-pages-section input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--teal); }
 .page-batch-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 9px; color: var(--muted); font-size: 10px; }
 .page-batch-controls > div { display: flex; gap: 6px; }
 .selected-page-content { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
@@ -292,6 +299,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .review-actions { gap: 12px; }
   .document-detail-toolbar { align-items: stretch; flex-direction: column; }
   .document-detail-provenance { grid-template-columns: 1fr; }
+  .page-enrichment-toolbar { align-items: stretch; flex-direction: column; }
+  .page-enrichment-selection-actions { align-items: stretch; }
+  .page-enrichment-job-title { align-items: flex-start; flex-direction: column; }
   .page-content-columns { grid-template-columns: 1fr; }
   .selected-page-content > .panel-heading { align-items: flex-start; flex-direction: column; }
   .app-footer { padding: 0 13px 13px; font-size: 9px; }

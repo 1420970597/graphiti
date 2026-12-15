@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
-
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
 from business_core.documents import EvidenceRef
+
 from graph_service.business import worker as worker_module
 from graph_service.business.generation import DatasetSampleRepository, GenerationRequest
 from graph_service.business.jobs import JobStatus, LeaseLostError, SQLiteJobQueue
@@ -113,7 +113,11 @@ def setup_job(tmp_path, *, with_evidence=True, on_search=None, max_attempts=3):
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='books-graph',
+        )
     )
     task = repository.create_task(
         TaskCreate(

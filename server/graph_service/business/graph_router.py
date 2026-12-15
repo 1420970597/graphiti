@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from graphiti_core.errors import NodeNotFoundError
+from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, Field
 
 from graph_service.business.auth import (
@@ -13,8 +15,6 @@ from graph_service.business.auth import (
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
-from graphiti_core.errors import NodeNotFoundError
-from graphiti_core.search.search_config import SearchScope
 
 router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_business_principal)])
 

@@ -12,7 +12,11 @@ import httpx
 from fastapi import HTTPException
 
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store, ingest_document_work
+from graph_service.business.documents_router import (
+    enrich_document_pages_work,
+    get_document_store,
+    ingest_document_work,
+)
 from graph_service.business.generation import (
     DatasetSampleRepository,
     GenerationRequest,
@@ -148,6 +152,8 @@ class BusinessJobWorker:
             return await self._generate(job, cancelled)
         if job.job_type == 'document_ingest':
             return await self._ingest(job, cancelled)
+        if job.job_type == 'page_enrichment':
+            return await self._enrich_pages(job, cancelled)
         raise ValueError('unsupported business job type')
 
     async def _generate(self, job: Job, cancelled: Event) -> dict[str, Any]:
@@ -188,7 +194,10 @@ class BusinessJobWorker:
                     'status': TaskStatus.REVIEW.value,
                     'question_count': len(existing),
                     'retrieved_evidence_count': sum(
-                        1 for sample in existing for ref in sample.evidence if ref.kind != 'scenario_field'
+                        1
+                        for sample in existing
+                        for ref in sample.evidence
+                        if ref.kind != 'scenario_field'
                     ),
                     'coverage_goals': request.coverage_goals,
                     'coverage': [],
@@ -240,6 +249,7 @@ class BusinessJobWorker:
             raise ValueError('job document or scope is invalid')
         graphiti = _create_graphiti_client(self.settings)
         try:
+
             def check_cancelled() -> None:
                 self._check_job(job, cancelled)
 
@@ -258,12 +268,53 @@ class BusinessJobWorker:
                 graphiti,
                 allow_unresolved_pages=bool(payload.get('allow_unresolved_pages')),
                 expected_embedding_profile_id=payload.get('embedding_profile_id'),
+                ingestion_job_id=str(job.job_id),
+                ingestion_lease_token=self._token(job),
                 check_cancelled=check_cancelled,
                 on_progress=progress,
             )
             return summary.model_dump(mode='json')
         finally:
             await graphiti.close()
+
+    async def _enrich_pages(self, job: Job, cancelled: Event) -> dict[str, Any]:
+        payload = job.payload
+        document = self.document_store.get(payload['document_id'])
+        if (
+            document is None
+            or document.group_id != payload['graph_scope']
+            or document.corpus_id != payload['corpus_id']
+        ):
+            raise ValueError('job document or scope is invalid')
+        model_id = payload.get('model_id') or self.settings.model_name
+        if not model_id:
+            raise ValueError('LLM_MODEL_ID is required for page enrichment')
+
+        def check_cancelled() -> None:
+            self._check_job(job, cancelled)
+
+        def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
+            current = self.queue.get(job.job_id).progress
+            self.queue.update_progress(
+                job.job_id,
+                self._token(job),
+                stage=stage,
+                progress=max(current, value),
+                detail=detail,
+            )
+
+        return await enrich_document_pages_work(
+            document.document_id,
+            payload['page_numbers'],
+            self.document_store,
+            model_id=model_id,
+            api_key=self.settings.openai_api_key,
+            base_url=payload.get('base_url'),
+            job_id=str(job.job_id),
+            lease_token=self._token(job),
+            check_cancelled=check_cancelled,
+            on_progress=progress,
+        )
 
     async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
         while True:
@@ -298,7 +349,10 @@ class BusinessJobWorker:
             self._sync_task_failure(job, job)
         elif job.job_type == 'document_ingest':
             self.document_store.set_ingest_status(
-                job.payload['document_id'], 'failed', job.error or 'Document ingestion failed'
+                job.payload['document_id'],
+                'failed',
+                job.error or 'Document ingestion failed',
+                only_if_unclaimed=True,
             )
 
     def _record_cancellation(self, job: Job) -> None:
@@ -312,9 +366,22 @@ class BusinessJobWorker:
             except (KeyError, ValueError):
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
         elif job.job_type == 'document_ingest':
-            self.document_store.set_ingest_status(
-                job.payload['document_id'], 'failed', 'Ingestion cancelled by user'
-            )
+            if job.lease_token:
+                self.document_store.set_ingest_status(
+                    job.payload['document_id'],
+                    'failed',
+                    'Ingestion cancelled by user',
+                    expected_job_id=str(job.job_id),
+                    expected_lease_token=job.lease_token,
+                    allow_cancelled_lease=True,
+                )
+            else:
+                self.document_store.set_ingest_status(
+                    job.payload['document_id'],
+                    'failed',
+                    'Ingestion cancelled by user',
+                    only_if_unclaimed=True,
+                )
 
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
         if job.job_type != 'dataset_generation':

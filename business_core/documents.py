@@ -101,6 +101,12 @@ class EvidenceRef(BaseModel):
     page_end: int | None = Field(default=None, ge=1)
     field_path: str | None = Field(default=None, max_length=500)
     excerpt: str = Field(default='', max_length=10_000)
+    file_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    chunk_id: str | None = Field(default=None, max_length=300)
+    chunk_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    parser_version: str | None = Field(default=None, max_length=100)
+    enrichment_model_ids: tuple[str, ...] = ()
+    episode_source_ids: tuple[str, ...] = ()
 
     @model_validator(mode='after')
     def validate_page_reference(self) -> EvidenceRef:

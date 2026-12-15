@@ -58,6 +58,7 @@ class BusinessRepository:
                 snapshot_version INTEGER NOT NULL,
                 template_id TEXT NOT NULL,
                 template_version INTEGER NOT NULL,
+                graph_scope TEXT,
                 payload TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (scenario_id, snapshot_version),
@@ -100,6 +101,35 @@ class BusinessRepository:
         )
         self._connection.execute(
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)',
+            (utc_now().isoformat(),),
+        )
+        snapshot_columns = {
+            row['name'] for row in self._connection.execute('PRAGMA table_info(scenario_snapshots)')
+        }
+        if 'graph_scope' not in snapshot_columns:
+            self._connection.execute('ALTER TABLE scenario_snapshots ADD COLUMN graph_scope TEXT')
+        self._connection.execute(
+            """UPDATE scenario_snapshots
+               SET graph_scope = (
+                   SELECT MIN(task.graph_scope)
+                   FROM dataset_tasks AS task
+                   WHERE task.scenario_id = scenario_snapshots.scenario_id
+                     AND task.scenario_snapshot_version = scenario_snapshots.snapshot_version
+                   GROUP BY task.scenario_id, task.scenario_snapshot_version
+                   HAVING COUNT(DISTINCT task.graph_scope) = 1
+               )
+               WHERE graph_scope IS NULL
+                 AND EXISTS (
+                   SELECT 1
+                   FROM dataset_tasks AS task
+                   WHERE task.scenario_id = scenario_snapshots.scenario_id
+                     AND task.scenario_snapshot_version = scenario_snapshots.snapshot_version
+                   GROUP BY task.scenario_id, task.scenario_snapshot_version
+                   HAVING COUNT(DISTINCT task.graph_scope) = 1
+               )"""
+        )
+        self._connection.execute(
+            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)',
             (utc_now().isoformat(),),
         )
         self._connection.commit()
@@ -264,12 +294,15 @@ class BusinessRepository:
         data.update(request.overrides)
         now = utc_now()
         self._connection.execute(
-            'INSERT INTO scenario_snapshots VALUES (?, ?, ?, ?, ?, ?)',
+            'INSERT INTO scenario_snapshots '
+            '(scenario_id, snapshot_version, template_id, template_version, graph_scope, payload, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
             (
                 str(scenario_id),
                 snapshot_version,
                 str(request.template_id),
                 request.template_version,
+                request.graph_scope,
                 json.dumps(data),
                 now.isoformat(),
             ),
@@ -280,6 +313,7 @@ class BusinessRepository:
             template_id=request.template_id,
             template_version=request.template_version,
             snapshot_version=snapshot_version,
+            graph_scope=request.graph_scope,
             data=data,
             simulated=data.get('simulated') is True,
             created_at=now,
@@ -298,12 +332,20 @@ class BusinessRepository:
             template_id=UUID(row['template_id']),
             template_version=row['template_version'],
             snapshot_version=row['snapshot_version'],
+            graph_scope=row['graph_scope'],
             data=data,
             simulated=data.get('simulated') is True,
             created_at=datetime.fromisoformat(row['created_at']),
         )
 
     def create_task(self, request: TaskCreate) -> DatasetTask:
+        snapshot = self.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
+        if snapshot is None:
+            raise ValueError('scenario snapshot not found')
+        if snapshot.graph_scope is None:
+            raise ValueError('scenario snapshot has no graph scope; create a new scoped instance')
+        if snapshot.graph_scope != request.graph_scope:
+            raise ValueError('task graph scope does not match scenario snapshot graph scope')
         if request.idempotency_key:
             existing = self._connection.execute(
                 'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
@@ -323,8 +365,6 @@ class BusinessRepository:
                         'idempotency key has already been used with different task input'
                     )
                 return task
-        if not self.get_snapshot(request.scenario_id, request.scenario_snapshot_version):
-            raise ValueError('scenario snapshot not found')
         task_id = uuid4()
         now = utc_now()
         self._connection.execute(

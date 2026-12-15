@@ -9,8 +9,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -20,11 +18,13 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from graphiti_core.search.search_config import SearchScope
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
-from graphiti_core.search.search_config import SearchScope
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -431,7 +431,10 @@ class GenerationService:
                     self._progress(
                         'generating_answers',
                         min(89, 65 + int(24 * len(prepared) / max(1, request.question_count))),
-                        {'completed_samples': len(prepared), 'target_samples': request.question_count},
+                        {
+                            'completed_samples': len(prepared),
+                            'target_samples': request.question_count,
+                        },
                     )
 
             if not prepared:
@@ -444,7 +447,9 @@ class GenerationService:
             )
             self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
             self._progress(
-                'review', 95, {'completed_samples': len(prepared), 'target_samples': request.question_count}
+                'review',
+                95,
+                {'completed_samples': len(prepared), 'target_samples': request.question_count},
             )
             return GenerationResult(
                 task_id=task_id,
@@ -519,6 +524,12 @@ class GenerationService:
                     page_start=source.page_start,
                     page_end=source.page_end,
                     excerpt=edge.fact[:10_000],
+                    file_sha256=source.file_sha256,
+                    chunk_id=source.chunk_id,
+                    chunk_sha256=source.chunk_sha256,
+                    parser_version=source.parser_version,
+                    enrichment_model_ids=source.enrichment_model_ids,
+                    episode_source_ids=tuple(reference.source_id for reference in source_refs),
                 )
             )
             evidence.extend(source_refs)

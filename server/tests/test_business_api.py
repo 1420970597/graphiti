@@ -1,3 +1,4 @@
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -51,7 +52,11 @@ def test_template_versions_and_snapshots_are_immutable(repository):
     )
     with pytest.raises(ValueError, match='published'):
         repository.create_snapshot(
-            ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='public-books',
+            )
         )
 
     published = repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
@@ -59,6 +64,7 @@ def test_template_versions_and_snapshots_are_immutable(repository):
         ScenarioInstanceCreate(
             template_id=published.template_id,
             template_version=published.version,
+            graph_scope='public-books',
             overrides={'initial_situation': {'area': 'west'}},
         )
     )
@@ -90,6 +96,7 @@ def test_snapshot_rejects_overriding_simulation_metadata(repository):
             ScenarioInstanceCreate(
                 template_id=template.template_id,
                 template_version=1,
+                graph_scope='public-books',
                 overrides={'simulated': False},
             )
         )
@@ -101,7 +108,9 @@ def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='public-books'
+        )
     )
     request = TaskCreate(
         task_type='dataset_generation',
@@ -146,7 +155,9 @@ def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='public-books'
+        )
     )
     repository.close()
 
@@ -160,8 +171,106 @@ def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
         assert persisted_template.status is TemplateStatus.PUBLISHED
         assert persisted_snapshot is not None
         assert persisted_snapshot.template_version == 1
+        assert persisted_snapshot.graph_scope == 'public-books'
     finally:
         reopened_repository.close()
+
+
+def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_path):
+    database_path = tmp_path / 'legacy-business.db'
+    repository = BusinessRepository(str(database_path))
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Legacy migration', simulated=True)
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    uniquely_scoped = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='scope-one'
+        )
+    )
+    without_tasks = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='scope-two'
+        )
+    )
+    mixed_scopes = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='scope-three'
+        )
+    )
+    repository.create_task(
+        TaskCreate(
+            task_type='generation',
+            scenario_id=uniquely_scoped.scenario_id,
+            scenario_snapshot_version=uniquely_scoped.snapshot_version,
+            graph_scope='scope-one',
+        )
+    )
+    timestamp = uniquely_scoped.created_at.isoformat()
+    for graph_scope in ('scope-three-a', 'scope-three-b'):
+        repository._connection.execute(
+            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(uuid4()),
+                'generation',
+                str(mixed_scopes.scenario_id),
+                mixed_scopes.snapshot_version,
+                graph_scope,
+                TaskStatus.QUEUED.value,
+                0,
+                None,
+                None,
+                timestamp,
+                timestamp,
+            ),
+        )
+    repository._connection.commit()
+    repository.close()
+
+    with sqlite3.connect(database_path) as legacy_database:
+        legacy_database.execute('ALTER TABLE scenario_snapshots DROP COLUMN graph_scope')
+        legacy_database.execute('DELETE FROM schema_migrations WHERE version = 2')
+
+    migrated_repository = BusinessRepository(str(database_path))
+    try:
+        uniquely_scoped_snapshot = migrated_repository.get_snapshot(
+            uniquely_scoped.scenario_id, uniquely_scoped.snapshot_version
+        )
+        no_task_snapshot = migrated_repository.get_snapshot(
+            without_tasks.scenario_id, without_tasks.snapshot_version
+        )
+        mixed_scope_snapshot = migrated_repository.get_snapshot(
+            mixed_scopes.scenario_id, mixed_scopes.snapshot_version
+        )
+        assert uniquely_scoped_snapshot is not None
+        assert no_task_snapshot is not None
+        assert mixed_scope_snapshot is not None
+        assert uniquely_scoped_snapshot.graph_scope == 'scope-one'
+        assert no_task_snapshot.graph_scope is None
+        assert mixed_scope_snapshot.graph_scope is None
+        assert migrated_repository._connection.execute(
+            'SELECT 1 FROM schema_migrations WHERE version = 2'
+        ).fetchone()
+        with pytest.raises(ValueError, match='does not match'):
+            migrated_repository.create_task(
+                TaskCreate(
+                    task_type='generation',
+                    scenario_id=uniquely_scoped.scenario_id,
+                    scenario_snapshot_version=uniquely_scoped.snapshot_version,
+                    graph_scope='scope-two',
+                )
+            )
+        with pytest.raises(ValueError, match='no graph scope'):
+            migrated_repository.create_task(
+                TaskCreate(
+                    task_type='generation',
+                    scenario_id=without_tasks.scenario_id,
+                    scenario_snapshot_version=without_tasks.snapshot_version,
+                    graph_scope='scope-two',
+                )
+            )
+    finally:
+        migrated_repository.close()
 
 
 @pytest.mark.asyncio
@@ -177,7 +286,7 @@ async def test_scenario_api_rejects_unmarked_and_unpublished_data(client):
     template_id = created.json()['template_id']
     unpublished = await client.post(
         '/api/v1/scenarios/instances',
-        json={'template_id': template_id, 'template_version': 1},
+        json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'public-books'},
     )
 
     assert unmarked.status_code == 422
@@ -199,6 +308,157 @@ async def test_preparer_cannot_create_or_publish_scenario_templates(client):
 
 
 @pytest.mark.asyncio
+async def test_scoped_preparer_scenario_access_is_limited_to_published_templates_and_tasks(
+    client, repository
+):
+    draft = repository.create_template(ScenarioTemplateCreate(name='Private draft', simulated=True))
+    published = repository.create_template(
+        ScenarioTemplateCreate(name='Shared published', simulated=True)
+    )
+    repository.set_template_status(published.template_id, 1, TemplateStatus.PUBLISHED)
+    visible_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=published.template_id, template_version=1, graph_scope='books-a'
+        )
+    )
+    restricted_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=published.template_id, template_version=1, graph_scope='books-b'
+        )
+    )
+    repository.create_task(
+        TaskCreate(
+            task_type='generation',
+            scenario_id=visible_snapshot.scenario_id,
+            scenario_snapshot_version=visible_snapshot.snapshot_version,
+            graph_scope='books-a',
+        )
+    )
+    repository.create_task(
+        TaskCreate(
+            task_type='generation',
+            scenario_id=restricted_snapshot.scenario_id,
+            scenario_snapshot_version=restricted_snapshot.snapshot_version,
+            graph_scope='books-b',
+        )
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='books-a-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={'books-a'},
+        graph_scopes={'books-a'},
+    )
+
+    template_list = await client.get('/api/v1/scenarios/templates')
+    draft_detail = await client.get(
+        f'/api/v1/scenarios/templates/{draft.template_id}', params={'version': 1}
+    )
+    published_detail = await client.get(
+        f'/api/v1/scenarios/templates/{published.template_id}',
+        params={'version': 1, 'graph_scope': 'books-a'},
+    )
+    wrong_scope_template_list = await client.get('/api/v1/scenarios/templates')
+    wrong_scope_instance = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': str(published.template_id),
+            'template_version': 1,
+            'graph_scope': 'books-b',
+        },
+    )
+    inferred_scope_instance = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': str(published.template_id),
+            'template_version': 1,
+            'graph_scope': 'books-a',
+        },
+    )
+    allowed_snapshot = await client.get(
+        f'/api/v1/scenarios/instances/{visible_snapshot.scenario_id}/snapshots/1'
+    )
+    hidden_snapshot = await client.get(
+        f'/api/v1/scenarios/instances/{restricted_snapshot.scenario_id}/snapshots/1'
+    )
+
+    assert template_list.status_code == 200
+    assert template_list.json()['total'] == 1
+    assert template_list.json()['items'][0]['template_id'] == str(published.template_id)
+    assert draft_detail.status_code == 404
+    assert published_detail.status_code == 200
+    assert wrong_scope_template_list.status_code == 200
+    assert wrong_scope_instance.status_code == 403
+    assert inferred_scope_instance.status_code == 201
+    assert allowed_snapshot.status_code == 200
+    assert hidden_snapshot.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_requires_explicit_scope_for_multi_scope_preparer(
+    client, repository
+):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Published template', simulated=True)
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='multi-scope-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-a', 'books-b'},
+    )
+    request = {'template_id': str(template.template_id), 'template_version': 1}
+
+    ambiguous = await client.post('/api/v1/scenarios/instances', json=request)
+    selected = await client.post(
+        '/api/v1/scenarios/instances', json={**request, 'graph_scope': 'books-b'}
+    )
+    denied = await client.post(
+        '/api/v1/scenarios/instances', json={**request, 'graph_scope': 'books-c'}
+    )
+
+    assert ambiguous.status_code == 422
+    assert selected.status_code == 201
+    assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_reviewer_cannot_enumerate_or_read_scenario_resources(client, repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Published template', simulated=True)
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='books-a'
+        )
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='reviewer',
+        roles={BusinessRole.REVIEWER},
+        graph_scopes={'books-a'},
+    )
+
+    listed = await client.get('/api/v1/scenarios/templates')
+    detailed = await client.get(f'/api/v1/scenarios/templates/{template.template_id}')
+    snapshot_read = await client.get(
+        f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1'
+    )
+    instantiated = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': str(template.template_id),
+            'template_version': 1,
+            'graph_scope': 'books-a',
+        },
+    )
+
+    assert listed.status_code == 403
+    assert detailed.status_code == 403
+    assert snapshot_read.status_code == 403
+    assert instantiated.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_task_api_freezes_scenario_reference(client):
     created = await client.post(
         '/api/v1/scenarios/templates', json={'name': 'Draft', 'simulated': True}
@@ -207,7 +467,7 @@ async def test_task_api_freezes_scenario_reference(client):
     await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/publish')
     snapshot_response = await client.post(
         '/api/v1/scenarios/instances',
-        json={'template_id': template_id, 'template_version': 1},
+        json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'corpus-1'},
     )
     snapshot = snapshot_response.json()
     task_payload = {
@@ -221,11 +481,56 @@ async def test_task_api_freezes_scenario_reference(client):
     conflicting_response = await client.post(
         '/api/v1/tasks', json={**task_payload, 'task_type': 'answer_generation'}
     )
+    mismatched_scope_response = await client.post(
+        '/api/v1/tasks', json={**task_payload, 'graph_scope': 'another-corpus'}
+    )
 
     assert task_response.status_code == 201
     assert task_response.json()['status'] == TaskStatus.QUEUED.value
     assert task_response.json()['scenario_snapshot_version'] == 1
     assert conflicting_response.status_code == 409
+    assert mismatched_scope_response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_legacy_unscoped_snapshot_is_hidden_and_cannot_create_tasks(client, repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Legacy unscoped snapshot', simulated=True)
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='books-a'
+        )
+    )
+    repository._connection.execute(
+        'UPDATE scenario_snapshots SET graph_scope = NULL WHERE scenario_id = ?',
+        (str(snapshot.scenario_id),),
+    )
+    repository._connection.commit()
+    snapshot_url = f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1'
+    task_payload = {
+        'task_type': 'generation',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': 1,
+        'graph_scope': 'books-a',
+    }
+
+    admin_read = await client.get(snapshot_url)
+    admin_task = await client.post('/api/v1/tasks', json=task_payload)
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='scoped-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-a'},
+    )
+    preparer_read = await client.get(snapshot_url)
+    preparer_task = await client.post('/api/v1/tasks', json=task_payload)
+
+    assert admin_read.status_code == 200
+    assert admin_read.json()['graph_scope'] is None
+    assert admin_task.status_code == 422
+    assert preparer_read.status_code == 404
+    assert preparer_task.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -234,22 +539,29 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         ScenarioTemplateCreate(name='Scoped scenario', simulated=True)
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
-    snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+    assigned_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='books-a'
+        )
+    )
+    restricted_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='books-b'
+        )
     )
     assigned_task = repository.create_task(
         TaskCreate(
             task_type='generation',
-            scenario_id=snapshot.scenario_id,
-            scenario_snapshot_version=snapshot.snapshot_version,
+            scenario_id=assigned_snapshot.scenario_id,
+            scenario_snapshot_version=assigned_snapshot.snapshot_version,
             graph_scope='books-a',
         )
     )
     restricted_task = repository.create_task(
         TaskCreate(
             task_type='generation',
-            scenario_id=snapshot.scenario_id,
-            scenario_snapshot_version=snapshot.snapshot_version,
+            scenario_id=restricted_snapshot.scenario_id,
+            scenario_snapshot_version=restricted_snapshot.snapshot_version,
             graph_scope='books-b',
         )
     )
@@ -267,8 +579,8 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         '/api/v1/tasks',
         json={
             'task_type': 'generation',
-            'scenario_id': str(snapshot.scenario_id),
-            'scenario_snapshot_version': snapshot.snapshot_version,
+            'scenario_id': str(assigned_snapshot.scenario_id),
+            'scenario_snapshot_version': assigned_snapshot.snapshot_version,
             'graph_scope': 'books-b',
         },
     )
@@ -276,8 +588,8 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         '/api/v1/tasks',
         json={
             'task_type': 'generation',
-            'scenario_id': str(snapshot.scenario_id),
-            'scenario_snapshot_version': snapshot.snapshot_version,
+            'scenario_id': str(assigned_snapshot.scenario_id),
+            'scenario_snapshot_version': assigned_snapshot.snapshot_version,
             'graph_scope': 'books-a',
         },
     )
@@ -289,3 +601,19 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
     assert denied_filter.status_code == 403
     assert denied_create.status_code == 403
     assert allowed_create.status_code == 201
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='books-b-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-b'},
+    )
+    cross_scope_snapshot_create = await client.post(
+        '/api/v1/tasks',
+        json={
+            'task_type': 'generation',
+            'scenario_id': str(assigned_snapshot.scenario_id),
+            'scenario_snapshot_version': assigned_snapshot.snapshot_version,
+            'graph_scope': 'books-b',
+        },
+    )
+    assert cross_scope_snapshot_create.status_code == 404

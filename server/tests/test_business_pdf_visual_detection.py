@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pymupdf
-
 from business_core.parsers import PyMuPdfPageParser
 
 

@@ -4,9 +4,6 @@ import json
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
-from pydantic import ValidationError
-
 from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
@@ -18,6 +15,10 @@ from business_core.datasets import (
     validate_dpo_preference,
     validate_sample,
 )
+from business_core.documents import EvidenceRef
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from pydantic import ValidationError
+
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -39,8 +40,10 @@ from graph_service.business.generation import (
 )
 from graph_service.business.jobs import IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
+from graph_service.business.provenance import verified_stored_episode_reference
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep
+from graph_service.zep_graphiti import ZepGraphitiDep
 
 router = APIRouter(
     prefix='/api/v1', tags=['generation'], dependencies=[Depends(get_business_principal)]
@@ -79,16 +82,16 @@ async def generate_task_samples(
     if task is None:
         raise HTTPException(status_code=404, detail='dataset task not found')
     require_graph_scope(principal, task.graph_scope)
-    snapshot = business_repository.get_snapshot(
-        task.scenario_id, task.scenario_snapshot_version
-    )
+    snapshot = business_repository.get_snapshot(task.scenario_id, task.scenario_snapshot_version)
     if snapshot is None or not snapshot.simulated:
         raise HTTPException(status_code=422, detail='task must reference a simulated scenario')
     payload = {
         'task_id': str(task_id),
         'request': request.model_dump(mode='json'),
         'graph_scope': task.graph_scope,
-        'corpus_ids': sorted(principal.corpus_ids or []) if not principal.can_access_all_scopes else [],
+        'corpus_ids': sorted(principal.corpus_ids or [])
+        if not principal.can_access_all_scopes
+        else [],
         'all_scopes': principal.can_access_all_scopes,
         'model_id': settings.model_name,
         'base_url': settings.openai_base_url,
@@ -120,15 +123,16 @@ async def list_samples(
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
 ) -> list[DatasetSample]:
     samples = repository.list(task_id=task_id, status=sample_status)
-    return [
-        sample
-        for sample in samples
-        if _sample_visible(sample, principal, document_store, business_repository)
-    ]
+    visible: list[DatasetSample] = []
+    for sample in samples:
+        if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
+            visible.append(sample)
+    return visible
 
 
 @router.get('/samples/{sample_id}', response_model=DatasetSample)
@@ -138,11 +142,13 @@ async def get_sample(
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
+    await _verify_graph_edges(sample, graphiti)
     return sample
 
 
@@ -159,11 +165,13 @@ async def score_sample(
     settings: ZepEnvDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
+    await _verify_graph_edges(sample, graphiti)
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
     try:
@@ -198,11 +206,13 @@ async def review_sample(
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
+    await _verify_graph_edges(sample, graphiti)
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))
@@ -230,13 +240,14 @@ async def export_dataset(
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
 ) -> Response:
     samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
-    samples = [
-        sample
-        for sample in samples
-        if _sample_visible(sample, principal, document_store, business_repository)
-    ]
+    visible: list[DatasetSample] = []
+    for sample in samples:
+        if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
+            visible.append(sample)
+    samples = visible
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
     if any(sample.metadata.get('simulated') is not True for sample in samples):
@@ -331,13 +342,14 @@ def _require_sample_scope(
                 raise HTTPException(
                     status_code=403, detail='sample scenario field provenance is invalid'
                 )
-        if (
-            sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1'
-            and {reference.field_path for reference in scenario_references} != set(expected_by_path)
-        ):
+        if sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1' and {
+            reference.field_path for reference in scenario_references
+        } != set(expected_by_path):
             raise HTTPException(
                 status_code=403, detail='sample scenario field provenance is incomplete'
             )
+    source_references: dict[str, EvidenceRef] = {}
+    graph_edges = []
     for evidence in sample.evidence:
         if evidence.kind == 'scenario_field' and evidence.field_path:
             continue
@@ -350,16 +362,93 @@ def _require_sample_scope(
             principal.corpus_ids is None or document.corpus_id not in principal.corpus_ids
         ):
             raise HTTPException(status_code=403, detail='sample corpus scope is not assigned')
+        if evidence.page_end > document.page_count:
+            raise HTTPException(status_code=403, detail='sample source page range is invalid')
+        if evidence.kind in {'episode', 'document_chunk'}:
+            if not verified_stored_episode_reference(
+                evidence,
+                document_store=document_store,
+                graph_scope=graph_scope,
+                allowed_corpus_ids=(
+                    None if principal.can_access_all_scopes else principal.corpus_ids or set()
+                ),
+            ):
+                raise HTTPException(status_code=403, detail='sample source evidence is invalid')
+            if evidence.kind == 'episode':
+                source_references[evidence.source_id] = evidence
+        elif evidence.kind == 'graph_edge':
+            graph_edges.append(evidence)
+        else:
+            raise HTTPException(status_code=403, detail='sample source evidence is unsupported')
+
+    for evidence in graph_edges:
+        if not evidence.episode_source_ids:
+            raise HTTPException(status_code=403, detail='sample graph edge has no verified source')
+        source_refs = [
+            source_references.get(source_id) for source_id in evidence.episode_source_ids
+        ]
+        matching_sources = [
+            reference
+            for reference in source_refs
+            if reference is not None
+            and reference.document_id == evidence.document_id
+            and reference.source_title == evidence.source_title
+            and reference.page_start == evidence.page_start
+            and reference.page_end == evidence.page_end
+            and reference.file_sha256 == evidence.file_sha256
+            and reference.chunk_id == evidence.chunk_id
+            and reference.chunk_sha256 == evidence.chunk_sha256
+            and reference.parser_version == evidence.parser_version
+            and reference.enrichment_model_ids == evidence.enrichment_model_ids
+        ]
+        if (
+            len([reference for reference in source_refs if reference is not None])
+            != len(evidence.episode_source_ids)
+            or not matching_sources
+        ):
+            raise HTTPException(
+                status_code=403, detail='sample graph edge source evidence is invalid'
+            )
+    if not source_references:
+        raise HTTPException(status_code=403, detail='sample has no verified graph source evidence')
 
 
-def _sample_visible(
+async def _verify_graph_edges(sample: DatasetSample, graphiti: ZepGraphitiDep) -> None:
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str):
+        raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
+    edge_references = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
+    if not edge_references:
+        return
+    edge_ids = [reference.source_id for reference in edge_references]
+    try:
+        edges = await graphiti.edges.entity.get_by_uuids(edge_ids, graph_scope)
+    except Exception as error:
+        raise HTTPException(
+            status_code=403, detail='sample graph edge verification failed'
+        ) from error
+    edges_by_id = {edge.uuid: edge for edge in edges}
+    for reference in edge_references:
+        edge = edges_by_id.get(reference.source_id)
+        if (
+            edge is None
+            or edge.group_id != graph_scope
+            or edge.fact[:10_000] != reference.excerpt
+            or tuple(edge.episodes or []) != reference.episode_source_ids
+        ):
+            raise HTTPException(status_code=403, detail='sample graph edge verification failed')
+
+
+async def _sample_visible(
     sample: DatasetSample,
     principal: BusinessPrincipal,
     document_store: DocumentStore,
     business_repository: BusinessRepositoryDep,
+    graphiti: ZepGraphitiDep,
 ) -> bool:
     try:
         _require_sample_scope(sample, principal, document_store, business_repository)
+        await _verify_graph_edges(sample, graphiti)
     except HTTPException:
         return False
     return bool(sample.evidence)

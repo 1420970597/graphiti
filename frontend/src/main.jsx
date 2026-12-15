@@ -74,6 +74,8 @@ const statusAppearance = {
 
 const JOB_STORAGE_KEY = 'graphitiBusinessJobs'
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
+const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
+const MAX_PAGE_ENRICHMENT_BATCH = 500
 const JOB_STAGE_LABELS = {
   question_generation: '生成问题',
   think_generation: '生成分析内容',
@@ -498,6 +500,18 @@ function App() {
       reloadDocuments()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
     }
+
+    if (job.job_type === PAGE_ENRICHMENT_JOB_TYPE) {
+      if (job.status === 'succeeded') {
+        const processed = job.result?.processed_pages?.length ?? 0
+        const skipped = job.result?.skipped_pages?.length ?? 0
+        setToast(`视觉识别任务完成，已识别 ${processed} 页${skipped ? `，跳过 ${skipped} 页` : ''}`)
+      }
+      if (job.status === 'failed') setToast(`页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'cancelled') setToast('页面视觉识别任务已取消')
+      reloadDocuments()
+      refreshDocumentDetails(job.document_id)
+    }
   }
 
   function trackJob(job, context = {}) {
@@ -712,15 +726,31 @@ function App() {
     }
   }
 
-  async function enrichPage(documentId, pageNumber) {
-    if (!window.confirm(`确认将第 ${pageNumber} 页的文本和页面图像发送到服务端配置的视觉模型进行 OCR / 图像识别？`)) return
+  async function enrichPages(documentId, pageNumbers) {
+    const document = documentDetail?.document_id === documentId
+      ? documentDetail
+      : documents.find((item) => item.document_id === documentId)
+    if (!document || document.ingest_status !== 'not_started') {
+      throw new Error('图谱摄取开始后不可再更改页面识别内容。')
+    }
+    const orderedPages = [...new Set(pageNumbers)].sort((left, right) => left - right)
+    if (!orderedPages.length) throw new Error('请选择至少一个待识别页面。')
+    if (!window.confirm(
+      `确认将「${document.title || document.file_name}」的 ${orderedPages.length} 页文本和页面图像发送到服务端配置的视觉模型进行 OCR / 图像识别？`,
+    )) return null
     try {
-      await documentsApi.enrichPage(documentId, pageNumber)
-      setToast(`第 ${pageNumber} 页识别已完成`)
-      await Promise.all([reloadDocuments(), refreshDocumentDetails(documentId)])
+      let lastAccepted = null
+      for (let offset = 0; offset < orderedPages.length; offset += MAX_PAGE_ENRICHMENT_BATCH) {
+        const batch = orderedPages.slice(offset, offset + MAX_PAGE_ENRICHMENT_BATCH)
+        const accepted = await documentsApi.enrichPages(documentId, batch)
+        trackJob(accepted, { page_numbers: batch })
+        lastAccepted = accepted
+      }
+      setToast(`已提交 ${orderedPages.length} 页视觉识别任务`)
+      return lastAccepted
     } catch (error) {
-      setToast(`第 ${pageNumber} 页识别失败：${error.message}`)
-      await Promise.all([reloadDocuments(), refreshDocumentDetails(documentId)])
+      setToast(`页面视觉识别任务提交失败：${error.message}`)
+      throw error
     }
   }
 
@@ -811,6 +841,7 @@ function App() {
       const snapshot = await generationApi.createScenarioSnapshot({
         template_id: template.template_id,
         template_version: template.version,
+        graph_scope: graphScope,
         overrides: {},
       })
       if (snapshot.simulated !== true) throw new Error('服务返回的场景快照未标记为模拟数据，已停止生成。')
@@ -1215,7 +1246,9 @@ function App() {
             selectedPageNumber={selectedDetailPageNumber}
             onSelectedPageChange={setSelectedDetailPageNumber}
             onRefresh={() => refreshDocumentDetails()}
-            onEnrichPage={enrichPage}
+            enrichmentJobs={jobs.filter((job) => job.job_type === PAGE_ENRICHMENT_JOB_TYPE && job.document_id === documentDetail.document_id)}
+            onCancelJob={cancelJob}
+            onEnrichPages={enrichPages}
           />}
         </Modal>}
         {documentDialogOpen && <Modal title="登记公开资料 PDF" description="来源、授权依据和语料范围会随文档保留。" onClose={() => setDocumentDialogOpen(false)}>
@@ -1456,19 +1489,92 @@ function DocumentDetailView({
   selectedPageNumber,
   onSelectedPageChange,
   onRefresh,
-  onEnrichPage,
+  enrichmentJobs,
+  onCancelJob,
+  onEnrichPages,
 }) {
+  const [selectedPageNumbers, setSelectedPageNumbers] = useState([])
+  const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
+  const [enrichmentError, setEnrichmentError] = useState('')
+  useEffect(() => {
+    setSelectedPageNumbers([])
+    setEnrichmentError('')
+  }, [document.document_id])
+
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
   const pagesPerView = 20
   const pageCount = pages.length
   const pageStart = pageOffset * pagesPerView
   const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
   const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
-  const canEnrich = document.ingest_status === 'not_started'
+  const ingestionLocked = document.ingest_status !== 'not_started'
+  const canEnrich = !ingestionLocked && !loading
+  const activeJobs = enrichmentJobs.filter(isActiveJob)
+  const completedPageNumbers = new Set(enrichmentJobs
+    .filter((job) => job.status === 'succeeded')
+    .flatMap((job) => [
+      ...(job.result?.processed_pages ?? []),
+      ...(job.result?.skipped_pages ?? []),
+    ]))
+  const latestFailedJob = enrichmentJobs.find((job) => (
+    job.status === 'failed'
+    && (job.page_numbers ?? []).some((pageNumber) => !completedPageNumbers.has(pageNumber))
+  ))
+  const activePageNumbers = new Set(activeJobs.flatMap((job) => job.page_numbers ?? job.result?.page_numbers ?? []))
   const pageNeedsEnrichment = (page) => (
     ['pending', 'failed'].includes(page.ocr_status)
     || ['unresolved', 'failed'].includes(page.image_status)
   )
+  const eligiblePages = pages.filter((page) => pageNeedsEnrichment(page) && !activePageNumbers.has(page.page_number))
+  const eligiblePageKey = eligiblePages.map((page) => page.page_number).join(',')
+
+  useEffect(() => {
+    const available = new Set(eligiblePages.map((page) => page.page_number))
+    setSelectedPageNumbers((current) => {
+      const next = current.filter((pageNumber) => available.has(pageNumber))
+      return next.length === current.length ? current : next
+    })
+  }, [document.document_id, eligiblePageKey])
+
+  function togglePageSelection(pageNumber, checked) {
+    setSelectedPageNumbers((current) => checked
+      ? [...new Set([...current, pageNumber])].sort((left, right) => left - right)
+      : current.filter((value) => value !== pageNumber))
+    setEnrichmentError('')
+  }
+
+  function selectCurrentPage() {
+    if (selectedPage && pageNeedsEnrichment(selectedPage) && !activePageNumbers.has(selectedPage.page_number)) {
+      setSelectedPageNumbers([selectedPage.page_number])
+      setEnrichmentError('')
+    }
+  }
+
+  function selectAllPendingPages() {
+    setSelectedPageNumbers(eligiblePages.map((page) => page.page_number))
+    setEnrichmentError('')
+  }
+
+  async function submitEnrichment() {
+    if (!canEnrich || !selectedPageNumbers.length || enrichmentSubmitting) return
+    const available = new Set(eligiblePages.map((page) => page.page_number))
+    const pageNumbers = selectedPageNumbers.filter((pageNumber) => available.has(pageNumber))
+    if (!pageNumbers.length) {
+      setSelectedPageNumbers([])
+      setEnrichmentError('所选页面已完成识别，或已由其他任务处理。请刷新后重新选择。')
+      return
+    }
+    setEnrichmentSubmitting(true)
+    setEnrichmentError('')
+    try {
+      const accepted = await onEnrichPages(document.document_id, pageNumbers)
+      if (accepted) setSelectedPageNumbers([])
+    } catch (error) {
+      setEnrichmentError(error.message)
+    } finally {
+      setEnrichmentSubmitting(false)
+    }
+  }
 
   function showPageBatch(offset) {
     onPageOffsetChange(offset)
@@ -1496,11 +1602,37 @@ function DocumentDetailView({
     </div>
     <section className="document-pages-section">
       <div className="panel-heading">
-        <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。</p></div>
+        <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。待识别页支持批量提交视觉识别。</p></div>
         <span className="toolbar-count">{pageCount} 页</span>
       </div>
-      <DataTable headers={['页码', 'OCR 状态', '图像状态', '置信度', '文本长度', '操作']}>
+      {canEnrich && <div className="page-enrichment-toolbar">
+        <div className="page-enrichment-selection-actions">
+          <Button variant="secondary" size="small" disabled={!selectedPage || !pageNeedsEnrichment(selectedPage) || activePageNumbers.has(selectedPageNumber)} onClick={selectCurrentPage}>选择当前页</Button>
+          <Button variant="secondary" size="small" disabled={!eligiblePages.length} onClick={selectAllPendingPages}>全选待处理页（{eligiblePages.length}）</Button>
+          <Button variant="tertiary" size="small" disabled={!selectedPageNumbers.length} onClick={() => setSelectedPageNumbers([])}>清空选择</Button>
+        </div>
+        <Button variant="primary" size="small" iconLeft={<ScanEye size={14} />} disabled={!selectedPageNumbers.length || enrichmentSubmitting} onClick={submitEnrichment}>
+          {enrichmentSubmitting ? '正在提交…' : `确认并批量识别（${selectedPageNumbers.length}）`}
+        </Button>
+      </div>}
+      {canEnrich && <Callout variant="info" title="识别数据确认" description="提交后，所选页面的已提取文本和页面图像会发送到服务端配置的视觉模型进行 OCR 与图像识别。" />}
+      {canEnrich && !eligiblePages.length && !activeJobs.length && <div className="page-enrichment-empty">没有待处理的 OCR 或图像识别页面。</div>}
+      {enrichmentError && <Callout variant="danger" title="批量识别未提交" description={enrichmentError} />}
+      {activeJobs.map((job) => <div className="page-enrichment-job" key={job.job_id}>
+        <div className="page-enrichment-job-title"><strong>页面视觉识别任务</strong><span>{job.page_numbers?.length ?? job.result?.page_numbers?.length ?? 0} 页 · {job.job_id}</span></div>
+        <JobProgress job={job} onCancel={onCancelJob} />
+      </div>)}
+      {latestFailedJob && <Callout variant="danger" title="最近的识别任务失败" description={`${latestFailedJob.error || '服务端未提供错误详情'}${latestFailedJob.page_numbers?.length ? `（请求页码 ${latestFailedJob.page_numbers.join('、')}）` : ''}`} />}
+      {ingestionLocked && <Callout variant="warning" title="页面不可重新识别" description="图谱摄取已经开始，服务端不再接受页面内容变更，以免来源证据与已写入图谱不一致。" />}
+      <DataTable headers={[...(canEnrich ? ['选择'] : []), '页码', 'OCR 状态', '图像状态', '置信度', '文本长度', '操作']}>
         {visiblePages.map((page) => <TableRow key={page.page_number} className={selectedPageNumber === page.page_number ? 'selected-row' : ''}>
+          {canEnrich && <TableCell><input
+            type="checkbox"
+            aria-label={`选择第 ${page.page_number} 页进行视觉识别`}
+            checked={selectedPageNumbers.includes(page.page_number)}
+            disabled={!pageNeedsEnrichment(page) || activePageNumbers.has(page.page_number)}
+            onChange={(event) => togglePageSelection(page.page_number, event.target.checked)}
+          /></TableCell>}
           <TableCell>第 {page.page_number} 页</TableCell>
           <TableCell><StatusTag status={page.ocr_status} /></TableCell>
           <TableCell><StatusTag status={page.image_status} /></TableCell>
@@ -1508,7 +1640,7 @@ function DocumentDetailView({
           <TableCell>{page.text?.length ?? 0} 字</TableCell>
           <TableCell><Button variant={selectedPageNumber === page.page_number ? 'primary' : 'secondary'} size="small" onClick={() => onSelectedPageChange(page.page_number)}>查看内容</Button></TableCell>
         </TableRow>)}
-        {!pageCount && <EmptyRow colSpan={6}>服务端没有返回页面解析记录。</EmptyRow>}
+        {!pageCount && <EmptyRow colSpan={canEnrich ? 7 : 6}>服务端没有返回页面解析记录。</EmptyRow>}
       </DataTable>
       {pageCount > pagesPerView && <div className="page-batch-controls">
         <span>显示第 {pageStart + 1}–{Math.min(pageStart + pagesPerView, pageCount)} 页，共 {pageCount} 页</span>
@@ -1521,14 +1653,13 @@ function DocumentDetailView({
     {selectedPage && <section className="selected-page-content">
       <div className="panel-heading">
         <div><h3>第 {selectedPage.page_number} 页内容</h3><p>OCR {selectedPage.ocr_confidence == null ? '置信度未提供' : `置信度 ${(selectedPage.ocr_confidence * 100).toFixed(0)}%`}{selectedPage.enrichment_model_id ? ` · 识别模型 ${selectedPage.enrichment_model_id}` : ''}</p></div>
-        {canEnrich && pageNeedsEnrichment(selectedPage) && <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => onEnrichPage(document.document_id, selectedPage.page_number)}>确认并识别本页</Button>}
+        {canEnrich && pageNeedsEnrichment(selectedPage) && <Button variant="secondary" size="small" onClick={selectCurrentPage}>选择本页</Button>}
       </div>
       <div className="page-content-columns">
         <article className="page-content-block"><h4>页面文本</h4><pre>{selectedPage.text || '本页未提取到可显示文本。'}</pre></article>
         <article className="page-content-block"><h4>图像描述</h4><pre>{selectedPage.image_description || '本页尚无图像描述。'}</pre></article>
       </div>
       {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
-      {!canEnrich && pageNeedsEnrichment(selectedPage) && <Callout variant="warning" title="页面不可重新识别" description="图谱摄取已经开始，服务端不再接受页面内容变更，以免来源证据与已写入图谱不一致。" />}
     </section>}
   </div>
 }

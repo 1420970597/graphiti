@@ -4,10 +4,11 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from business_core.documents import DocumentChunk
-from graph_service.business.document_store import StoredDocument
-from graph_service.zep_graphiti import ZepGraphiti
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodeType, EpisodicNode
+
+from graph_service.business.document_store import StoredDocument
+from graph_service.zep_graphiti import ZepGraphiti
 
 _VECTOR_DIMENSION_QUERIES = (
     'MATCH (node:Entity) WHERE node.group_id = $group_id '

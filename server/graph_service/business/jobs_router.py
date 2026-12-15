@@ -37,6 +37,7 @@ class JobResponse(BaseModel):
     stage: str | None = None
     error: str | None = None
     result: dict[str, Any] | None = None
+    cancellation_requested: bool = False
 
 
 @lru_cache
@@ -55,9 +56,7 @@ def _get_document_store():
 
 
 @router.get('/jobs/{job_id}', response_model=JobResponse)
-async def get_job(
-    job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep
-) -> JobResponse:
+async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
     return _response(job)
@@ -97,11 +96,14 @@ async def cancel_job(
                         task.task_id, TaskStatus.CANCELLED, task.progress, 'Cancelled by user'
                     )
             document_id = cancelled.payload.get('document_id')
-            if isinstance(document_id, str):
+            if cancelled.job_type == 'document_ingest' and isinstance(document_id, str):
                 document = document_store.get(document_id)
                 if document and document.ingest_status != 'completed':
                     document_store.set_ingest_status(
-                        document_id, 'failed', 'Ingestion cancelled by user'
+                        document_id,
+                        'failed',
+                        'Ingestion cancelled by user',
+                        only_if_unclaimed=True,
                     )
             queue.mark_domain_reconciled(job_id)
         return _response(cancelled)
@@ -150,4 +152,5 @@ def _response(job: Job) -> JobResponse:
         stage=job.stage,
         error=job.error,
         result=job.result,
+        cancellation_requested=job.cancellation_requested,
     )

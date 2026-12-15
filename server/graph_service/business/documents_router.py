@@ -3,14 +3,11 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from functools import lru_cache
 from hashlib import sha256
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import uuid4
-
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
-from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, ValidationError
 
 from business_core.documents import (
     CorpusScope,
@@ -21,6 +18,12 @@ from business_core.documents import (
     sha256_bytes,
 )
 from business_core.parsers import PyMuPdfPageParser
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
+
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -28,7 +31,12 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.document_store import DocumentStore, StoredDocument
+from graph_service.business.document_store import (
+    DocumentIngestionPreconditionError,
+    DocumentStore,
+    StoredDocument,
+    page_needs_enrichment,
+)
 from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
@@ -42,8 +50,6 @@ from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
-from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
@@ -65,6 +71,21 @@ class DocumentSummary(BaseModel):
     ingest_status: str
     ingest_error: str | None = None
     unresolved_pages: list[int] = Field(default_factory=list)
+
+
+class PageEnrichmentJobsRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    page_numbers: list[StrictInt] = Field(default_factory=list, max_length=500)
+
+    @field_validator('page_numbers')
+    @classmethod
+    def validate_page_numbers(cls, value: list[int]) -> list[int]:
+        if any(page_number < 1 for page_number in value):
+            raise ValueError('page numbers must be positive integers')
+        if len(value) != len(set(value)):
+            raise ValueError('page numbers must be unique')
+        return value
 
 
 @lru_cache
@@ -262,28 +283,216 @@ async def enrich_document_page(
                 ),
             }
         )
-        pages = list(document.pages)
-        pages[page_number - 1] = failed_page
-        repository.update(document.model_copy(update={'pages': pages}))
+        with suppress(RuntimeError, ValueError):
+            repository.update_page(
+                document_id=document_id,
+                expected_page=previous_page,
+                page=failed_page,
+            )
         raise HTTPException(
             status_code=502,
             detail=f'page enrichment failed for page {page_number}; retry is available',
         ) from error
 
-    pages = list(document.pages)
-    pages[page_number - 1] = result
-    scope = CorpusScope(
-        corpus_id=document.corpus_id,
-        group_id=document.group_id,
-        display_name=document.corpus_id,
+    try:
+        updated, persisted = repository.update_page(
+            document_id=document_id,
+            expected_page=document.pages[page_number - 1],
+            page=result,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail='page changed; retry enrichment') from error
+    return result if persisted else updated.pages[page_number - 1]
+
+
+@router.post(
+    '/documents/{document_id}/page-enrichment-jobs',
+    response_model=JobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def create_page_enrichment_job(
+    document_id: str,
+    request: PageEnrichmentJobsRequest,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    settings: ZepEnvDep,
+    queue: JobQueueDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
+) -> JobResponse:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    if document.ingest_status != 'not_started':
+        raise HTTPException(
+            status_code=409,
+            detail='page enrichment is only allowed before graph ingestion starts',
+        )
+    page_numbers = request.page_numbers
+    if any(page_number > document.page_count for page_number in page_numbers):
+        raise HTTPException(status_code=422, detail='page number is outside the document range')
+    if not settings.model_name:
+        raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for page enrichment')
+
+    try:
+        job = queue.enqueue(
+            'page_enrichment',
+            {
+                'document_id': document.document_id,
+                'graph_scope': document.group_id,
+                'corpus_id': document.corpus_id,
+                'page_numbers': page_numbers,
+                'model_id': settings.model_name,
+                'base_url': settings.openai_base_url,
+            },
+            idempotency_key=idempotency_key,
+        )
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JobResponse(
+        job_id=job.job_id,
+        job_type=job.job_type,
+        document_id=document.document_id,
+        status=job.status.value,
+        progress=job.progress,
+        stage=job.stage,
+        error=job.error,
+        result=job.result,
     )
-    chunks = chunk_pages(
-        pages,
-        scope=scope,
-        parser_version=document.parser_version,
+
+
+async def enrich_document_pages_work(
+    document_id: str,
+    page_numbers: list[int],
+    repository: DocumentStore,
+    *,
+    model_id: str,
+    api_key: str,
+    base_url: str | None,
+    job_id: str,
+    lease_token: str,
+    check_cancelled: Callable[[], None],
+    on_progress: Callable[[str, int, dict[str, Any] | None], None],
+) -> dict[str, list[int]]:
+    document = repository.get(document_id)
+    if document is None:
+        raise ValueError('document not found')
+    if document.ingest_status != 'not_started':
+        raise ValueError('page enrichment is only allowed before graph ingestion starts')
+    selected_pages = page_numbers or [
+        page.page_number for page in document.pages if page_needs_enrichment(page)
+    ]
+    if any(page_number < 1 or page_number > document.page_count for page_number in selected_pages):
+        raise ValueError('page number is outside the document range')
+
+    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
+    if pdf_bytes is None:
+        raise ValueError('stored PDF is missing')
+    parser = PyMuPdfPageParser()
+    enricher = OpenAICompatiblePageEnricher(
+        api_key=api_key,
+        base_url=base_url,
+        model_id=model_id,
     )
-    repository.update(document.model_copy(update={'pages': pages, 'chunks': chunks}))
-    return result
+    processed: list[int] = []
+    skipped: list[int] = []
+    failed: list[int] = []
+    total = len(selected_pages)
+
+    for index, page_number in enumerate(selected_pages, start=1):
+        check_cancelled()
+        current_document = repository.get(document_id)
+        if current_document is None or current_document.ingest_status != 'not_started':
+            raise ValueError('document is unavailable for page enrichment')
+        previous_page = current_document.pages[page_number - 1]
+        if not page_needs_enrichment(previous_page):
+            skipped.append(page_number)
+            on_progress(
+                'page_enrichment',
+                max(1, index * 99 // max(total, 1)),
+                {
+                    'page_number': page_number,
+                    'page_index': index,
+                    'page_count': total,
+                    'page_status': 'skipped',
+                },
+            )
+            continue
+
+        try:
+            extracted_text, page_png, has_embedded_images = await run_in_threadpool(
+                parser.render_page, pdf_bytes, page_number
+            )
+            result = await run_in_threadpool(
+                enricher.enrich,
+                document_id=document_id,
+                page_number=page_number,
+                extracted_text=extracted_text,
+                page_png=page_png,
+                has_embedded_images=has_embedded_images or not extracted_text.strip(),
+            )
+            if result.document_id != document_id or result.page_number != page_number:
+                raise ValueError('vision result does not match the requested document page')
+            if result.enrichment_model_id != model_id:
+                raise ValueError('vision result is missing configured model provenance')
+        except (JobCancelledError, LeaseLostError):
+            raise
+        except Exception:
+            failed_page = previous_page.model_copy(
+                update={
+                    'ocr_status': (
+                        'failed' if not previous_page.text.strip() else previous_page.ocr_status
+                    ),
+                    'image_status': (
+                        'failed'
+                        if previous_page.image_status in {'unresolved', 'failed'}
+                        else previous_page.image_status
+                    ),
+                }
+            )
+            repository.update_page_for_job(
+                document_id=document_id,
+                expected_page=previous_page,
+                page=failed_page,
+                job_id=job_id,
+                lease_token=lease_token,
+            )
+            failed.append(page_number)
+            page_status = 'failed'
+        else:
+            _, persisted = repository.update_page_for_job(
+                document_id=document_id,
+                expected_page=previous_page,
+                page=result,
+                job_id=job_id,
+                lease_token=lease_token,
+            )
+            (processed if persisted else skipped).append(page_number)
+            page_status = 'completed' if persisted else 'skipped'
+
+        on_progress(
+            'page_enrichment',
+            max(1, index * 99 // max(total, 1)),
+            {
+                'page_number': page_number,
+                'page_index': index,
+                'page_count': total,
+                'page_status': page_status,
+            },
+        )
+
+    if failed:
+        failed_text = ','.join(str(page_number) for page_number in failed)
+        raise RuntimeError(f'page enrichment failed for pages {failed_text}')
+    check_cancelled()
+    on_progress(
+        'completed',
+        99,
+        {'processed_pages': len(processed), 'skipped_pages': len(skipped), 'page_count': total},
+    )
+    return {'processed_pages': processed, 'skipped_pages': skipped, 'failed_pages': failed}
 
 
 @router.post(
@@ -358,6 +567,8 @@ async def ingest_document_work(
     *,
     allow_unresolved_pages: bool,
     expected_embedding_profile_id: str | None = None,
+    ingestion_job_id: str | None = None,
+    ingestion_lease_token: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
     on_progress: Callable[[str, int, dict[str, int] | None], None] | None = None,
 ) -> DocumentSummary:
@@ -366,17 +577,6 @@ async def ingest_document_work(
         raise HTTPException(status_code=404, detail='document not found')
     if document.ingest_status == 'completed':
         return _summary(document)
-    if not document.chunks:
-        raise HTTPException(status_code=422, detail='document has no extractable text chunks')
-    unresolved = _summary(document).unresolved_pages
-    if unresolved and not allow_unresolved_pages:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f'{len(unresolved)} pages still need OCR or image review; enrich them first or '
-                'explicitly set allow_unresolved_pages=true to ingest extracted text only'
-            ),
-        )
 
     settings = get_settings()
     embedding_model_id = settings.embedding_model_id or settings.graphiti_embedding_model
@@ -408,7 +608,22 @@ async def ingest_document_work(
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
-    repository.set_ingest_status(document_id, 'processing')
+    try:
+        claimed = repository.claim_ingestion(
+            document_id,
+            allow_unresolved_pages=allow_unresolved_pages,
+            job_id=ingestion_job_id,
+            lease_token=ingestion_lease_token,
+        )
+    except DocumentIngestionPreconditionError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if claimed is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    if claimed.ingest_status == 'completed':
+        return _summary(claimed)
+    document = claimed
     failed_chunk: DocumentChunk | None = None
     try:
         total_chunks = len(document.chunks)
@@ -426,7 +641,14 @@ async def ingest_document_work(
                     {'completed_chunks': index + 1, 'total_chunks': total_chunks},
                 )
     except JobCancelledError:
-        repository.set_ingest_status(document_id, 'failed', 'Ingestion cancelled by user')
+        repository.set_ingest_status(
+            document_id,
+            'failed',
+            'Ingestion cancelled by user',
+            expected_job_id=ingestion_job_id,
+            expected_lease_token=ingestion_lease_token,
+            allow_cancelled_lease=True,
+        )
         raise
     except LeaseLostError:
         raise
@@ -469,9 +691,28 @@ async def ingest_document_work(
         else:
             detail = f'Graphiti ingestion failed{failed_range}'
             failure_status = status.HTTP_502_BAD_GATEWAY
-        repository.set_ingest_status(document_id, 'failed', detail)
+        repository.set_ingest_status(
+            document_id,
+            'failed',
+            detail,
+            expected_job_id=ingestion_job_id,
+            expected_lease_token=ingestion_lease_token,
+        )
         raise HTTPException(status_code=failure_status, detail=detail) from None
-    ingested = repository.set_ingest_status(document_id, 'completed')
+    ingested = repository.set_ingest_status(
+        document_id,
+        'completed',
+        expected_job_id=ingestion_job_id,
+        expected_lease_token=ingestion_lease_token,
+    )
+    if ingested is None:
+        if ingestion_job_id is not None and ingestion_lease_token is not None:
+            raise LeaseLostError('document ingestion attempt no longer owns its lease')
+        ingested = document
     if on_progress:
-        on_progress('completed', 100, {'completed_chunks': len(document.chunks), 'total_chunks': len(document.chunks)})
+        on_progress(
+            'completed',
+            100,
+            {'completed_chunks': len(document.chunks), 'total_chunks': len(document.chunks)},
+        )
     return _summary(ingested or document)

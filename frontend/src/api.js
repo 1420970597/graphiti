@@ -179,6 +179,12 @@ export const documentsApi = {
   enrichPage(documentId, pageNumber) {
     return request(`/documents/${documentId}/pages/${pageNumber}/enrich`, { method: 'POST' })
   },
+  enrichPages(documentId, pageNumbers) {
+    return request(`/documents/${encodeURIComponent(documentId)}/page-enrichment-jobs`, {
+      method: 'POST',
+      body: JSON.stringify({ page_numbers: pageNumbers }),
+    })
+  },
   ingest(documentId, allowUnresolvedPages = false, idempotencyKey) {
     const query = allowUnresolvedPages ? '?allow_unresolved_pages=true' : ''
     return request(`/documents/${documentId}/ingest${query}`, {

@@ -62,4 +62,56 @@ def verified_episode_reference(
         page_start=chunk.page_start,
         page_end=chunk.page_end,
         excerpt=chunk.text[:10_000],
+        file_sha256=document.file_sha256,
+        chunk_id=chunk.chunk_id,
+        chunk_sha256=chunk.text_sha256,
+        parser_version=chunk.parser_version,
+        enrichment_model_ids=chunk.enrichment_model_ids,
+    )
+
+
+def verified_stored_episode_reference(
+    reference: EvidenceRef,
+    *,
+    document_store: Any,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None = None,
+) -> bool:
+    """Validate a persisted episode reference against its current registered chunk."""
+    if reference.kind not in {'episode', 'document_chunk'} or reference.document_id is None:
+        return False
+    document = document_store.get(reference.document_id)
+    if (
+        document is None
+        or document.group_id != graph_scope
+        or document.ingest_status != 'completed'
+        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+        or reference.page_start is None
+        or reference.page_end is None
+        or reference.page_end > document.page_count
+        or reference.chunk_id is None
+    ):
+        return False
+    chunk = next((item for item in document.chunks if item.chunk_id == reference.chunk_id), None)
+    if chunk is None:
+        return False
+    expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
+    expected_source_id = expected_episode_id if reference.kind == 'episode' else chunk.chunk_id
+    return (
+        reference.source_id == expected_source_id
+        and reference.document_id == document.document_id
+        and reference.source_title == (document.title or document.file_name)
+        and reference.page_start == chunk.page_start
+        and reference.page_end == chunk.page_end
+        and reference.excerpt == chunk.text[:10_000]
+        and reference.file_sha256 == document.file_sha256
+        and reference.chunk_sha256 == chunk.text_sha256
+        and sha256(chunk.text.encode()).hexdigest() == chunk.text_sha256
+        and reference.parser_version == chunk.parser_version
+        and reference.enrichment_model_ids == chunk.enrichment_model_ids
+        and chunk.document_id == document.document_id
+        and chunk.corpus_id == document.corpus_id
+        and chunk.group_id == graph_scope
+        and chunk.page_start >= 1
+        and chunk.page_end <= document.page_count
     )

@@ -1,23 +1,30 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
+from business_core.documents import PageContent
 from httpx import ASGITransport, AsyncClient
 
-from business_core.documents import PageContent
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store, ingest_document_work
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
-from graph_service.business.jobs import LeaseLostError, SQLiteJobQueue
+from graph_service.business.jobs import (
+    JobCancelledError,
+    LeaseLostError,
+    SQLiteJobQueue,
+)
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
+from graph_service.business.worker import BusinessJobWorker
 from graph_service.business_app import app
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphiti, get_graphiti
@@ -38,8 +45,8 @@ def repository(document_store):
 
 
 @pytest.fixture
-def job_queue(tmp_path):
-    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+def job_queue(document_store):
+    queue = SQLiteJobQueue(document_store.database_path)
     yield queue
     queue.close()
 
@@ -74,6 +81,15 @@ def _text_pdf() -> bytes:
 def _blank_pdf() -> bytes:
     pdf = fitz.open()
     pdf.new_page()
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+def _blank_pdf_pages(page_count: int) -> bytes:
+    pdf = fitz.open()
+    for _ in range(page_count):
+        pdf.new_page()
     content = pdf.tobytes()
     pdf.close()
     return content
@@ -299,6 +315,405 @@ async def test_page_enrichment_records_model_provenance_and_rebuilds_chunks(
 
 
 @pytest.mark.asyncio
+async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
+    client, document_store, repository, job_queue, monkeypatch
+):
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text=f'Recognized page {kwargs["page_number"]}.',
+                ocr_status='completed',
+                ocr_confidence=0.95,
+                image_status='completed',
+                image_description=f'Diagram on page {kwargs["page_number"]}.',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://example.invalid/v1',
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    out_of_range = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [3]},
+    )
+    invalid_page_type = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [True]},
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='other-corpus',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={'different-corpus'},
+        graph_scopes={'public-books-graph'},
+    )
+    denied_scope = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={}
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='other-graph',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={'public-books'},
+        graph_scopes={'different-graph'},
+    )
+    denied_graph = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={}
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    queued = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={},
+        headers={'Idempotency-Key': 'batch-vision-1'},
+    )
+    duplicate = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={},
+        headers={'Idempotency-Key': 'batch-vision-1'},
+    )
+    conflict = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [1]},
+        headers={'Idempotency-Key': 'batch-vision-1'},
+    )
+
+    assert uploaded.status_code == 201
+    assert out_of_range.status_code == 422
+    assert invalid_page_type.status_code == 422
+    assert denied_scope.status_code == 403
+    assert denied_graph.status_code == 403
+    assert queued.status_code == 202
+    assert queued.json()['job_type'] == 'page_enrichment'
+    assert duplicate.json()['job_id'] == queued.json()['job_id']
+    assert conflict.status_code == 409
+    queued_job = job_queue.get(queued.json()['job_id'])
+    assert queued_job.payload['page_numbers'] == []
+    assert 'api_key' not in queued_job.payload
+
+    worker = BusinessJobWorker(
+        queue=job_queue,
+        business_repository=repository,
+        document_store=document_store,
+        settings=settings,
+        worker_id='vision-worker',
+    )
+    assert await worker.run_once() is True
+
+    completed = job_queue.get(queued.json()['job_id'])
+    stored = document_store.get(document_id)
+    assert completed.status.value == 'succeeded'
+    assert completed.progress == 100
+    assert completed.result == {
+        'failed_pages': [],
+        'processed_pages': [1, 2],
+        'skipped_pages': [],
+    }
+    assert stored.ingest_status == 'not_started'
+    assert [page.page_number for page in stored.pages] == [1, 2]
+    assert [page.enrichment_model_id for page in stored.pages] == [
+        'vision-test-model',
+        'vision-test-model',
+    ]
+    assert [(chunk.page_start, chunk.page_end) for chunk in stored.chunks] == [(1, 2)]
+    events = job_queue.list_events(completed.job_id)
+    page_updates = [event for event in events if event.event_type == 'progress']
+    assert [event.detail['page_number'] for event in page_updates[:2]] == [1, 2]
+
+    repeated_after_completion = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={},
+        headers={'Idempotency-Key': 'batch-vision-1'},
+    )
+    assert repeated_after_completion.json()['job_id'] == queued.json()['job_id']
+
+
+@pytest.mark.asyncio
+async def test_batch_page_enrichment_retry_skips_already_persisted_pages(
+    client, document_store, repository, job_queue, monkeypatch
+):
+    calls = {1: 0, 2: 0}
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            page_number = kwargs['page_number']
+            calls[page_number] += 1
+            if page_number == 1 and calls[page_number] == 1:
+                raise RuntimeError('temporary vision service failure')
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=page_number,
+                text=f'Recognized page {page_number}.',
+                ocr_status='completed',
+                image_status='completed',
+                image_description=f'Diagram {page_number}.',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('retry-batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    queued = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [1, 2]},
+    )
+    worker = BusinessJobWorker(
+        queue=job_queue,
+        business_repository=repository,
+        document_store=document_store,
+        settings=settings,
+        worker_id='retrying-vision-worker',
+    )
+
+    assert await worker.run_once() is True
+    retrying = job_queue.get(queued.json()['job_id'])
+    partially_enriched = document_store.get(document_id)
+    assert retrying.status.value == 'retry_wait'
+    assert partially_enriched.pages[0].ocr_status == 'failed'
+    assert partially_enriched.pages[1].image_status == 'completed'
+
+    job_queue._connection.execute(
+        'UPDATE business_jobs SET available_at = ? WHERE job_id = ?',
+        (datetime.now(UTC).isoformat(timespec='microseconds'), str(retrying.job_id)),
+    )
+    assert await worker.run_once() is True
+
+    completed = job_queue.get(retrying.job_id)
+    stored = document_store.get(document_id)
+    assert completed.status.value == 'succeeded'
+    assert calls == {1: 2, 2: 1}
+    assert [page.enrichment_model_id for page in stored.pages] == [
+        'vision-test-model',
+        'vision-test-model',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_job_rejects_documents_after_ingestion_starts(
+    client, document_store, monkeypatch
+):
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('already-ingested.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    document_store.set_ingest_status(document_id, 'processing')
+
+    response = await client.post(f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={})
+
+    assert response.status_code == 409
+    assert 'before graph ingestion starts' in response.json()['detail']
+
+
+@pytest.mark.asyncio
+async def test_cancelling_page_enrichment_job_does_not_change_ingest_status(
+    client, document_store, monkeypatch
+):
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('cancel-vision.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    queued = await client.post(f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={})
+
+    cancelled = await client.post(f'/api/v1/jobs/{queued.json()["job_id"]}/cancel')
+
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert document_store.get(document_id).ingest_status == 'not_started'
+
+
+@pytest.mark.asyncio
+async def test_running_page_enrichment_cancel_response_reports_pending_request(
+    client, document_store, job_queue, monkeypatch
+):
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('cancel-running-vision.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    queued = await client.post(f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={})
+    job_id = queued.json()['job_id']
+    claimed = job_queue.claim_next('cancel-test-worker')
+    assert claimed is not None and str(claimed.job_id) == job_id
+
+    response = await client.post(f'/api/v1/jobs/{job_id}/cancel')
+
+    assert response.status_code == 200
+    assert response.json()['status'] == 'running'
+    assert response.json()['cancellation_requested'] is True
+    assert document_store.get(document_id).ingest_status == 'not_started'
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_persistence_is_fenced_by_cancel_and_lease(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('fenced-vision.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    before = document_store.get(document_id)
+    expected_page = before.pages[0]
+    enriched_page = PageContent(
+        document_id=document_id,
+        page_number=1,
+        text='Recognized page text.',
+        ocr_status='completed',
+        image_status='completed',
+        image_description='Recognized diagram.',
+        enrichment_model_id='vision-test-model',
+    )
+    cancelled_job = job_queue.enqueue(
+        'page_enrichment',
+        {
+            'document_id': document_id,
+            'corpus_id': 'public-books',
+            'graph_scope': 'public-books-graph',
+            'page_numbers': [1],
+        },
+    )
+    cancelled_claim = job_queue.claim_next('cancel-test-worker')
+    assert cancelled_claim is not None
+    assert cancelled_claim.lease_token is not None
+    job_queue.request_cancel(cancelled_job.job_id)
+
+    with pytest.raises(JobCancelledError):
+        document_store.update_page_for_job(
+            document_id=document_id,
+            expected_page=expected_page,
+            page=enriched_page,
+            job_id=str(cancelled_job.job_id),
+            lease_token=cancelled_claim.lease_token,
+        )
+    assert document_store.get(document_id).pages[0] == expected_page
+
+    stale_job = job_queue.enqueue(
+        'page_enrichment',
+        {
+            'document_id': document_id,
+            'corpus_id': 'public-books',
+            'graph_scope': 'public-books-graph',
+            'page_numbers': [1],
+        },
+    )
+    stale_claim = job_queue.claim_next('stale-test-worker', lease_seconds=0.01)
+    assert stale_claim is not None
+    assert stale_claim.lease_token is not None
+    await asyncio.sleep(0.03)
+    replacement = job_queue.claim_next('replacement-worker')
+    assert replacement is not None
+    assert replacement.lease_token is not None
+    assert replacement.job_id == stale_job.job_id
+
+    with pytest.raises(LeaseLostError):
+        document_store.update_page_for_job(
+            document_id=document_id,
+            expected_page=expected_page,
+            page=enriched_page,
+            job_id=str(stale_job.job_id),
+            lease_token=stale_claim.lease_token,
+        )
+    assert document_store.get(document_id).pages[0] == expected_page
+
+    document_store.set_ingest_status(document_id, 'processing')
+    with pytest.raises(ValueError, match='before graph ingestion starts'):
+        document_store.update_page_for_job(
+            document_id=document_id,
+            expected_page=expected_page,
+            page=enriched_page,
+            job_id=str(stale_job.job_id),
+            lease_token=replacement.lease_token,
+        )
+    assert document_store.get(document_id).pages[0] == expected_page
+
+
+@pytest.mark.asyncio
 async def test_failed_page_enrichment_is_retryable_and_ingestion_blocks_unresolved_pages(
     client, document_store, monkeypatch
 ):
@@ -402,9 +817,7 @@ async def test_graph_scope_rejects_preexisting_vector_dimensions():
     graphiti = cast(ZepGraphiti, SimpleNamespace(driver=Driver()))
 
     with pytest.raises(ValueError, match='existing vectors with dimensions 384'):
-        await validate_graph_embedding_dimension(
-            graphiti, 'legacy-scope', expected_dimension=4096
-        )
+        await validate_graph_embedding_dimension(graphiti, 'legacy-scope', expected_dimension=4096)
 
 
 @pytest.mark.asyncio
@@ -429,9 +842,7 @@ async def test_document_ingest_status_persists_immutable_model_updates(client, d
 
 
 @pytest.mark.asyncio
-async def test_document_ingestion_is_queued_and_can_be_cancelled(
-    client, document_store, job_queue
-):
+async def test_document_ingestion_is_queued_and_can_be_cancelled(client, document_store, job_queue):
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -462,9 +873,72 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(
 
 
 @pytest.mark.asyncio
-async def test_document_ingest_without_idempotency_key_can_be_retried(
-    client, document_store
+async def test_other_ingest_job_failure_and_queued_cancel_preserve_current_owner(
+    client, document_store, repository, job_queue
 ):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('concurrent.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    payload = {
+        'document_id': document_id,
+        'corpus_id': 'public-books',
+        'graph_scope': 'public-books-graph',
+    }
+    first_job = job_queue.enqueue('document_ingest', payload)
+    first_attempt = job_queue.claim_next('first-worker')
+    assert first_attempt is not None and first_attempt.lease_token is not None
+    document_store.claim_ingestion(
+        document_id,
+        allow_unresolved_pages=False,
+        job_id=str(first_job.job_id),
+        lease_token=first_attempt.lease_token,
+    )
+
+    queued_job = job_queue.enqueue('document_ingest', payload)
+    cancelled = await client.post(f'/api/v1/jobs/{queued_job.job_id}/cancel')
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+
+    conflicting_job = job_queue.enqueue('document_ingest', payload)
+    conflicting_attempt = job_queue.claim_next('second-worker')
+    assert conflicting_attempt is not None and conflicting_attempt.lease_token is not None
+    with pytest.raises(ValueError, match='already in progress'):
+        document_store.claim_ingestion(
+            document_id,
+            allow_unresolved_pages=False,
+            job_id=str(conflicting_job.job_id),
+            lease_token=conflicting_attempt.lease_token,
+        )
+    terminal_job = job_queue.fail(
+        conflicting_job.job_id,
+        conflicting_attempt.lease_token,
+        'document ingestion is already in progress',
+        retryable=False,
+    )
+    worker = BusinessJobWorker(
+        queue=job_queue,
+        business_repository=repository,
+        document_store=document_store,
+        settings=SimpleNamespace(),
+        worker_id='failure-reconciler',
+    )
+    worker._sync_failed_job(terminal_job)
+
+    stored = document_store.get(document_id)
+    assert stored.ingest_status == 'processing'
+    assert stored.ingest_job_id == str(first_job.job_id)
+    assert stored.ingest_lease_token == first_attempt.lease_token
+
+
+@pytest.mark.asyncio
+async def test_document_ingest_without_idempotency_key_can_be_retried(client, document_store):
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -486,7 +960,7 @@ async def test_document_ingest_without_idempotency_key_can_be_retried(
 
 @pytest.mark.asyncio
 async def test_stale_ingestion_worker_does_not_mark_document_failed(
-    client, document_store, monkeypatch
+    client, document_store, job_queue, monkeypatch
 ):
     uploaded = await client.post(
         '/api/v1/documents',
@@ -498,6 +972,13 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
         files={'file': ('lease.pdf', _text_pdf(), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
+    queued = job_queue.enqueue('document_ingest', {'document_id': document_id})
+    first_attempt = job_queue.claim_next(
+        'first-ingestion-attempt', lease_seconds=1, now=datetime.now(UTC)
+    )
+    assert first_attempt is not None
+    assert first_attempt.job_id == queued.job_id
+    assert first_attempt.lease_token is not None
 
     async def validate_dimension(*_, **__):
         return None
@@ -524,12 +1005,149 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
             document_store,
             cast(ZepGraphiti, SimpleNamespace()),
             allow_unresolved_pages=False,
+            ingestion_job_id=str(first_attempt.job_id),
+            ingestion_lease_token=first_attempt.lease_token,
             on_progress=lose_lease,
         )
 
     stored = document_store.get(document_id)
     assert stored.ingest_status == 'processing'
     assert stored.ingest_error is None
+    assert stored.ingest_job_id == str(first_attempt.job_id)
+    assert stored.ingest_lease_token == first_attempt.lease_token
+
+    retry_attempt = job_queue.claim_next(
+        'retry-ingestion-attempt',
+        now=first_attempt.lease_expires_at + timedelta(microseconds=1),
+    )
+    assert retry_attempt is not None
+    assert retry_attempt.job_id == first_attempt.job_id
+    assert retry_attempt.lease_token != first_attempt.lease_token
+    document_store.claim_ingestion(
+        document_id,
+        allow_unresolved_pages=False,
+        job_id=str(retry_attempt.job_id),
+        lease_token=retry_attempt.lease_token,
+    )
+
+    stale_update = document_store.set_ingest_status(
+        document_id,
+        'completed',
+        expected_job_id=str(first_attempt.job_id),
+        expected_lease_token=first_attempt.lease_token,
+    )
+    assert stale_update is None
+    refreshed = document_store.get(document_id)
+    assert refreshed.ingest_status == 'processing'
+    assert refreshed.ingest_lease_token == retry_attempt.lease_token
+
+    async def ingest_chunk(*_):
+        return None
+
+    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
+    recovered = await ingest_document_work(
+        document_id,
+        document_store,
+        cast(ZepGraphiti, SimpleNamespace()),
+        allow_unresolved_pages=False,
+        ingestion_job_id=str(retry_attempt.job_id),
+        ingestion_lease_token=retry_attempt.lease_token,
+    )
+
+    assert recovered.ingest_status == 'completed'
+    assert document_store.get(document_id).ingest_job_id is None
+    assert document_store.get(document_id).ingest_lease_token is None
+
+
+@pytest.mark.asyncio
+async def test_ingestion_claim_uses_latest_chunks_and_fences_page_writes(
+    client, document_store, monkeypatch
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('race.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    stale_document = document_store.get(document_id)
+    assert stale_document is not None
+    updated_page = stale_document.pages[0].model_copy(
+        update={'text': 'Updated page evidence persisted before ingestion.'}
+    )
+    updated_document, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=stale_document.pages[0],
+        page=updated_page,
+    )
+    assert persisted is True
+    assert updated_document.chunks[0].text == updated_page.text
+
+    original_get = document_store.get
+    first_read = True
+
+    def return_stale_once(requested_document_id):
+        nonlocal first_read
+        if first_read:
+            first_read = False
+            return stale_document
+        return original_get(requested_document_id)
+
+    monkeypatch.setattr(document_store, 'get', return_stale_once)
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            embedding_model_id='test-embedding',
+            graphiti_embedding_model='test-embedding',
+            embedding_base_url='https://embedding.example/v1',
+        ),
+    )
+
+    async def validate_dimension(*_, **__):
+        return None
+
+    monkeypatch.setattr(
+        documents_router_module, 'validate_graph_embedding_dimension', validate_dimension
+    )
+    captured_chunks = []
+    ingestion_started = asyncio.Event()
+    release_ingestion = asyncio.Event()
+
+    async def capture_chunk(_graphiti, _document, chunk):
+        captured_chunks.append(chunk.text)
+        ingestion_started.set()
+        await release_ingestion.wait()
+        return None
+
+    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', capture_chunk)
+    ingestion = asyncio.create_task(
+        ingest_document_work(
+            document_id,
+            document_store,
+            cast(ZepGraphiti, SimpleNamespace()),
+            allow_unresolved_pages=False,
+        )
+    )
+    await asyncio.wait_for(ingestion_started.wait(), timeout=2)
+
+    current = document_store.get(document_id)
+    assert current is not None
+    with pytest.raises(ValueError, match='only allowed before graph ingestion starts'):
+        document_store.update_page(
+            document_id=document_id,
+            expected_page=current.pages[0],
+            page=current.pages[0].model_copy(update={'text': 'Late page write'}),
+        )
+
+    release_ingestion.set()
+    result = await ingestion
+    assert captured_chunks == [updated_page.text]
+    assert result.ingest_status == 'completed'
+    assert document_store.get(document_id).ingest_status == 'completed'
 
 
 @pytest.mark.asyncio

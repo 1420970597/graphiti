@@ -77,6 +77,7 @@ class ScenarioTemplateList(BaseModel):
 class ScenarioInstanceCreate(BusinessModel):
     template_id: UUID
     template_version: int = Field(ge=1)
+    graph_scope: str = Field(min_length=1, max_length=200)
     overrides: dict[str, Any] = Field(default_factory=dict)
     scenario_id: UUID | None = None
 
@@ -86,6 +87,7 @@ class ScenarioSnapshot(BusinessModel):
     template_id: UUID
     template_version: int
     snapshot_version: int
+    graph_scope: str | None = Field(default=None, min_length=1, max_length=200)
     data: dict[str, Any]
     simulated: bool
     created_at: datetime

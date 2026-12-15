@@ -7,9 +7,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -20,6 +17,9 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
@@ -66,6 +66,19 @@ class FakeGraphiti:
     def __init__(self, *, with_evidence: bool = True) -> None:
         self.group_ids: list[list[str]] = []
         self.with_evidence = with_evidence
+        self.edges = SimpleNamespace(entity=SimpleNamespace(get_by_uuids=self.get_edges))
+
+    async def get_edges(self, uuids, group_id):
+        return [
+            SimpleNamespace(
+                uuid=edge_uuid,
+                group_id=group_id,
+                fact='实体甲与实体乙存在关系。',
+                episodes=[EPISODE_ID],
+            )
+            for edge_uuid in uuids
+            if edge_uuid == 'edge-1'
+        ]
 
     async def search(self, *, group_ids, query, scope, limit):
         self.group_ids.append(group_ids)
@@ -122,6 +135,7 @@ class FakeDocumentStore:
             file_name='public-book.pdf',
             file_sha256=FILE_HASH,
             ingest_status='completed',
+            page_count=8,
             chunks=[chunk],
         )
 
@@ -139,7 +153,11 @@ def app_state():
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='books-graph',
+        )
     )
     task = repository.create_task(
         TaskCreate(
@@ -499,6 +517,123 @@ async def test_sample_access_rejects_forged_scenario_field_reference(client, app
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('source_id', 'forged-episode-id'),
+        ('page_end', 9),
+        ('excerpt', 'forged source text'),
+        ('chunk_id', 'books:book-1:previous'),
+        ('file_sha256', 'd' * 64),
+        ('chunk_sha256', 'e' * 64),
+        ('parser_version', 'old-parser'),
+        ('enrichment_model_ids', ('old-vision-model',)),
+    ],
+)
+async def test_sample_access_review_and_export_reject_tampered_episode_sources(
+    client, app_state, field, value
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    evidence = list(sample.evidence)
+    episode_index = next(
+        index for index, reference in enumerate(evidence) if reference.kind == 'episode'
+    )
+    evidence[episode_index] = evidence[episode_index].model_copy(update={field: value})
+    sample = sample.model_copy(update={'evidence': evidence})
+    samples.create_many([sample])
+
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    listed = await client.get('/api/v1/samples')
+    reviewed = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+
+    assert fetched.status_code == 403
+    assert listed.json() == []
+    assert reviewed.status_code == 403
+
+    approved_tampered = sample.model_copy(update={'status': DatasetStatus.APPROVED})
+    samples.update_review(approved_tampered)
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_sample_access_and_export_reject_unfinished_document_source(
+    client, api_app, app_state
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    class UnfinishedDocumentStore(FakeDocumentStore):
+        def get(self, document_id):
+            document = super().get(document_id)
+            if document is not None:
+                document.ingest_status = 'processing'
+            return document
+
+    api_app.dependency_overrides[get_document_store] = UnfinishedDocumentStore
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    listed = await client.get('/api/v1/samples')
+    reviewed = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+
+    assert fetched.status_code == 403
+    assert listed.json() == []
+    assert reviewed.status_code == 403
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('source_id', 'forged-edge-id'),
+        ('excerpt', 'forged relation fact'),
+        ('episode_source_ids', ('forged-episode-id',)),
+        ('page_end', 9),
+        ('chunk_id', 'books:book-1:old'),
+        ('file_sha256', 'd' * 64),
+    ],
+)
+async def test_sample_access_review_and_export_reject_graph_edges_without_valid_source_links(
+    client, app_state, field, value
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    evidence = list(sample.evidence)
+    edge_index = next(
+        index for index, reference in enumerate(evidence) if reference.kind == 'graph_edge'
+    )
+    evidence[edge_index] = evidence[edge_index].model_copy(update={field: value})
+    sample = sample.model_copy(update={'evidence': evidence})
+    samples.create_many([sample])
+
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    reviewed = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+
+    assert fetched.status_code == 403
+    assert reviewed.status_code == 403
+
+    samples.update_review(sample.model_copy(update={'status': DatasetStatus.APPROVED}))
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_sample_access_rejects_scenario_context_outside_snapshot(client, app_state):
     _, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
@@ -545,15 +680,37 @@ def approved_sample(
 ):
     scenario_id = str(snapshot.scenario_id) if snapshot else 'scenario-1'
     scenario_version = str(snapshot.snapshot_version) if snapshot else '1'
+    episode_reference = EvidenceRef(
+        kind='episode',
+        source_id=EPISODE_ID,
+        document_id='book-1',
+        source_title='Public book',
+        page_start=8,
+        page_end=8,
+        excerpt=CHUNK_TEXT,
+        file_sha256=FILE_HASH,
+        chunk_id=CHUNK_ID,
+        chunk_sha256=CHUNK_HASH,
+        parser_version='test-parser-v1',
+        enrichment_model_ids=(),
+    )
     evidence = [
         EvidenceRef(
             kind='graph_edge',
             source_id='edge-1',
             document_id='book-1',
+            source_title='Public book',
             page_start=8,
             page_end=8,
-            excerpt='证据',
-        )
+            excerpt='实体甲与实体乙存在关系。',
+            file_sha256=FILE_HASH,
+            chunk_id=CHUNK_ID,
+            chunk_sha256=CHUNK_HASH,
+            parser_version='test-parser-v1',
+            enrichment_model_ids=(),
+            episode_source_ids=(EPISODE_ID,),
+        ),
+        episode_reference,
     ]
     if snapshot:
         evidence.extend(scenario_field_evidence(snapshot))

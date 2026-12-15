@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
     require_graph_scope,
@@ -39,6 +40,19 @@ def get_business_repository() -> BusinessRepository:
 
 
 BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
+SCENARIO_ACCESS_ROLES = ('data_admin', 'data_preparer', 'system_admin')
+
+
+def _require_scenario_catalog_access(
+    principal: BusinessPrincipal, graph_scope: str | None = None
+) -> None:
+    if graph_scope is not None and not principal.can_access_all_scopes:
+        require_graph_scope(principal, graph_scope)
+
+
+def _resolve_instance_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
+    if not principal.can_access_all_scopes:
+        require_graph_scope(principal, graph_scope)
 
 
 @router.get('/health', response_model=dict[str, str])
@@ -63,25 +77,46 @@ async def create_template(
     return repository.create_template(request)
 
 
-@router.get('/scenarios/templates', response_model=ScenarioTemplateList)
+@router.get(
+    '/scenarios/templates',
+    response_model=ScenarioTemplateList,
+    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+)
 async def list_templates(
     repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
     template_status: Annotated[TemplateStatus | None, Query(alias='status')] = None,
     search: str | None = None,
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
 ) -> ScenarioTemplateList:
+    if not principal.can_access_all_scopes:
+        _require_scenario_catalog_access(principal, graph_scope)
+        if template_status not in (None, TemplateStatus.PUBLISHED):
+            return ScenarioTemplateList(items=[], total=0)
+        template_status = TemplateStatus.PUBLISHED
     items = repository.list_templates(template_status, search)
     return ScenarioTemplateList(items=items, total=len(items))
 
 
-@router.get('/scenarios/templates/{template_id}', response_model=ScenarioTemplate)
+@router.get(
+    '/scenarios/templates/{template_id}',
+    response_model=ScenarioTemplate,
+    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+)
 async def get_template(
     template_id: UUID,
     repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
     version: int | None = Query(default=None, ge=1),
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
 ) -> ScenarioTemplate:
     template = repository.get_template(template_id, version)
-    if template is None:
+    if template is None or (
+        not principal.can_access_all_scopes and template.status is not TemplateStatus.PUBLISHED
+    ):
         raise HTTPException(status_code=404, detail='scenario template not found')
+    if not principal.can_access_all_scopes:
+        _require_scenario_catalog_access(principal, graph_scope)
     return template
 
 
@@ -135,8 +170,11 @@ async def deactivate_template(
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def create_scenario_instance(
-    request: ScenarioInstanceCreate, repository: BusinessRepositoryDep
+    request: ScenarioInstanceCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
 ) -> ScenarioSnapshot:
+    _resolve_instance_graph_scope(principal, request.graph_scope)
     try:
         return repository.create_snapshot(request)
     except ValueError as error:
@@ -144,14 +182,27 @@ async def create_scenario_instance(
 
 
 @router.get(
-    '/scenarios/instances/{scenario_id}/snapshots/{version}', response_model=ScenarioSnapshot
+    '/scenarios/instances/{scenario_id}/snapshots/{version}',
+    response_model=ScenarioSnapshot,
+    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
 )
 async def get_scenario_snapshot(
-    scenario_id: UUID, version: int, repository: BusinessRepositoryDep
+    scenario_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
 ) -> ScenarioSnapshot:
     snapshot = repository.get_snapshot(scenario_id, version)
     if snapshot is None:
         raise HTTPException(status_code=404, detail='scenario snapshot not found')
+    if snapshot.graph_scope is None:
+        if not principal.can_access_all_scopes:
+            raise HTTPException(status_code=404, detail='scenario snapshot not found')
+    else:
+        if not principal.can_access_all_scopes and snapshot.graph_scope not in (
+            principal.graph_scopes or set()
+        ):
+            raise HTTPException(status_code=404, detail='scenario snapshot not found')
     return snapshot
 
 
@@ -165,6 +216,18 @@ async def create_dataset_task(
     request: TaskCreate, repository: BusinessRepositoryDep, principal: BusinessPrincipalDep
 ) -> DatasetTask:
     require_graph_scope(principal, request.graph_scope)
+    snapshot = repository.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
+    if snapshot is None:
+        if not principal.can_access_all_scopes:
+            raise HTTPException(status_code=404, detail='scenario snapshot not found')
+        raise HTTPException(status_code=422, detail='scenario snapshot not found')
+    if snapshot.graph_scope is None or snapshot.graph_scope != request.graph_scope:
+        if not principal.can_access_all_scopes:
+            raise HTTPException(status_code=404, detail='scenario snapshot not found')
+        raise HTTPException(
+            status_code=422,
+            detail='task graph scope must match a scenario snapshot with an assigned graph scope',
+        )
     try:
         task = repository.create_task(request)
     except IdempotencyConflictError as error:

@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 _FINAL_STAGES = frozenset({'review', 'completed'})
 
 
