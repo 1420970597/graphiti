@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -16,9 +20,6 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
@@ -46,6 +47,12 @@ from graph_service.business.router import get_business_repository
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import get_graphiti
 
+CHUNK_ID = 'books:book-1:0'
+EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
+FILE_HASH = 'c' * 64
+CHUNK_TEXT = '公开书籍第 8 页记载了该关系。'
+CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
+
 
 class FakeGraphiti:
     def __init__(self, *, with_evidence: bool = True) -> None:
@@ -57,12 +64,22 @@ class FakeGraphiti:
         if not self.with_evidence:
             return SimpleNamespace(edges=[], episodes=[])
         edge = SimpleNamespace(
-            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=['episode-1']
+            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=[EPISODE_ID]
         )
         episode = SimpleNamespace(
-            uuid='episode-1',
-            content='公开书籍第 8 页记载了该关系。',
-            episode_metadata={'document_id': 'book-1', 'page_start': 8, 'page_end': 8},
+            uuid=EPISODE_ID,
+            group_id='books-graph',
+            content=CHUNK_TEXT,
+            episode_metadata={
+                'document_id': 'book-1',
+                'file_sha256': FILE_HASH,
+                'chunk_id': CHUNK_ID,
+                'page_start': 8,
+                'page_end': 8,
+                'parser_version': 'test-parser-v1',
+                'enrichment_model_ids': [],
+                'business_ingestion_status': 'completed',
+            },
         )
         return SimpleNamespace(edges=[edge], episodes=[episode])
 
@@ -77,11 +94,27 @@ class FakeDocumentStore:
     def get(self, document_id):
         if document_id != 'book-1':
             return None
+        chunk = SimpleNamespace(
+            chunk_id=CHUNK_ID,
+            document_id='book-1',
+            corpus_id='books',
+            group_id='books-graph',
+            text=CHUNK_TEXT,
+            text_sha256=CHUNK_HASH,
+            page_start=8,
+            page_end=8,
+            parser_version='test-parser-v1',
+            enrichment_model_ids=(),
+        )
         return SimpleNamespace(
+            document_id='book-1',
             group_id='books-graph',
             corpus_id='books',
             title='Public book',
             file_name='public-book.pdf',
+            file_sha256=FILE_HASH,
+            ingest_status='completed',
+            chunks=[chunk],
         )
 
 

@@ -1,5 +1,7 @@
+import hashlib
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 import pytest_asyncio
@@ -11,6 +13,13 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 from graph_service.zep_graphiti import get_graphiti
+
+DOCUMENT_ID = 'document-1'
+CHUNK_ID = 'public-books:document-1:0'
+EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
+FILE_HASH = 'a' * 64
+CHUNK_TEXT = 'Verified source excerpt'
+CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
 
 
 @pytest.fixture
@@ -62,7 +71,7 @@ class FakeGraphiti:
                     fact='Alpha connects to Beta',
                     source_node_uuid='entity-1',
                     target_node_uuid='entity-2',
-                    episodes=['episode-1'],
+                    episodes=[EPISODE_ID],
                 )
             ],
         )
@@ -79,15 +88,21 @@ class FakeGraphiti:
                 },
                 content='Restricted source excerpt',
             )
-        assert episode_id == 'episode-1'
+        assert episode_id == EPISODE_ID
         return SimpleNamespace(
             uuid=episode_id,
+            group_id='public-books-graph',
             episode_metadata={
                 'document_id': 'document-1',
+                'file_sha256': FILE_HASH,
+                'chunk_id': CHUNK_ID,
                 'page_start': 7,
                 'page_end': 8,
+                'parser_version': 'test-parser-v1',
+                'enrichment_model_ids': [],
+                'business_ingestion_status': 'completed',
             },
-            content='Verified source excerpt',
+            content=CHUNK_TEXT,
         )
 
     async def get_entity(self, entity_id, graph_scope):
@@ -104,18 +119,38 @@ class FakeDocumentStore:
 
     def get(self, document_id):
         if document_id == 'document-1':
+            chunk = SimpleNamespace(
+                chunk_id=CHUNK_ID,
+                document_id=DOCUMENT_ID,
+                corpus_id=self.corpus_id,
+                group_id=self.graph_scope,
+                text=CHUNK_TEXT,
+                text_sha256=CHUNK_HASH,
+                page_start=7,
+                page_end=8,
+                parser_version='test-parser-v1',
+                enrichment_model_ids=(),
+            )
             return SimpleNamespace(
+                document_id=DOCUMENT_ID,
                 group_id=self.graph_scope,
                 corpus_id=self.corpus_id,
                 title='Public fleet manual',
                 file_name='fleet-manual.pdf',
+                file_sha256=FILE_HASH,
+                ingest_status='completed',
+                chunks=[chunk],
             )
         if document_id == 'private-document':
             return SimpleNamespace(
+                document_id=document_id,
                 group_id=self.graph_scope,
                 corpus_id='restricted-books',
                 title='Restricted manual',
                 file_name='restricted.pdf',
+                file_sha256='b' * 64,
+                ingest_status='completed',
+                chunks=[],
             )
         return None
 
@@ -138,7 +173,7 @@ async def test_graph_search_returns_relation_provenance(client):
     assert payload['relations'][0]['source_name'] == 'Alpha'
     assert payload['relations'][0]['target_name'] == 'Beta'
     assert payload['relations'][0]['evidence'][0] == {
-        'episode_id': 'episode-1',
+        'episode_id': EPISODE_ID,
         'document_id': 'document-1',
         'source_title': 'Public fleet manual',
         'page_start': 7,

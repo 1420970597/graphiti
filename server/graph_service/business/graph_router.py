@@ -3,18 +3,18 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from graphiti_core.errors import NodeNotFoundError
-from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, Field
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
-    require_corpus_scope,
     require_graph_scope,
 )
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.provenance import verified_episode_reference
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
+from graphiti_core.errors import NodeNotFoundError
+from graphiti_core.search.search_config import SearchScope
 
 router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_business_principal)])
 
@@ -95,39 +95,26 @@ async def search_graph(
                     except NodeNotFoundError:
                         episode_cache[episode_id] = None
                     else:
-                        metadata = episode.episode_metadata or {}
-                        document_id = _optional_text(metadata.get('document_id'))
-                        document = document_store.get(document_id) if document_id else None
-                        page_start = _optional_int(metadata.get('page_start'))
-                        page_end = _optional_int(metadata.get('page_end'))
-                        scoped_document = (
-                            document
-                            if document is not None and document.group_id == graph_scope
-                            else None
+                        reference = verified_episode_reference(
+                            episode,
+                            document_store=document_store,
+                            graph_scope=graph_scope,
+                            allowed_corpus_ids=(
+                                None
+                                if principal.can_access_all_scopes
+                                else principal.corpus_ids or set()
+                            ),
                         )
-                        authorized = scoped_document is not None
-                        if scoped_document is not None:
-                            try:
-                                require_corpus_scope(principal, scoped_document.corpus_id)
-                            except HTTPException:
-                                authorized = False
-                        if (
-                            not authorized
-                            or scoped_document is None
-                            or page_start is None
-                            or page_end is None
-                            or page_start < 1
-                            or page_end < page_start
-                        ):
+                        if reference is None:
                             episode_cache[episode_id] = None
                         else:
                             episode_cache[episode_id] = GraphEvidence(
                                 episode_id=episode.uuid,
-                                document_id=document_id,
-                                source_title=scoped_document.title or scoped_document.file_name,
-                                page_start=page_start,
-                                page_end=page_end,
-                                excerpt=episode.content[:1_000],
+                                document_id=reference.document_id,
+                                source_title=reference.source_title,
+                                page_start=reference.page_start,
+                                page_end=reference.page_end,
+                                excerpt=reference.excerpt[:1_000],
                             )
                     if episode_cache[episode_id] is None:
                         unverified_source_count += 1
@@ -196,11 +183,3 @@ async def _entity_name(
         return None
     known_names[entity_uuid] = entity.name
     return entity.name
-
-
-def _optional_text(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _optional_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None

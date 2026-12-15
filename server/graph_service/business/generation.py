@@ -9,6 +9,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -18,11 +20,10 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
-from graphiti_core.search.search_config import SearchScope
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
+from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
+from graphiti_core.search.search_config import SearchScope
 
 LLMCall = Callable[[str], Awaitable[str]]
 
@@ -456,36 +457,11 @@ class GenerationService:
         return list(unique.values())
 
     def _verified_episode_reference(self, episode: Any, group_id: str) -> EvidenceRef | None:
-        metadata = episode.episode_metadata or {}
-        document_id = metadata.get('document_id')
-        page_start = metadata.get('page_start')
-        page_end = metadata.get('page_end')
-        if (
-            not isinstance(document_id, str)
-            or not isinstance(page_start, int)
-            or isinstance(page_start, bool)
-            or not isinstance(page_end, int)
-            or isinstance(page_end, bool)
-        ):
-            return None
-        document = self.document_store.get(document_id)
-        if (
-            document is None
-            or document.group_id != group_id
-            or (
-                self.allowed_corpus_ids is not None
-                and document.corpus_id not in self.allowed_corpus_ids
-            )
-        ):
-            return None
-        return EvidenceRef(
-            kind='episode',
-            source_id=episode.uuid,
-            document_id=document_id,
-            source_title=document.title or document.file_name,
-            page_start=page_start,
-            page_end=page_end,
-            excerpt=episode.content[:10_000],
+        return verified_episode_reference(
+            episode,
+            document_store=self.document_store,
+            graph_scope=group_id,
+            allowed_corpus_ids=self.allowed_corpus_ids,
         )
 
     def _validate_scope(

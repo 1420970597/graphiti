@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from hashlib import sha256
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from business_core.documents import EvidenceRef
+
+
+def verified_episode_reference(
+    episode: Any,
+    *,
+    document_store: Any,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None = None,
+) -> EvidenceRef | None:
+    """Resolve an episode only when it exactly matches its completed source chunk."""
+    metadata = episode.episode_metadata or {}
+    document_id = metadata.get('document_id')
+    chunk_id = metadata.get('chunk_id')
+    if not isinstance(document_id, str) or not isinstance(chunk_id, str):
+        return None
+
+    document = document_store.get(document_id)
+    if (
+        document is None
+        or document.group_id != graph_scope
+        or document.ingest_status != 'completed'
+        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+    ):
+        return None
+
+    chunk = next((item for item in document.chunks if item.chunk_id == chunk_id), None)
+    if chunk is None:
+        return None
+
+    expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
+    enrichment_model_ids = metadata.get('enrichment_model_ids')
+    if (
+        episode.uuid != expected_episode_id
+        or episode.group_id != graph_scope
+        or episode.content != chunk.text
+        or sha256(chunk.text.encode()).hexdigest() != chunk.text_sha256
+        or chunk.document_id != document.document_id
+        or chunk.corpus_id != document.corpus_id
+        or chunk.group_id != document.group_id
+        or metadata.get('file_sha256') != document.file_sha256
+        or metadata.get('page_start') != chunk.page_start
+        or metadata.get('page_end') != chunk.page_end
+        or metadata.get('parser_version') != chunk.parser_version
+        or not isinstance(enrichment_model_ids, list | tuple)
+        or tuple(enrichment_model_ids) != chunk.enrichment_model_ids
+        or metadata.get('business_ingestion_status') != 'completed'
+    ):
+        return None
+
+    return EvidenceRef(
+        kind='episode',
+        source_id=episode.uuid,
+        document_id=document.document_id,
+        source_title=document.title or document.file_name,
+        page_start=chunk.page_start,
+        page_end=chunk.page_end,
+        excerpt=chunk.text[:10_000],
+    )
