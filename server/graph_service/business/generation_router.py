@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import ValidationError
+
+from business_core.datasets import (
+    DatasetSample,
+    DatasetStatus,
+    DatasetValidationError,
+    DpoExporter,
+    GrpoExporter,
+    SftAlpacaExporter,
+    SftShareGptExporter,
+    validate_dpo_preference,
+    validate_sample,
+)
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessPrincipalDep,
+    get_business_principal,
+    require_graph_scope,
+    require_roles,
+)
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.generation import (
+    DatasetSampleRepository,
+    ExportRequest,
+    GenerationRequest,
+    GenerationResult,
+    GenerationService,
+    OpenAICompatibleGenerator,
+    SampleReview,
+    ScoreCandidatesRequest,
+    score_candidates,
+)
+from graph_service.business.router import BusinessRepositoryDep
+from graph_service.config import ZepEnvDep
+from graph_service.zep_graphiti import ZepGraphitiDep
+
+router = APIRouter(
+    prefix='/api/v1', tags=['generation'], dependencies=[Depends(get_business_principal)]
+)
+
+
+def get_dataset_sample_repository(
+    business_repository: BusinessRepositoryDep,
+) -> DatasetSampleRepository:
+    return DatasetSampleRepository(business_repository)
+
+
+DatasetSampleRepositoryDep = Annotated[
+    DatasetSampleRepository, Depends(get_dataset_sample_repository)
+]
+
+
+@router.post(
+    '/tasks/{task_id}/generate',
+    response_model=GenerationResult,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def generate_task_samples(
+    task_id: UUID,
+    request: GenerationRequest,
+    business_repository: BusinessRepositoryDep,
+    sample_repository: DatasetSampleRepositoryDep,
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    settings: ZepEnvDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationResult:
+    if not settings.model_name:
+        raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for generation')
+    task = business_repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail='dataset task not found')
+    require_graph_scope(principal, task.graph_scope)
+    service = GenerationService(
+        business_repository=business_repository,
+        sample_repository=sample_repository,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids=(
+            None if principal.can_access_all_scopes else principal.corpus_ids or set()
+        ),
+        llm_call=OpenAICompatibleGenerator(
+            api_key=settings.openai_api_key,
+            base_url=settings.openai_base_url,
+            model_id=settings.model_name,
+        ),
+        model_id=settings.model_name,
+    )
+    try:
+        return await service.generate(str(task_id), request)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=502, detail='external model or graph retrieval failed'
+        ) from error
+
+
+@router.get('/samples', response_model=list[DatasetSample])
+async def list_samples(
+    repository: DatasetSampleRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    task_id: str | None = Query(default=None, max_length=200),
+    sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+) -> list[DatasetSample]:
+    samples = repository.list(task_id=task_id, status=sample_status)
+    return [sample for sample in samples if _sample_visible(sample, principal, document_store)]
+
+
+@router.get('/samples/{sample_id}', response_model=DatasetSample)
+async def get_sample(
+    sample_id: str,
+    repository: DatasetSampleRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> DatasetSample:
+    sample = repository.get(sample_id)
+    if sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    _require_sample_scope(sample, principal, document_store)
+    return sample
+
+
+@router.post(
+    '/samples/{sample_id}/score',
+    response_model=DatasetSample,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def score_sample(
+    sample_id: str,
+    request: ScoreCandidatesRequest,
+    repository: DatasetSampleRepositoryDep,
+    settings: ZepEnvDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> DatasetSample:
+    sample = repository.get(sample_id)
+    if sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    _require_sample_scope(sample, principal, document_store)
+    if not settings.model_name:
+        raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
+    try:
+        updated = await score_candidates(
+            sample=sample,
+            request=request,
+            llm_call=OpenAICompatibleGenerator(
+                api_key=settings.openai_api_key,
+                base_url=settings.openai_base_url,
+                model_id=settings.model_name,
+            ),
+            reward_model_version=settings.model_name,
+        )
+        return repository.update_review(updated)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=502, detail='teacher reward model scoring failed'
+        ) from error
+
+
+@router.patch(
+    '/samples/{sample_id}/review',
+    response_model=DatasetSample,
+    dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))],
+)
+async def review_sample(
+    sample_id: str,
+    review: SampleReview,
+    repository: DatasetSampleRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> DatasetSample:
+    sample = repository.get(sample_id)
+    if sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    _require_sample_scope(sample, principal, document_store)
+    try:
+        values = sample.model_dump()
+        values.update(review.model_dump(exclude_unset=True))
+        updated = DatasetSample.model_validate(values)
+        if updated.status is DatasetStatus.APPROVED:
+            if updated.metadata.get('simulated') is not True:
+                raise DatasetValidationError('approved samples must reference simulated data')
+            validate_sample(updated)
+        if updated.chosen is not None:
+            _set_preference_provenance(updated)
+        if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
+            validate_dpo_preference(updated)
+        return repository.update_review(updated)
+    except (ValidationError, DatasetValidationError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
+    '/datasets/export',
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def export_dataset(
+    request: ExportRequest,
+    repository: DatasetSampleRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> Response:
+    samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
+    samples = [sample for sample in samples if _sample_visible(sample, principal, document_store)]
+    if not samples:
+        raise HTTPException(status_code=422, detail='no approved samples match the export filter')
+    if any(sample.metadata.get('simulated') is not True for sample in samples):
+        raise HTTPException(
+            status_code=422, detail='export contains a sample without simulated-data provenance'
+        )
+    try:
+        for sample in samples:
+            validate_sample(sample)
+    except DatasetValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    try:
+        if request.format == 'alpaca':
+            content = SftAlpacaExporter.to_jsonl(samples, include_think=request.include_think)
+            media_type = 'application/x-ndjson'
+            schema_version = SftAlpacaExporter.schema_version
+            extension = 'jsonl'
+        elif request.format == 'sharegpt':
+            content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
+            media_type = 'application/x-ndjson'
+            schema_version = SftShareGptExporter.schema_version
+            extension = 'jsonl'
+        elif request.format == 'grpo':
+            content = GrpoExporter.to_parquet_bytes(samples)
+            media_type = 'application/vnd.apache.parquet'
+            schema_version = GrpoExporter.schema_version
+            extension = 'parquet'
+        else:
+            content = DpoExporter.to_jsonl(samples)
+            media_type = 'application/x-ndjson'
+            schema_version = DpoExporter.schema_version
+            extension = 'jsonl'
+    except DatasetValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except RuntimeError as error:
+        if 'requires the optional pyarrow dependency' in str(error):
+            raise HTTPException(
+                status_code=501, detail='Parquet export dependencies are unavailable'
+            ) from error
+        raise
+
+    if isinstance(content, str):
+        content = content.encode('utf-8')
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            'Content-Disposition': f'attachment; filename="dataset.{extension}"',
+            'X-Dataset-Schema-Version': schema_version,
+        },
+    )
+
+
+def _require_sample_scope(
+    sample: DatasetSample, principal: BusinessPrincipal, document_store: DocumentStore
+) -> None:
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str):
+        raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
+    require_graph_scope(principal, graph_scope)
+    for evidence in sample.evidence:
+        if evidence.kind == 'scenario_field' and evidence.field_path:
+            continue
+        if evidence.document_id is None or evidence.page_start is None or evidence.page_end is None:
+            raise HTTPException(status_code=403, detail='sample source provenance is incomplete')
+        document = document_store.get(evidence.document_id)
+        if document is None or document.group_id != graph_scope:
+            raise HTTPException(status_code=403, detail='sample source is outside its graph scope')
+        if not principal.can_access_all_scopes and (
+            principal.corpus_ids is None or document.corpus_id not in principal.corpus_ids
+        ):
+            raise HTTPException(status_code=403, detail='sample corpus scope is not assigned')
+
+
+def _sample_visible(
+    sample: DatasetSample, principal: BusinessPrincipal, document_store: DocumentStore
+) -> bool:
+    try:
+        _require_sample_scope(sample, principal, document_store)
+    except HTTPException:
+        return False
+    return bool(sample.evidence)
+
+
+def _set_preference_provenance(sample: DatasetSample) -> None:
+    if sample.chosen is None or sample.rejected is None:
+        raise DatasetValidationError('chosen and rejected must be selected together')
+    if sample.chosen == sample.rejected or sample.rubric is None or not sample.completions:
+        raise DatasetValidationError(
+            'DPO preference must select distinct teacher-scored candidates'
+        )
+    chosen = [item for item in sample.completions if item.answer == sample.chosen]
+    rejected = [item for item in sample.completions if item.answer == sample.rejected]
+    if len(chosen) != 1 or len(rejected) != 1:
+        raise DatasetValidationError(
+            'chosen and rejected must identify unique teacher-scored completions'
+        )
+    sample.metadata = {
+        **sample.metadata,
+        'preference_source': 'teacher_scored_candidates_human_selected',
+        'chosen_completion_id': chosen[0].completion_id,
+        'rejected_completion_id': rejected[0].completion_id,
+    }

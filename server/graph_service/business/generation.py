@@ -1,0 +1,668 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    GenerationProvenance,
+    RewardScore,
+    Rubric,
+)
+from business_core.documents import EvidenceRef
+from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
+from graph_service.business.repository import BusinessRepository
+from graphiti_core.search.search_config import SearchScope
+
+LLMCall = Callable[[str], Awaitable[str]]
+
+
+class GenerationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    scenario_id: UUID
+    scenario_snapshot_version: int = Field(ge=1)
+    question_count: int = Field(default=1, ge=1, le=50)
+    coverage_goals: list[str] = Field(default_factory=list, max_length=30)
+    think_template: str = Field(min_length=1, max_length=10_000)
+    think_template_version: str = Field(min_length=1, max_length=100)
+    answer_template: str = Field(min_length=1, max_length=10_000)
+    answer_template_version: str = Field(min_length=1, max_length=100)
+    instruction: str = Field(default='', max_length=5_000)
+    include_think: bool = True
+
+    @field_validator('coverage_goals')
+    @classmethod
+    def normalize_coverage_goals(cls, value: list[str]) -> list[str]:
+        goals = [goal.strip() for goal in value if goal.strip()]
+        if len(goals) != len(set(goals)):
+            raise ValueError('coverage goals must be unique')
+        return goals
+
+
+class SampleReview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    status: DatasetStatus
+    chosen: str | None = None
+    rejected: str | None = None
+
+
+class ScoringCandidateInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    completion_id: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=50_000)
+    think: str | None = Field(default=None, max_length=50_000)
+
+
+class ScoreCandidatesRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    rubric: Rubric
+    candidates: list[ScoringCandidateInput] = Field(min_length=2, max_length=20)
+
+    @model_validator(mode='after')
+    def require_unique_completion_ids(self) -> ScoreCandidatesRequest:
+        identifiers = [candidate.completion_id for candidate in self.candidates]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError('completion_id values must be unique')
+        return self
+
+
+class CoverageResult(BaseModel):
+    goal: str
+    evidence_count: int
+    generated_question_count: int
+    supported_sample_count: int
+    status: str
+
+
+class GenerationResult(BaseModel):
+    task_id: str
+    sample_ids: list[str]
+    status: TaskStatus
+    question_count: int
+    retrieved_evidence_count: int
+    coverage_goals: list[str]
+    coverage: list[CoverageResult]
+    coverage_note: str
+
+
+class ExportRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    format: str = Field(pattern='^(alpaca|sharegpt|grpo|dpo)$')
+    task_id: str | None = None
+    include_think: bool = True
+
+
+class OpenAICompatibleGenerator:
+    def __init__(self, *, api_key: str, base_url: str | None, model_id: str) -> None:
+        self.api_key = api_key
+        self.endpoint = f'{(base_url or "https://api.openai.com/v1").rstrip("/")}/chat/completions'
+        self.model_id = model_id
+
+    async def __call__(self, prompt: str) -> str:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
+            response = await client.post(
+                self.endpoint,
+                headers={'Authorization': f'Bearer {self.api_key}'},
+                json={
+                    'model': self.model_id,
+                    'messages': [{'role': 'user', 'content': prompt}],
+                    'temperature': 0.2,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+        return payload['choices'][0]['message']['content']
+
+
+class DatasetSampleRepository:
+    def __init__(self, business_repository: BusinessRepository) -> None:
+        self.connection = business_repository._connection
+        self.connection.execute(
+            """CREATE TABLE IF NOT EXISTS dataset_samples (
+                sample_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        self.connection.execute(
+            'CREATE INDEX IF NOT EXISTS dataset_samples_task_status '
+            'ON dataset_samples(task_id, status)'
+        )
+        self.connection.commit()
+
+    def create_many(self, samples: list[DatasetSample]) -> None:
+        now = utc_now().isoformat()
+        self.connection.executemany(
+            'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
+            [
+                (
+                    sample.sample_id,
+                    sample.task_id,
+                    sample.status.value,
+                    sample.model_dump_json(),
+                    now,
+                    now,
+                )
+                for sample in samples
+            ],
+        )
+        self.connection.commit()
+
+    def get(self, sample_id: str) -> DatasetSample | None:
+        row = self.connection.execute(
+            'SELECT payload FROM dataset_samples WHERE sample_id = ?', (sample_id,)
+        ).fetchone()
+        return DatasetSample.model_validate_json(row['payload']) if row else None
+
+    def list(
+        self, *, task_id: str | None = None, status: DatasetStatus | None = None
+    ) -> list[DatasetSample]:
+        clauses: list[str] = []
+        values: list[str] = []
+        if task_id is not None:
+            clauses.append('task_id = ?')
+            values.append(task_id)
+        if status is not None:
+            clauses.append('status = ?')
+            values.append(status.value)
+        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+        rows = self.connection.execute(
+            f'SELECT payload FROM dataset_samples{where} ORDER BY created_at, sample_id', values
+        ).fetchall()
+        return [DatasetSample.model_validate_json(row['payload']) for row in rows]
+
+    def update_review(self, sample: DatasetSample) -> DatasetSample:
+        cursor = self.connection.execute(
+            'UPDATE dataset_samples SET status = ?, payload = ?, updated_at = ? '
+            'WHERE sample_id = ?',
+            (
+                sample.status.value,
+                sample.model_dump_json(),
+                utc_now().isoformat(),
+                sample.sample_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise KeyError('dataset sample not found')
+        self.connection.commit()
+        return sample
+
+    def recover_interrupted_tasks(self, business_repository: BusinessRepository) -> int:
+        active_statuses = {
+            TaskStatus.QUESTION_GENERATION,
+            TaskStatus.THINK_GENERATION,
+            TaskStatus.ANSWER_GENERATION,
+        }
+        recovered = 0
+        for task in business_repository.list_tasks():
+            if task.status not in active_statuses:
+                continue
+            if self.list(task_id=str(task.task_id)):
+                business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+            else:
+                business_repository.update_task(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    task.progress,
+                    'Generation interrupted by service restart; create a new task to retry',
+                )
+            recovered += 1
+        return recovered
+
+
+class GenerationService:
+    def __init__(
+        self,
+        *,
+        business_repository: BusinessRepository,
+        sample_repository: DatasetSampleRepository,
+        graphiti: Any,
+        document_store: Any,
+        allowed_corpus_ids: set[str] | None,
+        llm_call: LLMCall,
+        model_id: str,
+        generator_version: str = 'single-turn.v1',
+    ) -> None:
+        self.business_repository = business_repository
+        self.sample_repository = sample_repository
+        self.graphiti = graphiti
+        self.document_store = document_store
+        self.allowed_corpus_ids = allowed_corpus_ids
+        self.llm_call = llm_call
+        self.model_id = model_id
+        self.generator_version = generator_version
+
+    async def generate(self, task_id: str, request: GenerationRequest) -> GenerationResult:
+        task = self.business_repository.get_task(UUID(task_id))
+        if task is None:
+            raise KeyError('dataset task not found')
+        snapshot, scope = self._validate_scope(task, request)
+        if self.sample_repository.list(task_id=task_id):
+            raise ValueError('task already has generated samples')
+
+        goals = request.coverage_goals or ['scenario-relevant graph evidence']
+        if request.question_count < len(goals):
+            raise ValueError('question_count must be at least the number of coverage goals')
+
+        self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
+        try:
+            scenario_context = _scenario_context(snapshot)
+            goal_evidence = {
+                goal: await self._retrieve(
+                    scope,
+                    f'{goal}\n{scenario_context}',
+                    limit=max(4, min(12, request.question_count)),
+                )
+                for goal in goals
+            }
+            covered_goals = [goal for goal in goals if goal_evidence[goal]]
+            if not covered_goals:
+                raise ValueError('no graph evidence is available in the task graph scope')
+            budgets = _allocate_question_budget(request.question_count, covered_goals)
+            goal_questions: dict[str, list[str]] = {}
+            questions_used = 0
+            for goal in covered_goals:
+                budget = budgets[goal]
+                question_prompt = _question_prompt(
+                    scenario_context,
+                    [goal],
+                    budget,
+                    goal_evidence[goal],
+                )
+                questions = _parse_questions(await self.llm_call(question_prompt))
+                goal_questions[goal] = _unique_questions(questions)[:budget]
+                questions_used += len(goal_questions[goal])
+            if not questions_used:
+                raise ValueError('question-generation model returned no usable questions')
+            self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 35)
+
+            prepared: list[DatasetSample] = []
+            evidence_count = 0
+            supported_counts = dict.fromkeys(goals, 0)
+            for goal in covered_goals:
+                for question in goal_questions[goal]:
+                    evidence = await self._retrieve(scope, question, limit=12)
+                    if not evidence:
+                        continue
+                    evidence_count += len(evidence)
+                    evidence_context = _evidence_context(evidence)
+                    think = await self.llm_call(
+                        _template_prompt(
+                            request.think_template, question, scenario_context, evidence_context
+                        )
+                    )
+                    self.business_repository.update_task(
+                        task.task_id, TaskStatus.ANSWER_GENERATION, 65
+                    )
+                    answer = await self.llm_call(
+                        _template_prompt(
+                            request.answer_template,
+                            question,
+                            scenario_context,
+                            evidence_context,
+                            think=think,
+                        )
+                    )
+                    answer = answer.strip()
+                    if not answer:
+                        continue
+                    sample = DatasetSample(
+                        sample_id=str(uuid4()),
+                        task_id=task_id,
+                        scenario_id=str(snapshot.scenario_id),
+                        scenario_version=str(snapshot.snapshot_version),
+                        question=question,
+                        think=think.strip() if request.include_think else None,
+                        answer=answer,
+                        instruction=request.instruction,
+                        scenario_context=scenario_context,
+                        evidence=evidence,
+                        coverage_units=[goal],
+                        status=DatasetStatus.NEEDS_REVIEW,
+                        provenance=GenerationProvenance(
+                            graph_version=f'evidence-sha256:{_evidence_digest(evidence)}',
+                            scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+                            model_id=self.model_id,
+                            prompt_version=(
+                                f'question.v1;think.{request.think_template_version}.'
+                                f'{_content_digest(request.think_template)};'
+                                f'answer.{request.answer_template_version}.'
+                                f'{_content_digest(request.answer_template)}'
+                            ),
+                            generator_version=self.generator_version,
+                            schema_version='dataset.sample.v1',
+                        ),
+                        metadata={
+                            'think_template_version': request.think_template_version,
+                            'answer_template_version': request.answer_template_version,
+                            'coverage_goals': request.coverage_goals,
+                            'graph_scope': scope,
+                            'generated_at': utc_now().isoformat(),
+                            'simulated': True,
+                            'think_template_snapshot': request.think_template,
+                            'answer_template_snapshot': request.answer_template,
+                        },
+                    )
+                    prepared.append(sample)
+                    supported_counts[goal] += 1
+
+            if not prepared:
+                raise ValueError(
+                    'no generated question had retrievable evidence and a usable answer'
+                )
+            self.sample_repository.create_many(prepared)
+            self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+            return GenerationResult(
+                task_id=task_id,
+                sample_ids=[sample.sample_id for sample in prepared],
+                status=TaskStatus.REVIEW,
+                question_count=len(prepared),
+                retrieved_evidence_count=evidence_count,
+                coverage_goals=request.coverage_goals,
+                coverage=[
+                    CoverageResult(
+                        goal=goal,
+                        evidence_count=len(goal_evidence[goal]),
+                        generated_question_count=len(goal_questions.get(goal, [])),
+                        supported_sample_count=supported_counts[goal],
+                        status=(
+                            'no_evidence'
+                            if not goal_evidence[goal]
+                            else 'no_questions'
+                            if not goal_questions.get(goal)
+                            else 'no_supported_samples'
+                            if not supported_counts[goal]
+                            else 'covered'
+                        ),
+                    )
+                    for goal in goals
+                ],
+                coverage_note=(
+                    'Coverage reflects per-goal retrieval and generated samples only. '
+                    'This result does not assert exhaustive graph coverage.'
+                ),
+            )
+        except Exception as error:
+            current = self.business_repository.get_task(task.task_id)
+            if current and current.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+                self.business_repository.update_task(
+                    task.task_id, TaskStatus.FAILED, current.progress, _safe_error(error)
+                )
+            raise
+
+    async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
+        result = await self.graphiti.search(
+            group_ids=[group_id],
+            query=query,
+            scope=[SearchScope.edges, SearchScope.episodes],
+            limit=limit,
+        )
+        episodes_by_id = {episode.uuid: episode for episode in result.episodes}
+        verified = {
+            episode_id: reference
+            for episode_id, episode in episodes_by_id.items()
+            if (reference := self._verified_episode_reference(episode, group_id)) is not None
+        }
+        evidence: list[EvidenceRef] = []
+        for edge in result.edges:
+            episode_ids = edge.episodes or []
+            if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
+                continue
+            source_refs = [verified[episode_id] for episode_id in episode_ids]
+            source = source_refs[0]
+            evidence.append(
+                EvidenceRef(
+                    kind='graph_edge',
+                    source_id=edge.uuid,
+                    document_id=source.document_id,
+                    page_start=source.page_start,
+                    page_end=source.page_end,
+                    excerpt=edge.fact[:10_000],
+                )
+            )
+            evidence.extend(source_refs)
+        connected_episode_ids = {
+            episode_id for edge in result.edges for episode_id in edge.episodes or []
+        }
+        evidence.extend(
+            reference
+            for episode_id, reference in verified.items()
+            if episode_id not in connected_episode_ids
+        )
+        unique: dict[tuple[str, str], EvidenceRef] = {}
+        for ref in evidence:
+            unique[(ref.kind, ref.source_id)] = ref
+        return list(unique.values())
+
+    def _verified_episode_reference(self, episode: Any, group_id: str) -> EvidenceRef | None:
+        metadata = episode.episode_metadata or {}
+        document_id = metadata.get('document_id')
+        page_start = metadata.get('page_start')
+        page_end = metadata.get('page_end')
+        if (
+            not isinstance(document_id, str)
+            or not isinstance(page_start, int)
+            or isinstance(page_start, bool)
+            or not isinstance(page_end, int)
+            or isinstance(page_end, bool)
+        ):
+            return None
+        document = self.document_store.get(document_id)
+        if (
+            document is None
+            or document.group_id != group_id
+            or (
+                self.allowed_corpus_ids is not None
+                and document.corpus_id not in self.allowed_corpus_ids
+            )
+        ):
+            return None
+        return EvidenceRef(
+            kind='episode',
+            source_id=episode.uuid,
+            document_id=document_id,
+            page_start=page_start,
+            page_end=page_end,
+            excerpt=episode.content[:10_000],
+        )
+
+    def _validate_scope(
+        self, task: DatasetTask, request: GenerationRequest
+    ) -> tuple[ScenarioSnapshot, str]:
+        if task.status is not TaskStatus.QUEUED:
+            raise ValueError('task is not in a generation-ready state')
+        if task.scenario_id != request.scenario_id:
+            raise ValueError('scenario id does not match the task snapshot')
+        if task.scenario_snapshot_version != request.scenario_snapshot_version:
+            raise ValueError('scenario snapshot does not match the task')
+        snapshot = self.business_repository.get_snapshot(
+            task.scenario_id, task.scenario_snapshot_version
+        )
+        if snapshot is None or not snapshot.simulated:
+            raise ValueError('task must reference an existing simulated scenario snapshot')
+        return snapshot, task.graph_scope
+
+
+async def score_candidates(
+    *,
+    sample: DatasetSample,
+    request: ScoreCandidatesRequest,
+    llm_call: LLMCall,
+    reward_model_version: str,
+) -> DatasetSample:
+    """Score candidates with the selected rubric and retain model/version provenance."""
+    if sample.status in {DatasetStatus.APPROVED, DatasetStatus.REJECTED}:
+        raise ValueError('approved or rejected samples cannot be rescored')
+    if sample.metadata.get('simulated') is not True:
+        raise ValueError('teacher scoring requires a simulated scenario sample')
+
+    dimension_names = set(request.rubric.dimensions)
+    weights = request.rubric.weights or {
+        name: 1.0 / len(dimension_names) for name in dimension_names
+    }
+    total_weight = sum(weights.values())
+    scored: list[CandidateCompletion] = []
+    for candidate in request.candidates:
+        result = _parse_score(
+            await llm_call(_scoring_prompt(sample, request.rubric, candidate)), dimension_names
+        )
+        total = sum(result['dimensions'][name] * weights[name] for name in dimension_names)
+        scored.append(
+            CandidateCompletion(
+                completion_id=candidate.completion_id,
+                answer=candidate.answer,
+                think=candidate.think,
+                reward=RewardScore(
+                    total=total / total_weight,
+                    dimensions=result['dimensions'],
+                    rationale=result['rationale'],
+                    reward_model_version=reward_model_version,
+                ),
+            )
+        )
+    return sample.model_copy(
+        update={'rubric': request.rubric, 'completions': scored, 'chosen': None, 'rejected': None}
+    )
+
+
+def _scoring_prompt(sample: DatasetSample, rubric: Rubric, candidate: ScoringCandidateInput) -> str:
+    return (
+        '你是离线训练数据的教师评分模型。只根据给定 rubric、问题、模拟态势和证据评价候选答案。'
+        '每项维度输出 0 到 1 的数值，1 表示完全符合 rubric。不得补写答案或给出操作建议。'
+        '仅返回 JSON 对象，包含 dimensions 对象和简短 rationale 字符串。\n'
+        f'Rubric: {rubric.model_dump_json()}\n'
+        f'Question: {sample.question}\n'
+        f'Simulated scenario: {sample.scenario_context}\n'
+        f'Evidence: {_evidence_context(sample.evidence)}\n'
+        f'Candidate answer: {candidate.answer}\n'
+        f'Candidate think: {candidate.think or "(omitted)"}'
+    )
+
+
+def _parse_score(response: str, dimensions: set[str]) -> dict[str, Any]:
+    content = re.sub(r'^```(?:json)?\s*|\s*```$', '', response.strip(), flags=re.IGNORECASE)
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError('teacher model returned invalid JSON') from error
+    scores = parsed.get('dimensions') if isinstance(parsed, dict) else None
+    rationale = parsed.get('rationale', '') if isinstance(parsed, dict) else ''
+    if not isinstance(scores, dict) or set(scores) != dimensions:
+        raise ValueError('teacher model scores must match every rubric dimension')
+    if not isinstance(rationale, str):
+        raise ValueError('teacher model rationale must be text')
+    normalized: dict[str, float] = {}
+    for name, value in scores.items():
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError('teacher model dimension scores must be numeric')
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError('teacher model dimension scores must be between 0 and 1')
+        normalized[name] = float(value)
+    return {'dimensions': normalized, 'rationale': rationale[:2_000]}
+
+
+def _scenario_context(snapshot: ScenarioSnapshot) -> str:
+    if not snapshot.simulated:
+        raise ValueError('generation requires a simulated scenario snapshot')
+    return json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True)
+
+
+def _question_prompt(
+    scenario: str, coverage_goals: list[str], question_count: int, evidence: list[EvidenceRef]
+) -> str:
+    return (
+        '仅依据提供的模拟场景和图谱证据，为当前覆盖目标生成训练样本问题。不要给出计划答案。'
+        '将结果输出为 JSON 数组，每项为一个 question 字符串。问题必须可由证据解释。'
+        '用户要求的是覆盖目标，不代表图谱覆盖已经穷尽。\n'
+        f'目标数量：{question_count}\n覆盖目标：{json.dumps(coverage_goals, ensure_ascii=False)}\n'
+        f'模拟场景：{scenario}\n证据：{_evidence_context(evidence)}'
+    )
+
+
+def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str, int]:
+    base, remainder = divmod(question_count, len(goals))
+    return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
+
+
+def _unique_questions(questions: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for question in questions:
+        normalized = question.casefold()
+        if normalized not in seen:
+            seen.add(normalized)
+            unique.append(question)
+    return unique
+
+
+def _template_prompt(
+    template: str,
+    question: str,
+    scenario: str,
+    evidence: str,
+    *,
+    think: str | None = None,
+) -> str:
+    return (
+        '仅处理公开资料和明确标记的模拟场景。输出内容用于离线训练数据制备。'
+        '只能使用提供的证据与模拟场景，不得补造事实。\n'
+        f'模板版本内容：\n{template}\n问题：\n{question}\n'
+        f'模拟场景：\n{scenario}\n图谱证据：\n{evidence}\n'
+        f'思维过程字段：\n{think or "(disabled for this prompt)"}'
+    )
+
+
+def _evidence_context(evidence: list[EvidenceRef]) -> str:
+    return json.dumps([item.model_dump(mode='json') for item in evidence], ensure_ascii=False)
+
+
+def _content_digest(content: str) -> str:
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def _evidence_digest(evidence: list[EvidenceRef]) -> str:
+    canonical = json.dumps(
+        [item.model_dump(mode='json') for item in evidence],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _parse_questions(response: str) -> list[str]:
+    content = response.strip()
+    content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content, flags=re.IGNORECASE)
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return [line.strip('- \t"') for line in content.splitlines() if line.strip()]
+    if isinstance(parsed, dict):
+        parsed = parsed.get('questions', [])
+    if not isinstance(parsed, list):
+        return []
+    return [value.strip() for value in parsed if isinstance(value, str) and value.strip()]
+
+
+def _safe_error(error: Exception) -> str:
+    if isinstance(error, ValueError | KeyError):
+        return str(error)[:500]
+    return f'generation failed ({type(error).__name__})'

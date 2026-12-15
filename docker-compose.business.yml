@@ -1,0 +1,105 @@
+services:
+  business-api:
+    image: graphiti-business-api:local
+    build:
+      context: .
+      dockerfile: server/Dockerfile.business
+    environment:
+      GRAPHITI_TELEMETRY_ENABLED: "false"
+      LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL_ID: ${LLM_MODEL_ID:-}
+      EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
+      GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      FASTEMBED_CACHE_PATH: /data/models
+      DB_BACKEND: neo4j
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      BUSINESS_API_TOKENS: ${BUSINESS_API_TOKENS:?provide the role-token JSON through the deployment secret manager}
+      BUSINESS_DATABASE_PATH: /data/business.db
+      BUSINESS_STORAGE_PATH: /data/documents
+    volumes:
+      - business_data:/data
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=600m,noexec,nosuid
+    networks:
+      - application
+      - graph
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+  web:
+    image: graphiti-business-ui:local
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${BUSINESS_WEB_PORT:-8080}:8080"
+    depends_on:
+      business-api:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=600m,noexec,nosuid
+    networks:
+      - application
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  neo4j:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      NEO4J_server_default__listen__address: 0.0.0.0
+      NEO4J_server_bolt_listen__address: 0.0.0.0:7687
+    volumes:
+      - neo4j_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u \"$${NEO4J_AUTH%%/*}\" -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - graph
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+
+networks:
+  application:
+  graph:
+    internal: true
+
+volumes:
+  business_data:
+  neo4j_data:

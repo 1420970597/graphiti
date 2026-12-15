@@ -1,0 +1,1216 @@
+import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  Activity, AlertCircle, ArrowRight, BookOpenText, Check, ChevronDown, ClipboardCheck,
+  Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map, Network,
+  PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
+  Upload, X,
+} from 'lucide-react'
+import { Button } from '@openuidev/react-ui/Button'
+import { Callout } from '@openuidev/react-ui/Callout'
+import { FormControl } from '@openuidev/react-ui/FormControl'
+import { IconButton } from '@openuidev/react-ui/IconButton'
+import { Input } from '@openuidev/react-ui/Input'
+import { Label } from '@openuidev/react-ui/Label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@openuidev/react-ui/Select'
+import {
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+} from '@openuidev/react-ui/Table'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@openuidev/react-ui/Tabs'
+import { Tag } from '@openuidev/react-ui/Tag'
+import { TextArea } from '@openuidev/react-ui/TextArea'
+import '@openuidev/react-ui/styles/index.css'
+import './styles.css'
+import {
+  authApi, datasetsApi, documentsApi, generationApi, graphApi, samplesApi, scenariosApi,
+} from './api.js'
+
+const navigation = [
+  { id: 'overview', label: '工作台', icon: LayoutDashboard },
+  { id: 'scenarios', label: '场景库', icon: Map },
+  { id: 'documents', label: '文档与图谱', icon: BookOpenText },
+  { id: 'generation', label: '数据生成', icon: Sparkles },
+  { id: 'review', label: '审核与评分', icon: ClipboardCheck },
+  { id: 'exports', label: '数据集导出', icon: PackageOpen },
+]
+
+const OpenUIRenderer = lazy(async () => {
+  const [{ Renderer }, { businessOpenUILibrary }] = await Promise.all([
+    import('@openuidev/react-lang'),
+    import('./openui-runtime.jsx'),
+  ])
+  return { default: ({ response, onAction }) => <Renderer response={response} library={businessOpenUILibrary} onAction={onAction} /> }
+})
+
+const statusAppearance = {
+  draft: ['草稿', 'warning'],
+  needs_review: ['待审核', 'warning'],
+  approved: ['已通过', 'success'],
+  rejected: ['已拒绝', 'danger'],
+  queued: ['排队中', 'neutral'],
+  question_generation: ['生成问题', 'info'],
+  think_generation: ['生成思维过程', 'info'],
+  answer_generation: ['生成答案', 'info'],
+  scoring: ['教师评分', 'info'],
+  review: ['待审核', 'warning'],
+  parsing: ['解析文档', 'info'],
+  ingesting: ['写入图谱', 'info'],
+  cancelled: ['已取消', 'neutral'],
+  published: ['已发布', 'success'],
+  inactive: ['已停用', 'neutral'],
+  completed: ['已完成', 'success'],
+  processing: ['处理中', 'info'],
+  failed: ['处理失败', 'danger'],
+  parsed: ['待入图谱', 'neutral'],
+  not_started: ['待入图谱', 'neutral'],
+}
+
+function StatusTag({ status, label }) {
+  const [text, variant] = statusAppearance[status] ?? [status || '未知', 'neutral']
+  return <Tag size="sm" variant={variant} text={label ?? text} />
+}
+
+function PageHeader({ eyebrow, title, description, action }) {
+  return (
+    <div className="page-heading">
+      <div>
+        <div className="eyebrow">{eyebrow}</div>
+        <h1>{title}</h1>
+        <p>{description}</p>
+      </div>
+      {action && <div className="page-actions">{action}</div>}
+    </div>
+  )
+}
+
+function DataTable({ headers, children, className = '' }) {
+  return (
+    <div className={`table-wrap ${className}`}>
+      <Table className="ops-table">
+        <TableHeader>
+          <TableRow>{headers.map((header) => <TableHead key={header}>{header}</TableHead>)}</TableRow>
+        </TableHeader>
+        <TableBody>{children}</TableBody>
+      </Table>
+    </div>
+  )
+}
+
+function EmptyRow({ colSpan, children }) {
+  return <TableRow><TableCell colSpan={colSpan} className="empty-cell">{children}</TableCell></TableRow>
+}
+
+function App() {
+  const [page, setPage] = useState(() => window.location.hash.slice(1) || 'overview')
+  const [tokenPresent, setTokenPresent] = useState(() => Boolean(sessionStorage.getItem('graphitiBusinessToken')))
+  const [identity, setIdentity] = useState(null)
+  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem('graphitiBusinessToken'))
+  const [toast, setToast] = useState('')
+  const [scenarios, setScenarios] = useState([])
+  const [scenarioSearch, setScenarioSearch] = useState('')
+  const [scenarioState, setScenarioState] = useState({ loading: false, error: '' })
+  const [scenarioDialog, setScenarioDialog] = useState(null)
+  const [scenarioSaving, setScenarioSaving] = useState(false)
+  const [scenarioError, setScenarioError] = useState('')
+  const [documents, setDocuments] = useState([])
+  const [documentState, setDocumentState] = useState({ loading: false, error: '' })
+  const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', taskCount: null, sampleCount: null })
+  const [documentSearch, setDocumentSearch] = useState('')
+  const [documentCorpus, setDocumentCorpus] = useState('')
+  const [documentCorpusInput, setDocumentCorpusInput] = useState('')
+  const [documentTab, setDocumentTab] = useState('documents')
+  const [graphScope, setGraphScope] = useState('public-books')
+  const [graphQuery, setGraphQuery] = useState('')
+  const [graphResults, setGraphResults] = useState(null)
+  const [graphState, setGraphState] = useState({ loading: false, error: '' })
+  const [expandedDocument, setExpandedDocument] = useState('')
+  const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
+  const [documentSaving, setDocumentSaving] = useState(false)
+  const [documentError, setDocumentError] = useState('')
+  const [loginSaving, setLoginSaving] = useState(false)
+  const [loginError, setLoginError] = useState('')
+  const [runtimeResponse] = useState(null)
+  const [publishedTemplates, setPublishedTemplates] = useState([])
+  const [generationTemplateKey, setGenerationTemplateKey] = useState('')
+  const [templateState, setTemplateState] = useState({ loading: false, error: '' })
+  const [generationTasks, setGenerationTasks] = useState([])
+  const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
+  const [generationSaving, setGenerationSaving] = useState(false)
+  const [generationError, setGenerationError] = useState('')
+  const [generationResult, setGenerationResult] = useState(null)
+  const [sampleFilter, setSampleFilter] = useState('')
+  const [samples, setSamples] = useState([])
+  const [sampleState, setSampleState] = useState({ loading: false, error: '' })
+  const [selectedSampleId, setSelectedSampleId] = useState('')
+  const [selectedSample, setSelectedSample] = useState(null)
+  const [sampleDetailState, setSampleDetailState] = useState({ loading: false, error: '' })
+  const [scoreSaving, setScoreSaving] = useState(false)
+  const [scoreError, setScoreError] = useState('')
+  const [reviewSaving, setReviewSaving] = useState(false)
+  const [reviewError, setReviewError] = useState('')
+  const [chosenCompletion, setChosenCompletion] = useState('')
+  const [rejectedCompletion, setRejectedCompletion] = useState('')
+  const [candidateInputs, setCandidateInputs] = useState([
+    { completion_id: 'candidate-a', answer: '', think: '' },
+    { completion_id: 'candidate-b', answer: '', think: '' },
+  ])
+  const [exportFormat, setExportFormat] = useState('alpaca')
+  const [exportTaskId, setExportTaskId] = useState('')
+  const [includeThink, setIncludeThink] = useState(true)
+  const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+
+  const currentNav = navigation.find((item) => item.id === page)
+
+  useEffect(() => {
+    const savedToken = sessionStorage.getItem('graphitiBusinessToken')
+    if (!savedToken) return undefined
+    let active = true
+    authApi.login(savedToken).then((result) => {
+      if (active) setIdentity(result)
+    }).catch(() => {
+      if (active) {
+        setTokenPresent(false)
+        setLoginOpen(true)
+      }
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    const handleHash = () => {
+      const route = window.location.hash.slice(1)
+      if (navigation.some((item) => item.id === route) || route === 'settings') setPage(route)
+    }
+    window.addEventListener('hashchange', handleHash)
+    if (navigation.some((item) => item.id === page) || page === 'settings') {
+      window.history.replaceState(null, '', `#${page}`)
+    } else {
+      setPage('overview')
+    }
+    return () => window.removeEventListener('hashchange', handleHash)
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'scenarios' || !tokenPresent) return undefined
+    setScenarioState({ loading: true, error: '' })
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await scenariosApi.list(scenarioSearch.trim())
+        setScenarios(result.items ?? [])
+        setScenarioState({ loading: false, error: '' })
+      } catch (error) {
+        setScenarioState({ loading: false, error: `场景服务不可用：${error.message}` })
+      }
+    }, scenarioSearch ? 250 : 0)
+    return () => window.clearTimeout(timer)
+  }, [page, scenarioSearch, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'overview' || !tokenPresent) return undefined
+    let active = true
+    setOverviewStats({ loading: true, error: '', taskCount: null, sampleCount: null })
+    Promise.all([generationApi.listTasks(), samplesApi.list()]).then(([tasks, samples]) => {
+      if (active) {
+        setOverviewStats({ loading: false, error: '', taskCount: tasks.length, sampleCount: samples.length })
+      }
+    }).catch((error) => {
+      if (active) {
+        setOverviewStats({ loading: false, error: error.message, taskCount: null, sampleCount: null })
+      }
+    })
+    return () => { active = false }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'generation' || !tokenPresent) return undefined
+    let active = true
+    setTemplateState({ loading: true, error: '' })
+    scenariosApi.list('', 'published').then((result) => {
+      if (!active) return
+      setPublishedTemplates(result.items ?? [])
+      setGenerationTemplateKey((current) => result.items?.some((item) => `${item.template_id}:${item.version}` === current)
+        ? current
+        : result.items?.[0] ? `${result.items[0].template_id}:${result.items[0].version}` : '')
+      setTemplateState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (active) setTemplateState({ loading: false, error: `读取已发布场景失败：${error.message}` })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'generation' || !tokenPresent) return undefined
+    let active = true
+    async function loadTasks() {
+      setGenerationTaskState({ loading: true, error: '' })
+      try {
+        const tasks = await generationApi.listTasks()
+        const records = await Promise.all(tasks.map(async (task) => {
+          const taskSamples = await samplesApi.list({ taskId: task.task_id })
+          return {
+            ...task,
+            sampleCount: taskSamples.length,
+          }
+        }))
+        if (active) {
+          setGenerationTasks(records)
+          setGenerationTaskState({ loading: false, error: '' })
+        }
+      } catch (error) {
+        if (active) setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
+      }
+    }
+    loadTasks()
+    return () => { active = false }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'review' || !tokenPresent) return undefined
+    let active = true
+    setSampleState({ loading: true, error: '' })
+    samplesApi.list({ status: sampleFilter }).then((result) => {
+      if (active) {
+        setSamples(result)
+        setSampleState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
+    })
+    return () => { active = false }
+  }, [page, sampleFilter, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'review' || !tokenPresent || !selectedSampleId) {
+      setSelectedSample(null)
+      setSampleDetailState({ loading: false, error: '' })
+      return undefined
+    }
+    let active = true
+    setSampleDetailState({ loading: true, error: '' })
+    samplesApi.get(selectedSampleId).then((result) => {
+      if (active) {
+        setSelectedSample(result)
+        setCandidateInputs(result.completions?.length
+          ? result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
+          : [
+            { completion_id: 'candidate-a', answer: result.answer ?? '', think: result.think ?? '' },
+            { completion_id: 'candidate-b', answer: '', think: '' },
+          ])
+        setChosenCompletion(result.completions?.[0]?.completion_id ?? '')
+        setRejectedCompletion(result.completions?.[1]?.completion_id ?? '')
+        setSampleDetailState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setSampleDetailState({ loading: false, error: `读取样本详情失败：${error.message}` })
+    })
+    return () => { active = false }
+  }, [page, selectedSampleId, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'exports' || !tokenPresent) return undefined
+    let active = true
+    setSampleState({ loading: true, error: '' })
+    samplesApi.list().then((result) => {
+      if (active) {
+        setSamples(result)
+        setSampleState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setSampleState({ loading: false, error: `读取可导出样本失败：${error.message}` })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (!['documents', 'overview'].includes(page) || !tokenPresent) return undefined
+    let active = true
+    setDocumentState({ loading: true, error: '' })
+    documentsApi.list(documentCorpus.trim()).then((result) => {
+      if (active) {
+        setDocuments(Array.isArray(result) ? result : [])
+        setDocumentState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
+    })
+    return () => { active = false }
+  }, [page, documentCorpus, tokenPresent])
+
+  useEffect(() => {
+    if (!toast) return undefined
+    const timer = window.setTimeout(() => setToast(''), 3200)
+    return () => window.clearTimeout(timer)
+  }, [toast])
+
+  function navigate(route) {
+    setPage(route)
+    window.history.replaceState(null, '', `#${route}`)
+  }
+
+  function reloadDocuments() {
+    setDocumentState({ loading: true, error: '' })
+    documentsApi.list(documentCorpus.trim()).then((result) => {
+      setDocuments(Array.isArray(result) ? result : [])
+      setDocumentState({ loading: false, error: '' })
+    }).catch((error) => setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` }))
+  }
+
+  async function searchGraph(event) {
+    event.preventDefault()
+    const scope = graphScope.trim()
+    const query = graphQuery.trim()
+    if (!scope || query.length < 2) {
+      setGraphState({ loading: false, error: '请填写图谱范围和至少 2 个字符的检索主题。' })
+      return
+    }
+    setGraphState({ loading: true, error: '' })
+    setGraphResults(null)
+    try {
+      const result = await graphApi.search(scope, query)
+      setGraphResults(result)
+      setGraphState({ loading: false, error: '' })
+    } catch (error) {
+      setGraphState({ loading: false, error: error.message })
+    }
+  }
+
+  async function reloadScenarios() {
+    setScenarioState({ loading: true, error: '' })
+    try {
+      const result = await scenariosApi.list(scenarioSearch.trim())
+      setScenarios(result.items ?? [])
+      setScenarioState({ loading: false, error: '' })
+    } catch (error) {
+      setScenarioState({ loading: false, error: `场景服务不可用：${error.message}` })
+    }
+  }
+
+  function openScenarioForm(template = null) {
+    setScenarioError('')
+    setScenarioDialog(template ? {
+      templateId: template.template_id,
+      title: `新建「${template.name}」的版本`,
+      name: template.name,
+      description: template.description ?? '',
+      initial_situation: JSON.stringify(template.initial_situation ?? {}, null, 2),
+      forces: JSON.stringify(template.forces ?? [], null, 2),
+      objectives: (template.objectives ?? []).join('\n'),
+      constraints: (template.constraints ?? []).join('\n'),
+      parameters: JSON.stringify(template.parameters ?? {}, null, 2),
+      source_reference: template.source_reference ?? '',
+    } : {
+      templateId: '',
+      title: '新建场景模板',
+      name: '',
+      description: '',
+      initial_situation: '{}',
+      forces: '[]',
+      objectives: '',
+      constraints: '',
+      parameters: '{}',
+      source_reference: '',
+    })
+  }
+
+  async function saveScenario(event) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const readJson = (key, fallback) => {
+      const value = String(form.get(key) ?? '').trim()
+      return value ? JSON.parse(value) : fallback
+    }
+    let values
+    try {
+      const forces = readJson('forces', [])
+      const initialSituation = readJson('initial_situation', {})
+      const parameters = readJson('parameters', {})
+      if (!Array.isArray(forces)) throw new Error('兵力配置必须是 JSON 数组')
+      if (!initialSituation || Array.isArray(initialSituation) || typeof initialSituation !== 'object') {
+        throw new Error('初始态势必须是 JSON 对象')
+      }
+      if (!parameters || Array.isArray(parameters) || typeof parameters !== 'object') {
+        throw new Error('参数必须是 JSON 对象')
+      }
+      values = {
+        name: String(form.get('name') ?? '').trim(),
+        description: String(form.get('description') ?? '').trim(),
+        initial_situation: initialSituation,
+        forces,
+        objectives: String(form.get('objectives') ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
+        constraints: String(form.get('constraints') ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
+        parameters,
+        source_reference: String(form.get('source_reference') ?? '').trim(),
+        simulated: true,
+      }
+    } catch (error) {
+      setScenarioError(`字段格式无效：${error.message}`)
+      return
+    }
+    setScenarioSaving(true)
+    setScenarioError('')
+    try {
+      if (scenarioDialog.templateId) await scenariosApi.createVersion(scenarioDialog.templateId, values)
+      else await scenariosApi.create(values)
+      setScenarioDialog(null)
+      setScenarioSearch('')
+      const result = await scenariosApi.list()
+      setScenarios(result.items ?? [])
+      setToast('场景模板已保存为草稿')
+    } catch (error) {
+      setScenarioError(error.message)
+    } finally {
+      setScenarioSaving(false)
+    }
+  }
+
+  async function publishScenario(templateId, version) {
+    try {
+      await scenariosApi.publish(templateId, version)
+      const result = await scenariosApi.list(scenarioSearch.trim())
+      setScenarios(result.items ?? [])
+      setToast(`v${version} 已发布`)
+    } catch (error) {
+      setToast(`发布失败：${error.message}`)
+    }
+  }
+
+  async function uploadDocument(event) {
+    event.preventDefault()
+    const formData = new FormData(event.currentTarget)
+    const file = formData.get('file')
+    if (!(file instanceof File) || !file.size || (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf')) {
+      setDocumentError('请选择 PDF 文件。')
+      return
+    }
+    const metadata = Object.fromEntries(
+      ['title', 'author', 'source_url', 'authorization_note', 'corpus_id', 'group_id']
+        .map((key) => [key, String(formData.get(key) ?? '').trim()]),
+    )
+    setDocumentSaving(true)
+    setDocumentError('')
+    try {
+      const created = await documentsApi.upload(file, metadata)
+      setDocumentDialogOpen(false)
+      setDocumentCorpus(metadata.corpus_id)
+      setDocumentCorpusInput(metadata.corpus_id)
+      setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
+      setToast(`已登记 ${created.page_count} 页 PDF，生成 ${created.chunk_count} 个文本片段`)
+    } catch (error) {
+      setDocumentError(error.message)
+    } finally {
+      setDocumentSaving(false)
+    }
+  }
+
+  async function enrichPage(documentId, pageNumber) {
+    if (!window.confirm(`确认将第 ${pageNumber} 页的文本和页面图像发送到服务端配置的视觉模型进行 OCR / 图像识别？`)) return
+    try {
+      await documentsApi.enrichPage(documentId, pageNumber)
+      setToast(`第 ${pageNumber} 页识别已完成`)
+      reloadDocuments()
+    } catch (error) {
+      setToast(`第 ${pageNumber} 页识别失败：${error.message}`)
+      reloadDocuments()
+    }
+  }
+
+  async function ingestDocument(document) {
+    const unresolved = document.unresolved_pages ?? []
+    let allowUnresolved = false
+    if (unresolved.length) {
+      allowUnresolved = window.confirm(
+        `该 PDF 仍有 ${unresolved.length} 页未完成 OCR 或图像识别（页码 ${unresolved.join(', ')}）。\n\n` +
+        '继续写入只会使用已提取的文本，未识别页面不会进入图谱。确认显式跳过这些页面？',
+      )
+      if (!allowUnresolved) return
+    }
+    try {
+      await documentsApi.ingest(document.document_id, allowUnresolved)
+      setToast(allowUnresolved ? '已按确认范围写入图谱，未识别页面已跳过' : '文档内容已写入图谱')
+      reloadDocuments()
+    } catch (error) {
+      setToast(`图谱入库失败：${error.message}`)
+      reloadDocuments()
+    }
+  }
+
+  async function refreshGenerationTasks() {
+    setGenerationTaskState({ loading: true, error: '' })
+    try {
+      const tasks = await generationApi.listTasks()
+      const records = await Promise.all(tasks.map(async (task) => {
+        const taskSamples = await samplesApi.list({ taskId: task.task_id })
+        return {
+          ...task,
+          sampleCount: taskSamples.length,
+        }
+      }))
+      setGenerationTasks(records)
+      setGenerationTaskState({ loading: false, error: '' })
+    } catch (error) {
+      setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
+    }
+  }
+
+  async function createGenerationTask(event) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const template = publishedTemplates.find((item) => `${item.template_id}:${item.version}` === generationTemplateKey)
+    const graphScope = String(form.get('graph_scope') ?? '').trim()
+    const questionCount = Number(form.get('question_count'))
+    const coverageGoals = String(form.get('coverage_goals') ?? '').split('\n').map((line) => line.trim()).filter(Boolean)
+    const thinkTemplate = String(form.get('think_template') ?? '').trim()
+    const thinkTemplateVersion = String(form.get('think_template_version') ?? '').trim()
+    const answerTemplate = String(form.get('answer_template') ?? '').trim()
+    const answerTemplateVersion = String(form.get('answer_template_version') ?? '').trim()
+    if (!template || !graphScope || !Number.isInteger(questionCount) || questionCount < 1 || questionCount > 50) {
+      setGenerationError('选择已发布场景、填写图谱范围，并将问题数量设为 1 至 50。')
+      return
+    }
+    if (!coverageGoals.length || !thinkTemplate || !thinkTemplateVersion || !answerTemplate || !answerTemplateVersion) {
+      setGenerationError('请填写至少一个覆盖目标以及带版本号的思维过程和答案模板。')
+      return
+    }
+    if (coverageGoals.length > questionCount) {
+      setGenerationError('问题数量必须不少于覆盖目标数量，确保每个目标都有生成预算。')
+      return
+    }
+    const includeThinkValue = form.get('include_think') === 'on'
+    if (!window.confirm(
+      `即将基于已发布的模拟场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条单轮训练样本。\n\n` +
+      '此操作仅用于许可公开资料与显式模拟数据的离线数据制备。请确认场景和图谱范围正确。',
+    )) return
+
+    setGenerationSaving(true)
+    setGenerationError('')
+    setGenerationResult(null)
+    let task
+    try {
+      const snapshot = await generationApi.createScenarioSnapshot({
+        template_id: template.template_id,
+        template_version: template.version,
+        overrides: {},
+      })
+      if (snapshot.simulated !== true) throw new Error('服务返回的场景快照未标记为模拟数据，已停止生成。')
+      task = await generationApi.createTask({
+        task_type: 'dataset_generation',
+        scenario_id: snapshot.scenario_id,
+        scenario_snapshot_version: snapshot.snapshot_version,
+        graph_scope: graphScope,
+        idempotency_key: globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}`,
+      })
+      setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
+      const result = await generationApi.generate(task.task_id, {
+        scenario_id: snapshot.scenario_id,
+        scenario_snapshot_version: snapshot.snapshot_version,
+        question_count: questionCount,
+        coverage_goals: coverageGoals,
+        think_template: thinkTemplate,
+        think_template_version: thinkTemplateVersion,
+        answer_template: answerTemplate,
+        answer_template_version: answerTemplateVersion,
+        instruction: String(form.get('instruction') ?? '').trim(),
+        include_think: includeThinkValue,
+      })
+      setGenerationResult({ ...result, snapshot, graphScope })
+      setToast(`任务已生成 ${result.question_count} 条问题样本`)
+      await refreshGenerationTasks()
+    } catch (error) {
+      setGenerationError(task
+        ? `任务 ${task.task_id} 已创建，但生成未完成：${error.message}。可刷新任务列表查看服务端状态。`
+        : `创建场景快照或任务失败：${error.message}`)
+      if (task) await refreshGenerationTasks()
+    } finally {
+      setGenerationSaving(false)
+    }
+  }
+
+  async function reloadSamples() {
+    setSampleState({ loading: true, error: '' })
+    try {
+      const result = await samplesApi.list({ status: page === 'review' ? sampleFilter : '' })
+      setSamples(result)
+      setSampleState({ loading: false, error: '' })
+    } catch (error) {
+      setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
+    }
+  }
+
+  function updateCandidate(index, key, value) {
+    setCandidateInputs((current) => current.map((candidate, candidateIndex) =>
+      candidateIndex === index ? { ...candidate, [key]: value } : candidate))
+  }
+
+  async function scoreSelectedSample(event) {
+    event.preventDefault()
+    if (!selectedSample) return
+    const form = new FormData(event.currentTarget)
+    let dimensions
+    let weights
+    try {
+      dimensions = JSON.parse(String(form.get('dimensions') ?? '{}'))
+      weights = JSON.parse(String(form.get('weights') ?? '{}'))
+      if (!dimensions || Array.isArray(dimensions) || typeof dimensions !== 'object' || !Object.keys(dimensions).length) {
+        throw new Error('维度应为至少包含一项的 JSON 对象')
+      }
+      if (!weights || Array.isArray(weights) || typeof weights !== 'object') throw new Error('权重应为 JSON 对象')
+    } catch (error) {
+      setScoreError(`评分标准格式无效：${error.message}`)
+      return
+    }
+    const candidates = candidateInputs.map((candidate) => ({
+      completion_id: candidate.completion_id.trim(),
+      answer: candidate.answer.trim(),
+      ...(candidate.think.trim() ? { think: candidate.think.trim() } : {}),
+    }))
+    const minimumScoreValue = String(form.get('minimum_score') ?? '').trim()
+    const minimumScore = minimumScoreValue ? Number(minimumScoreValue) : undefined
+    if (candidates.length < 2 || candidates.length > 20 || candidates.some((candidate) => !candidate.completion_id || !candidate.answer)) {
+      setScoreError('需要 2 至 20 个候选项，且每项都要有唯一 ID 和答案。')
+      return
+    }
+    if (new Set(candidates.map((candidate) => candidate.completion_id)).size !== candidates.length) {
+      setScoreError('候选 ID 必须唯一。')
+      return
+    }
+    if (minimumScore !== undefined && (!Number.isFinite(minimumScore) || minimumScore < 0 || minimumScore > 1)) {
+      setScoreError('最低分必须在 0 至 1 之间。')
+      return
+    }
+    if (!window.confirm('将问题、场景、证据、评分标准和候选答案发送给服务端配置的教师奖励模型。确认用于离线评分？')) return
+    setScoreSaving(true)
+    setScoreError('')
+    try {
+      const result = await samplesApi.score(selectedSample.sample_id, {
+        rubric: {
+          version: String(form.get('rubric_version') ?? '').trim(),
+          dimensions,
+          ...(Object.keys(weights).length ? { weights } : {}),
+          ...(minimumScore !== undefined ? { minimum_score: minimumScore } : {}),
+        },
+        candidates,
+      })
+      setSelectedSample(result)
+      setCandidateInputs(result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
+      await reloadSamples()
+      setToast('教师评分已保存，评分版本和结果随样本保留')
+    } catch (error) {
+      setScoreError(error.message)
+    } finally {
+      setScoreSaving(false)
+    }
+  }
+
+  async function submitSampleReview(status, chosen = '', rejected = '') {
+    if (!selectedSample) return
+    const actionLabel = status === 'approved' ? '批准并允许进入合规导出候选集' : '拒绝样本'
+    if (!window.confirm(`确认${actionLabel}？操作将写入审核状态并保留样本的证据与来源信息。`)) return
+    setReviewSaving(true)
+    setReviewError('')
+    try {
+      const values = { status }
+      if (chosen && rejected) {
+        const chosenCandidate = selectedSample.completions?.find((item) => item.completion_id === chosen)
+        const rejectedCandidate = selectedSample.completions?.find((item) => item.completion_id === rejected)
+        if (!chosenCandidate || !rejectedCandidate || chosenCandidate.answer === rejectedCandidate.answer) {
+          throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
+        }
+        values.chosen = chosenCandidate.answer
+        values.rejected = rejectedCandidate.answer
+      }
+      const result = await samplesApi.review(selectedSample.sample_id, values)
+      setSelectedSample(result)
+      await reloadSamples()
+      setToast(status === 'approved' ? '样本已批准' : '样本已拒绝')
+    } catch (error) {
+      setReviewError(error.message)
+    } finally {
+      setReviewSaving(false)
+    }
+  }
+
+  async function exportDataset(event) {
+    event.preventDefault()
+    const approved = samples.filter((sample) => sample.status === 'approved' && (!exportTaskId || sample.task_id === exportTaskId))
+    if (!approved.length) {
+      setExportState({ loading: false, error: '当前筛选没有已批准样本，无法导出。', fileName: '', schemaVersion: '' })
+      return
+    }
+    if (exportFormat === 'dpo' && approved.some((sample) => !sample.chosen || !sample.rejected || sample.chosen === sample.rejected)) {
+      setExportState({ loading: false, error: '当前范围包含未完成有效偏好对的已批准样本。请逐个完成人工 chosen/rejected 审核，或选择其他任务范围。', fileName: '', schemaVersion: '' })
+      return
+    }
+    if (exportFormat === 'grpo' && approved.some((sample) => !sample.rubric || !sample.completions?.length)) {
+      setExportState({ loading: false, error: '当前范围包含缺少评分标准或奖励候选的已批准样本，无法生成 GRPO Parquet。', fileName: '', schemaVersion: '' })
+      return
+    }
+    const thinkBehavior = ['alpaca', 'sharegpt'].includes(exportFormat)
+      ? (includeThink ? '包含已配置的 think 内容' : '不包含 think 内容')
+      : '所选格式由服务端按其 schema 处理 think 字段'
+    if (!window.confirm(
+      `将请求导出 ${approved.length} 条已批准样本，格式为 ${exportFormat}，${thinkBehavior}。\n\n` +
+      '服务端会再次校验审核状态、模拟数据标记、来源证据和 schema。继续下载？',
+    )) return
+    setExportState({ loading: true, error: '', fileName: '', schemaVersion: '' })
+    try {
+      const result = await datasetsApi.export({
+        format: exportFormat,
+        task_id: exportTaskId || null,
+        include_think: includeThink,
+      })
+      const url = URL.createObjectURL(result.blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = result.fileName
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setExportState({ loading: false, error: '', fileName: result.fileName, schemaVersion: result.schemaVersion })
+    } catch (error) {
+      setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
+    }
+  }
+
+  async function login(event) {
+    event.preventDefault()
+    const value = String(new FormData(event.currentTarget).get('token') ?? '').trim()
+    setLoginSaving(true)
+    setLoginError('')
+    try {
+      const result = await authApi.login(value)
+      setIdentity(result)
+      setTokenPresent(true)
+      setLoginOpen(false)
+      setToast(`已连接业务工作区：${result.subject}`)
+    } catch (error) {
+      setLoginError(error.message)
+    } finally {
+      setLoginSaving(false)
+    }
+  }
+
+  function logout() {
+    authApi.logout()
+    setTokenPresent(false)
+    setIdentity(null)
+    setLoginOpen(true)
+    setScenarios([])
+    setDocuments([])
+    setGenerationTasks([])
+    setSamples([])
+    setSelectedSampleId('')
+  }
+
+  const visibleDocuments = useMemo(() => documents.filter((item) => {
+    const query = documentSearch.trim().toLocaleLowerCase()
+    if (!query) return true
+    return [item.title, item.file_name, item.corpus_id, item.group_id]
+      .some((value) => String(value ?? '').toLocaleLowerCase().includes(query))
+  }), [documents, documentSearch])
+
+  function renderOverview() {
+    return (
+      <>
+        <PageHeader eyebrow="工作区" title="工作台" description="管理公开资料、模拟场景与训练数据制备任务。" />
+        <div className="metric-grid">
+          <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
+          <div className="metric"><span>图谱检索</span><strong>可用</strong><small>按授权范围查询并追溯来源</small></div>
+          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong><small>当前令牌可访问的服务端任务</small></div>
+          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong><small>当前令牌可访问的服务端样本</small></div>
+        </div>
+        {documentState.error && <Callout variant="warning" title="文档服务暂不可用" description={documentState.error} />}
+        {overviewStats.error && <Callout variant="warning" title="工作区统计暂不可用" description={overviewStats.error} />}
+        <div className="overview-grid">
+          <section className="panel">
+            <div className="panel-heading"><div><h2>最近文档</h2><p>来源范围和解析状态</p></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
+            <DataTable headers={['文档', '语料范围', '页面', '状态']}>
+              {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.page_count}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
+              {!documents.length && <EmptyRow colSpan={4}>{documentState.loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
+            </DataTable>
+          </section>
+          <section className="panel status-panel">
+            <div className="panel-heading"><div><h2>服务状态</h2><p>业务 API 与运行边界</p></div><Activity size={17} /></div>
+            <div className="service-row"><Database size={17} /><span>业务 API</span><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已连接' : '需登录'} /></div>
+            <div className="service-row"><Network size={17} /><span>图谱查询</span><StatusTag status="completed" label="已接入主题检索" /></div>
+            <div className="service-row"><HardDrive size={17} /><span>文档存储</span><StatusTag status="not_started" label="容器卷" /></div>
+            <Callout variant="info" title="数据范围" description="工作流仅面向许可公开资料及显式模拟的场景、态势和兵力数据。" />
+          </section>
+        </div>
+      </>
+    )
+  }
+
+  function renderScenarios() {
+    return (
+      <>
+        <PageHeader eyebrow="模拟配置" title="场景库" description="管理可复用模板中的初始态势、兵力、目标和限制。模板版本独立保存。" action={<Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
+        <section className="panel page-panel">
+          <div className="toolbar">
+            <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => setScenarioSearch(event.target.value)} /></div>
+            <Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadScenarios}>刷新</Button>
+          </div>
+          {scenarioState.error && <Callout variant="danger" title="读取场景失败" description={scenarioState.error} />}
+          <DataTable headers={['场景模板', '版本', '态势 / 兵力字段', '最近更新', '状态', '操作']}>
+            {scenarioState.loading && <EmptyRow colSpan={6}>正在读取场景模板…</EmptyRow>}
+            {!scenarioState.loading && !scenarioState.error && scenarios.map((scenario) => {
+              const configCount = Object.keys(scenario.initial_situation ?? {}).length + (scenario.forces ?? []).length
+              return <TableRow key={`${scenario.template_id}-${scenario.version}`}>
+                <TableCell><strong>{scenario.name}</strong><div className="secondary-text">{scenario.description || '未填写说明'}</div></TableCell>
+                <TableCell>v{scenario.version}</TableCell>
+                <TableCell>{configCount} 项</TableCell>
+                <TableCell>{new Date(scenario.updated_at).toLocaleDateString('zh-CN')}</TableCell>
+                <TableCell><StatusTag status={scenario.status} /></TableCell>
+                <TableCell className="row-actions">{scenario.status === 'draft'
+                  ? <Button variant="secondary" size="small" onClick={() => publishScenario(scenario.template_id, scenario.version)}>发布版本</Button>
+                  : <Button variant="secondary" size="small" onClick={() => openScenarioForm(scenario)}>新建版本</Button>}</TableCell>
+              </TableRow>
+            })}
+            {!scenarioState.loading && !scenarioState.error && scenarios.length === 0 && <EmptyRow colSpan={6}>尚无场景模板。新建模板后可以继续建立版本并发布。</EmptyRow>}
+          </DataTable>
+          <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>生成任务应引用已发布版本和固定数据快照</span></div>
+        </section>
+        {scenarioDialog && <Modal title={scenarioDialog.title} description="场景配置必须是显式模拟数据。版本不会覆盖已使用的快照。" onClose={() => setScenarioDialog(null)}>
+          <form className="form-grid" onSubmit={saveScenario}>
+            <Field label="场景名称"><Input name="name" defaultValue={scenarioDialog.name} required maxLength={200} /></Field>
+            <Field label="场景说明"><TextArea name="description" defaultValue={scenarioDialog.description} rows={2} maxLength={2000} /></Field>
+            <Field label="初始态势 JSON 对象"><TextArea name="initial_situation" defaultValue={scenarioDialog.initial_situation} rows={5} required /></Field>
+            <Field label="兵力配置 JSON 数组"><TextArea name="forces" defaultValue={scenarioDialog.forces} rows={5} required /></Field>
+            <Field label="任务目标，每行一项"><TextArea name="objectives" defaultValue={scenarioDialog.objectives} rows={3} /></Field>
+            <Field label="约束条件，每行一项"><TextArea name="constraints" defaultValue={scenarioDialog.constraints} rows={3} /></Field>
+            <Field label="扩展参数 JSON 对象"><TextArea name="parameters" defaultValue={scenarioDialog.parameters} rows={3} /></Field>
+            <Field label="来源说明"><Input name="source_reference" defaultValue={scenarioDialog.source_reference} maxLength={500} placeholder="模拟数据构造说明" /></Field>
+            <Callout variant="info" title="模拟数据声明" description="保存请求会固定将 simulated 设为 true。" />
+            {scenarioError && <Callout variant="danger" title="保存失败" description={scenarioError} />}
+            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setScenarioDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={scenarioSaving}>{scenarioSaving ? '保存中…' : '保存草稿'}</Button></div>
+          </form>
+        </Modal>}
+      </>
+    )
+  }
+
+  function renderDocuments() {
+    return (
+      <>
+        <PageHeader eyebrow="资料与知识" title="文档与图谱" description="登记公开 PDF，逐页核对 OCR / 图像识别状态，再选择是否写入图谱。" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记 PDF</Button>} />
+        <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
+          <TabsList variant="title">
+            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
+            <TabsTrigger value="entities" text="实体与关系" />
+            <TabsTrigger value="coverage" text="覆盖分析" />
+          </TabsList>
+          <TabsContent value="documents">
+            <section className="panel page-panel">
+              <div className="toolbar">
+                <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
+                <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
+                <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={reloadDocuments} />
+              </div>
+              {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
+              <DataTable headers={['文档', '语料 / 图谱范围', '页面', '片段', '处理状态', '操作']}>
+                {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
+                {!documentState.loading && !documentState.error && visibleDocuments.map((document) => {
+                  const unresolved = document.unresolved_pages ?? []
+                  const detailsOpen = expandedDocument === document.document_id
+                  const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
+                  return <React.Fragment key={document.document_id}>
+                    <TableRow>
+                      <TableCell><div className="document-name"><FileText size={16} /><div><strong>{document.title || document.file_name}</strong><div className="secondary-text">{document.file_name} · SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
+                      <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
+                      <TableCell>{document.page_count}</TableCell>
+                      <TableCell>{document.chunk_count}</TableCell>
+                      <TableCell><StatusTag status={status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
+                      <TableCell className="row-actions">
+                        {unresolved.length > 0 && document.ingest_status !== 'completed' && <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => setExpandedDocument(detailsOpen ? '' : document.document_id)}>{detailsOpen ? '收起页面' : `逐页识别 ${unresolved.length}`}</Button>}
+                        {document.parse_status === 'parsed' && document.ingest_status !== 'completed' && <Button variant="primary" size="small" onClick={() => ingestDocument(document)}>写入图谱</Button>}
+                      </TableCell>
+                    </TableRow>
+                    {detailsOpen && <TableRow><TableCell colSpan={6} className="page-detail-cell">
+                      <div className="page-detail-heading"><strong>待确认页面</strong><span>每次发送单页图像前都会要求再次确认。</span></div>
+                      <div className="page-actions">{unresolved.map((pageNumber) => <div className="page-action" key={pageNumber}><span>第 {pageNumber} 页</span><Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => enrichPage(document.document_id, pageNumber)}>确认并识别</Button></div>)}</div>
+                    </TableCell></TableRow>}
+                  </React.Fragment>
+                })}
+                {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的 PDF。登记公开出版资料并注明授权依据后开始解析。</EmptyRow>}
+              </DataTable>
+              <div className="table-footer">显示 {visibleDocuments.length} 份，共 {documents.length} 份<span>来源哈希 · 页码证据 · 语料范围隔离</span></div>
+            </section>
+          </TabsContent>
+          <TabsContent value="entities">
+            <section className="panel page-panel">
+              <form className="toolbar graph-search-toolbar" onSubmit={searchGraph}>
+                <Field label="图谱范围"><Input value={graphScope} onChange={(event) => setGraphScope(event.target.value)} required maxLength={200} /></Field>
+                <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={2000} placeholder="输入检索主题" /></Field>
+                <Button variant="primary" iconLeft={<Search size={15} />} type="submit" disabled={graphState.loading}>{graphState.loading ? '检索中…' : '检索图谱'}</Button>
+              </form>
+              {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
+              {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
+              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。结果仅来自当前授权范围。</div>}
+              {graphResults && <>
+                <div className="graph-result-summary"><strong>{graphResults.entities.length}</strong> 个实体 <strong>{graphResults.relations.length}</strong> 条关系 <strong>{graphResults.evidence_count}</strong> 条可验证来源记录 {graphResults.unverified_source_count > 0 && <><strong>{graphResults.unverified_source_count}</strong> 条来源未通过范围校验</>}<span>{graphResults.graph_scope}</span></div>
+                {graphResults.entities.length > 0 && <section className="graph-section"><h2>实体</h2><div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div></section>}
+                <section className="graph-section"><h2>关系与来源</h2>
+                  {graphResults.relations.map((relation) => <article className="graph-relation" key={relation.uuid}>
+                    <div className="graph-relation-heading"><span>{relation.source_name || relation.source_node_uuid}</span><ArrowRight size={15} /><strong>{relation.name}</strong><ArrowRight size={15} /><span>{relation.target_name || relation.target_node_uuid}</span></div>
+                    <p>{relation.fact}</p>
+                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                    {relation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
+                  </article>)}
+                  {graphResults.relations.length === 0 && <div className="empty-state">当前检索没有返回关系。</div>}
+                </section>
+                <div className="graph-note">{graphResults.note}</div>
+              </>}
+            </section>
+          </TabsContent>
+          <TabsContent value="coverage">
+            <section className="panel">
+              <div className="panel-heading"><div><h2>检索命中概况</h2><p>当前视图依据实体、关系和来源 episode 的实际检索结果。</p></div></div>
+              {!graphResults && <div className="empty-state">先在“实体与关系”页运行一次主题检索，再查看该查询的命中概况。</div>}
+              {graphResults && <>
+                <div className="metric-grid compact-metrics">
+                  <div className="metric"><span>命中实体</span><strong>{graphResults.entities.length}</strong><small>本次查询返回</small></div>
+                  <div className="metric"><span>命中关系</span><strong>{graphResults.relations.length}</strong><small>本次查询返回</small></div>
+                  <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
+                  <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
+                </div>
+                <Callout variant={graphResults.unverified_source_count > 0 ? 'warning' : 'info'} title={graphResults.unverified_source_count > 0 ? '部分来源未通过校验' : '覆盖范围限制'} description={graphResults.unverified_source_count > 0 ? `有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。` : '该视图只统计当前检索词返回的内容，不能推断全图谱覆盖率。数据生成任务会按配置目标另行报告证据与问题覆盖。'} />
+                <div className="graph-query-caption">检索主题：{graphResults.query}</div>
+              </>}
+            </section>
+          </TabsContent>
+        </Tabs>
+        {documentDialogOpen && <Modal title="登记公开资料 PDF" description="来源、授权依据和语料范围会随文档保留。" onClose={() => setDocumentDialogOpen(false)}>
+          <form className="form-grid" onSubmit={uploadDocument}>
+            <Field label="PDF 文件"><Input name="file" type="file" accept="application/pdf,.pdf" required /></Field>
+            <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
+            <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
+            <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://" /></Field>
+            <Field label="授权说明"><Input name="authorization_note" required maxLength={2000} placeholder="公开出版或授权依据" /></Field>
+            <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
+            <Callout variant="warning" title="处理边界" description="上传文件仅用于获准的公开资料。扫描件和图像页需要逐页确认后才会发送至服务端视觉模型。" />
+            {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
+            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
+          </form>
+        </Modal>}
+      </>
+    )
+  }
+
+  function renderGeneration() {
+    return <>
+      <PageHeader eyebrow="训练样本" title="数据生成" description="从已发布的模拟场景模板创建固定快照，再按图谱范围与覆盖目标制备单轮问题、think 和答案。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
+      <Callout variant="info" title="数据边界" description="生成内容用于许可公开资料与显式模拟数据的离线训练制备。问题覆盖受图谱证据、覆盖目标和生成预算限制，不代表穷尽全部主题。多轮对话生成尚属后续计划。" />
+      <section className="panel">
+        <div className="panel-heading"><div><h2>创建单轮生成任务</h2><p>任务会引用已发布场景版本、不可变快照和明确图谱范围</p></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
+        {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
+        {templateState.loading ? <div className="loading-state">正在读取已发布的场景版本…</div> : !publishedTemplates.length ? <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布明确标记为模拟数据的版本。</div> : <form className="form-grid" onSubmit={createGenerationTask}>
+          <div className="form-two-col">
+            <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
+            <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={200} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
+          </div>
+          <div className="form-two-col">
+            <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
+            <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空，导出 schema 将使用服务端默认 instruction" /></Field>
+          </div>
+          <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
+          <div className="form-two-col">
+            <Field label="思维过程模板版本"><Input name="think_template_version" required maxLength={100} defaultValue="think.v1" /></Field>
+            <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
+          </div>
+          <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
+          <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和明确标注的模拟场景，按规范公文结构形成离线训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
+          <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
+          {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
+          <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在创建快照并生成…' : '确认并生成'}</Button></div>
+        </form>}
+      </section>
+      {generationResult && <section className="panel">
+        <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>
+        <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
+        <DataTable headers={['覆盖目标', '检索证据', '生成问题', '入库样本', '状态']}>
+          {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
+            <TableCell><strong>{item.goal}</strong></TableCell>
+            <TableCell>{item.evidence_count}</TableCell>
+            <TableCell>{item.generated_question_count}</TableCell>
+            <TableCell>{item.supported_sample_count}</TableCell>
+            <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
+          </TableRow>)}
+          {!generationResult.coverage?.length && <EmptyRow colSpan={5}>服务端未返回覆盖目标结果。</EmptyRow>}
+        </DataTable>
+        <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope} · 模拟数据 {generationResult.snapshot.simulated ? '已确认' : '未确认'}</div>
+      </section>}
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>生成任务</h2><p>服务端仅返回当前令牌授权图谱范围内的任务</p></div></div>
+        {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
+        <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态']}>
+          {generationTaskState.loading && <EmptyRow colSpan={7}>正在读取任务状态…</EmptyRow>}
+          {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell></TableRow>)}
+          {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={7}>当前授权范围内没有生成任务。</EmptyRow>}
+        </DataTable>
+      </section>
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>支持的数据结构</h2><p>服务端按所选版本 schema 校验生成和导出内容</p></div></div>
+        <div className="format-grid"><FormatTile title="SFT · Alpaca" detail="JSONL" fields="instruction · input · output" /><FormatTile title="SFT · ShareGPT" detail="JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="JSONL" fields="prompt · chosen · rejected" /></div>
+      </section>
+      <section className="panel runtime-panel">
+        <div className="panel-heading"><div><h2>OpenUI 渲染接入点</h2><p>后端暂未返回 OpenUI Lang 响应，当前页面采用已接入的 OpenUI React 控件</p></div><Tag size="sm" variant="info" text="react-lang 1.3.0" /></div>
+        {runtimeResponse ? <Suspense fallback={<div className="runtime-empty">正在载入 OpenUI 渲染器…</div>}><OpenUIRenderer response={runtimeResponse} onAction={(event) => setToast(`OpenUI 交互事件：${event.humanFriendlyMessage}`)} /></Suspense> : <div className="runtime-empty"><Sparkles size={18} /><span>尚无服务端 OpenUI Lang 响应，本页面不会合成模型输出。</span></div>}
+      </section>
+    </>
+  }
+
+  function renderReview() {
+    const candidateOptions = selectedSample?.completions ?? []
+    return <>
+      <PageHeader eyebrow="质量控制" title="审核与评分" description="检查问题、场景快照、来源证据和候选答案，再使用已配置教师模型评分并由审核人批准或拒绝。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
+      <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验模拟数据、证据和格式。教师模型评分不是人工批准的替代。" />
+      <section className="panel page-panel">
+        <div className="toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${samples.length} 条样本`}</span></div>
+        {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
+        <DataTable headers={['问题', '来源证据', '候选数', '奖励分', '状态', '操作']}>
+          {sampleState.loading && <EmptyRow colSpan={6}>正在读取样本…</EmptyRow>}
+          {!sampleState.loading && !sampleState.error && samples.map((sample) => {
+            const bestScore = sample.completions?.length ? Math.max(...sample.completions.map((item) => item.reward.total)) : null
+            return <TableRow key={sample.sample_id} className={selectedSampleId === sample.sample_id ? 'selected-row' : ''}><TableCell><strong>{sample.question}</strong><div className="secondary-text">样本 {sample.sample_id} · 任务 {sample.task_id}</div></TableCell><TableCell>{sample.evidence?.length ?? 0} 项</TableCell><TableCell>{sample.completions?.length ?? 0}</TableCell><TableCell>{bestScore === null ? '未评分' : bestScore.toFixed(3)}</TableCell><TableCell><StatusTag status={sample.status} /></TableCell><TableCell><Button variant={selectedSampleId === sample.sample_id ? 'primary' : 'secondary'} size="small" onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>打开审核</Button></TableCell></TableRow>
+          })}
+          {!sampleState.loading && !sampleState.error && !samples.length && <EmptyRow colSpan={6}>当前没有匹配的服务端样本。可先创建并运行数据生成任务。</EmptyRow>}
+        </DataTable>
+      </section>
+      {selectedSampleId && <section className="panel">
+        <div className="panel-heading"><div><h2>样本审核详情</h2><p>{selectedSample?.sample_id ?? selectedSampleId}</p></div>{selectedSample && <StatusTag status={selectedSample.status} />}</div>
+        {sampleDetailState.loading && <div className="loading-state">正在读取样本详情…</div>}
+        {sampleDetailState.error && <Callout variant="danger" title="样本详情不可用" description={sampleDetailState.error} />}
+        {selectedSample && <div className="review-detail-grid">
+          <div className="review-content">
+            <div className="detail-block"><h3>问题</h3><p>{selectedSample.question}</p></div>
+            <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
+            {selectedSample.think && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
+            <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
+            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.document_id ?? ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
+            <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">模拟数据 {selectedSample.metadata?.simulated === true ? '已确认' : '未确认'} · 场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
+          </div>
+          <div className="review-actions">
+            <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>至少提交两个候选答案，评分结果记录模型版本。</p></div></div>
+              <form className="form-grid" onSubmit={scoreSelectedSample}>
+                <Field label="评分标准版本"><Input name="rubric_version" defaultValue={selectedSample.rubric?.version ?? 'rubric.v1'} required maxLength={100} /></Field>
+                <Field label="维度名称与说明 JSON"><TextArea name="dimensions" rows={4} defaultValue={JSON.stringify(selectedSample.rubric?.dimensions ?? { evidence: '是否准确使用给定图谱证据', format: '是否符合指定表达格式', scope: '是否遵守模拟数据和证据边界' }, null, 2)} required /></Field>
+                <Field label="维度权重 JSON，可留空使用等权"><TextArea name="weights" rows={3} defaultValue={JSON.stringify(selectedSample.rubric?.weights ?? {}, null, 2)} /></Field>
+                <Field label="最低通过分，可选（0–1）"><Input name="minimum_score" type="number" min="0" max="1" step="0.01" defaultValue={selectedSample.rubric?.minimum_score ?? ''} /></Field>
+                {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
+                <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: `candidate-${current.length + 1}`, answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
+                {scoreError && <Callout variant="danger" title="评分失败" description={scoreError} />}
+                <Button variant="primary" type="submit" disabled={scoreSaving || ['approved', 'rejected'].includes(selectedSample.status)}>{scoreSaving ? '正在评分…' : '确认发送至教师模型评分'}</Button>
+              </form>
+              {selectedSample.rubric && <div className="score-list"><h4>已保存评分</h4>{selectedSample.completions?.map((item) => <article key={item.completion_id}><div><strong>{item.completion_id}</strong><Tag size="sm" variant="info" text={item.reward.total.toFixed(3)} /></div><p>{item.reward.rationale || '未提供评分说明'}</p><small>{item.reward.reward_model_version} · {JSON.stringify(item.reward.dimensions)}</small></article>)}</div>}
+            </section>
+            <section className="review-subpanel"><div className="panel-heading"><div><h3>人工审核</h3><p>只允许人工明确更新样本状态。</p></div></div>
+              {candidateOptions.length >= 2 && <div className="form-two-col"><DropdownField label="DPO chosen 候选" value={chosenCompletion || '__none__'} onValueChange={(value) => setChosenCompletion(value === '__none__' ? '' : value)} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /><DropdownField label="DPO rejected 候选" value={rejectedCompletion || '__none__'} onValueChange={(value) => setRejectedCompletion(value === '__none__' ? '' : value)} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /></div>}
+              {reviewError && <Callout variant="danger" title="审核状态未更新" description={reviewError} />}
+              <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved'} onClick={() => submitSampleReview('approved', chosenCompletion, rejectedCompletion)} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected'} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
+            </section>
+          </div>
+        </div>}
+      </section>}
+    </>
+  }
+
+  function renderExports() {
+    const tasks = [...new Set(samples.map((item) => item.task_id))]
+    const approvedSamples = samples.filter((sample) => sample.status === 'approved' && (!exportTaskId || sample.task_id === exportTaskId))
+    const approvedCount = approvedSamples.length
+    const invalidDpoCount = approvedSamples.filter((sample) => !sample.chosen || !sample.rejected || sample.chosen === sample.rejected).length
+    const invalidGrpoCount = approvedSamples.filter((sample) => !sample.rubric || !sample.completions?.length).length
+    const exportBlocked = (exportFormat === 'dpo' && invalidDpoCount > 0) || (exportFormat === 'grpo' && invalidGrpoCount > 0)
+    return <>
+      <PageHeader eyebrow="数据集" title="数据集导出" description="下载服务端校验后的已批准样本。导出采用所选版本 schema，并保留数据来源元信息。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
+      <div className="format-grid export-formats"><FormatTile title="Alpaca" detail="SFT · JSONL" fields="instruction · input · output" /><FormatTile title="ShareGPT" detail="SFT · JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="偏好 · JSONL" fields="prompt · chosen · rejected" /></div>
+      <section className="panel">
+        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端只导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
+        {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
+        <form className="form-grid" onSubmit={exportDataset}>
+          <div className="form-two-col"><DropdownField label="数据格式" value={exportFormat} onValueChange={setExportFormat} options={[{ value: 'alpaca', label: 'Alpaca SFT（JSONL）' }, { value: 'sharegpt', label: 'ShareGPT SFT（JSONL）' }, { value: 'grpo', label: 'GRPO（Parquet）' }, { value: 'dpo', label: 'DPO（JSONL）' }]} /><DropdownField label="任务范围" value={exportTaskId || '__all__'} onValueChange={(value) => setExportTaskId(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部任务' }, ...tasks.map((taskId) => ({ value: taskId, label: taskId }))]} /></div>
+          <label className="checkbox-row"><input type="checkbox" checked={includeThink} onChange={(event) => setIncludeThink(event.target.checked)} />在支持的 SFT 格式中包含 think 字段</label>
+          <div className="export-summary"><strong>{approvedCount}</strong><span>条已批准样本符合当前筛选。{exportFormat === 'dpo' && invalidDpoCount > 0 ? `其中 ${invalidDpoCount} 条缺少有效偏好对。` : ''}{exportFormat === 'grpo' && invalidGrpoCount > 0 ? `其中 ${invalidGrpoCount} 条缺少评分标准或奖励候选。` : ''}最终结果仍以服务端校验为准。</span></div>
+          {exportBlocked && <Callout variant="warning" title="当前导出范围不完整" description="请为范围内所有已批准样本补齐所需结构，或通过任务筛选缩小导出范围。" />}
+          {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
+          {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
+          {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
+          <div className="form-submit-row"><span>不会创建本地导出记录。文件名和 schema 版本来自下载响应。</span><Button variant="primary" type="submit" disabled={exportState.loading || sampleState.loading || approvedCount === 0 || exportBlocked} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div>
+        </form>
+      </section>
+      <section className="panel"><Callout variant="info" title="服务端安全检查" description="导出服务重新筛选已批准样本，并验证证据引用、模拟数据来源和格式 schema。GRPO 需要服务端安装 Parquet 可选依赖。DPO 导出要求样本具有有效的人类偏好对。" /></section>
+    </>
+  }
+
+  function renderSettings() {
+    return <>
+      <PageHeader eyebrow="工作区管理" title="系统设置" description="查看身份、服务和运行边界。服务凭据由容器环境注入。" />
+      <section className="panel settings-panel"><div className="panel-heading"><div><h2>连接状态</h2><p>连接令牌不会展示或写入应用配置</p></div></div>
+        <div className="setting-row"><KeyRound size={17} /><div><strong>业务访问</strong><small>{identity?.subject ?? '尚未验证身份'}</small></div><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已验证' : '未连接'} /></div>
+        <div className="setting-row"><Database size={17} /><div><strong>Graphiti 图谱</strong><small>文档摄取和授权范围内的主题检索已接入</small></div><StatusTag status="completed" label="已接入" /></div>
+        <div className="setting-row"><HardDrive size={17} /><div><strong>文档存储</strong><small>开发环境使用持久化容器卷</small></div><StatusTag status="not_started" label="本地卷" /></div>
+        <div className="setting-row"><ShieldCheck size={17} /><div><strong>数据范围</strong><small>许可公开来源与显式模拟数据</small></div><StatusTag status="completed" label="已启用" /></div>
+      </section>
+    </>
+  }
+
+  const pageBody = {
+    overview: renderOverview,
+    scenarios: renderScenarios,
+    documents: renderDocuments,
+    generation: renderGeneration,
+    review: renderReview,
+    exports: renderExports,
+    settings: renderSettings,
+  }[page]?.() ?? renderOverview()
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
+        <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>公开资料 · 模拟数据</small></div><ChevronDown size={14} /></div>
+        <div className="nav-label">工作区</div>
+        <nav className="primary-nav" aria-label="主导航">{navigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
+        <div className="sidebar-bottom"><div className="simulation-mark"><span />模拟数据环境</div><a href="#settings" className={page === 'settings' ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate('settings') }}><Settings size={17} /><span>系统设置</span></a><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? 'API 令牌验证'}</small></div></div></div>
+      </aside>
+      <main className="main-area">
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><Tag size="sm" variant="neutral" text="模拟环境" /><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '断开业务工作区' : '连接业务工作区'} title={tokenPresent ? '断开业务工作区' : '连接业务工作区'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
+        <div className="page-content">{pageBody}</div>
+        <footer className="app-footer"><span>Graphiti Studio</span><span>许可公开资料 · 模拟场景 · 可追溯数据制备</span></footer>
+      </main>
+      {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
+      {loginOpen && <Modal title="连接业务工作区" description="使用由系统管理员分配的访问令牌。令牌仅保存在当前会话。" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
+        <form className="form-grid" onSubmit={login}><Field label="访问令牌"><Input name="token" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="验证失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '验证中…' : '连接'}</Button></div></form>
+      </Modal>}
+    </div>
+  )
+}
+
+function Field({ label, children }) {
+  const inputId = useId()
+  const control = React.isValidElement(children) ? React.cloneElement(children, { id: children.props.id ?? inputId }) : children
+  return <FormControl className="field-control"><Label htmlFor={inputId}>{label}</Label>{control}</FormControl>
+}
+
+function DropdownField({ label, value, onValueChange, options, required = false }) {
+  const fieldId = useId()
+  return <FormControl className="field-control"><Label id={`${fieldId}-label`}>{label}</Label><Select value={value} onValueChange={onValueChange} required={required}><SelectTrigger id={fieldId} aria-labelledby={`${fieldId}-label`}><SelectValue /></SelectTrigger><SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></FormControl>
+}
+
+function Modal({ title, description, onClose, closeDisabled = false, children }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}><section className="modal-panel" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="modal-heading"><div><h2>{title}</h2><p>{description}</p></div><IconButton icon={<X size={18} />} aria-label="关闭对话框" variant="tertiary" onClick={onClose} disabled={closeDisabled} /></div>
+    {children}
+  </section></div>
+}
+
+function PlaceholderPanel({ title, description }) {
+  return <section className="panel placeholder-panel"><AlertCircle size={20} /><div><h2>{title}</h2><p>{description}</p></div></section>
+}
+
+function FormatTile({ title, detail, fields }) {
+  return <article className="format-tile"><div><strong>{title}</strong><Tag size="sm" variant="neutral" text={detail} /></div><span>{fields}</span></article>
+}
+
+createRoot(document.getElementById('app')).render(<App />)

@@ -1,0 +1,712 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    GenerationProvenance,
+    GrpoExporter,
+    RewardScore,
+    Rubric,
+)
+from business_core.documents import EvidenceRef
+from graph_service.business import generation_router
+from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.generation import (
+    DatasetSampleRepository,
+    GenerationRequest,
+    GenerationService,
+    ScoreCandidatesRequest,
+    ScoringCandidateInput,
+)
+from graph_service.business.generation_router import (
+    get_dataset_sample_repository,
+    router,
+)
+from graph_service.business.models import (
+    ScenarioInstanceCreate,
+    ScenarioTemplateCreate,
+    TaskCreate,
+    TaskStatus,
+    TemplateStatus,
+)
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.config import get_settings
+from graph_service.zep_graphiti import get_graphiti
+
+
+class FakeGraphiti:
+    def __init__(self, *, with_evidence: bool = True) -> None:
+        self.group_ids: list[list[str]] = []
+        self.with_evidence = with_evidence
+
+    async def search(self, *, group_ids, query, scope, limit):
+        self.group_ids.append(group_ids)
+        if not self.with_evidence:
+            return SimpleNamespace(edges=[], episodes=[])
+        edge = SimpleNamespace(
+            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=['episode-1']
+        )
+        episode = SimpleNamespace(
+            uuid='episode-1',
+            content='公开书籍第 8 页记载了该关系。',
+            episode_metadata={'document_id': 'book-1', 'page_start': 8, 'page_end': 8},
+        )
+        return SimpleNamespace(edges=[edge], episodes=[episode])
+
+
+class FakeSettings:
+    model_name = 'test-model'
+    openai_api_key = 'test-key'
+    openai_base_url = 'https://llm.example/v1'
+
+
+class FakeDocumentStore:
+    def get(self, document_id):
+        if document_id != 'book-1':
+            return None
+        return SimpleNamespace(group_id='books-graph', corpus_id='books')
+
+
+@pytest.fixture
+def app_state():
+    repository = BusinessRepository(':memory:')
+    template = repository.create_template(
+        ScenarioTemplateCreate(
+            name='Simulated sample',
+            initial_situation={'area': 'simulated-area'},
+            forces=[{'unit': 'simulated-unit'}],
+        )
+    )
+    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    samples = DatasetSampleRepository(repository)
+    yield repository, samples, snapshot, task
+    repository.close()
+
+
+def generation_request(snapshot) -> GenerationRequest:
+    return GenerationRequest(
+        scenario_id=snapshot.scenario_id,
+        scenario_snapshot_version=snapshot.snapshot_version,
+        question_count=1,
+        coverage_goals=['关系识别'],
+        think_template_version='think-v1',
+        think_template='按步骤整理证据依据。',
+        answer_template_version='answer-v1',
+        answer_template='按训练公文结构生成答案。',
+        instruction='仅使用给定图谱与模拟场景。',
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_uses_task_graph_scope_and_persists_provenance(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            assert 'simulated-area' in prompt
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+    sample = samples.get(result.sample_ids[0])
+
+    assert result.question_count == 1
+    assert 'does not assert exhaustive' in result.coverage_note
+    assert graphiti.group_ids == [['books-graph'], ['books-graph']]
+    assert sample is not None
+    assert sample.status is DatasetStatus.NEEDS_REVIEW
+    assert sample.provenance.model_id == 'test-model'
+    assert sample.provenance.prompt_version.startswith('question.v1;think.think-v1.')
+    assert sample.provenance.graph_version.startswith('evidence-sha256:')
+    assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
+    assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
+    assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+
+@pytest.mark.asyncio
+async def test_generation_fails_closed_without_evidence(app_state):
+    repository, samples, snapshot, task = app_state
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=FakeGraphiti(with_evidence=False),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    with pytest.raises(ValueError, match='no graph evidence'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_generation_fails_closed_when_only_retrieved_corpus_is_unauthorized(app_state):
+    repository, samples, snapshot, task = app_state
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=FakeGraphiti(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'another-corpus'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    with pytest.raises(ValueError, match='no graph evidence'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_generation_omits_relation_with_any_unverified_source(app_state):
+    repository, samples, snapshot, task = app_state
+
+    class MixedSourceGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            result = await super().search(
+                group_ids=group_ids, query=query, scope=scope, limit=limit
+            )
+            result.edges[0].episodes.append('unverified-episode')
+            result.episodes.append(
+                SimpleNamespace(
+                    uuid='unverified-episode',
+                    content='No registered source document',
+                    episode_metadata={
+                        'document_id': 'missing-document',
+                        'page_start': 1,
+                        'page_end': 1,
+                    },
+                )
+            )
+            return result
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=MixedSourceGraph(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    with pytest.raises(ValueError, match='no graph evidence'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+
+
+@pytest.mark.asyncio
+async def test_generation_reports_each_goal_and_skips_goals_without_evidence(app_state):
+    repository, samples, snapshot, task = app_state
+
+    class PartialEvidenceGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('uncovered goal'):
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    outputs = iter(['["受证据支持的问题？"]', '证据分析。', '模拟回答。'])
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=PartialEvidenceGraph(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'coverage_goals': ['covered goal', 'uncovered goal'], 'question_count': 2}
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert [item.status for item in result.coverage] == ['covered', 'no_evidence']
+    assert [item.goal for item in result.coverage] == ['covered goal', 'uncovered goal']
+    assert result.coverage[0].supported_sample_count == 1
+    assert result.coverage[1].generated_question_count == 0
+    sample = samples.list(task_id=str(task.task_id))[0]
+    assert sample.coverage_units == ['covered goal']
+
+
+@pytest.mark.asyncio
+async def test_generation_requires_budget_for_each_coverage_goal(app_state):
+    repository, samples, snapshot, task = app_state
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=FakeGraphiti(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'coverage_goals': ['goal-a', 'goal-b'], 'question_count': 1}
+    )
+
+    with pytest.raises(ValueError, match='at least the number of coverage goals'):
+        await service.generate(str(task.task_id), request)
+    assert repository.get_task(task.task_id).status is TaskStatus.QUEUED
+
+
+async def _unexpected_llm_call(_: str) -> str:
+    raise AssertionError('LLM must not be called when graph evidence is unavailable')
+
+
+@pytest.fixture
+def api_app(app_state, monkeypatch):
+    repository, samples, _, _ = app_state
+    api = FastAPI()
+    api.include_router(router)
+    api.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='reviewer-1',
+        roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    api.dependency_overrides[get_business_repository] = lambda: repository
+    api.dependency_overrides[get_dataset_sample_repository] = lambda: samples
+    api.dependency_overrides[get_document_store] = FakeDocumentStore
+    api.dependency_overrides[get_settings] = lambda: FakeSettings()
+    api.dependency_overrides[get_graphiti] = lambda: FakeGraphiti()
+    return api
+
+
+@pytest_asyncio.fixture
+async def client(api_app):
+    async with AsyncClient(transport=ASGITransport(app=api_app), base_url='http://test') as value:
+        yield value
+
+
+@pytest.mark.asyncio
+async def test_generation_endpoint_runs_scoped_single_turn_pipeline(client, app_state, monkeypatch):
+    _, samples, snapshot, task = app_state
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据证据整理。', '模拟回答。'])
+
+    class FakeGenerator:
+        async def __call__(self, prompt: str) -> str:
+            return next(outputs)
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+    response = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate',
+        json=generation_request(snapshot).model_dump(mode='json'),
+    )
+
+    assert response.status_code == 200
+    assert response.json()['status'] == TaskStatus.REVIEW.value
+    assert len(samples.list(task_id=str(task.task_id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_and_sample_access_require_an_assigned_graph_scope(
+    client, app_state, api_app, monkeypatch
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={
+            'status': DatasetStatus.NEEDS_REVIEW,
+            'metadata': {'simulated': True, 'graph_scope': 'books-graph'},
+        }
+    )
+    samples.create_many([sample])
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='unassigned-preparer', roles={BusinessRole.DATA_PREPARER}
+    )
+
+    async def unexpected_generator(**_):
+        raise AssertionError('generation must be denied before constructing a model client')
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', unexpected_generator)
+    request = generation_request(snapshot)
+    generation = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate', json=request.model_dump(mode='json')
+    )
+    sample_read = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    sample_list = await client.get('/api/v1/samples')
+
+    assert generation.status_code == 403
+    assert sample_read.status_code == 403
+    assert sample_list.json() == []
+
+
+@pytest.mark.asyncio
+async def test_samples_and_exports_require_corpus_access(client, app_state, api_app):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id))
+    samples.create_many([sample])
+
+    class RestrictedDocumentStore(FakeDocumentStore):
+        def get(self, document_id):
+            document = super().get(document_id)
+            if document is not None:
+                document.corpus_id = 'restricted-books'
+            return document
+
+    api_app.dependency_overrides[get_document_store] = RestrictedDocumentStore
+    listed = await client.get('/api/v1/samples')
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+
+    assert listed.json() == []
+    assert fetched.status_code == 403
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_review_rejects_preferences_without_teacher_scored_candidates(client, app_state):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    response = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': 'unverified preferred answer',
+            'rejected': 'unverified rejected answer',
+        },
+    )
+
+    assert response.status_code == 422
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.status is DatasetStatus.NEEDS_REVIEW
+    assert restored.chosen is None
+
+
+def approved_sample(task_id: str, *, with_grpo: bool = False, with_dpo: bool = False):
+    return DatasetSample(
+        sample_id=str(uuid4()),
+        task_id=task_id,
+        scenario_id='scenario-1',
+        scenario_version='1',
+        question='模拟问题？',
+        think='依据模板整理的分析。',
+        answer='模拟训练答案。',
+        instruction='基于证据回答',
+        evidence=[
+            EvidenceRef(
+                kind='graph_edge',
+                source_id='edge-1',
+                document_id='book-1',
+                page_start=8,
+                page_end=8,
+                excerpt='证据',
+            )
+        ],
+        rubric=(
+            Rubric(version='rubric-v1', dimensions={'evidence': '证据一致性'})
+            if with_grpo or with_dpo
+            else None
+        ),
+        completions=(
+            [
+                CandidateCompletion(
+                    completion_id='completion-1',
+                    answer='较好答案',
+                    reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
+                ),
+                CandidateCompletion(
+                    completion_id='completion-2',
+                    answer='较差答案',
+                    reward=RewardScore(total=0.3, reward_model_version='teacher-v1'),
+                ),
+            ]
+            if with_dpo
+            else [
+                CandidateCompletion(
+                    completion_id='completion-1',
+                    answer='候选答案',
+                    reward=RewardScore(total=0.8, reward_model_version='teacher-v1'),
+                )
+            ]
+            if with_grpo
+            else []
+        ),
+        chosen='较好答案' if with_dpo else None,
+        rejected='较差答案' if with_dpo else None,
+        status=DatasetStatus.APPROVED,
+        provenance=GenerationProvenance(
+            graph_version='evidence-sha256:fixture',
+            scenario_snapshot_id='scenario-1:1',
+            model_id='test-model',
+            prompt_version='question.v1;think.v1;answer.v1',
+            generator_version='single-turn.v1',
+            schema_version='dataset.sample.v1',
+        ),
+        metadata={
+            'simulated': True,
+            'graph_scope': 'books-graph',
+            **(
+                {
+                    'preference_source': 'teacher_scored_candidates_human_selected',
+                    'chosen_completion_id': 'completion-1',
+                    'rejected_completion_id': 'completion-2',
+                }
+                if with_dpo
+                else {}
+            ),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
+    client, app_state, monkeypatch
+):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+    outputs = iter(
+        [
+            '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"evidence aligned"}',
+            '{"dimensions":{"evidence":0.5,"format":0.6},"rationale":"partial support"}',
+        ]
+    )
+
+    class FakeGenerator:
+        async def __call__(self, prompt: str) -> str:
+            assert 'teacher scoring' not in prompt.lower()
+            return next(outputs)
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+    request = ScoreCandidatesRequest(
+        rubric=Rubric(
+            version='rubric-v2',
+            dimensions={'evidence': 'evidence fidelity', 'format': 'format compliance'},
+            weights={'evidence': 0.75, 'format': 0.25},
+        ),
+        candidates=[
+            ScoringCandidateInput(completion_id='candidate-a', answer='候选答案甲'),
+            ScoringCandidateInput(completion_id='candidate-b', answer='候选答案乙'),
+        ],
+    )
+    response = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score', json=request.model_dump(mode='json')
+    )
+
+    assert response.status_code == 200
+    scored = response.json()
+    assert scored['status'] == DatasetStatus.NEEDS_REVIEW.value
+    assert scored['rubric']['version'] == 'rubric-v2'
+    assert scored['completions'][0]['reward']['total'] == pytest.approx(0.875)
+    assert scored['completions'][1]['reward']['total'] == pytest.approx(0.525)
+    assert scored['completions'][0]['reward']['reward_model_version'] == 'test-model'
+
+    invalid_preference = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': 'unscored answer',
+            'rejected': '候选答案乙',
+        },
+    )
+    assert invalid_preference.status_code == 422
+
+    approved = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': '候选答案甲',
+            'rejected': '候选答案乙',
+        },
+    )
+    assert approved.status_code == 200
+    assert (
+        approved.json()['metadata']['preference_source']
+        == 'teacher_scored_candidates_human_selected'
+    )
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_rejects_out_of_range_scores_without_persisting(
+    client, app_state, monkeypatch
+):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    class FakeGenerator:
+        async def __call__(self, _: str) -> str:
+            return '{"dimensions":{"quality":1.2},"rationale":"invalid"}'
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+    response = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score',
+        json={
+            'rubric': {'version': 'rubric-v1', 'dimensions': {'quality': 'quality'}},
+            'candidates': [
+                {'completion_id': 'candidate-a', 'answer': 'answer a'},
+                {'completion_id': 'candidate-b', 'answer': 'answer b'},
+            ],
+        },
+    )
+
+    assert response.status_code == 422
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.completions == []
+
+
+@pytest.mark.asyncio
+async def test_review_cannot_overwrite_teacher_scores(client, app_state):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    response = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'rubric': {'version': 'forged', 'dimensions': {'quality': 'forged'}},
+            'completions': [],
+        },
+    )
+
+    assert response.status_code == 422
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.rubric is None
+    assert restored.completions == []
+
+
+def test_dataset_samples_persist_across_repository_restart(tmp_path):
+    database_path = tmp_path / 'business.db'
+    repository = BusinessRepository(str(database_path))
+    sample_repository = DatasetSampleRepository(repository)
+    sample = approved_sample('task-1')
+    sample_repository.create_many([sample])
+    repository.close()
+
+    reopened_repository = BusinessRepository(str(database_path))
+    try:
+        reopened_samples = DatasetSampleRepository(reopened_repository)
+        restored = reopened_samples.get(sample.sample_id)
+        assert restored is not None
+        assert restored.question == sample.question
+        assert restored.provenance == sample.provenance
+        assert restored.evidence == sample.evidence
+    finally:
+        reopened_repository.close()
+
+
+def test_interrupted_generation_recovers_saved_samples_and_fails_empty_tasks(app_state):
+    repository, samples, _, task = app_state
+    repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
+    saved = approved_sample(str(task.task_id)).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([saved])
+
+    empty_task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=task.scenario_id,
+            scenario_snapshot_version=task.scenario_snapshot_version,
+            graph_scope=task.graph_scope,
+        )
+    )
+    repository.update_task(empty_task.task_id, TaskStatus.QUESTION_GENERATION, 10)
+
+    assert samples.recover_interrupted_tasks(repository) == 2
+    assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+    recovered_empty = repository.get_task(empty_task.task_id)
+    assert recovered_empty.status is TaskStatus.FAILED
+    assert 'interrupted' in recovered_empty.error
+
+
+@pytest.mark.asyncio
+async def test_review_and_exports_only_include_approved_samples(client, app_state):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id))
+    sample.status = DatasetStatus.NEEDS_REVIEW
+    samples.create_many([sample])
+    draft_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
+    )
+    approved = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review', json={'status': 'approved'}
+    )
+    sft_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
+    )
+    sharegpt_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'sharegpt', 'task_id': str(task.task_id)}
+    )
+
+    assert draft_export.status_code == 422
+    assert approved.status_code == 200
+    assert sft_export.status_code == 200
+    assert b'<think>' in sft_export.content
+    assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v1'
+    assert b'conversations' in sharegpt_export.content
+
+
+@pytest.mark.asyncio
+async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state):
+    _, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True)
+    samples.create_many([sample])
+    assert GrpoExporter.to_parquet_bytes([sample])[:4] == b'PAR1'
+
+    grpo_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'grpo', 'task_id': str(task.task_id)}
+    )
+    dpo_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'dpo', 'task_id': str(task.task_id)}
+    )
+
+    assert grpo_export.status_code == 200
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v1'
+    assert grpo_export.content[:4] == b'PAR1'
+    assert dpo_export.status_code == 200
+    assert '较好答案'.encode() in dpo_export.content

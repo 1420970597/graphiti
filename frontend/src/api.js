@@ -1,0 +1,180 @@
+const API_ROOT = '/api/v1'
+
+async function request(path, options = {}) {
+  const token = sessionStorage.getItem('graphitiBusinessToken')
+  const response = await fetch(`${API_ROOT}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...options.headers,
+    },
+  })
+
+  if (!response.ok) {
+    let message = `请求失败 (${response.status})`
+    try {
+      const error = await response.json()
+      message = typeof error.detail === 'string' ? error.detail : message
+    } catch {
+      // Keep the HTTP status message when the response isn't JSON.
+    }
+    throw new Error(message)
+  }
+
+  return response.status === 204 ? null : response.json()
+}
+
+export const scenariosApi = {
+  list(search = '', status = '') {
+    const parameters = new URLSearchParams()
+    if (search) parameters.set('search', search)
+    if (status) parameters.set('status', status)
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/scenarios/templates${query}`)
+  },
+  create(values) {
+    return request('/scenarios/templates', { method: 'POST', body: JSON.stringify(values) })
+  },
+  createVersion(templateId, values) {
+    return request(`/scenarios/templates/${templateId}/versions`, {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+  },
+  publish(templateId, version) {
+    return request(`/scenarios/templates/${templateId}/versions/${version}/publish`, { method: 'POST' })
+  },
+}
+
+export const generationApi = {
+  createScenarioSnapshot(values) {
+    return request('/scenarios/instances', { method: 'POST', body: JSON.stringify(values) })
+  },
+  createTask(values) {
+    return request('/tasks', { method: 'POST', body: JSON.stringify(values) })
+  },
+  listTasks() {
+    return request('/tasks')
+  },
+  getTask(taskId) {
+    return request(`/tasks/${encodeURIComponent(taskId)}`)
+  },
+  generate(taskId, values) {
+    return request(`/tasks/${encodeURIComponent(taskId)}/generate`, {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+  },
+}
+
+export const samplesApi = {
+  list({ taskId = '', status = '' } = {}) {
+    const parameters = new URLSearchParams()
+    if (taskId) parameters.set('task_id', taskId)
+    if (status) parameters.set('status', status)
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/samples${query}`)
+  },
+  get(sampleId) {
+    return request(`/samples/${encodeURIComponent(sampleId)}`)
+  },
+  score(sampleId, values) {
+    return request(`/samples/${encodeURIComponent(sampleId)}/score`, {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+  },
+  review(sampleId, values) {
+    return request(`/samples/${encodeURIComponent(sampleId)}/review`, {
+      method: 'PATCH',
+      body: JSON.stringify(values),
+    })
+  },
+}
+
+export const datasetsApi = {
+  async export(values) {
+    const token = sessionStorage.getItem('graphitiBusinessToken')
+    const response = await fetch(`${API_ROOT}/datasets/export`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(values),
+    })
+    if (!response.ok) {
+      let message = `导出失败 (${response.status})`
+      try {
+        const error = await response.json()
+        if (typeof error.detail === 'string') message = error.detail
+      } catch {
+        // Keep the HTTP status message when the response isn't JSON.
+      }
+      throw new Error(message)
+    }
+    const disposition = response.headers.get('Content-Disposition') ?? ''
+    const extension = values.format === 'grpo' ? 'parquet' : 'jsonl'
+    const fileName = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? `dataset.${extension}`
+    return {
+      blob: await response.blob(),
+      fileName,
+      schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
+    }
+  },
+}
+
+export const authApi = {
+  async login(token) {
+    sessionStorage.setItem('graphitiBusinessToken', token)
+    try {
+      return await request('/me')
+    } catch (error) {
+      sessionStorage.removeItem('graphitiBusinessToken')
+      throw error
+    }
+  },
+  logout() {
+    sessionStorage.removeItem('graphitiBusinessToken')
+  },
+}
+
+export const documentsApi = {
+  list(corpusId = '') {
+    const query = corpusId ? `?corpus_id=${encodeURIComponent(corpusId)}` : ''
+    return request(`/documents${query}`)
+  },
+  async upload(file, metadata) {
+    const parameters = new URLSearchParams(metadata)
+    const token = sessionStorage.getItem('graphitiBusinessToken')
+    const response = await fetch(`${API_ROOT}/documents?${parameters}`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: (() => {
+        const form = new FormData()
+        form.append('file', file)
+        return form
+      })(),
+    })
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}))
+      throw new Error(error.detail ?? `上传失败 (${response.status})`)
+    }
+    return response.json()
+  },
+  enrichPage(documentId, pageNumber) {
+    return request(`/documents/${documentId}/pages/${pageNumber}/enrich`, { method: 'POST' })
+  },
+  ingest(documentId, allowUnresolvedPages = false) {
+    const query = allowUnresolvedPages ? '?allow_unresolved_pages=true' : ''
+    return request(`/documents/${documentId}/ingest${query}`, { method: 'POST' })
+  },
+}
+
+export const graphApi = {
+  search(graphScope, query, limit = 10) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
+    return request(`/graph/search?${parameters}`)
+  },
+}

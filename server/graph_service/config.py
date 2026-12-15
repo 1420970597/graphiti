@@ -3,7 +3,7 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends
-from pydantic import Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
 
 # Before 1.0, the import of graphiti_core made this same call. The installed package
@@ -13,9 +13,20 @@ load_dotenv()
 
 
 class Settings(BaseSettings):
-    openai_api_key: str
-    openai_base_url: str | None = Field(None)
-    model_name: str | None = Field(None)
+    openai_api_key: str = Field(validation_alias=AliasChoices('LLM_API_KEY', 'OPENAI_API_KEY'))
+    openai_base_url: str | None = Field(
+        None, validation_alias=AliasChoices('LLM_BASE_URL', 'OPENAI_BASE_URL')
+    )
+    model_name: str | None = Field(
+        None, validation_alias=AliasChoices('LLM_MODEL_ID', 'MODEL_NAME')
+    )
+    embedding_model_id: str | None = Field(None)
+    embedding_api_key: str | None = Field(None)
+    embedding_base_url: str | None = Field(None)
+    graphiti_embedding_model: str = Field(
+        'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
+    )
+    graphiti_embedding_cache_path: str = Field('/data/models')
     neo4j_uri: str | None = Field(None)
     neo4j_user: str | None = Field(None)
     neo4j_password: str | None = Field(None)
@@ -23,6 +34,14 @@ class Settings(BaseSettings):
     falkordb_port: int | None = Field(None)
     falkordb_database: str | None = Field(None)
     db_backend: str = Field('neo4j')
+    business_database_path: str = Field('business.db')
+    business_storage_path: str = Field('business-data/documents')
+    business_api_tokens: str = Field('')
+
+    @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
+    @classmethod
+    def normalize_optional_settings(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
 
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 

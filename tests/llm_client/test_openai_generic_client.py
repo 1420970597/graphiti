@@ -6,23 +6,31 @@ import pytest
 from pydantic import BaseModel
 
 from graphiti_core.llm_client.config import LLMConfig
-from graphiti_core.llm_client.errors import EmptyResponseError, RateLimitError
+from graphiti_core.llm_client.errors import EmptyResponseError, RateLimitError, RefusalError
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.prompts.models import Message
 
 
 class DummyChatCompletions:
-    def __init__(self, content: str = '{}', error: Exception | None = None):
+    def __init__(
+        self,
+        content: str = '{}',
+        error: Exception | None = None,
+        refusal: str | None = None,
+        finish_reason: str = 'stop',
+    ):
         self.create_calls: list[dict] = []
         self._content = content
         self._error = error
+        self._refusal = refusal
+        self._finish_reason = finish_reason
 
     async def create(self, **kwargs):
         self.create_calls.append(kwargs)
         if self._error is not None:
             raise self._error
-        message = SimpleNamespace(content=self._content)
-        choice = SimpleNamespace(message=message)
+        message = SimpleNamespace(content=self._content, refusal=self._refusal)
+        choice = SimpleNamespace(message=message, finish_reason=self._finish_reason)
         return SimpleNamespace(choices=[choice])
 
 
@@ -47,8 +55,19 @@ def _messages() -> list[Message]:
     ]
 
 
-def _make_client(content: str = '{"foo": "bar"}', error: Exception | None = None, **kwargs):
-    completions = DummyChatCompletions(content=content, error=error)
+def _make_client(
+    content: str = '{"foo": "bar"}',
+    error: Exception | None = None,
+    refusal: str | None = None,
+    finish_reason: str = 'stop',
+    **kwargs,
+):
+    completions = DummyChatCompletions(
+        content=content,
+        error=error,
+        refusal=refusal,
+        finish_reason=finish_reason,
+    )
     client = OpenAIGenericClient(
         config=LLMConfig(api_key='test', model='test-model'),
         client=DummyClient(completions),
@@ -128,13 +147,36 @@ async def test_rate_limit_error_is_translated():
 
 @pytest.mark.asyncio
 async def test_empty_content_raises_empty_response_error():
-    # Empty body (flaky endpoint / refusal / length cutoff) must raise a clear error,
+    # Empty body from a flaky endpoint or length cutoff must raise a clear error,
     # not a cryptic JSONDecodeError from json.loads(''). Asserted at _generate_response
     # level: EmptyResponseError is retryable, so generate_response would invoke the real
     # backoff retry and slow this unit test.
     client, _ = _make_client(content='')
 
     with pytest.raises(EmptyResponseError):
+        await client._generate_response(
+            _messages(), response_model=ResponseModel, model=client.model
+        )
+
+
+@pytest.mark.asyncio
+async def test_refusal_is_not_retried_or_logged_as_provider_text():
+    client, completions = _make_client(content='', refusal='private refusal details')
+
+    with pytest.raises(RefusalError, match='LLM refused to generate a response') as error:
+        await client._generate_response(
+            _messages(), response_model=ResponseModel, model=client.model
+        )
+
+    assert 'private refusal details' not in str(error.value)
+    assert len(completions.create_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_content_filter_response_is_classified_as_refusal():
+    client, _ = _make_client(content='', finish_reason='content_filter')
+
+    with pytest.raises(RefusalError, match='LLM refused to generate a response'):
         await client._generate_response(
             _messages(), response_model=ResponseModel, model=client.model
         )
@@ -193,6 +235,19 @@ async def test_non_retryable_error_is_not_retried():
         await client.generate_response(_messages(), response_model=ResponseModel)
 
     assert len(completions.create_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_exception_content_is_not_logged(caplog):
+    client, _ = _make_client(error=ValueError('private document excerpt'))
+
+    with pytest.raises(ValueError):
+        await client._generate_response(
+            _messages(), response_model=ResponseModel, model=client.model
+        )
+
+    assert 'private document excerpt' not in caplog.text
+    assert 'ValueError' in caplog.text
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,6 @@
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=replace-with-secret
+LLM_MODEL_ID=replace-with-supported-model
+EMBEDDING_MODEL_ID=
+EMBEDDING_API_KEY=
+EMBEDDING_BASE_URL=

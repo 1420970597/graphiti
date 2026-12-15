@@ -123,7 +123,10 @@ celerybeat.pid
 
 # Environments
 .env
+.llm_config
 .venv
+frontend/node_modules/
+frontend/dist/
 env/
 venv/
 ENV/
@@ -165,3 +168,4 @@ cython_debug/
 ## Other
 # All DS_Store files
 .DS_Store
+spec/舰队战术合集/

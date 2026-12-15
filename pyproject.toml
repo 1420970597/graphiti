@@ -58,6 +58,8 @@ dev = [
     "pytest>=8.3.3",
     "pytest-asyncio>=0.24.0",
     "pytest-xdist>=3.6.1",
+    "pypdf>=5.0.0",
+    "PyMuPDF>=1.24.0",
     "ruff>=0.7.1",
     "opentelemetry-sdk>=1.20.0",
 ]
@@ -77,12 +79,16 @@ override-dependencies = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-markers = ["integration: marks tests as integration tests"]
+markers = [
+    "integration: marks tests as integration tests",
+    "real_data: uses the checked-in user-provided PDF corpus",
+]
 asyncio_default_fixture_loop_scope = "function"
 asyncio_mode = "auto"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["server"]
 
 [tool.ruff.lint]
 select = [

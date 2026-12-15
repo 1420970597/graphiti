@@ -1,0 +1,28 @@
+{
+  "name": "graphiti-business-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@openuidev/react-headless": "0.20.6",
+    "@openuidev/react-lang": "1.3.0",
+    "@openuidev/react-ui": "0.20.6",
+    "lucide-react": "0.562.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7",
+    "zustand": "4.5.7"
+  },
+  "devDependencies": {
+    "vite": "6.4.6"
+  },
+  "overrides": {
+    "zod": "$zod",
+    "katex": "0.19.1"
+  }
+}

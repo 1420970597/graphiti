@@ -1,31 +1,35 @@
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
+
+from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
+from graph_service.config import ZepEnvDep
+from graph_service.dto import FactResult
 from graphiti_core import Graphiti  # type: ignore
+from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 from graphiti_core.driver.driver import GraphDriver  # type: ignore
 from graphiti_core.driver.neo4j_driver import Neo4jDriver  # type: ignore
 from graphiti_core.edges import EntityEdge  # type: ignore
+from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.llm_client import (  # type: ignore
     LLMConfig,
     LLMRuntime,
     LLMTransport,
-    OpenAIClient,
 )
 from graphiti_core.llm_client.openai_base_client import DEFAULT_MODEL  # type: ignore
+from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.nodes import EntityNode  # type: ignore
-
-from graph_service.config import ZepEnvDep
-from graph_service.dto import FactResult
 
 
 class ZepGraphiti(Graphiti):
     def __init__(
         self,
         graph_driver: GraphDriver,
+        embedder: EmbedderClient,
         **kwargs,
     ):
-        super().__init__(graph_driver=graph_driver, **kwargs)  # type: ignore
+        super().__init__(graph_driver=graph_driver, embedder=embedder, **kwargs)  # type: ignore
 
     async def save_entity_node(self, name: str, uuid: str, group_id: str, summary: str = ''):
         new_node = EntityNode(
@@ -64,19 +68,36 @@ class ZepGraphiti(Graphiti):
 
 
 def _create_llm_runtime(settings: ZepEnvDep) -> LLMRuntime:
-    """Create the OpenAI runtime from the service settings."""
-    llm_client = OpenAIClient(
+    """Create an OpenAI-compatible chat-completions runtime from service settings."""
+    llm_client = OpenAIGenericClient(
         config=LLMConfig(
             api_key=settings.openai_api_key,
             base_url=settings.openai_base_url,
             model=settings.model_name,
-        )
+        ),
+        structured_output_mode='json_object',
     )
     return LLMRuntime(model=LLMTransport(llm_client).model(settings.model_name or DEFAULT_MODEL))
 
 
 def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
     """Create a ZepGraphiti client based on the configured database backend."""
+    if settings.embedding_model_id:
+        if not settings.embedding_api_key or not settings.embedding_base_url:
+            raise ValueError(
+                'EMBEDDING_API_KEY and EMBEDDING_BASE_URL are required when '
+                'EMBEDDING_MODEL_ID is set'
+            )
+        embedder: EmbedderClient = OpenAICompatibleEmbedder(
+            model_name=settings.embedding_model_id,
+            api_key=settings.embedding_api_key,
+            base_url=settings.embedding_base_url,
+        )
+    else:
+        embedder = FastEmbedder(
+            model_name=settings.graphiti_embedding_model,
+            cache_dir=settings.graphiti_embedding_cache_path,
+        )
     if settings.db_backend == 'falkordb':
         from graphiti_core.driver.falkordb_driver import FalkorDriver
 
@@ -85,7 +106,18 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             port=settings.falkordb_port or 6379,  # type: ignore
             database=settings.falkordb_database or 'default_db',  # type: ignore
         )
-        return ZepGraphiti(graph_driver=driver, llm_runtime=_create_llm_runtime(settings))  # type: ignore
+        return ZepGraphiti(
+            graph_driver=driver,
+            embedder=embedder,
+            cross_encoder=OpenAIRerankerClient(
+                config=LLMConfig(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url,
+                    model=settings.model_name,
+                )
+            ),
+            llm_runtime=_create_llm_runtime(settings),
+        )  # type: ignore
     else:
         # Validate Neo4j settings are present
         if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
@@ -98,6 +130,14 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
                 uri=settings.neo4j_uri,
                 user=settings.neo4j_user,
                 password=settings.neo4j_password,
+            ),
+            embedder=embedder,
+            cross_encoder=OpenAIRerankerClient(
+                config=LLMConfig(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url,
+                    model=settings.model_name,
+                )
             ),
             llm_runtime=_create_llm_runtime(settings),
         )

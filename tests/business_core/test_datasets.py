@@ -1,0 +1,238 @@
+import pytest
+
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    DatasetValidationError,
+    DpoExporter,
+    GenerationProvenance,
+    GrpoExporter,
+    RewardScore,
+    Rubric,
+    SftAlpacaExporter,
+    SftShareGptExporter,
+)
+from business_core.documents import EvidenceRef
+
+
+def _sample(**overrides: object) -> DatasetSample:
+    values: dict[str, object] = {
+        'sample_id': 'sample-1',
+        'task_id': 'task-1',
+        'scenario_id': 'scenario-1',
+        'scenario_version': '3',
+        'question': '依据图谱证据说明关联事实。',
+        'think': '检查关系及其来源。',
+        'answer': '来源记录支持该关联。',
+        'instruction': '按模板回答。',
+        'scenario_context': '仅模拟态势。',
+        'evidence': [
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='corpus:book:0',
+                document_id='book',
+                page_start=1,
+                page_end=2,
+            )
+        ],
+        'status': DatasetStatus.APPROVED,
+        'provenance': GenerationProvenance(
+            graph_version='graph-4',
+            scenario_snapshot_id='snapshot-3',
+            model_id='teacher-model',
+            prompt_version='prompt-2',
+            generator_version='generator-1',
+            schema_version='sample.v1',
+        ),
+        **overrides,
+    }
+    return DatasetSample.model_validate(values)
+
+
+def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
+    sample = _sample()
+    with_think = SftAlpacaExporter.to_records([sample])[0]
+    without_think = SftAlpacaExporter.to_records([sample], include_think=False)[0]
+
+    assert with_think['input'] == '仅模拟态势。\n\n问题：依据图谱证据说明关联事实。'
+    assert with_think['output'].startswith('<think>')
+    assert without_think['output'] == sample.answer
+    assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v1'
+
+
+def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
+    record = SftShareGptExporter.to_records([_sample()])[0]
+    assert [message['from'] for message in record['conversations']] == ['system', 'human', 'gpt']
+
+
+def test_unreviewed_samples_are_not_exported_by_default() -> None:
+    sample = _sample(status=DatasetStatus.NEEDS_REVIEW)
+    with pytest.raises(DatasetValidationError, match='status must be approved'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_evidence_is_required_before_export() -> None:
+    sample = _sample(evidence=[])
+    with pytest.raises(DatasetValidationError, match='evidence reference is required'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_export_requires_a_source_document_page_reference() -> None:
+    sample = _sample(
+        evidence=[EvidenceRef(kind='graph_edge', source_id='edge-without-source-page')]
+    )
+    with pytest.raises(DatasetValidationError, match='document page or simulated field'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_every_evidence_reference_requires_provenance() -> None:
+    sample = _sample(
+        evidence=[
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='book:page:1',
+                document_id='book',
+                page_start=1,
+                page_end=1,
+            ),
+            EvidenceRef(kind='graph_edge', source_id='unlocated-edge'),
+        ]
+    )
+
+    with pytest.raises(DatasetValidationError, match='every evidence reference'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
+    sample = _sample(
+        rubric=Rubric(
+            version='rubric-2',
+            dimensions={'evidence': 'Evidence use'},
+            weights={'evidence': 1.0},
+            minimum_score=0.7,
+        ),
+        completions=[
+            CandidateCompletion(
+                completion_id='completion-a',
+                answer='candidate A',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'evidence': 0.9},
+                    reward_model_version='reward-1',
+                ),
+            ),
+            CandidateCompletion(
+                completion_id='completion-b',
+                answer='candidate B',
+                reward=RewardScore(
+                    total=0.3,
+                    dimensions={'evidence': 0.3},
+                    reward_model_version='reward-1',
+                ),
+            ),
+        ],
+    )
+
+    row = GrpoExporter.to_rows([sample])[0]
+    assert row['completions'][0]['text'] == 'candidate A'
+    assert row['completions'][0]['reward']['total'] == 0.9
+    assert row['completions'][1]['text'] == 'candidate B'
+    assert row['completions'][1]['reward']['total'] == 0.3
+    assert row['rubric']['version'] == 'rubric-2'
+
+
+def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> None:
+    from io import BytesIO
+
+    parquet = pytest.importorskip('pyarrow.parquet')
+
+    sample = _sample(
+        rubric=Rubric(
+            version='rubric-typed',
+            dimensions={'evidence': 'Evidence use'},
+            weights={'evidence': 1.0},
+        ),
+        completions=[
+            CandidateCompletion(
+                completion_id='completion-a',
+                answer='candidate A',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'evidence': 0.9},
+                    reward_model_version='reward-1',
+                ),
+            )
+        ],
+    )
+
+    table = parquet.read_table(BytesIO(GrpoExporter.to_parquet_bytes([sample])))
+    rubric = table.column('rubric')[0].as_py()
+    completion = table.column('completions')[0].as_py()[0]
+    evidence = table.column('evidence_refs')[0].as_py()[0]
+
+    assert rubric['version'] == 'rubric-typed'
+    assert rubric['dimensions'] == [('evidence', 'Evidence use')]
+    assert completion['reward']['total'] == 0.9
+    assert completion['reward']['dimensions'] == [('evidence', 0.9)]
+    assert evidence['document_id'] == 'book'
+    assert (
+        table.schema.field('completions').type.value_type.field('reward').type.field('total').type
+    )
+
+
+def test_rubric_rejects_non_finite_weights_and_thresholds() -> None:
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        Rubric(
+            version='rubric-nan',
+            dimensions={'quality': 'Quality'},
+            weights={'quality': float('nan')},
+        )
+    with pytest.raises(ValueError, match='between 0 and 1'):
+        Rubric(
+            version='rubric-inf',
+            dimensions={'quality': 'Quality'},
+            minimum_score=float('inf'),
+        )
+
+
+def test_grpo_requires_rubric_and_rewarded_completion() -> None:
+    with pytest.raises(DatasetValidationError, match='rubric is required'):
+        GrpoExporter.to_rows([_sample()])
+
+
+def test_dpo_requires_and_exports_preference_pair() -> None:
+    sample = _sample(
+        chosen='preferred',
+        rejected='less preferred',
+        rubric=Rubric(version='rubric-dpo', dimensions={'quality': 'quality'}),
+        completions=[
+            CandidateCompletion(
+                completion_id='preferred-id',
+                answer='preferred',
+                reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
+            ),
+            CandidateCompletion(
+                completion_id='rejected-id',
+                answer='less preferred',
+                reward=RewardScore(total=0.2, reward_model_version='teacher-v1'),
+            ),
+        ],
+        metadata={
+            'preference_source': 'teacher_scored_candidates_human_selected',
+            'chosen_completion_id': 'preferred-id',
+            'rejected_completion_id': 'rejected-id',
+        },
+    )
+    record = DpoExporter.to_records([sample])[0]
+    assert record['chosen'] == 'preferred'
+    assert record['rejected'] == 'less preferred'
+
+    with pytest.raises(DatasetValidationError, match='chosen and rejected are required'):
+        DpoExporter.to_records([_sample()])
+
+    mismatched = sample.model_copy(
+        update={'metadata': {**sample.metadata, 'chosen_completion_id': 'other-candidate'}}
+    )
+    with pytest.raises(DatasetValidationError, match='identifiers are inconsistent'):
+        DpoExporter.to_records([mismatched])

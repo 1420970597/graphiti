@@ -20,5 +20,7 @@ ENV PATH="/root/.local/bin:$PATH" \
 WORKDIR /workspace
 COPY . /workspace
 RUN uv sync --frozen --extra dev
+RUN UV_PROJECT_ENVIRONMENT=/opt/server-venv uv sync --project server --frozen --extra dev --extra business \
+    && uv pip install --python /opt/server-venv/bin/python --no-deps -e /workspace
 
 CMD ["sleep", "infinity"]

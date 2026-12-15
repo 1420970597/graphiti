@@ -28,7 +28,7 @@ from pydantic import BaseModel
 from ..prompts.models import Message
 from .client import LLMClient, get_extraction_language_instruction
 from .config import DEFAULT_MAX_TOKENS, LLMConfig, ModelSize
-from .errors import EmptyResponseError, RateLimitError
+from .errors import EmptyResponseError, RateLimitError, RefusalError
 from .openai_base_client import BaseOpenAIClient
 
 logger = logging.getLogger(__name__)
@@ -153,18 +153,29 @@ class OpenAIGenericClient(LLMClient):
                 request_kwargs['extra_body'] = {'prompt_cache_options': cache_options}
 
             response = await self.client.chat.completions.create(**request_kwargs)
-            result = response.choices[0].message.content or ''
-            # An empty body (refusal, length finish_reason, or a flaky endpoint) would make
-            # json.loads raise a cryptic JSONDecodeError; surface a clear error instead.
+            choice = response.choices[0]
+            message = choice.message
+            finish_reason = getattr(choice, 'finish_reason', None)
+            if getattr(message, 'refusal', None) or finish_reason == 'content_filter':
+                raise RefusalError('LLM refused to generate a response')
+
+            result = message.content or ''
             if not result:
-                raise EmptyResponseError('LLM returned an empty response')
+                safe_finish_reason = (
+                    finish_reason
+                    if finish_reason in {'stop', 'length', 'tool_calls', 'function_call'}
+                    else 'unknown'
+                )
+                raise EmptyResponseError(
+                    f'LLM returned an empty response (finish_reason={safe_finish_reason})'
+                )
             # Many OpenAI-compatible/local models wrap JSON in a ```json fence even under a
             # structured response_format; strip it before parsing.
             return json.loads(self._strip_code_fences(result))
         except openai.RateLimitError as e:
             raise RateLimitError from e
         except Exception as e:
-            logger.error(f'Error in generating LLM response: {e}')
+            logger.error('Error in generating LLM response (%s)', type(e).__name__)
             raise
 
     async def generate_response(

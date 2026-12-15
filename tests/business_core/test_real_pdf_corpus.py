@@ -1,0 +1,59 @@
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from pypdf import PdfReader
+
+from business_core.documents import CorpusScope, chunk_pages, sha256_bytes
+from business_core.parsers import PyMuPdfPageParser
+
+CORPUS_ROOT = Path(__file__).parents[2] / 'spec' / '舰队战术合集'
+PDF_PATHS = sorted(CORPUS_ROOT.glob('*.pdf'))
+
+
+@pytest.mark.real_data
+@pytest.mark.parametrize('pdf_path', PDF_PATHS, ids=lambda path: path.name)
+def test_user_pdf_is_fully_readable_with_page_and_hash_provenance(pdf_path: Path) -> None:
+    pdf_bytes = pdf_path.read_bytes()
+    expected_reader = PdfReader(stream=BytesIO(pdf_bytes), strict=False)
+    expected_pages = len(expected_reader.pages)
+    document_id = sha256_bytes(pdf_bytes)
+
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=document_id)
+
+    assert expected_pages > 0
+    assert len(pages) == expected_pages
+    assert {page.document_id for page in pages} == {document_id}
+    assert [page.page_number for page in pages] == list(range(1, expected_pages + 1))
+    assert any(page.text or page.image_status == 'unresolved' for page in pages)
+
+
+@pytest.mark.real_data
+def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
+    scope = CorpusScope(
+        corpus_id='fleet-tactics-real',
+        group_id='fleet-tactics-real',
+        display_name='User-provided fleet tactics corpus',
+    )
+    chunks = []
+    parsed_document_ids = set()
+    for pdf_path in PDF_PATHS:
+        pdf_bytes = pdf_path.read_bytes()
+        pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+        parsed_document_ids.update(page.document_id for page in pages)
+        chunks.extend(
+            chunk_pages(
+                pages,
+                scope=scope,
+                parser_version='pymupdf-text-v1',
+                max_characters=4_000,
+                overlap_characters=400,
+            )
+        )
+
+    assert len(parsed_document_ids) == len(PDF_PATHS)
+    assert chunks
+    assert len({chunk.document_id for chunk in chunks}) < len(PDF_PATHS)
+    assert all(chunk.group_id == scope.group_id for chunk in chunks)
+    assert all(chunk.page_start <= chunk.page_end for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)

@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import logging
+import re
+from functools import lru_cache
+from hashlib import sha256
+from typing import Annotated
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field, ValidationError
+
+from business_core.documents import (
+    CorpusScope,
+    DocumentChunk,
+    DocumentManifest,
+    PageContent,
+    chunk_pages,
+    sha256_bytes,
+)
+from business_core.parsers import PyMuPdfPageParser
+from graph_service.business.auth import (
+    BusinessPrincipalDep,
+    get_business_principal,
+    require_corpus_scope,
+    require_graph_scope,
+    require_roles,
+)
+from graph_service.business.document_store import DocumentStore, StoredDocument
+from graph_service.business.graph_ingestion import ingest_document_chunk
+from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
+from graph_service.config import get_settings
+from graph_service.zep_graphiti import ZepGraphitiDep
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
+
+router = APIRouter(
+    prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
+)
+logger = logging.getLogger(__name__)
+MAX_PDF_BYTES = 512 * 1024 * 1024
+
+
+class DocumentSummary(BaseModel):
+    document_id: str
+    corpus_id: str
+    group_id: str
+    file_name: str
+    file_sha256: str
+    title: str
+    page_count: int
+    chunk_count: int
+    parse_status: str
+    ingest_status: str
+    ingest_error: str | None = None
+    unresolved_pages: list[int] = Field(default_factory=list)
+
+
+@lru_cache
+def get_document_store() -> DocumentStore:
+    settings = get_settings()
+    return DocumentStore(settings.business_database_path, settings.business_storage_path)
+
+
+DocumentStoreDep = Annotated[DocumentStore, Depends(get_document_store)]
+
+
+def _summary(document: StoredDocument) -> DocumentSummary:
+    unresolved = [
+        page.page_number
+        for page in document.pages
+        if page.ocr_status in {'pending', 'failed'} or page.image_status in {'unresolved', 'failed'}
+    ]
+    return DocumentSummary(
+        document_id=document.document_id,
+        corpus_id=document.corpus_id,
+        group_id=document.group_id,
+        file_name=document.file_name,
+        file_sha256=document.file_sha256,
+        title=document.title,
+        page_count=document.page_count,
+        chunk_count=len(document.chunks),
+        parse_status=document.status,
+        ingest_status=document.ingest_status,
+        ingest_error=document.ingest_error,
+        unresolved_pages=unresolved,
+    )
+
+
+@router.post(
+    '/documents',
+    response_model=DocumentSummary,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def register_document(
+    file: Annotated[UploadFile, File()],
+    corpus_id: Annotated[str, Query(min_length=1, max_length=200)],
+    group_id: Annotated[str, Query(min_length=1, max_length=200)],
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    authorization_note: Annotated[str, Query(min_length=1, max_length=2_000)],
+    title: Annotated[str, Query(max_length=500)] = '',
+    author: Annotated[str, Query(max_length=500)] = '',
+    source_url: Annotated[str, Query(max_length=2_000)] = '',
+) -> DocumentSummary:
+    require_corpus_scope(principal, corpus_id)
+    require_graph_scope(principal, group_id)
+    if not authorization_note.strip():
+        raise HTTPException(status_code=422, detail='authorization_note must not be blank')
+    content = await file.read(MAX_PDF_BYTES + 1)
+    if len(content) > MAX_PDF_BYTES:
+        raise HTTPException(status_code=413, detail='PDF exceeds the 512 MiB upload limit')
+    if not content.startswith(b'%PDF-'):
+        raise HTTPException(status_code=415, detail='uploaded file is not a PDF')
+
+    document_id = str(uuid4())
+    file_hash = sha256_bytes(content)
+    file_name = (file.filename or 'document.pdf').replace('/', '_').replace('\\', '_')[:500]
+    try:
+        pages = await run_in_threadpool(PyMuPdfPageParser().parse, content, document_id=document_id)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f'PDF parsing failed: {error}') from error
+
+    scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pymupdf-text-v1')
+    storage_key = f'{document_id}.pdf'
+    storage_path = repository.storage_path / storage_key
+    await run_in_threadpool(storage_path.write_bytes, content)
+    manifest = DocumentManifest(
+        document_id=document_id,
+        file_name=file_name,
+        file_sha256=file_hash,
+        title=title,
+        author=author,
+        source_url=source_url,
+        authorization_note=authorization_note,
+        parser_version='pymupdf-text-v1',
+        page_count=len(pages),
+        status='parsed',
+    )
+    document = StoredDocument(
+        **manifest.model_dump(),
+        corpus_id=corpus_id,
+        group_id=group_id,
+        storage_key=storage_key,
+        pages=pages,
+        chunks=chunks,
+    )
+    try:
+        saved, created = repository.save(document)
+    except Exception:
+        storage_path.unlink(missing_ok=True)
+        raise
+    if not created:
+        storage_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=f'duplicate PDF: {saved.document_id}')
+    return _summary(saved)
+
+
+@router.get('/documents', response_model=list[DocumentSummary])
+async def list_documents(
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    corpus_id: str | None = Query(default=None, max_length=200),
+) -> list[DocumentSummary]:
+    if corpus_id is not None:
+        require_corpus_scope(principal, corpus_id)
+    documents = repository.list(corpus_id)
+    if not principal.can_access_all_scopes:
+        documents = [
+            document
+            for document in documents
+            if document.corpus_id in (principal.corpus_ids or set())
+            and document.group_id in (principal.graph_scopes or set())
+        ]
+    return [_summary(document) for document in documents]
+
+
+@router.get('/documents/{document_id}', response_model=StoredDocument)
+async def get_document(
+    document_id: str, repository: DocumentStoreDep, principal: BusinessPrincipalDep
+) -> StoredDocument:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    return document
+
+
+@router.post(
+    '/documents/{document_id}/pages/{page_number}/enrich',
+    response_model=PageContent,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def enrich_document_page(
+    document_id: str,
+    page_number: int,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> PageContent:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    if document.ingest_status != 'not_started':
+        raise HTTPException(
+            status_code=409,
+            detail='page enrichment is only allowed before graph ingestion starts',
+        )
+    if page_number < 1 or page_number > document.page_count:
+        raise HTTPException(status_code=404, detail='PDF page not found')
+
+    settings = get_settings()
+    if not settings.model_name:
+        raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for page enrichment')
+    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
+    if pdf_bytes is None:
+        raise HTTPException(status_code=410, detail='stored PDF is missing')
+
+    try:
+        parser = PyMuPdfPageParser()
+        extracted_text, page_png, has_embedded_images = await run_in_threadpool(
+            parser.render_page, pdf_bytes, page_number
+        )
+        result = await run_in_threadpool(
+            OpenAICompatiblePageEnricher(
+                api_key=settings.openai_api_key,
+                base_url=settings.openai_base_url,
+                model_id=settings.model_name,
+            ).enrich,
+            document_id=document_id,
+            page_number=page_number,
+            extracted_text=extracted_text,
+            page_png=page_png,
+            has_embedded_images=has_embedded_images or not extracted_text.strip(),
+        )
+    except Exception as error:
+        previous_page = document.pages[page_number - 1]
+        failed_page = previous_page.model_copy(
+            update={
+                'ocr_status': 'failed' if not previous_page.text else previous_page.ocr_status,
+                'image_status': (
+                    'failed'
+                    if previous_page.image_status == 'unresolved'
+                    else previous_page.image_status
+                ),
+            }
+        )
+        pages = list(document.pages)
+        pages[page_number - 1] = failed_page
+        repository.update(document.model_copy(update={'pages': pages}))
+        raise HTTPException(
+            status_code=502,
+            detail=f'page enrichment failed for page {page_number}; retry is available',
+        ) from error
+
+    pages = list(document.pages)
+    pages[page_number - 1] = result
+    scope = CorpusScope(
+        corpus_id=document.corpus_id,
+        group_id=document.group_id,
+        display_name=document.corpus_id,
+    )
+    chunks = chunk_pages(
+        pages,
+        scope=scope,
+        parser_version=document.parser_version,
+    )
+    repository.update(document.model_copy(update={'pages': pages, 'chunks': chunks}))
+    return result
+
+
+@router.post(
+    '/documents/{document_id}/ingest',
+    response_model=DocumentSummary,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def ingest_document(
+    document_id: str,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+    allow_unresolved_pages: bool = Query(default=False),
+) -> DocumentSummary:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    if document.ingest_status == 'completed':
+        return _summary(document)
+    if not document.chunks:
+        raise HTTPException(status_code=422, detail='document has no extractable text chunks')
+    unresolved = _summary(document).unresolved_pages
+    if unresolved and not allow_unresolved_pages:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'{len(unresolved)} pages still need OCR or image review; enrich them first or '
+                'explicitly set allow_unresolved_pages=true to ingest extracted text only'
+            ),
+        )
+
+    settings = get_settings()
+    embedding_model_id = settings.embedding_model_id or settings.graphiti_embedding_model
+    embedding_endpoint = settings.embedding_base_url or 'fastembed-local'
+    embedding_profile_id = sha256(
+        f'{embedding_endpoint}\n{embedding_model_id}\n{EMBEDDING_DIM}'.encode()
+    ).hexdigest()
+    try:
+        repository.claim_embedding_profile(
+            group_id=document.group_id,
+            profile_id=embedding_profile_id,
+            model_id=embedding_model_id,
+            dimension=EMBEDDING_DIM,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    repository.set_ingest_status(document_id, 'processing')
+    failed_chunk: DocumentChunk | None = None
+    try:
+        for chunk in document.chunks:
+            failed_chunk = chunk
+            await ingest_document_chunk(graphiti, document, chunk)
+    except Exception as error:
+        if isinstance(error, ValidationError):
+            try:
+                issue_summaries = []
+                for issue in error.errors(include_input=False)[:8]:
+                    path_parts = issue.get('loc', ())
+                    safe_path = '.'.join(
+                        str(part)
+                        for part in path_parts
+                        if isinstance(part, str | int)
+                        and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', str(part))
+                    )
+                    issue_summaries.append(f'{issue.get("type", "unknown")}@{safe_path or "root"}')
+                issue_codes = ','.join(issue_summaries)
+            except Exception:
+                issue_codes = 'unavailable'
+        else:
+            issue_codes = ''
+        logger.error(
+            'Graphiti ingestion failed for document %s in graph scope %s: %s '
+            'at chunk %s (pages %s-%s, HTTP %s, validation codes %s)',
+            document_id,
+            document.group_id,
+            type(error).__name__,
+            failed_chunk.chunk_id if failed_chunk else 'unknown',
+            failed_chunk.page_start if failed_chunk else 'unknown',
+            failed_chunk.page_end if failed_chunk else 'unknown',
+            getattr(error, 'status_code', None),
+            issue_codes,
+        )
+        failed_range = (
+            f' for pages {failed_chunk.page_start}-{failed_chunk.page_end}' if failed_chunk else ''
+        )
+        if isinstance(error, RefusalError):
+            detail = f'configured LLM refused to process a document chunk{failed_range}'
+            failure_status = status.HTTP_422_UNPROCESSABLE_ENTITY
+        else:
+            detail = f'Graphiti ingestion failed{failed_range}'
+            failure_status = status.HTTP_502_BAD_GATEWAY
+        repository.set_ingest_status(document_id, 'failed', detail)
+        raise HTTPException(status_code=failure_status, detail=detail) from None
+    ingested = repository.set_ingest_status(document_id, 'completed')
+    return _summary(ingested or document)
