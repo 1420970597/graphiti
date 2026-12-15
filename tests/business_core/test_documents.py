@@ -1,6 +1,12 @@
 import pytest
 
-from business_core.documents import CorpusScope, PageContent, chunk_pages, sha256_bytes
+from business_core.documents import (
+    CorpusScope,
+    PageContent,
+    build_document_integrity_report,
+    chunk_pages,
+    sha256_bytes,
+)
 from business_core.parsers import CallbackPageEnricher, DefaultPageEnricher
 
 
@@ -79,3 +85,42 @@ def test_callback_enricher_attaches_ocr_and_visual_results() -> None:
     assert result.ocr_status == 'completed'
     assert result.ocr_confidence == 0.94
     assert result.image_description == 'chart with a labeled axis'
+
+
+def test_document_integrity_reports_gaps_duplicates_and_visual_work_separately() -> None:
+    pages = [
+        PageContent(document_id='book', page_number=1, text='Repeated   text'),
+        PageContent(document_id='book', page_number=2, text='', ocr_status='pending'),
+        PageContent(
+            document_id='book',
+            page_number=4,
+            text='repeated text',
+            image_status='unresolved',
+        ),
+    ]
+
+    report = build_document_integrity_report(4, pages)
+
+    assert report.declared_page_count == 4
+    assert report.declared_page_count_verified is True
+    assert report.parsed_page_count == 3
+    assert report.missing_pages == [3]
+    assert report.duplicate_text_pages == [1, 4]
+    assert report.empty_text_pages == [2]
+    assert report.visual_pages == [4]
+    assert report.unresolved_visual_pages == [4]
+    assert report.structure_complete is False
+
+
+def test_blank_pages_do_not_make_complete_page_structure_incomplete() -> None:
+    pages = [
+        PageContent(document_id='blank-book', page_number=1, ocr_status='pending'),
+        PageContent(document_id='blank-book', page_number=2, ocr_status='pending'),
+    ]
+
+    report = build_document_integrity_report(2, pages)
+
+    assert report.empty_text_pages == [1, 2]
+    assert report.visual_pages == []
+    assert report.unresolved_visual_pages == []
+    assert report.structure_complete is True

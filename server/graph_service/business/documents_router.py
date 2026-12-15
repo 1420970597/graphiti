@@ -12,8 +12,10 @@ from uuid import uuid4
 from business_core.documents import (
     CorpusScope,
     DocumentChunk,
+    DocumentIntegrityReport,
     DocumentManifest,
     PageContent,
+    build_document_integrity_report,
     chunk_pages,
     sha256_bytes,
 )
@@ -71,6 +73,7 @@ class DocumentSummary(BaseModel):
     ingest_status: str
     ingest_error: str | None = None
     unresolved_pages: list[int] = Field(default_factory=list)
+    integrity_report: DocumentIntegrityReport
 
 
 class PageEnrichmentJobsRequest(BaseModel):
@@ -116,6 +119,14 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         ingest_status=document.ingest_status,
         ingest_error=document.ingest_error,
         unresolved_pages=unresolved,
+        integrity_report=(
+            document.integrity_report
+            or build_document_integrity_report(
+                document.page_count,
+                document.pages,
+                declared_page_count_verified=False,
+            )
+        ),
     )
 
 
@@ -150,7 +161,9 @@ async def register_document(
     file_hash = sha256_bytes(content)
     file_name = (file.filename or 'document.pdf').replace('/', '_').replace('\\', '_')[:500]
     try:
-        pages = await run_in_threadpool(PyMuPdfPageParser().parse, content, document_id=document_id)
+        parser = PyMuPdfPageParser()
+        pages = await run_in_threadpool(parser.parse, content, document_id=document_id)
+        declared_page_count = await run_in_threadpool(parser.declared_page_count, content)
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
@@ -180,6 +193,7 @@ async def register_document(
         storage_key=storage_key,
         pages=pages,
         chunks=chunks,
+        integrity_report=build_document_integrity_report(declared_page_count, pages),
     )
     try:
         saved, created = repository.save(document)
@@ -517,6 +531,16 @@ async def ingest_document(
     require_graph_scope(principal, document.group_id)
     if not document.chunks:
         raise HTTPException(status_code=422, detail='document has no extractable text chunks')
+    integrity_report = _summary(document).integrity_report
+    if not integrity_report.structure_complete:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                'PDF page structure is incomplete '
+                f'(missing pages: {integrity_report.missing_pages}); '
+                're-parse the document before ingestion'
+            ),
+        )
     unresolved = _summary(document).unresolved_pages
     if unresolved and not allow_unresolved_pages:
         raise HTTPException(

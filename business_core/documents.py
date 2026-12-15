@@ -69,6 +69,75 @@ class PageContent(BaseModel):
         return value.replace('\x00', '').strip()
 
 
+class DocumentIntegrityReport(BaseModel):
+    """Page-level diagnostics that separate structural gaps from visual work."""
+
+    model_config = ConfigDict(frozen=True)
+
+    declared_page_count: int = Field(ge=0)
+    declared_page_count_verified: bool = True
+    parsed_page_count: int = Field(ge=0)
+    missing_pages: list[int] = Field(default_factory=list)
+    duplicate_text_pages: list[int] = Field(default_factory=list)
+    empty_text_pages: list[int] = Field(default_factory=list)
+    visual_pages: list[int] = Field(default_factory=list)
+    unresolved_visual_pages: list[int] = Field(default_factory=list)
+    structure_complete: bool
+
+
+def build_document_integrity_report(
+    declared_page_count: int,
+    pages: list[PageContent],
+    *,
+    declared_page_count_verified: bool = True,
+) -> DocumentIntegrityReport:
+    """Summarize page coverage without treating blank or visual pages as missing."""
+    if declared_page_count < 0:
+        raise ValueError('declared_page_count must be non-negative')
+
+    page_numbers = [page.page_number for page in pages]
+    present = set(page_numbers)
+    missing = sorted(set(range(1, declared_page_count + 1)) - present)
+    page_texts: dict[str, list[int]] = {}
+    empty_text_pages: list[int] = []
+    visual_pages: list[int] = []
+    unresolved_visual_pages: list[int] = []
+    for page in pages:
+        normalized_text = re.sub(r'\s+', ' ', page.text).strip().casefold()
+        if normalized_text:
+            page_texts.setdefault(normalized_text, []).append(page.page_number)
+        else:
+            empty_text_pages.append(page.page_number)
+        if page.image_status != 'not_applicable':
+            visual_pages.append(page.page_number)
+            if page.image_status in {'unresolved', 'failed'}:
+                unresolved_visual_pages.append(page.page_number)
+
+    duplicate_text_pages = sorted(
+        page_number
+        for occurrences in page_texts.values()
+        if len(occurrences) > 1
+        for page_number in occurrences
+    )
+    structure_complete = (
+        len(pages) == declared_page_count
+        and len(page_numbers) == len(present)
+        and not missing
+        and all(page_number <= declared_page_count for page_number in page_numbers)
+    )
+    return DocumentIntegrityReport(
+        declared_page_count=declared_page_count,
+        declared_page_count_verified=declared_page_count_verified,
+        parsed_page_count=len(pages),
+        missing_pages=missing,
+        duplicate_text_pages=duplicate_text_pages,
+        empty_text_pages=sorted(empty_text_pages),
+        visual_pages=sorted(visual_pages),
+        unresolved_visual_pages=sorted(unresolved_visual_pages),
+        structure_complete=structure_complete,
+    )
+
+
 class DocumentChunk(BaseModel):
     """Stable episode input with enough information to locate the source."""
 

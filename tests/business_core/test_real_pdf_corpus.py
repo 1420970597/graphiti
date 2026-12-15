@@ -5,7 +5,12 @@ import pymupdf
 import pytest
 from pypdf import PdfReader
 
-from business_core.documents import CorpusScope, chunk_pages, sha256_bytes
+from business_core.documents import (
+    CorpusScope,
+    build_document_integrity_report,
+    chunk_pages,
+    sha256_bytes,
+)
 from business_core.parsers import PyMuPdfPageParser
 
 CORPUS_ROOT = Path(__file__).parents[2] / 'spec' / '舰队战术合集'
@@ -21,13 +26,17 @@ def test_user_pdf_is_fully_readable_with_page_and_hash_provenance(pdf_path: Path
     document_id = sha256_bytes(pdf_bytes)
 
     pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=document_id)
+    declared_page_count = PyMuPdfPageParser().declared_page_count(pdf_bytes)
+    integrity = build_document_integrity_report(declared_page_count, pages)
     source = pymupdf.open(stream=pdf_bytes, filetype='pdf')
-    visual_pages = [
-        bool(page.get_images(full=True) or page.get_drawings()) for page in source
-    ]
+    visual_pages = [bool(page.get_images(full=True) or page.get_drawings()) for page in source]
     source.close()
 
     assert expected_pages > 0
+    assert declared_page_count == expected_pages
+    assert integrity.structure_complete is True
+    assert integrity.missing_pages == []
+    assert integrity.parsed_page_count == expected_pages
     assert len(pages) == expected_pages
     assert {page.document_id for page in pages} == {document_id}
     assert [page.page_number for page in pages] == list(range(1, expected_pages + 1))

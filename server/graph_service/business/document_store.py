@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -9,8 +10,10 @@ from typing import Literal
 from business_core.documents import (
     CorpusScope,
     DocumentChunk,
+    DocumentIntegrityReport,
     DocumentManifest,
     PageContent,
+    build_document_integrity_report,
     chunk_pages,
 )
 
@@ -23,6 +26,7 @@ class StoredDocument(DocumentManifest):
     storage_key: str
     pages: list[PageContent]
     chunks: list[DocumentChunk]
+    integrity_report: DocumentIntegrityReport | None = None
     ingest_status: Literal['not_started', 'processing', 'completed', 'failed'] = 'not_started'
     ingest_error: str | None = None
     ingest_job_id: str | None = None
@@ -70,7 +74,28 @@ class DocumentStore:
                 created_at TEXT NOT NULL
             )"""
         )
+        self._migrate_integrity_reports()
         self._connection.commit()
+
+    def _migrate_integrity_reports(self) -> None:
+        rows = self._connection.execute(
+            'SELECT document_id, payload FROM business_documents'
+        ).fetchall()
+        for row in rows:
+            payload = json.loads(row['payload'])
+            if payload.get('integrity_report') is not None:
+                continue
+            document = StoredDocument.model_validate(payload)
+            report = build_document_integrity_report(
+                document.page_count,
+                document.pages,
+                declared_page_count_verified=False,
+            )
+            migrated = document.model_copy(update={'integrity_report': report})
+            self._connection.execute(
+                'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+                (migrated.model_dump_json(), row['document_id']),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -84,6 +109,7 @@ class DocumentStore:
             ).fetchone()
             if existing:
                 return StoredDocument.model_validate_json(existing['payload']), False
+            document = self._with_integrity_report(document)
             self._connection.execute(
                 'INSERT INTO business_documents VALUES (?, ?, ?, ?, ?, ?) ',
                 (
@@ -106,6 +132,7 @@ class DocumentStore:
             return StoredDocument.model_validate_json(row['payload']) if row else None
 
     def update(self, document: StoredDocument) -> StoredDocument:
+        document = self._with_integrity_report(document)
         with self._lock:
             cursor = self._connection.execute(
                 'UPDATE business_documents SET payload = ? WHERE document_id = ?',
@@ -204,6 +231,17 @@ class DocumentStore:
                 updated = document.model_copy(
                     update={
                         'pages': pages,
+                        'integrity_report': build_document_integrity_report(
+                            document.integrity_report.declared_page_count
+                            if document.integrity_report
+                            else document.page_count,
+                            pages,
+                            declared_page_count_verified=(
+                                document.integrity_report.declared_page_count_verified
+                                if document.integrity_report
+                                else False
+                            ),
+                        ),
                         'chunks': chunk_pages(
                             pages,
                             scope=scope,
@@ -332,14 +370,11 @@ class DocumentStore:
                         and job['status'] == 'running'
                         and job['lease_token'] == expected_lease_token
                         and job['lease_expires_at'] is not None
-                        and job['lease_expires_at'] > datetime.now(UTC).isoformat(
-                            timespec='microseconds'
-                        )
+                        and job['lease_expires_at']
+                        > datetime.now(UTC).isoformat(timespec='microseconds')
                     )
                     cancelled_lease = bool(
-                        allow_cancelled_lease
-                        and job is not None
-                        and job['status'] == 'cancelled'
+                        allow_cancelled_lease and job is not None and job['status'] == 'cancelled'
                     )
                     if not lease_is_current and not cancelled_lease:
                         self._connection.commit()
@@ -413,14 +448,20 @@ class DocumentStore:
                     self._connection.commit()
                     return document
                 if document.ingest_status == 'processing' and (
-                    job_id is None
-                    or lease_token is None
-                    or document.ingest_job_id != job_id
+                    job_id is None or lease_token is None or document.ingest_job_id != job_id
                 ):
                     raise ValueError('document ingestion is already in progress')
                 if not document.chunks:
                     raise DocumentIngestionPreconditionError(
                         'document has no extractable text chunks', status_code=422
+                    )
+                integrity_report = self._with_integrity_report(document).integrity_report
+                if integrity_report and not integrity_report.structure_complete:
+                    raise DocumentIngestionPreconditionError(
+                        'PDF page structure is incomplete '
+                        f'(missing pages: {integrity_report.missing_pages}); '
+                        're-parse the document before ingestion',
+                        status_code=409,
                     )
                 unresolved = [
                     page.page_number
@@ -475,6 +516,21 @@ class DocumentStore:
                 )
             self._connection.commit()
             return len(rows)
+
+    @staticmethod
+    def _with_integrity_report(document: StoredDocument) -> StoredDocument:
+        report = document.integrity_report
+        return document.model_copy(
+            update={
+                'integrity_report': build_document_integrity_report(
+                    report.declared_page_count if report else document.page_count,
+                    document.pages,
+                    declared_page_count_verified=(
+                        report.declared_page_count_verified if report else False
+                    ),
+                )
+            }
+        )
 
 
 def page_needs_enrichment(page: PageContent) -> bool:

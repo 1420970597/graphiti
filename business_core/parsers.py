@@ -156,6 +156,23 @@ class PyMuPdfPageParser:
         finally:
             document.close()
 
+    def declared_page_count(self, pdf_bytes: bytes) -> int:
+        """Read the PDF container's page count independently of extracted pages."""
+        if not pdf_bytes.startswith(b'%PDF-'):
+            raise ValueError('input does not have a PDF header')
+        try:
+            document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+        except Exception as cause:
+            return self._page_count_with_pypdf(pdf_bytes, cause=cause)
+        try:
+            if len(document):
+                return len(document)
+        finally:
+            document.close()
+        return self._page_count_with_pypdf(
+            pdf_bytes, cause=RuntimeError('PyMuPDF opened the PDF but reported zero pages')
+        )
+
     def render_page(self, pdf_bytes: bytes, page_number: int) -> tuple[str, bytes, bool]:
         """Return selectable text, rendered page image, and visual-content presence."""
         if not pdf_bytes.startswith(b'%PDF-'):
@@ -211,6 +228,20 @@ class PyMuPdfPageParser:
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
         raise RuntimeError('PDF parser returned zero pages in both PyMuPDF and pypdf') from cause
+
+    @staticmethod
+    def _page_count_with_pypdf(pdf_bytes: bytes, *, cause: Exception) -> int:
+        try:
+            from pypdf import PdfReader
+
+            count = len(PdfReader(stream=BytesIO(pdf_bytes), strict=False).pages)
+            if count:
+                return count
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f'PDF page count failed in PyMuPDF and pypdf fallback: {fallback_error}'
+            ) from cause
+        raise RuntimeError('PDF page count is zero in PyMuPDF and pypdf') from cause
 
 
 def _has_visual_content(page: object) -> bool:

@@ -8,12 +8,12 @@ from typing import cast
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
-from business_core.documents import PageContent
+from business_core.documents import CorpusScope, DocumentManifest, PageContent, chunk_pages
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
-from graph_service.business.document_store import DocumentStore
+from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import get_document_store, ingest_document_work
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
 from graph_service.business.jobs import (
@@ -95,6 +95,16 @@ def _blank_pdf_pages(page_count: int) -> bytes:
     return content
 
 
+def _text_pdf_pages(page_count: int) -> bytes:
+    pdf = fitz.open()
+    for page_number in range(1, page_count + 1):
+        page = pdf.new_page()
+        page.insert_text((72, 72), f'Public source text on page {page_number}.')
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
 @pytest.mark.asyncio
 async def test_business_api_requires_bearer_token():
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
@@ -169,6 +179,106 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert document['page_count'] == 1
     assert document['chunk_count'] == 1
     assert document['unresolved_pages'] == []
+    assert document['integrity_report'] == {
+        'declared_page_count': 1,
+        'declared_page_count_verified': True,
+        'parsed_page_count': 1,
+        'missing_pages': [],
+        'duplicate_text_pages': [],
+        'empty_text_pages': [],
+        'visual_pages': [],
+        'unresolved_visual_pages': [],
+        'structure_complete': True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ingestion_is_blocked_when_integrity_report_has_missing_pages(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('incomplete.pdf', _text_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    pages = document.pages[:1]
+    scope = CorpusScope(
+        corpus_id=document.corpus_id,
+        group_id=document.group_id,
+        display_name=document.corpus_id,
+    )
+    chunks = chunk_pages(pages, scope=scope, parser_version=document.parser_version)
+    incomplete = document_store.update(
+        document.model_copy(update={'pages': pages, 'chunks': chunks})
+    )
+
+    assert incomplete.integrity_report is not None
+    assert incomplete.integrity_report.missing_pages == [2]
+    response = await client.post(f'/api/v1/documents/{document_id}/ingest')
+
+    assert response.status_code == 409
+    assert 'missing pages: [2]' in response.json()['detail']
+    assert job_queue.list_jobs(job_type='document_ingest') == []
+
+
+def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
+    database_path = str(tmp_path / 'business.db')
+    storage_path = str(tmp_path / 'documents')
+    document_store = DocumentStore(database_path, storage_path)
+    page = PageContent(document_id='legacy-book', page_number=1, text='Legacy source text.')
+    scope = CorpusScope(corpus_id='books', group_id='books-graph', display_name='books')
+    chunks = chunk_pages([page], scope=scope, parser_version='legacy-parser')
+    manifest = DocumentManifest(
+        document_id='legacy-book',
+        file_name='legacy.pdf',
+        file_sha256='a' * 64,
+        parser_version='legacy-parser',
+        page_count=1,
+        status='parsed',
+    )
+    document_store.save(
+        StoredDocument(
+            **manifest.model_dump(),
+            corpus_id=scope.corpus_id,
+            group_id=scope.group_id,
+            storage_key='legacy-book.pdf',
+            pages=[page],
+            chunks=chunks,
+        )
+    )
+    legacy_payload = json.loads(
+        document_store._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?', ('legacy-book',)
+        ).fetchone()['payload']
+    )
+    del legacy_payload['integrity_report']
+    document_store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (json.dumps(legacy_payload), 'legacy-book'),
+    )
+    document_store.close()
+
+    migrated_store = DocumentStore(database_path, storage_path)
+    migrated = migrated_store.get('legacy-book')
+    assert migrated is not None
+    assert migrated.integrity_report is not None
+    assert migrated.integrity_report.declared_page_count == 1
+    assert migrated.integrity_report.declared_page_count_verified is False
+    persisted_payload = json.loads(
+        migrated_store._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?', ('legacy-book',)
+        ).fetchone()['payload']
+    )
+    assert persisted_payload['integrity_report']['structure_complete'] is True
+    migrated_store.close()
 
 
 @pytest.mark.asyncio

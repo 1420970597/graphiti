@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'reac
 import { createRoot } from 'react-dom/client'
 import {
   Activity, AlertCircle, ArrowRight, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight,
-  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map, Network,
+  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon, Network,
   PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
 } from 'lucide-react'
@@ -27,7 +27,7 @@ import {
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
-  { id: 'scenarios', label: '场景库', icon: Map },
+  { id: 'scenarios', label: '场景库', icon: MapIcon },
   { id: 'documents', label: '文档与图谱', icon: BookOpenText },
   { id: 'generation', label: '数据生成', icon: Sparkles },
   { id: 'review', label: '审核与评分', icon: ClipboardCheck },
@@ -1521,6 +1521,13 @@ function DocumentDetailView({
   }, [document.document_id])
 
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
+  const integrity = document.integrity_report
+  const missingPages = integrity?.missing_pages ?? []
+  const duplicateTextPages = integrity?.duplicate_text_pages ?? []
+  const emptyTextPages = integrity?.empty_text_pages ?? []
+  const unresolvedVisualPages = integrity?.unresolved_visual_pages ?? []
+  const structureComplete = integrity?.structure_complete === true
+  const declaredPagesLabel = integrity?.declared_page_count_verified ? 'PDF 声明' : '文档记录'
   const pagesPerView = 20
   const pageCount = pages.length
   const pageStart = pageOffset * pagesPerView
@@ -1619,6 +1626,19 @@ function DocumentDetailView({
       <div><strong>授权说明</strong><span>{document.authorization_note || '未登记'}</span></div>
       <div><strong>SHA-256</strong><span>{document.file_sha256}</span></div>
     </div>
+    {integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
+      <div className="document-integrity-heading">
+        <div><h3>解析完整性</h3><span>{declaredPagesLabel} {integrity.declared_page_count} 页 · 实际解析 {integrity.parsed_page_count} 页</span></div>
+        <Tag size="sm" variant={structureComplete ? 'success' : 'warning'} text={structureComplete ? '页码结构完整' : '需要检查'} />
+      </div>
+      <div className="document-integrity-findings">
+        <div><strong>缺失页码</strong><span>{missingPages.length ? missingPages.join('、') : '无'}</span></div>
+        <div><strong>重复文本页</strong><span>{duplicateTextPages.length ? duplicateTextPages.join('、') : '无'}</span></div>
+        <div><strong>文本为空</strong><span>{emptyTextPages.length ? emptyTextPages.join('、') : '无'}</span></div>
+        <div><strong>未完成视觉识别</strong><span>{unresolvedVisualPages.length ? unresolvedVisualPages.join('、') : '无'}</span></div>
+        <div><strong>含视觉内容</strong><span>{integrity.visual_pages?.length ?? 0} 页</span></div>
+      </div>
+    </section>}
     <section className="document-pages-section">
       <div className="panel-heading">
         <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。待识别页支持批量提交视觉识别。</p></div>
