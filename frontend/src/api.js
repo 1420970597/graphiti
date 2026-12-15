@@ -145,6 +145,9 @@ export const documentsApi = {
     const query = corpusId ? `?corpus_id=${encodeURIComponent(corpusId)}` : ''
     return request(`/documents${query}`)
   },
+  get(documentId) {
+    return request(`/documents/${encodeURIComponent(documentId)}`)
+  },
   async upload(file, metadata) {
     const parameters = new URLSearchParams(metadata)
     const token = sessionStorage.getItem('graphitiBusinessToken')

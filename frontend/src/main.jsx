@@ -1,8 +1,8 @@
 import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, AlertCircle, ArrowRight, BookOpenText, Check, ChevronDown, ClipboardCheck,
-  Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map, Network,
+  Activity, AlertCircle, ArrowRight, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight,
+  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map, Network,
   PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
 } from 'lucide-react'
@@ -63,6 +63,10 @@ const statusAppearance = {
   failed: ['处理失败', 'danger'],
   parsed: ['待入图谱', 'neutral'],
   not_started: ['待入图谱', 'neutral'],
+  not_required: ['无需 OCR', 'neutral'],
+  pending: ['待 OCR', 'warning'],
+  unresolved: ['待识别', 'warning'],
+  not_applicable: ['无图像内容', 'neutral'],
 }
 
 function StatusTag({ status, label }) {
@@ -119,11 +123,16 @@ function App() {
   const [documentCorpus, setDocumentCorpus] = useState('')
   const [documentCorpusInput, setDocumentCorpusInput] = useState('')
   const [documentTab, setDocumentTab] = useState('documents')
+  const [documentDetailOpen, setDocumentDetailOpen] = useState(false)
+  const [documentDetailId, setDocumentDetailId] = useState('')
+  const [documentDetail, setDocumentDetail] = useState(null)
+  const [documentDetailState, setDocumentDetailState] = useState({ loading: false, error: '' })
+  const [detailPageOffset, setDetailPageOffset] = useState(0)
+  const [selectedDetailPageNumber, setSelectedDetailPageNumber] = useState(1)
   const [graphScope, setGraphScope] = useState('public-books')
   const [graphQuery, setGraphQuery] = useState('')
   const [graphResults, setGraphResults] = useState(null)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
-  const [expandedDocument, setExpandedDocument] = useState('')
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentSaving, setDocumentSaving] = useState(false)
   const [documentError, setDocumentError] = useState('')
@@ -158,6 +167,7 @@ function App() {
   const [exportTaskId, setExportTaskId] = useState('')
   const [includeThink, setIncludeThink] = useState(true)
   const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+  const documentDetailRequest = React.useRef(0)
 
   const currentNav = navigation.find((item) => item.id === page)
 
@@ -355,6 +365,44 @@ function App() {
     }).catch((error) => setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` }))
   }
 
+  async function refreshDocumentDetails(documentId = documentDetailId) {
+    if (!documentId) return
+    const requestId = documentDetailRequest.current + 1
+    documentDetailRequest.current = requestId
+    setDocumentDetailState({ loading: true, error: '' })
+    try {
+      const result = await documentsApi.get(documentId)
+      if (documentDetailRequest.current !== requestId) return
+      const pages = result.pages ?? []
+      setDocumentDetail(result)
+      setSelectedDetailPageNumber((current) => pages.some((item) => item.page_number === current)
+        ? current
+        : pages[0]?.page_number ?? 1)
+      setDocumentDetailState({ loading: false, error: '' })
+    } catch (error) {
+      if (documentDetailRequest.current === requestId) {
+        setDocumentDetailState({ loading: false, error: `读取文档详情失败：${error.message}` })
+      }
+    }
+  }
+
+  async function openDocumentDetails(documentId) {
+    setDocumentDetailOpen(true)
+    setDocumentDetailId(documentId)
+    setDocumentDetail(null)
+    setDetailPageOffset(0)
+    setSelectedDetailPageNumber(1)
+    await refreshDocumentDetails(documentId)
+  }
+
+  function closeDocumentDetails() {
+    documentDetailRequest.current += 1
+    setDocumentDetailOpen(false)
+    setDocumentDetailId('')
+    setDocumentDetail(null)
+    setDocumentDetailState({ loading: false, error: '' })
+  }
+
   async function searchGraph(event) {
     event.preventDefault()
     const scope = graphScope.trim()
@@ -507,10 +555,10 @@ function App() {
     try {
       await documentsApi.enrichPage(documentId, pageNumber)
       setToast(`第 ${pageNumber} 页识别已完成`)
-      reloadDocuments()
+      await Promise.all([reloadDocuments(), refreshDocumentDetails(documentId)])
     } catch (error) {
       setToast(`第 ${pageNumber} 页识别失败：${error.message}`)
-      reloadDocuments()
+      await Promise.all([reloadDocuments(), refreshDocumentDetails(documentId)])
     }
   }
 
@@ -911,7 +959,6 @@ function App() {
                 {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
                 {!documentState.loading && !documentState.error && visibleDocuments.map((document) => {
                   const unresolved = document.unresolved_pages ?? []
-                  const detailsOpen = expandedDocument === document.document_id
                   const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
                   return <React.Fragment key={document.document_id}>
                     <TableRow>
@@ -921,14 +968,10 @@ function App() {
                       <TableCell>{document.chunk_count}</TableCell>
                       <TableCell><StatusTag status={status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
                       <TableCell className="row-actions">
-                        {unresolved.length > 0 && document.ingest_status !== 'completed' && <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => setExpandedDocument(detailsOpen ? '' : document.document_id)}>{detailsOpen ? '收起页面' : `逐页识别 ${unresolved.length}`}</Button>}
+                        <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => openDocumentDetails(document.document_id)}>查看详情</Button>
                         {document.parse_status === 'parsed' && document.ingest_status !== 'completed' && <Button variant="primary" size="small" onClick={() => ingestDocument(document)}>写入图谱</Button>}
                       </TableCell>
                     </TableRow>
-                    {detailsOpen && <TableRow><TableCell colSpan={6} className="page-detail-cell">
-                      <div className="page-detail-heading"><strong>待确认页面</strong><span>每次发送单页图像前都会要求再次确认。</span></div>
-                      <div className="page-actions">{unresolved.map((pageNumber) => <div className="page-action" key={pageNumber}><span>第 {pageNumber} 页</span><Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => enrichPage(document.document_id, pageNumber)}>确认并识别</Button></div>)}</div>
-                    </TableCell></TableRow>}
                   </React.Fragment>
                 })}
                 {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的 PDF。登记公开出版资料并注明授权依据后开始解析。</EmptyRow>}
@@ -979,6 +1022,25 @@ function App() {
             </section>
           </TabsContent>
         </Tabs>
+        {documentDetailOpen && <Modal
+          title={documentDetail?.title || documentDetail?.file_name || '文档详情'}
+          description="查看解析器信息、页级识别状态和带页码的文本及图像描述。"
+          className="document-detail-modal"
+          onClose={closeDocumentDetails}
+        >
+          {documentDetailState.loading && !documentDetail && <div className="loading-state">正在读取文档详情与页面内容…</div>}
+          {documentDetailState.error && <div className="detail-error-row"><Callout variant="danger" title="文档详情不可用" description={documentDetailState.error} /><Button variant="secondary" size="small" onClick={() => refreshDocumentDetails()}>重试</Button></div>}
+          {documentDetail && <DocumentDetailView
+            document={documentDetail}
+            loading={documentDetailState.loading}
+            pageOffset={detailPageOffset}
+            onPageOffsetChange={setDetailPageOffset}
+            selectedPageNumber={selectedDetailPageNumber}
+            onSelectedPageChange={setSelectedDetailPageNumber}
+            onRefresh={() => refreshDocumentDetails()}
+            onEnrichPage={enrichPage}
+          />}
+        </Modal>}
         {documentDialogOpen && <Modal title="登记公开资料 PDF" description="来源、授权依据和语料范围会随文档保留。" onClose={() => setDocumentDialogOpen(false)}>
           <form className="form-grid" onSubmit={uploadDocument}>
             <Field label="PDF 文件"><Input name="file" type="file" accept="application/pdf,.pdf" required /></Field>
@@ -1198,11 +1260,96 @@ function DropdownField({ label, value, onValueChange, options, required = false 
   return <FormControl className="field-control"><Label id={`${fieldId}-label`}>{label}</Label><Select value={value} onValueChange={onValueChange} required={required}><SelectTrigger id={fieldId} aria-labelledby={`${fieldId}-label`}><SelectValue /></SelectTrigger><SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></FormControl>
 }
 
-function Modal({ title, description, onClose, closeDisabled = false, children }) {
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}><section className="modal-panel" role="dialog" aria-modal="true" aria-label={title}>
+function Modal({ title, description, onClose, closeDisabled = false, className = '', children }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}><section className={`modal-panel ${className}`} role="dialog" aria-modal="true" aria-label={title}>
     <div className="modal-heading"><div><h2>{title}</h2><p>{description}</p></div><IconButton icon={<X size={18} />} aria-label="关闭对话框" variant="tertiary" onClick={onClose} disabled={closeDisabled} /></div>
     {children}
   </section></div>
+}
+
+function DocumentDetailView({
+  document,
+  loading,
+  pageOffset,
+  onPageOffsetChange,
+  selectedPageNumber,
+  onSelectedPageChange,
+  onRefresh,
+  onEnrichPage,
+}) {
+  const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
+  const pagesPerView = 20
+  const pageCount = pages.length
+  const pageStart = pageOffset * pagesPerView
+  const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
+  const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
+  const canEnrich = document.ingest_status === 'not_started'
+  const pageNeedsEnrichment = (page) => (
+    ['pending', 'failed'].includes(page.ocr_status)
+    || ['unresolved', 'failed'].includes(page.image_status)
+  )
+
+  function showPageBatch(offset) {
+    onPageOffsetChange(offset)
+    const firstPage = pages[offset * pagesPerView]
+    if (firstPage) onSelectedPageChange(firstPage.page_number)
+  }
+
+  return <div className="document-detail-content">
+    <div className="document-detail-toolbar">
+      <div className="document-detail-meta">
+        <span>{document.author || '作者未登记'}</span>
+        <span>解析器 {document.parser_version || '未知'}</span>
+        <span>{document.page_count} 页 · {document.chunks?.length ?? 0} 个片段</span>
+        <span>解析状态 <StatusTag status={document.status} label={document.status === 'parsed' ? '已解析' : undefined} /></span>
+        <span>图谱状态 <StatusTag status={document.ingest_status} /></span>
+      </div>
+      <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} disabled={loading} onClick={onRefresh}>刷新详情</Button>
+    </div>
+    <div className="document-detail-provenance">
+      <div><strong>文档 ID</strong><span>{document.document_id}</span></div>
+      <div><strong>语料 / 图谱范围</strong><span>{document.corpus_id} / {document.group_id}</span></div>
+      <div><strong>来源</strong><span>{document.source_url || '未登记来源 URL'}</span></div>
+      <div><strong>授权说明</strong><span>{document.authorization_note || '未登记'}</span></div>
+      <div><strong>SHA-256</strong><span>{document.file_sha256}</span></div>
+    </div>
+    <section className="document-pages-section">
+      <div className="panel-heading">
+        <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。</p></div>
+        <span className="toolbar-count">{pageCount} 页</span>
+      </div>
+      <DataTable headers={['页码', 'OCR 状态', '图像状态', '置信度', '文本长度', '操作']}>
+        {visiblePages.map((page) => <TableRow key={page.page_number} className={selectedPageNumber === page.page_number ? 'selected-row' : ''}>
+          <TableCell>第 {page.page_number} 页</TableCell>
+          <TableCell><StatusTag status={page.ocr_status} /></TableCell>
+          <TableCell><StatusTag status={page.image_status} /></TableCell>
+          <TableCell>{page.ocr_confidence == null ? '—' : `${(page.ocr_confidence * 100).toFixed(0)}%`}</TableCell>
+          <TableCell>{page.text?.length ?? 0} 字</TableCell>
+          <TableCell><Button variant={selectedPageNumber === page.page_number ? 'primary' : 'secondary'} size="small" onClick={() => onSelectedPageChange(page.page_number)}>查看内容</Button></TableCell>
+        </TableRow>)}
+        {!pageCount && <EmptyRow colSpan={6}>服务端没有返回页面解析记录。</EmptyRow>}
+      </DataTable>
+      {pageCount > pagesPerView && <div className="page-batch-controls">
+        <span>显示第 {pageStart + 1}–{Math.min(pageStart + pagesPerView, pageCount)} 页，共 {pageCount} 页</span>
+        <div>
+          <IconButton icon={<ChevronLeft size={15} />} aria-label="上一组页面" title="上一组页面" variant="secondary" disabled={pageOffset === 0} onClick={() => showPageBatch(pageOffset - 1)} />
+          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组页面" title="下一组页面" variant="secondary" disabled={pageStart + pagesPerView >= pageCount} onClick={() => showPageBatch(pageOffset + 1)} />
+        </div>
+      </div>}
+    </section>
+    {selectedPage && <section className="selected-page-content">
+      <div className="panel-heading">
+        <div><h3>第 {selectedPage.page_number} 页内容</h3><p>OCR {selectedPage.ocr_confidence == null ? '置信度未提供' : `置信度 ${(selectedPage.ocr_confidence * 100).toFixed(0)}%`}{selectedPage.enrichment_model_id ? ` · 识别模型 ${selectedPage.enrichment_model_id}` : ''}</p></div>
+        {canEnrich && pageNeedsEnrichment(selectedPage) && <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} onClick={() => onEnrichPage(document.document_id, selectedPage.page_number)}>确认并识别本页</Button>}
+      </div>
+      <div className="page-content-columns">
+        <article className="page-content-block"><h4>页面文本</h4><pre>{selectedPage.text || '本页未提取到可显示文本。'}</pre></article>
+        <article className="page-content-block"><h4>图像描述</h4><pre>{selectedPage.image_description || '本页尚无图像描述。'}</pre></article>
+      </div>
+      {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
+      {!canEnrich && pageNeedsEnrichment(selectedPage) && <Callout variant="warning" title="页面不可重新识别" description="图谱摄取已经开始，服务端不再接受页面内容变更，以免来源证据与已写入图谱不一致。" />}
+    </section>}
+  </div>
 }
 
 function PlaceholderPanel({ title, description }) {
