@@ -953,7 +953,7 @@ function App() {
                   {graphResults.relations.map((relation) => <article className="graph-relation" key={relation.uuid}>
                     <div className="graph-relation-heading"><span>{relation.source_name || relation.source_node_uuid}</span><ArrowRight size={15} /><strong>{relation.name}</strong><ArrowRight size={15} /><span>{relation.target_name || relation.target_node_uuid}</span></div>
                     <p>{relation.fact}</p>
-                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
                     {relation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
                   </article>)}
                   {graphResults.relations.length === 0 && <div className="empty-state">当前检索没有返回关系。</div>}
@@ -1087,7 +1087,7 @@ function App() {
             <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
             {selectedSample.think && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
             <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
-            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.document_id ?? ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
+            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.source_title || ref.document_id || ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
             <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">模拟数据 {selectedSample.metadata?.simulated === true ? '已确认' : '未确认'} · 场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
           </div>
           <div className="review-actions">

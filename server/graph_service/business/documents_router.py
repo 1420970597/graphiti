@@ -7,10 +7,6 @@ from hashlib import sha256
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, ValidationError
-
 from business_core.documents import (
     CorpusScope,
     DocumentChunk,
@@ -20,6 +16,12 @@ from business_core.documents import (
     sha256_bytes,
 )
 from business_core.parsers import PyMuPdfPageParser
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
+from pydantic import BaseModel, Field, ValidationError
+
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -32,8 +34,6 @@ from graph_service.business.graph_ingestion import ingest_document_chunk
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphitiDep
-from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]

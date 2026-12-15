@@ -1,9 +1,8 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
-
 from graphiti_core.utils.datetime_utils import utc_now
+from pydantic import BaseModel, Field
 
 
 class Result(BaseModel):

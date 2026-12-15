@@ -96,6 +96,7 @@ class EvidenceRef(BaseModel):
     kind: Literal['document_chunk', 'graph_node', 'graph_edge', 'episode', 'scenario_field']
     source_id: str = Field(min_length=1, max_length=300)
     document_id: str | None = Field(default=None, max_length=200)
+    source_title: str | None = Field(default=None, max_length=500)
     page_start: int | None = Field(default=None, ge=1)
     page_end: int | None = Field(default=None, ge=1)
     field_path: str | None = Field(default=None, max_length=500)

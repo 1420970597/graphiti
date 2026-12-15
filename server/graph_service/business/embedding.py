@@ -5,9 +5,8 @@ from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any, cast
 
-from openai import AsyncOpenAI
-
 from graphiti_core.embedder.client import EMBEDDING_DIM, EmbedderClient
+from openai import AsyncOpenAI
 
 
 @lru_cache(maxsize=2)

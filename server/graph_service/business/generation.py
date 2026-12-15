@@ -9,8 +9,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -20,9 +18,11 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from graphiti_core.search.search_config import SearchScope
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.repository import BusinessRepository
-from graphiti_core.search.search_config import SearchScope
 
 LLMCall = Callable[[str], Awaitable[str]]
 
@@ -433,6 +433,7 @@ class GenerationService:
                     kind='graph_edge',
                     source_id=edge.uuid,
                     document_id=source.document_id,
+                    source_title=source.source_title,
                     page_start=source.page_start,
                     page_end=source.page_end,
                     excerpt=edge.fact[:10_000],
@@ -479,6 +480,7 @@ class GenerationService:
             kind='episode',
             source_id=episode.uuid,
             document_id=document_id,
+            source_title=document.title or document.file_name,
             page_start=page_start,
             page_end=page_end,
             excerpt=episode.content[:10_000],

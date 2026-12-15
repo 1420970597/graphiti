@@ -4,9 +4,8 @@ import base64
 import json
 from functools import lru_cache
 
-from openai import OpenAI
-
 from business_core.documents import PageContent
+from openai import OpenAI
 
 
 @lru_cache(maxsize=2)

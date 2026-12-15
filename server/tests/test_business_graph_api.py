@@ -104,9 +104,19 @@ class FakeDocumentStore:
 
     def get(self, document_id):
         if document_id == 'document-1':
-            return SimpleNamespace(group_id=self.graph_scope, corpus_id=self.corpus_id)
+            return SimpleNamespace(
+                group_id=self.graph_scope,
+                corpus_id=self.corpus_id,
+                title='Public fleet manual',
+                file_name='fleet-manual.pdf',
+            )
         if document_id == 'private-document':
-            return SimpleNamespace(group_id=self.graph_scope, corpus_id='restricted-books')
+            return SimpleNamespace(
+                group_id=self.graph_scope,
+                corpus_id='restricted-books',
+                title='Restricted manual',
+                file_name='restricted.pdf',
+            )
         return None
 
 
@@ -130,6 +140,7 @@ async def test_graph_search_returns_relation_provenance(client):
     assert payload['relations'][0]['evidence'][0] == {
         'episode_id': 'episode-1',
         'document_id': 'document-1',
+        'source_title': 'Public fleet manual',
         'page_start': 7,
         'page_end': 8,
         'excerpt': 'Verified source excerpt',

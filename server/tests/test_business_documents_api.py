@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
+from business_core.documents import PageContent
 from httpx import ASGITransport, AsyncClient
 
-from business_core.documents import PageContent
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore

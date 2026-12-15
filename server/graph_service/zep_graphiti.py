@@ -1,10 +1,6 @@
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
-
-from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
-from graph_service.config import ZepEnvDep
-from graph_service.dto import FactResult
 from graphiti_core import Graphiti  # type: ignore
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 from graphiti_core.driver.driver import GraphDriver  # type: ignore
@@ -20,6 +16,10 @@ from graphiti_core.llm_client import (  # type: ignore
 from graphiti_core.llm_client.openai_base_client import DEFAULT_MODEL  # type: ignore
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.nodes import EntityNode  # type: ignore
+
+from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
+from graph_service.config import ZepEnvDep
+from graph_service.dto import FactResult
 
 
 class ZepGraphiti(Graphiti):

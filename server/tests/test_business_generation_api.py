@@ -5,9 +5,6 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -18,6 +15,9 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
@@ -75,7 +75,12 @@ class FakeDocumentStore:
     def get(self, document_id):
         if document_id != 'book-1':
             return None
-        return SimpleNamespace(group_id='books-graph', corpus_id='books')
+        return SimpleNamespace(
+            group_id='books-graph',
+            corpus_id='books',
+            title='Public book',
+            file_name='public-book.pdf',
+        )
 
 
 @pytest.fixture
@@ -153,6 +158,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert sample.provenance.graph_version.startswith('evidence-sha256:')
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
+    assert all(ref.source_title == 'Public book' for ref in sample.evidence)
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
 
 
