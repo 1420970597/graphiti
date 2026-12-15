@@ -1,0 +1,704 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+_FINAL_STAGES = frozenset({'review', 'completed'})
+
+
+class JobStatus(StrEnum):
+    QUEUED = 'queued'
+    RUNNING = 'running'
+    RETRY_WAIT = 'retry_wait'
+    SUCCEEDED = 'succeeded'
+    FAILED = 'failed'
+    CANCELLED = 'cancelled'
+
+
+class Job(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    job_id: UUID
+    job_type: str
+    payload: dict[str, Any]
+    status: JobStatus
+    attempt: int = Field(ge=0)
+    max_attempts: int = Field(ge=1)
+    progress: int = Field(ge=0, le=100)
+    stage: str | None = None
+    error: str | None = None
+    result: dict[str, Any] | None = None
+    domain_reconciled: bool = False
+    idempotency_key: str | None = None
+    lease_owner: str | None = None
+    lease_token: str | None = None
+    lease_expires_at: datetime | None = None
+    cancellation_requested: bool
+    available_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class JobEvent(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    event_id: int
+    job_id: UUID
+    event_type: str
+    status: JobStatus
+    stage: str | None = None
+    progress: int = Field(ge=0, le=100)
+    attempt: int = Field(ge=0)
+    detail: dict[str, Any] | None = None
+    occurred_at: datetime
+
+
+class JobQueueError(Exception):
+    """Base error raised by the persistent job queue."""
+
+
+class JobNotFoundError(JobQueueError):
+    pass
+
+
+class IdempotencyConflictError(JobQueueError):
+    pass
+
+
+class LeaseLostError(JobQueueError):
+    pass
+
+
+class JobCancelledError(JobQueueError):
+    pass
+
+
+class SQLiteJobQueue:
+    """SQLite-backed queue for durable jobs in a single-writer deployment."""
+
+    def __init__(self, database_path: str = 'business.db', *, busy_timeout_ms: int = 10_000):
+        if busy_timeout_ms < 0:
+            raise ValueError('busy_timeout_ms must be non-negative')
+        self.database_path = database_path
+        if database_path != ':memory:':
+            Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(
+            database_path,
+            timeout=busy_timeout_ms / 1000,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute('PRAGMA foreign_keys = ON')
+        self._connection.execute(f'PRAGMA busy_timeout = {busy_timeout_ms}')
+        if database_path != ':memory:':
+            self._connection.execute('PRAGMA journal_mode = WAL')
+        self._initialize()
+
+    def _initialize(self) -> None:
+        with self._lock:
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS business_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    max_attempts INTEGER NOT NULL,
+                    progress INTEGER NOT NULL,
+                    stage TEXT,
+                    error TEXT,
+                    result TEXT,
+                    domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                    idempotency_key TEXT UNIQUE,
+                    lease_owner TEXT,
+                    lease_token TEXT,
+                    lease_expires_at TEXT,
+                    cancellation_requested INTEGER NOT NULL,
+                    available_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS business_jobs_ready
+                ON business_jobs(status, available_at, created_at);
+                CREATE INDEX IF NOT EXISTS business_jobs_expired_lease
+                ON business_jobs(status, lease_expires_at);
+                CREATE TABLE IF NOT EXISTS business_job_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    stage TEXT,
+                    progress INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    detail TEXT,
+                    occurred_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS business_job_events_job
+                ON business_job_events(job_id, event_id);
+                """
+            )
+            columns = {
+                row['name']
+                for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+            }
+            if 'result' not in columns:
+                self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
+            if 'domain_reconciled' not in columns:
+                self._connection.execute(
+                    'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
+                    'INTEGER NOT NULL DEFAULT 0'
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def __enter__(self) -> SQLiteJobQueue:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def enqueue(
+        self,
+        job_type: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        max_attempts: int = 3,
+        now: datetime | None = None,
+    ) -> Job:
+        if not job_type or len(job_type) > 100:
+            raise ValueError('job_type must contain 1 to 100 characters')
+        if not isinstance(payload, dict):
+            raise ValueError('payload must be a JSON object')
+        if max_attempts < 1:
+            raise ValueError('max_attempts must be at least 1')
+        if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 200):
+            raise ValueError('idempotency_key must contain 1 to 200 characters')
+
+        payload_json = _canonical_json(payload)
+        request_hash = hashlib.sha256(f'{job_type}\n{payload_json}'.encode()).hexdigest()
+        timestamp = _iso(now or _utc_now())
+        job_id = uuid4()
+
+        with self._transaction() as connection:
+            if idempotency_key is not None:
+                existing = connection.execute(
+                    'SELECT * FROM business_jobs WHERE idempotency_key = ?',
+                    (idempotency_key,),
+                ).fetchone()
+                if existing:
+                    if existing['request_hash'] != request_hash:
+                        raise IdempotencyConflictError(
+                            'idempotency key is already bound to a different job request'
+                        )
+                    return self._job_from_row(existing)
+
+            connection.execute(
+                'INSERT INTO business_jobs '
+                '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+                'progress, stage, error, result, domain_reconciled, idempotency_key, lease_owner, lease_token, '
+                'lease_expires_at, cancellation_requested, available_at, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(job_id),
+                    job_type,
+                    payload_json,
+                    request_hash,
+                    JobStatus.QUEUED.value,
+                    0,
+                    max_attempts,
+                    0,
+                    None,
+                    None,
+                    None,
+                    0,
+                    idempotency_key,
+                    None,
+                    None,
+                    None,
+                    0,
+                    timestamp,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            row = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (str(job_id),)
+            ).fetchone()
+            self._append_event(connection, row, 'enqueued', now=timestamp)
+            return self._job_from_row(row)
+
+    def get(self, job_id: UUID | str) -> Job:
+        with self._lock:
+            row = self._connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (str(job_id),)
+            ).fetchone()
+        if row is None:
+            raise JobNotFoundError('job not found')
+        return self._job_from_row(row)
+
+    def claim_next(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: float = 60,
+        now: datetime | None = None,
+    ) -> Job | None:
+        if not worker_id or len(worker_id) > 200:
+            raise ValueError('worker_id must contain 1 to 200 characters')
+        if lease_seconds <= 0:
+            raise ValueError('lease_seconds must be positive')
+        current_time = now or _utc_now()
+        current = _iso(current_time)
+        expiry = _iso(current_time + timedelta(seconds=lease_seconds))
+        with self._transaction() as connection:
+            expired = connection.execute(
+                'SELECT * FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
+                (JobStatus.RUNNING.value, current),
+            ).fetchall()
+            for row in expired:
+                if row['cancellation_requested']:
+                    self._set_terminal(
+                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                    )
+                elif row['attempt'] >= row['max_attempts']:
+                    self._set_terminal(
+                        connection,
+                        row,
+                        JobStatus.FAILED,
+                        'failed',
+                        error='worker lease expired after the final attempt',
+                        now=current,
+                    )
+
+            row = connection.execute(
+                'SELECT * FROM business_jobs WHERE cancellation_requested = 0 AND '
+                '((status IN (?, ?) AND available_at <= ?) OR '
+                '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts)) '
+                'ORDER BY created_at, job_id LIMIT 1',
+                (
+                    JobStatus.QUEUED.value,
+                    JobStatus.RETRY_WAIT.value,
+                    current,
+                    JobStatus.RUNNING.value,
+                    current,
+                ),
+            ).fetchone()
+            if row is None:
+                return None
+
+            previous_status = JobStatus(row['status'])
+            lease_token = str(uuid4())
+            next_attempt = row['attempt'] + 1
+            connection.execute(
+                'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
+                'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
+                (
+                    JobStatus.RUNNING.value,
+                    next_attempt,
+                    worker_id,
+                    lease_token,
+                    expiry,
+                    current,
+                    row['job_id'],
+                ),
+            )
+            claimed = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            event_type = 'lease_reclaimed' if previous_status is JobStatus.RUNNING else 'claimed'
+            self._append_event(connection, claimed, event_type, now=current)
+            return self._job_from_row(claimed)
+
+    def renew_lease(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 60,
+        now: datetime | None = None,
+    ) -> Job:
+        if lease_seconds <= 0:
+            raise ValueError('lease_seconds must be positive')
+        current_time = now or _utc_now()
+        current = _iso(current_time)
+        expiry = _iso(current_time + timedelta(seconds=lease_seconds))
+        with self._transaction() as connection:
+            row = self._require_lease(connection, job_id, lease_token, current)
+            if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                cancelled = True
+            else:
+                cancelled = False
+                connection.execute(
+                    'UPDATE business_jobs SET lease_expires_at = ?, updated_at = ? '
+                    'WHERE job_id = ?',
+                    (expiry, current, row['job_id']),
+                )
+        job = self.get(job_id)
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+        return job
+
+    def update_progress(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        *,
+        stage: str,
+        progress: int,
+        detail: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> Job:
+        if not stage or len(stage) > 100:
+            raise ValueError('stage must contain 1 to 100 characters')
+        if not 0 <= progress <= 100:
+            raise ValueError('progress must be between 0 and 100')
+        detail_json = _canonical_json(detail) if detail is not None else None
+        current = _iso(now or _utc_now())
+        with self._transaction() as connection:
+            row = self._require_lease(connection, job_id, lease_token, current)
+            if row['cancellation_requested'] and stage not in _FINAL_STAGES:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                cancelled = True
+            else:
+                cancelled = False
+                if progress < row['progress']:
+                    raise ValueError('progress cannot move backwards')
+                connection.execute(
+                    'UPDATE business_jobs SET stage = ?, progress = ?, updated_at = ? '
+                    'WHERE job_id = ?',
+                    (stage, progress, current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection, updated, 'progress', detail_json=detail_json, now=current
+                )
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+        return self.get(job_id)
+
+    def check_cancelled(self, job_id: UUID | str, lease_token: str) -> None:
+        current = _iso(_utc_now())
+        with self._transaction() as connection:
+            row = self._require_lease(connection, job_id, lease_token, current)
+            if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                cancelled = True
+            else:
+                cancelled = False
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+        current = _iso(now or _utc_now())
+        with self._transaction() as connection:
+            row = self._get_row(connection, job_id)
+            status = JobStatus(row['status'])
+            if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
+                return self._job_from_row(row)
+            if status is JobStatus.RUNNING:
+                if row['stage'] in _FINAL_STAGES:
+                    return self._job_from_row(row)
+                if not row['cancellation_requested']:
+                    connection.execute(
+                        'UPDATE business_jobs SET cancellation_requested = 1, updated_at = ? '
+                        'WHERE job_id = ?',
+                        (current, row['job_id']),
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    self._append_event(connection, updated, 'cancellation_requested', now=current)
+            else:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+        return self.get(job_id)
+
+    def complete(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        *,
+        result: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> Job:
+        current = _iso(now or _utc_now())
+        result_json = _canonical_json(result) if result is not None else None
+        with self._transaction() as connection:
+            row = self._require_lease(connection, job_id, lease_token, current)
+            connection.execute(
+                'UPDATE business_jobs SET status = ?, progress = 100, error = NULL, '
+                'result = ?, domain_reconciled = 0, cancellation_requested = 0, '
+                'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
+                'updated_at = ? WHERE job_id = ?',
+                (JobStatus.SUCCEEDED.value, result_json, current, row['job_id']),
+            )
+            completed = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            self._append_event(connection, completed, 'succeeded', now=current)
+        return self.get(job_id)
+
+    def fail(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        error: str,
+        *,
+        retryable: bool = True,
+        retry_delay_seconds: float = 0,
+        now: datetime | None = None,
+    ) -> Job:
+        if retry_delay_seconds < 0:
+            raise ValueError('retry_delay_seconds must be non-negative')
+        current_time = now or _utc_now()
+        current = _iso(current_time)
+        with self._transaction() as connection:
+            row = self._require_lease(connection, job_id, lease_token, current)
+            if row['cancellation_requested']:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+            elif retryable and row['attempt'] < row['max_attempts']:
+                next_attempt_at = _iso(current_time + timedelta(seconds=retry_delay_seconds))
+                connection.execute(
+                    'UPDATE business_jobs SET status = ?, error = ?, available_at = ?, '
+                    'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
+                    'updated_at = ? WHERE job_id = ?',
+                    (
+                        JobStatus.RETRY_WAIT.value,
+                        error[:4000],
+                        next_attempt_at,
+                        current,
+                        row['job_id'],
+                    ),
+                )
+                retrying = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(connection, retrying, 'retry_scheduled', now=current)
+            else:
+                self._set_terminal(
+                    connection,
+                    row,
+                    JobStatus.FAILED,
+                    'failed',
+                    error=error,
+                    now=current,
+                )
+        return self.get(job_id)
+
+    def list_events(self, job_id: UUID | str) -> list[JobEvent]:
+        with self._lock:
+            self._get_row(self._connection, job_id)
+            rows = self._connection.execute(
+                'SELECT * FROM business_job_events WHERE job_id = ? ORDER BY event_id',
+                (str(job_id),),
+            ).fetchall()
+        return [self._event_from_row(row) for row in rows]
+
+    def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
+        if not 1 <= limit <= 1000:
+            raise ValueError('limit must be between 1 and 1000')
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT * FROM business_jobs WHERE domain_reconciled = 0 '
+                'AND status IN (?, ?, ?) ORDER BY updated_at, job_id LIMIT ?',
+                (
+                    JobStatus.SUCCEEDED.value,
+                    JobStatus.FAILED.value,
+                    JobStatus.CANCELLED.value,
+                    limit,
+                ),
+            ).fetchall()
+        return [self._job_from_row(row) for row in rows]
+
+    def mark_domain_reconciled(self, job_id: UUID | str) -> Job:
+        with self._transaction() as connection:
+            row = self._get_row(connection, job_id)
+            if row['status'] not in {
+                JobStatus.SUCCEEDED.value,
+                JobStatus.FAILED.value,
+                JobStatus.CANCELLED.value,
+            }:
+                raise ValueError('only terminal jobs can be reconciled')
+            connection.execute(
+                'UPDATE business_jobs SET domain_reconciled = 1, updated_at = ? '
+                'WHERE job_id = ?',
+                (_iso(_utc_now()), row['job_id']),
+            )
+        return self.get(job_id)
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                yield self._connection
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    @staticmethod
+    def _get_row(connection: sqlite3.Connection, job_id: UUID | str) -> sqlite3.Row:
+        row = connection.execute(
+            'SELECT * FROM business_jobs WHERE job_id = ?', (str(job_id),)
+        ).fetchone()
+        if row is None:
+            raise JobNotFoundError('job not found')
+        return row
+
+    @classmethod
+    def _require_lease(
+        cls,
+        connection: sqlite3.Connection,
+        job_id: UUID | str,
+        lease_token: str,
+        now: str,
+    ) -> sqlite3.Row:
+        row = cls._get_row(connection, job_id)
+        if (
+            row['status'] != JobStatus.RUNNING.value
+            or row['lease_token'] != lease_token
+            or row['lease_expires_at'] is None
+            or row['lease_expires_at'] <= now
+        ):
+            raise LeaseLostError('job lease is no longer owned by this worker')
+        return row
+
+    @classmethod
+    def _set_terminal(
+        cls,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        status: JobStatus,
+        event_type: str,
+        *,
+        error: str | None = None,
+        now: str,
+    ) -> None:
+        connection.execute(
+            'UPDATE business_jobs SET status = ?, error = ?, domain_reconciled = 0, lease_owner = NULL, '
+            'lease_token = NULL, lease_expires_at = NULL, cancellation_requested = ?, '
+            'updated_at = ? WHERE job_id = ?',
+            (
+                status.value,
+                error[:4000] if error else None,
+                int(status is JobStatus.CANCELLED),
+                now,
+                row['job_id'],
+            ),
+        )
+        updated = connection.execute(
+            'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+        ).fetchone()
+        cls._append_event(connection, updated, event_type, now=now)
+
+    @staticmethod
+    def _append_event(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        event_type: str,
+        *,
+        detail_json: str | None = None,
+        now: str,
+    ) -> None:
+        connection.execute(
+            'INSERT INTO business_job_events '
+            '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                row['job_id'],
+                event_type,
+                row['status'],
+                row['stage'],
+                row['progress'],
+                row['attempt'],
+                detail_json,
+                now,
+            ),
+        )
+
+    @staticmethod
+    def _job_from_row(row: sqlite3.Row) -> Job:
+        return Job(
+            job_id=UUID(row['job_id']),
+            job_type=row['job_type'],
+            payload=json.loads(row['payload']),
+            status=JobStatus(row['status']),
+            attempt=row['attempt'],
+            max_attempts=row['max_attempts'],
+            progress=row['progress'],
+            stage=row['stage'],
+            error=row['error'],
+            result=json.loads(row['result']) if row['result'] else None,
+            domain_reconciled=bool(row['domain_reconciled']),
+            idempotency_key=row['idempotency_key'],
+            lease_owner=row['lease_owner'],
+            lease_token=row['lease_token'],
+            lease_expires_at=_parse_datetime(row['lease_expires_at']),
+            cancellation_requested=bool(row['cancellation_requested']),
+            available_at=datetime.fromisoformat(row['available_at']),
+            created_at=datetime.fromisoformat(row['created_at']),
+            updated_at=datetime.fromisoformat(row['updated_at']),
+        )
+
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> JobEvent:
+        return JobEvent(
+            event_id=row['event_id'],
+            job_id=UUID(row['job_id']),
+            event_type=row['event_type'],
+            status=JobStatus(row['status']),
+            stage=row['stage'],
+            progress=row['progress'],
+            attempt=row['attempt'],
+            detail=json.loads(row['detail']) if row['detail'] else None,
+            occurred_at=datetime.fromisoformat(row['occurred_at']),
+        )
+
+
+def _canonical_json(value: dict[str, Any]) -> str:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError('value must contain valid JSON data') from error
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError('timestamps must be timezone-aware')
+    return value.astimezone(UTC).isoformat(timespec='microseconds')
+
+
+def _parse_datetime(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value is not None else None

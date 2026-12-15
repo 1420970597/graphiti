@@ -7,9 +7,9 @@ from fastapi.responses import JSONResponse
 
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
-from graph_service.business.generation import DatasetSampleRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
+from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.config import get_settings
@@ -18,9 +18,7 @@ from graph_service.zep_graphiti import initialize_graphiti
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    get_document_store().recover_interrupted_ingestions()
-    business_repository = get_business_repository()
-    DatasetSampleRepository(business_repository).recover_interrupted_tasks(business_repository)
+    get_document_store()
     await initialize_graphiti(get_settings())
     yield
 
@@ -36,6 +34,7 @@ app = FastAPI(
 app.include_router(business_router)
 app.include_router(documents_router)
 app.include_router(generation_router)
+app.include_router(jobs_router)
 app.include_router(graph_router)
 
 

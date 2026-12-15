@@ -39,11 +39,15 @@ async def client(repository):
 def test_scenario_requires_explicit_simulated_marker():
     with pytest.raises(ValueError):
         ScenarioTemplateCreate(name='Real data', simulated=False)
+    with pytest.raises(ValueError):
+        ScenarioTemplateCreate.model_validate({'name': 'Unmarked data'})
 
 
 def test_template_versions_and_snapshots_are_immutable(repository):
     template = repository.create_template(
-        ScenarioTemplateCreate(name='Training scenario', initial_situation={'area': 'north'})
+        ScenarioTemplateCreate(
+            name='Training scenario', initial_situation={'area': 'north'}, simulated=True
+        )
     )
     with pytest.raises(ValueError, match='published'):
         repository.create_snapshot(
@@ -58,9 +62,15 @@ def test_template_versions_and_snapshots_are_immutable(repository):
             overrides={'initial_situation': {'area': 'west'}},
         )
     )
+    assert snapshot.simulated is True
+    persisted_snapshot = repository.get_snapshot(snapshot.scenario_id, snapshot.snapshot_version)
+    assert persisted_snapshot is not None
+    assert persisted_snapshot.simulated is True
     next_version = repository.create_template_version(
         template.template_id,
-        ScenarioTemplateCreate(name='Updated scenario', initial_situation={'area': 'south'}),
+        ScenarioTemplateCreate(
+            name='Updated scenario', initial_situation={'area': 'south'}, simulated=True
+        ),
     )
 
     assert next_version.version == 2
@@ -71,7 +81,9 @@ def test_template_versions_and_snapshots_are_immutable(repository):
 
 
 def test_snapshot_rejects_overriding_simulation_metadata(repository):
-    template = repository.create_template(ScenarioTemplateCreate(name='Training scenario'))
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Training scenario', simulated=True)
+    )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     with pytest.raises(ValueError, match='non-editable'):
         repository.create_snapshot(
@@ -84,7 +96,9 @@ def test_snapshot_rejects_overriding_simulation_metadata(repository):
 
 
 def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
-    template = repository.create_template(ScenarioTemplateCreate(name='Training scenario'))
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Training scenario', simulated=True)
+    )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
@@ -127,7 +141,9 @@ def test_audit_log_is_append_only_and_hash_linked(repository):
 def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
     database_path = tmp_path / 'business.db'
     repository = BusinessRepository(str(database_path))
-    template = repository.create_template(ScenarioTemplateCreate(name='Persistent scenario'))
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Persistent scenario', simulated=True)
+    )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(template_id=template.template_id, template_version=1)
@@ -152,7 +168,7 @@ def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
 async def test_scenario_api_rejects_unmarked_and_unpublished_data(client):
     unmarked = await client.post(
         '/api/v1/scenarios/templates',
-        json={'name': 'Unmarked', 'simulated': False},
+        json={'name': 'Unmarked'},
     )
     created = await client.post(
         '/api/v1/scenarios/templates',
@@ -214,7 +230,9 @@ async def test_task_api_freezes_scenario_reference(client):
 
 @pytest.mark.asyncio
 async def test_task_api_enforces_assigned_graph_scopes(client, repository):
-    template = repository.create_template(ScenarioTemplateCreate(name='Scoped scenario'))
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Scoped scenario', simulated=True)
+    )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(template_id=template.template_id, template_version=1)

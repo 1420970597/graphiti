@@ -41,6 +41,39 @@ services:
     ports:
       - "127.0.0.1:8010:8000"
 
+  business-worker:
+    env_file:
+      - .llm_config
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    working_dir: /workspace/server
+    volumes:
+      - .:/workspace
+      - business_dev_data:/data
+    environment:
+      UV_PROJECT_ENVIRONMENT: /opt/server-venv
+      GRAPHITI_TELEMETRY_ENABLED: "false"
+      PYTHONPATH: /workspace:/workspace/server
+      BUSINESS_DATABASE_PATH: /data/business.db
+      BUSINESS_STORAGE_PATH: /data/documents
+      FASTEMBED_CACHE_PATH: /data/models
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
+      GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: testpass
+      DB_BACKEND: neo4j
+    command: ["/opt/server-venv/bin/python", "-m", "graph_service.business.worker"]
+    depends_on:
+      - business-api
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/opt/server-venv/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   app-dev:
     env_file:
       - .llm_config

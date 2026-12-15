@@ -4,6 +4,9 @@ import json
 from typing import Annotated
 from uuid import UUID
 
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from pydantic import ValidationError
+
 from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
@@ -15,9 +18,6 @@ from business_core.datasets import (
     validate_dpo_preference,
     validate_sample,
 )
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import ValidationError
-
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -31,17 +31,16 @@ from graph_service.business.generation import (
     DatasetSampleRepository,
     ExportRequest,
     GenerationRequest,
-    GenerationResult,
-    GenerationService,
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
     scenario_field_evidence,
     score_candidates,
 )
+from graph_service.business.jobs import IdempotencyConflictError
+from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep
-from graph_service.zep_graphiti import ZepGraphitiDep
 
 router = APIRouter(
     prefix='/api/v1', tags=['generation'], dependencies=[Depends(get_business_principal)]
@@ -61,51 +60,58 @@ DatasetSampleRepositoryDep = Annotated[
 
 @router.post(
     '/tasks/{task_id}/generate',
-    response_model=GenerationResult,
-    status_code=status.HTTP_200_OK,
+    response_model=JobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def generate_task_samples(
     task_id: UUID,
     request: GenerationRequest,
     business_repository: BusinessRepositoryDep,
-    sample_repository: DatasetSampleRepositoryDep,
-    graphiti: ZepGraphitiDep,
-    document_store: DocumentStoreDep,
     settings: ZepEnvDep,
     principal: BusinessPrincipalDep,
-) -> GenerationResult:
+    queue: JobQueueDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
+) -> JobResponse:
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for generation')
     task = business_repository.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail='dataset task not found')
     require_graph_scope(principal, task.graph_scope)
-    service = GenerationService(
-        business_repository=business_repository,
-        sample_repository=sample_repository,
-        graphiti=graphiti,
-        document_store=document_store,
-        allowed_corpus_ids=(
-            None if principal.can_access_all_scopes else principal.corpus_ids or set()
-        ),
-        llm_call=OpenAICompatibleGenerator(
-            api_key=settings.openai_api_key,
-            base_url=settings.openai_base_url,
-            model_id=settings.model_name,
-        ),
-        model_id=settings.model_name,
+    snapshot = business_repository.get_snapshot(
+        task.scenario_id, task.scenario_snapshot_version
     )
+    if snapshot is None or not snapshot.simulated:
+        raise HTTPException(status_code=422, detail='task must reference a simulated scenario')
+    payload = {
+        'task_id': str(task_id),
+        'request': request.model_dump(mode='json'),
+        'graph_scope': task.graph_scope,
+        'corpus_ids': sorted(principal.corpus_ids or []) if not principal.can_access_all_scopes else [],
+        'all_scopes': principal.can_access_all_scopes,
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+        'actor': principal.subject,
+    }
     try:
-        return await service.generate(str(task_id), request)
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(
-            status_code=502, detail='external model or graph retrieval failed'
-        ) from error
+        job = queue.enqueue(
+            'dataset_generation',
+            payload,
+            idempotency_key=idempotency_key,
+        )
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JobResponse(
+        job_id=job.job_id,
+        job_type=job.job_type,
+        task_id=str(task_id),
+        status=job.status.value,
+        progress=job.progress,
+        stage=job.stage,
+        error=job.error,
+        result=job.result,
+    )
 
 
 @router.get('/samples', response_model=list[DatasetSample])

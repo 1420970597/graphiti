@@ -1,21 +1,26 @@
 import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
+from typing import cast
 
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
-from business_core.documents import PageContent
 from httpx import ASGITransport, AsyncClient
 
+from business_core.documents import PageContent
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store
+from graph_service.business.documents_router import get_document_store, ingest_document_work
+from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
+from graph_service.business.jobs import LeaseLostError, SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 from graph_service.config import get_settings
-from graph_service.zep_graphiti import get_graphiti
+from graph_service.zep_graphiti import ZepGraphiti, get_graphiti
 
 
 @pytest.fixture
@@ -25,15 +30,35 @@ def document_store(tmp_path):
     store.close()
 
 
+@pytest.fixture
+def repository(document_store):
+    value = BusinessRepository(document_store.database_path)
+    yield value
+    value.close()
+
+
+@pytest.fixture
+def job_queue(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    yield queue
+    queue.close()
+
+
 @pytest_asyncio.fixture
-async def client(document_store) -> AsyncIterator[AsyncClient]:
+async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
     app.dependency_overrides[get_document_store] = lambda: document_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    app.dependency_overrides[get_job_queue] = lambda: job_queue
+    app.dependency_overrides[_get_document_store] = lambda: document_store
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
         yield value
     app.dependency_overrides.pop(get_document_store, None)
+    app.dependency_overrides.pop(get_business_repository, None)
+    app.dependency_overrides.pop(get_job_queue, None)
+    app.dependency_overrides.pop(_get_document_store, None)
     app.dependency_overrides.pop(get_business_principal, None)
 
 
@@ -367,6 +392,22 @@ def test_graph_scope_pins_embedding_model_and_dimension(document_store):
 
 
 @pytest.mark.asyncio
+async def test_graph_scope_rejects_preexisting_vector_dimensions():
+    class Driver:
+        async def execute_query(self, query, **kwargs):
+            if 'Entity' in query:
+                return ([{'dimension': 384}], [], None)
+            return ([], [], None)
+
+    graphiti = cast(ZepGraphiti, SimpleNamespace(driver=Driver()))
+
+    with pytest.raises(ValueError, match='existing vectors with dimensions 384'):
+        await validate_graph_embedding_dimension(
+            graphiti, 'legacy-scope', expected_dimension=4096
+        )
+
+
+@pytest.mark.asyncio
 async def test_document_ingest_status_persists_immutable_model_updates(client, document_store):
     uploaded = await client.post(
         '/api/v1/documents',
@@ -385,6 +426,110 @@ async def test_document_ingest_status_persists_immutable_model_updates(client, d
     assert processing.ingest_status == 'processing'
     assert completed.ingest_status == 'completed'
     assert document_store.get(document_id).ingest_status == 'completed'
+
+
+@pytest.mark.asyncio
+async def test_document_ingestion_is_queued_and_can_be_cancelled(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('queued.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+
+    queued = await client.post(f'/api/v1/documents/{document_id}/ingest')
+
+    assert queued.status_code == 202
+    assert queued.json()['status'] == 'queued'
+    assert queued.json()['document_id'] == document_id
+    assert document_store.get(document_id).ingest_status == 'not_started'
+    job = job_queue.get(queued.json()['job_id'])
+    assert job.job_type == 'document_ingest'
+    assert job.payload['corpus_id'] == 'public-books'
+    assert 'api_key' not in job.payload
+
+    cancelled = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')
+
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert document_store.get(document_id).ingest_status == 'failed'
+
+
+@pytest.mark.asyncio
+async def test_document_ingest_without_idempotency_key_can_be_retried(
+    client, document_store
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('retry.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    first = await client.post(f'/api/v1/documents/{document_id}/ingest')
+    await client.post(f'/api/v1/jobs/{first.json()["job_id"]}/cancel')
+
+    retried = await client.post(f'/api/v1/documents/{document_id}/ingest')
+
+    assert first.status_code == retried.status_code == 202
+    assert first.json()['job_id'] != retried.json()['job_id']
+
+
+@pytest.mark.asyncio
+async def test_stale_ingestion_worker_does_not_mark_document_failed(
+    client, document_store, monkeypatch
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('lease.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+
+    async def validate_dimension(*_, **__):
+        return None
+
+    monkeypatch.setattr(
+        documents_router_module, 'validate_graph_embedding_dimension', validate_dimension
+    )
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            embedding_model_id='test-embedding',
+            graphiti_embedding_model='test-embedding',
+            embedding_base_url='https://embedding.example/v1',
+        ),
+    )
+
+    def lose_lease(*_):
+        raise LeaseLostError('lease reclaimed')
+
+    with pytest.raises(LeaseLostError, match='lease reclaimed'):
+        await ingest_document_work(
+            document_id,
+            document_store,
+            cast(ZepGraphiti, SimpleNamespace()),
+            allow_unresolved_pages=False,
+            on_progress=lose_lease,
+        )
+
+    stored = document_store.get(document_id)
+    assert stored.ingest_status == 'processing'
+    assert stored.ingest_error is None
 
 
 @pytest.mark.asyncio

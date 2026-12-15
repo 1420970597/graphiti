@@ -35,6 +35,14 @@ from graph_service.business.generation_router import (
     get_dataset_sample_repository,
     router,
 )
+from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs_router import (
+    _get_document_store,
+    get_job_queue,
+)
+from graph_service.business.jobs_router import (
+    router as jobs_router,
+)
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioTemplateCreate,
@@ -126,6 +134,7 @@ def app_state():
             name='Simulated sample',
             initial_situation={'area': 'simulated-area'},
             forces=[{'unit': 'simulated-unit'}],
+            simulated=True,
         )
     )
     repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
@@ -343,8 +352,10 @@ async def _unexpected_llm_call(_: str) -> str:
 @pytest.fixture
 def api_app(app_state, monkeypatch):
     repository, samples, _, _ = app_state
+    queue = SQLiteJobQueue(':memory:')
     api = FastAPI()
     api.include_router(router)
+    api.include_router(jobs_router)
     api.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='reviewer-1',
         roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
@@ -354,9 +365,12 @@ def api_app(app_state, monkeypatch):
     api.dependency_overrides[get_business_repository] = lambda: repository
     api.dependency_overrides[get_dataset_sample_repository] = lambda: samples
     api.dependency_overrides[get_document_store] = FakeDocumentStore
+    api.dependency_overrides[_get_document_store] = FakeDocumentStore
+    api.dependency_overrides[get_job_queue] = lambda: queue
     api.dependency_overrides[get_settings] = lambda: FakeSettings()
     api.dependency_overrides[get_graphiti] = lambda: FakeGraphiti()
-    return api
+    yield api
+    queue.close()
 
 
 @pytest_asyncio.fixture
@@ -366,23 +380,48 @@ async def client(api_app):
 
 
 @pytest.mark.asyncio
-async def test_generation_endpoint_runs_scoped_single_turn_pipeline(client, app_state, monkeypatch):
-    _, samples, snapshot, task = app_state
-    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据证据整理。', '模拟回答。'])
-
-    class FakeGenerator:
-        async def __call__(self, prompt: str) -> str:
-            return next(outputs)
-
-    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, app_state):
+    repository, samples, snapshot, task = app_state
     response = await client.post(
         f'/api/v1/tasks/{task.task_id}/generate',
         json=generation_request(snapshot).model_dump(mode='json'),
     )
 
-    assert response.status_code == 200
-    assert response.json()['status'] == TaskStatus.REVIEW.value
-    assert len(samples.list(task_id=str(task.task_id))) == 1
+    assert response.status_code == 202
+    assert response.json()['status'] == 'queued'
+    assert response.json()['task_id'] == str(task.task_id)
+    assert response.json()['job_id']
+    assert samples.list(task_id=str(task.task_id)) == []
+
+    job_id = response.json()['job_id']
+    visible = await client.get(f'/api/v1/jobs/{job_id}')
+    events = await client.get(f'/api/v1/jobs/{job_id}/events')
+    cancelled = await client.post(f'/api/v1/jobs/{job_id}/cancel')
+
+    assert visible.status_code == 200, visible.text
+    assert visible.json()['status'] == 'queued'
+    assert events.status_code == 200
+    assert events.json()[0]['event_type'] == 'enqueued'
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_generation_idempotency_key_is_optional_and_respected(client, app_state):
+    _, _, snapshot, task = app_state
+    body = generation_request(snapshot).model_dump(mode='json')
+    headers = {'Idempotency-Key': 'generation-request-1'}
+
+    first = await client.post(f'/api/v1/tasks/{task.task_id}/generate', json=body, headers=headers)
+    repeated = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate', json=body, headers=headers
+    )
+    new_request = await client.post(f'/api/v1/tasks/{task.task_id}/generate', json=body)
+
+    assert first.status_code == repeated.status_code == new_request.status_code == 202
+    assert first.json()['job_id'] == repeated.json()['job_id']
+    assert new_request.json()['job_id'] != first.json()['job_id']
 
 
 @pytest.mark.asyncio

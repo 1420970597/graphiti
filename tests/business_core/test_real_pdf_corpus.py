@@ -1,6 +1,7 @@
 from io import BytesIO
 from pathlib import Path
 
+import pymupdf
 import pytest
 from pypdf import PdfReader
 
@@ -20,11 +21,20 @@ def test_user_pdf_is_fully_readable_with_page_and_hash_provenance(pdf_path: Path
     document_id = sha256_bytes(pdf_bytes)
 
     pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=document_id)
+    source = pymupdf.open(stream=pdf_bytes, filetype='pdf')
+    visual_pages = [
+        bool(page.get_images(full=True) or page.get_drawings()) for page in source
+    ]
+    source.close()
 
     assert expected_pages > 0
     assert len(pages) == expected_pages
     assert {page.document_id for page in pages} == {document_id}
     assert [page.page_number for page in pages] == list(range(1, expected_pages + 1))
+    assert all(
+        not has_visual_content or pages[index].image_status == 'unresolved'
+        for index, has_visual_content in enumerate(visual_pages)
+    )
     assert any(page.text or page.image_status == 'unresolved' for page in pages)
 
 

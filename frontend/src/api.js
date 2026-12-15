@@ -60,11 +60,21 @@ export const generationApi = {
   getTask(taskId) {
     return request(`/tasks/${encodeURIComponent(taskId)}`)
   },
-  generate(taskId, values) {
+  generate(taskId, values, idempotencyKey) {
     return request(`/tasks/${encodeURIComponent(taskId)}/generate`, {
       method: 'POST',
       body: JSON.stringify(values),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
     })
+  },
+}
+
+export const jobsApi = {
+  get(jobId) {
+    return request(`/jobs/${encodeURIComponent(jobId)}`)
+  },
+  cancel(jobId) {
+    return request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
   },
 }
 
@@ -169,9 +179,12 @@ export const documentsApi = {
   enrichPage(documentId, pageNumber) {
     return request(`/documents/${documentId}/pages/${pageNumber}/enrich`, { method: 'POST' })
   },
-  ingest(documentId, allowUnresolvedPages = false) {
+  ingest(documentId, allowUnresolvedPages = false, idempotencyKey) {
     const query = allowUnresolvedPages ? '?allow_unresolved_pages=true' : ''
-    return request(`/documents/${documentId}/ingest${query}`, { method: 'POST' })
+    return request(`/documents/${documentId}/ingest${query}`, {
+      method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+    })
   },
 }
 

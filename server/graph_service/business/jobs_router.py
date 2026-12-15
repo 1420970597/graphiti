@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from graph_service.business.auth import (
+    BusinessPrincipalDep,
+    get_business_principal,
+    require_graph_scope,
+    require_roles,
+)
+from graph_service.business.jobs import (
+    Job,
+    JobEvent,
+    JobNotFoundError,
+    SQLiteJobQueue,
+)
+from graph_service.business.models import TaskStatus
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.config import get_settings
+
+router = APIRouter(prefix='/api/v1', tags=['jobs'], dependencies=[Depends(get_business_principal)])
+
+
+class JobResponse(BaseModel):
+    job_id: UUID
+    job_type: str
+    task_id: str | None = None
+    document_id: str | None = None
+    status: str
+    progress: int
+    stage: str | None = None
+    error: str | None = None
+    result: dict[str, Any] | None = None
+
+
+@lru_cache
+def get_job_queue() -> SQLiteJobQueue:
+    settings = get_settings()
+    return SQLiteJobQueue(settings.business_database_path)
+
+
+JobQueueDep = Annotated[SQLiteJobQueue, Depends(get_job_queue)]
+
+
+def _get_document_store():
+    from graph_service.business.documents_router import get_document_store
+
+    return get_document_store()
+
+
+@router.get('/jobs/{job_id}', response_model=JobResponse)
+async def get_job(
+    job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep
+) -> JobResponse:
+    job = _get_job(queue, job_id)
+    _require_access(job, principal)
+    return _response(job)
+
+
+@router.get('/jobs/{job_id}/events', response_model=list[JobEvent])
+async def list_job_events(
+    job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep
+) -> list[JobEvent]:
+    job = _get_job(queue, job_id)
+    _require_access(job, principal)
+    return queue.list_events(job_id)
+
+
+@router.post(
+    '/jobs/{job_id}/cancel',
+    response_model=JobResponse,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def cancel_job(
+    job_id: UUID,
+    queue: JobQueueDep,
+    principal: BusinessPrincipalDep,
+    repository: Annotated[BusinessRepository, Depends(get_business_repository)],
+    document_store: Annotated[Any, Depends(_get_document_store)],
+) -> JobResponse:
+    job = _get_job(queue, job_id)
+    _require_access(job, principal)
+    try:
+        cancelled = queue.request_cancel(job_id)
+        if cancelled.status.value == 'cancelled':
+            task_id = cancelled.payload.get('task_id')
+            if isinstance(task_id, str):
+                task = repository.get_task(UUID(task_id))
+                if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+                    repository.update_task(
+                        task.task_id, TaskStatus.CANCELLED, task.progress, 'Cancelled by user'
+                    )
+            document_id = cancelled.payload.get('document_id')
+            if isinstance(document_id, str):
+                document = document_store.get(document_id)
+                if document and document.ingest_status != 'completed':
+                    document_store.set_ingest_status(
+                        document_id, 'failed', 'Ingestion cancelled by user'
+                    )
+            queue.mark_domain_reconciled(job_id)
+        return _response(cancelled)
+    except JobNotFoundError as error:
+        raise HTTPException(status_code=404, detail='job not found') from error
+
+
+def _get_job(queue: SQLiteJobQueue, job_id: UUID) -> Job:
+    try:
+        return queue.get(job_id)
+    except JobNotFoundError as error:
+        raise HTTPException(status_code=404, detail='job not found') from error
+
+
+def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
+    graph_scope = job.payload.get('graph_scope')
+    if not isinstance(graph_scope, str):
+        raise HTTPException(status_code=404, detail='job not found')
+    try:
+        require_graph_scope(principal, graph_scope)
+    except HTTPException as error:
+        raise HTTPException(status_code=404, detail='job not found') from error
+    if not principal.can_access_all_scopes:
+        if job.payload.get('all_scopes') is True:
+            raise HTTPException(status_code=404, detail='job not found')
+        corpus_ids = job.payload.get('corpus_ids')
+        if corpus_ids is None:
+            corpus_id = job.payload.get('corpus_id')
+            corpus_ids = [corpus_id] if isinstance(corpus_id, str) else None
+        if (
+            not isinstance(corpus_ids, list)
+            or not all(isinstance(item, str) for item in corpus_ids)
+            or not set(corpus_ids).issubset(principal.corpus_ids or set())
+        ):
+            raise HTTPException(status_code=404, detail='job not found')
+
+
+def _response(job: Job) -> JobResponse:
+    return JobResponse(
+        job_id=job.job_id,
+        job_type=job.job_type,
+        task_id=job.payload.get('task_id'),
+        document_id=job.payload.get('document_id'),
+        status=job.status.value,
+        progress=job.progress,
+        stage=job.stage,
+        error=job.error,
+        result=job.result,
+    )

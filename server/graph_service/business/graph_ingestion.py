@@ -4,11 +4,43 @@ from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from business_core.documents import DocumentChunk
+from graph_service.business.document_store import StoredDocument
+from graph_service.zep_graphiti import ZepGraphiti
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 
-from graph_service.business.document_store import StoredDocument
-from graph_service.zep_graphiti import ZepGraphiti
+_VECTOR_DIMENSION_QUERIES = (
+    'MATCH (node:Entity) WHERE node.group_id = $group_id '
+    'AND node.name_embedding IS NOT NULL '
+    'RETURN DISTINCT size(node.name_embedding) AS dimension',
+    'MATCH (node:Community) WHERE node.group_id = $group_id '
+    'AND node.name_embedding IS NOT NULL '
+    'RETURN DISTINCT size(node.name_embedding) AS dimension',
+    'MATCH ()-[edge:RELATES_TO]-() WHERE edge.group_id = $group_id '
+    'AND edge.fact_embedding IS NOT NULL '
+    'RETURN DISTINCT size(edge.fact_embedding) AS dimension',
+)
+
+
+async def validate_graph_embedding_dimension(
+    graphiti: ZepGraphiti, group_id: str, expected_dimension: int
+) -> None:
+    dimensions: set[int] = set()
+    for query in _VECTOR_DIMENSION_QUERIES:
+        records, _, _ = await graphiti.driver.execute_query(query, group_id=group_id)
+        dimensions.update(
+            record['dimension']
+            for record in records
+            if isinstance(record.get('dimension'), int)
+        )
+
+    incompatible = sorted(dimension for dimension in dimensions if dimension != expected_dimension)
+    if incompatible:
+        found = ', '.join(str(dimension) for dimension in incompatible)
+        raise ValueError(
+            f'graph scope contains existing vectors with dimensions {found}, but the configured '
+            f'embedding dimension is {expected_dimension}; use a new graph scope or rebuild it'
+        )
 
 
 async def ingest_document_chunk(

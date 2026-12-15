@@ -4,8 +4,9 @@ import base64
 import json
 from functools import lru_cache
 
-from business_core.documents import PageContent
 from openai import OpenAI
+
+from business_core.documents import PageContent
 
 
 @lru_cache(maxsize=2)
@@ -55,7 +56,7 @@ class OpenAICompatiblePageEnricher:
                             'type': 'text',
                             'text': (
                                 f'Document ID: {document_id}; page: {page_number}; '
-                                f'has embedded images: {has_embedded_images}.\n'
+                                f'contains image or vector content: {has_embedded_images}.\n'
                                 'Selectable text already extracted from this page follows. '
                                 'Transcribe missing visible text and retain relevant diagram '
                                 f'labels.\n{extracted_text[:12000]}'

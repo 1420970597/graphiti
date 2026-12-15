@@ -137,7 +137,7 @@ class PyMuPdfPageParser:
             pages: list[PageContent] = []
             for page_index, page in enumerate(document):
                 extracted_text = page.get_text('text')
-                has_embedded_images = bool(page.get_images(full=True))
+                has_embedded_images = _has_visual_content(page)
                 page_png = (
                     self._render_page(page)
                     if self._needs_render(extracted_text, has_embedded_images)
@@ -157,7 +157,7 @@ class PyMuPdfPageParser:
             document.close()
 
     def render_page(self, pdf_bytes: bytes, page_number: int) -> tuple[str, bytes, bool]:
-        """Return selectable text, a rendered page image, and embedded-image presence."""
+        """Return selectable text, rendered page image, and visual-content presence."""
         if not pdf_bytes.startswith(b'%PDF-'):
             raise ValueError('input does not have a PDF header')
         document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
@@ -168,7 +168,7 @@ class PyMuPdfPageParser:
             return (
                 page.get_text('text'),
                 self._render_page(page),
-                bool(page.get_images(full=True)),
+                _has_visual_content(page),
             )
         finally:
             document.close()
@@ -211,3 +211,10 @@ class PyMuPdfPageParser:
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
         raise RuntimeError('PDF parser returned zero pages in both PyMuPDF and pypdf') from cause
+
+
+def _has_visual_content(page: object) -> bool:
+    return bool(
+        page.get_images(full=True)  # type: ignore[union-attr]
+        or page.get_drawings()  # type: ignore[union-attr]
+    )

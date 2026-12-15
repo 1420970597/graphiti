@@ -46,7 +46,7 @@ class ScenarioTemplateInput(BusinessModel):
     constraints: list[str] = Field(default_factory=list)
     parameters: dict[str, Any] = Field(default_factory=dict)
     source_reference: str = Field(default='', max_length=500)
-    simulated: bool = True
+    simulated: bool
 
     @field_validator('simulated')
     @classmethod
@@ -87,7 +87,7 @@ class ScenarioSnapshot(BusinessModel):
     template_version: int
     snapshot_version: int
     data: dict[str, Any]
-    simulated: bool = True
+    simulated: bool
     created_at: datetime
 
 

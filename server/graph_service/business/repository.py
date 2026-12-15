@@ -281,6 +281,7 @@ class BusinessRepository:
             template_version=request.template_version,
             snapshot_version=snapshot_version,
             data=data,
+            simulated=data.get('simulated') is True,
             created_at=now,
         )
 
@@ -291,12 +292,14 @@ class BusinessRepository:
         ).fetchone()
         if not row:
             return None
+        data = json.loads(row['payload'])
         return ScenarioSnapshot(
             scenario_id=UUID(row['scenario_id']),
             template_id=UUID(row['template_id']),
             template_version=row['template_version'],
             snapshot_version=row['snapshot_version'],
-            data=json.loads(row['payload']),
+            data=data,
+            simulated=data.get('simulated') is True,
             created_at=datetime.fromisoformat(row['created_at']),
         )
 

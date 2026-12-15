@@ -44,6 +44,55 @@ services:
           cpus: "2.0"
           memory: 2G
 
+  business-worker:
+    image: graphiti-business-worker:local
+    build:
+      context: .
+      dockerfile: server/Dockerfile.business
+    environment:
+      GRAPHITI_TELEMETRY_ENABLED: "false"
+      LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL_ID: ${LLM_MODEL_ID:-}
+      EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
+      GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      FASTEMBED_CACHE_PATH: /data/models
+      DB_BACKEND: neo4j
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      BUSINESS_DATABASE_PATH: /data/business.db
+      BUSINESS_STORAGE_PATH: /data/documents
+    volumes:
+      - business_data:/data
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    command: ["python", "-m", "graph_service.business.worker"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=600m,noexec,nosuid
+    networks:
+      - graph
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
   web:
     image: graphiti-business-ui:local
     build:

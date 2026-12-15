@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import suppress
+from threading import Event
+from typing import Any
+from uuid import UUID
+
+import httpx
+from fastapi import HTTPException
+
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.documents_router import get_document_store, ingest_document_work
+from graph_service.business.generation import (
+    DatasetSampleRepository,
+    GenerationRequest,
+    GenerationService,
+    OpenAICompatibleGenerator,
+)
+from graph_service.business.jobs import (
+    Job,
+    JobCancelledError,
+    JobStatus,
+    LeaseLostError,
+    SQLiteJobQueue,
+)
+from graph_service.business.models import TaskStatus
+from graph_service.business.repository import BusinessRepository
+from graph_service.config import get_settings
+from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
+
+logger = logging.getLogger(__name__)
+LEASE_SECONDS = 180
+POLL_SECONDS = 1
+
+
+class BusinessJobWorker:
+    def __init__(
+        self,
+        *,
+        queue: SQLiteJobQueue,
+        business_repository: BusinessRepository,
+        document_store: DocumentStore,
+        settings: Any,
+        worker_id: str | None = None,
+    ) -> None:
+        self.queue = queue
+        self.business_repository = business_repository
+        self.document_store = document_store
+        self.settings = settings
+        self.worker_id = worker_id or f'business-worker-{os.getpid()}'
+
+    @staticmethod
+    def _token(job: Job) -> str:
+        if job.lease_token is None:
+            raise LeaseLostError('job lease token is missing')
+        return job.lease_token
+
+    def _check_job(self, job: Job, stop_requested: Event) -> None:
+        if stop_requested.is_set():
+            latest = self.queue.get(job.job_id)
+            if latest.status is JobStatus.CANCELLED:
+                raise JobCancelledError('job cancellation requested')
+            raise LeaseLostError('job execution lease was lost')
+        try:
+            self.queue.check_cancelled(job.job_id, self._token(job))
+        except LeaseLostError:
+            latest = self.queue.get(job.job_id)
+            if latest.status is JobStatus.CANCELLED:
+                raise JobCancelledError('job cancellation requested') from None
+            raise
+
+    async def run_forever(self) -> None:
+        await initialize_graphiti(self.settings)
+        while True:
+            if not await self.run_once():
+                await asyncio.sleep(POLL_SECONDS)
+
+    async def run_once(self) -> bool:
+        self._reconcile_terminal_jobs()
+        job = self.queue.claim_next(self.worker_id, lease_seconds=LEASE_SECONDS)
+        if job is None:
+            return False
+        cancelled = Event()
+        heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled))
+        try:
+            result = await self._dispatch(job, cancelled)
+            completed = self.queue.complete(job.job_id, self._token(job), result=result)
+            if completed.status is JobStatus.CANCELLED:
+                self._record_cancellation(job)
+            self.queue.mark_domain_reconciled(job.job_id)
+        except JobCancelledError:
+            with suppress(JobCancelledError, LeaseLostError):
+                self.queue.check_cancelled(job.job_id, self._token(job))
+            latest = self.queue.get(job.job_id)
+            if latest.status is JobStatus.CANCELLED:
+                self._record_cancellation(job)
+                self.queue.mark_domain_reconciled(job.job_id)
+            elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
+                self._reconcile_terminal_jobs()
+        except LeaseLostError:
+            latest = self.queue.get(job.job_id)
+            if latest.status is JobStatus.CANCELLED:
+                self._record_cancellation(job)
+                self.queue.mark_domain_reconciled(job.job_id)
+            elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
+                self._reconcile_terminal_jobs()
+        except Exception as error:
+            latest = self.queue.get(job.job_id)
+            if latest.status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED, JobStatus.FAILED}:
+                self._reconcile_terminal_jobs()
+            else:
+                public_error = _public_error(error)
+                retryable = _is_retryable(error)
+                try:
+                    failed = self.queue.fail(
+                        job.job_id,
+                        self._token(job),
+                        public_error,
+                        retryable=retryable,
+                        retry_delay_seconds=min(60, 5 * job.attempt),
+                    )
+                except LeaseLostError:
+                    self._reconcile_terminal_jobs()
+                else:
+                    self._sync_task_failure(job, failed)
+                    if failed.status in {
+                        JobStatus.SUCCEEDED,
+                        JobStatus.FAILED,
+                        JobStatus.CANCELLED,
+                    }:
+                        self._reconcile_terminal_jobs()
+                logger.warning(
+                    'business job %s failed on attempt %s with %s',
+                    job.job_id,
+                    job.attempt,
+                    type(error).__name__,
+                )
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+        return True
+
+    async def _dispatch(self, job: Job, cancelled: Event) -> dict[str, Any]:
+        if job.job_type == 'dataset_generation':
+            return await self._generate(job, cancelled)
+        if job.job_type == 'document_ingest':
+            return await self._ingest(job, cancelled)
+        raise ValueError('unsupported business job type')
+
+    async def _generate(self, job: Job, cancelled: Event) -> dict[str, Any]:
+        payload = job.payload
+        task_id = UUID(payload['task_id'])
+        task = self.business_repository.get_task(task_id)
+        if task is None or task.graph_scope != payload['graph_scope']:
+            raise ValueError('job task or graph scope is invalid')
+        if task.status in {
+            TaskStatus.QUESTION_GENERATION,
+            TaskStatus.THINK_GENERATION,
+            TaskStatus.ANSWER_GENERATION,
+        }:
+            self.business_repository.update_task(task_id, TaskStatus.QUEUED, 0)
+        request = GenerationRequest.model_validate(payload['request'])
+        model_id = payload['model_id']
+        generator = OpenAICompatibleGenerator(
+            api_key=self.settings.openai_api_key,
+            base_url=payload.get('base_url'),
+            model_id=model_id,
+        )
+        graphiti = _create_graphiti_client(self.settings)
+        try:
+            samples = DatasetSampleRepository(self.business_repository)
+            existing = samples.list(task_id=str(task_id))
+            if existing:
+                current_task = self.business_repository.get_task(task_id)
+                if current_task and current_task.status not in {
+                    TaskStatus.REVIEW,
+                    TaskStatus.COMPLETED,
+                    TaskStatus.CANCELLED,
+                    TaskStatus.FAILED,
+                }:
+                    self.business_repository.update_task(task_id, TaskStatus.REVIEW, 90)
+                result = {
+                    'task_id': str(task_id),
+                    'sample_ids': [sample.sample_id for sample in existing],
+                    'status': TaskStatus.REVIEW.value,
+                    'question_count': len(existing),
+                    'retrieved_evidence_count': sum(
+                        1 for sample in existing for ref in sample.evidence if ref.kind != 'scenario_field'
+                    ),
+                    'coverage_goals': request.coverage_goals,
+                    'coverage': [],
+                    'coverage_note': 'Recovered from samples persisted before worker interruption.',
+                }
+                return result
+
+            def check_cancelled() -> None:
+                self._check_job(job, cancelled)
+
+            def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
+                self.queue.update_progress(
+                    job.job_id,
+                    self._token(job),
+                    stage=stage,
+                    progress=value,
+                    detail=detail,
+                )
+
+            service = GenerationService(
+                business_repository=self.business_repository,
+                sample_repository=samples,
+                graphiti=graphiti,
+                document_store=self.document_store,
+                allowed_corpus_ids=(
+                    None if payload.get('all_scopes') else set(payload.get('corpus_ids', []))
+                ),
+                llm_call=generator,
+                model_id=model_id,
+                check_cancelled=check_cancelled,
+                on_progress=progress,
+                defer_task_failure=True,
+                job_id=str(job.job_id),
+                job_lease_token=self._token(job),
+            )
+            result = await service.generate(str(task_id), request)
+            return result.model_dump(mode='json')
+        finally:
+            await graphiti.close()
+
+    async def _ingest(self, job: Job, cancelled: Event) -> dict[str, Any]:
+        payload = job.payload
+        document = self.document_store.get(payload['document_id'])
+        if (
+            document is None
+            or document.group_id != payload['graph_scope']
+            or document.corpus_id != payload['corpus_id']
+        ):
+            raise ValueError('job document or scope is invalid')
+        graphiti = _create_graphiti_client(self.settings)
+        try:
+            def check_cancelled() -> None:
+                self._check_job(job, cancelled)
+
+            def progress(stage: str, value: int, detail: dict[str, int] | None) -> None:
+                self.queue.update_progress(
+                    job.job_id,
+                    self._token(job),
+                    stage=stage,
+                    progress=value,
+                    detail=detail,
+                )
+
+            summary = await ingest_document_work(
+                document.document_id,
+                self.document_store,
+                graphiti,
+                allow_unresolved_pages=bool(payload.get('allow_unresolved_pages')),
+                expected_embedding_profile_id=payload.get('embedding_profile_id'),
+                check_cancelled=check_cancelled,
+                on_progress=progress,
+            )
+            return summary.model_dump(mode='json')
+        finally:
+            await graphiti.close()
+
+    async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
+        while True:
+            await asyncio.sleep(LEASE_SECONDS / 3)
+            try:
+                await asyncio.to_thread(
+                    self.queue.renew_lease,
+                    job.job_id,
+                    self._token(job),
+                    lease_seconds=LEASE_SECONDS,
+                )
+            except JobCancelledError:
+                cancelled.set()
+                return
+            except LeaseLostError:
+                cancelled.set()
+                return
+
+    def _reconcile_terminal_jobs(self) -> None:
+        for job in self.queue.list_unreconciled_terminal_jobs():
+            try:
+                if job.status is JobStatus.CANCELLED:
+                    self._record_cancellation(job)
+                elif job.status is JobStatus.FAILED:
+                    self._sync_failed_job(job)
+                self.queue.mark_domain_reconciled(job.job_id)
+            except Exception:
+                logger.exception('could not reconcile domain state for job %s', job.job_id)
+
+    def _sync_failed_job(self, job: Job) -> None:
+        if job.job_type == 'dataset_generation':
+            self._sync_task_failure(job, job)
+        elif job.job_type == 'document_ingest':
+            self.document_store.set_ingest_status(
+                job.payload['document_id'], 'failed', job.error or 'Document ingestion failed'
+            )
+
+    def _record_cancellation(self, job: Job) -> None:
+        if job.job_type == 'dataset_generation':
+            try:
+                task = self.business_repository.get_task(UUID(job.payload['task_id']))
+                if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+                    self.business_repository.update_task(
+                        task.task_id, TaskStatus.CANCELLED, task.progress, 'Cancelled by user'
+                    )
+            except (KeyError, ValueError):
+                logger.warning('could not synchronize cancellation for job %s', job.job_id)
+        elif job.job_type == 'document_ingest':
+            self.document_store.set_ingest_status(
+                job.payload['document_id'], 'failed', 'Ingestion cancelled by user'
+            )
+
+    def _sync_task_failure(self, job: Job, failed: Job) -> None:
+        if job.job_type != 'dataset_generation':
+            return
+        try:
+            task = self.business_repository.get_task(UUID(job.payload['task_id']))
+            if task is None or task.status in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+                return
+            if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
+                self.business_repository.update_task(task.task_id, TaskStatus.QUEUED, 0)
+            elif failed.status is JobStatus.FAILED:
+                self.business_repository.update_task(
+                    task.task_id, TaskStatus.FAILED, task.progress, failed.error
+                )
+        except (KeyError, ValueError):
+            logger.warning('could not synchronize failure for job %s', job.job_id)
+
+
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, ValueError):
+        return False
+    if isinstance(error, HTTPException):
+        return error.status_code >= 500
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code >= 500 or error.response.status_code == 429
+    if isinstance(error, httpx.HTTPError):
+        return True
+    return not isinstance(error, KeyError | TypeError)
+
+
+def _public_error(error: Exception) -> str:
+    if isinstance(error, HTTPException) and isinstance(error.detail, str):
+        return error.detail[:1000]
+    if isinstance(error, ValueError):
+        return str(error)[:1000]
+    if isinstance(error, httpx.HTTPStatusError):
+        return f'external provider returned HTTP {error.response.status_code}'
+    return 'Task failed while calling the configured graph or model service'
+
+
+async def main() -> None:
+    settings = get_settings()
+    queue = SQLiteJobQueue(settings.business_database_path)
+    repository = BusinessRepository(settings.business_database_path)
+    document_store = get_document_store()
+    try:
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=repository,
+            document_store=document_store,
+            settings=settings,
+        )
+        async with await asyncio.start_server(_health_probe, '127.0.0.1', 8081):
+            await worker.run_forever()
+    finally:
+        queue.close()
+        repository.close()
+
+
+async def _health_probe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        await reader.read(1024)
+        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
+        await writer.drain()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())

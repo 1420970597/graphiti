@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from functools import lru_cache
 from hashlib import sha256
 from typing import Annotated
 from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field, ValidationError
 
 from business_core.documents import (
     CorpusScope,
@@ -16,12 +21,6 @@ from business_core.documents import (
     sha256_bytes,
 )
 from business_core.parsers import PyMuPdfPageParser
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.concurrency import run_in_threadpool
-from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
-from pydantic import BaseModel, Field, ValidationError
-
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -30,10 +29,21 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.graph_ingestion import ingest_document_chunk
+from graph_service.business.graph_ingestion import (
+    ingest_document_chunk,
+    validate_graph_embedding_dimension,
+)
+from graph_service.business.jobs import (
+    IdempotencyConflictError,
+    JobCancelledError,
+    LeaseLostError,
+)
+from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
-from graph_service.config import get_settings
-from graph_service.zep_graphiti import ZepGraphitiDep
+from graph_service.config import ZepEnvDep, get_settings
+from graph_service.zep_graphiti import ZepGraphiti
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
@@ -278,21 +288,82 @@ async def enrich_document_page(
 
 @router.post(
     '/documents/{document_id}/ingest',
-    response_model=DocumentSummary,
+    response_model=JobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def ingest_document(
     document_id: str,
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-    graphiti: ZepGraphitiDep,
+    settings: ZepEnvDep,
+    queue: JobQueueDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
     allow_unresolved_pages: bool = Query(default=False),
-) -> DocumentSummary:
+) -> JobResponse:
     document = repository.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    if not document.chunks:
+        raise HTTPException(status_code=422, detail='document has no extractable text chunks')
+    unresolved = _summary(document).unresolved_pages
+    if unresolved and not allow_unresolved_pages:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'{len(unresolved)} pages still need OCR or image review; enrich them first or '
+                'explicitly set allow_unresolved_pages=true to ingest extracted text only'
+            ),
+        )
+    payload = {
+        'document_id': document.document_id,
+        'allow_unresolved_pages': allow_unresolved_pages,
+        'graph_scope': document.group_id,
+        'corpus_id': document.corpus_id,
+        'actor': principal.subject,
+        'embedding_profile_id': sha256(
+            (
+                f'{settings.embedding_base_url or "fastembed-local"}\n'
+                f'{settings.embedding_model_id or settings.graphiti_embedding_model}\n'
+                f'{EMBEDDING_DIM}'
+            ).encode()
+        ).hexdigest(),
+    }
+    try:
+        job = queue.enqueue(
+            'document_ingest',
+            payload,
+            idempotency_key=idempotency_key,
+        )
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return JobResponse(
+        job_id=job.job_id,
+        job_type=job.job_type,
+        document_id=document.document_id,
+        status=job.status.value,
+        progress=job.progress,
+        stage=job.stage,
+        error=job.error,
+        result=job.result,
+    )
+
+
+async def ingest_document_work(
+    document_id: str,
+    repository: DocumentStore,
+    graphiti: ZepGraphiti,
+    *,
+    allow_unresolved_pages: bool,
+    expected_embedding_profile_id: str | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+    on_progress: Callable[[str, int, dict[str, int] | None], None] | None = None,
+) -> DocumentSummary:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
     if document.ingest_status == 'completed':
         return _summary(document)
     if not document.chunks:
@@ -313,6 +384,20 @@ async def ingest_document(
     embedding_profile_id = sha256(
         f'{embedding_endpoint}\n{embedding_model_id}\n{EMBEDDING_DIM}'.encode()
     ).hexdigest()
+    if (
+        expected_embedding_profile_id is not None
+        and embedding_profile_id != expected_embedding_profile_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail='embedding configuration changed after this job was queued; create a new job',
+        )
+    try:
+        await validate_graph_embedding_dimension(
+            graphiti, document.group_id, expected_dimension=EMBEDDING_DIM
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     try:
         repository.claim_embedding_profile(
             group_id=document.group_id,
@@ -326,9 +411,25 @@ async def ingest_document(
     repository.set_ingest_status(document_id, 'processing')
     failed_chunk: DocumentChunk | None = None
     try:
-        for chunk in document.chunks:
+        total_chunks = len(document.chunks)
+        if on_progress:
+            on_progress('ingesting', 5, {'completed_chunks': 0, 'total_chunks': total_chunks})
+        for index, chunk in enumerate(document.chunks):
+            if check_cancelled:
+                check_cancelled()
             failed_chunk = chunk
             await ingest_document_chunk(graphiti, document, chunk)
+            if on_progress:
+                on_progress(
+                    'ingesting',
+                    min(95, 5 + int((index + 1) * 90 / total_chunks)),
+                    {'completed_chunks': index + 1, 'total_chunks': total_chunks},
+                )
+    except JobCancelledError:
+        repository.set_ingest_status(document_id, 'failed', 'Ingestion cancelled by user')
+        raise
+    except LeaseLostError:
+        raise
     except Exception as error:
         if isinstance(error, ValidationError):
             try:
@@ -371,4 +472,6 @@ async def ingest_document(
         repository.set_ingest_status(document_id, 'failed', detail)
         raise HTTPException(status_code=failure_status, detail=detail) from None
     ingested = repository.set_ingest_status(document_id, 'completed')
+    if on_progress:
+        on_progress('completed', 100, {'completed_chunks': len(document.chunks), 'total_chunks': len(document.chunks)})
     return _summary(ingested or document)

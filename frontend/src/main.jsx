@@ -22,7 +22,7 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
 import {
-  authApi, datasetsApi, documentsApi, generationApi, graphApi, samplesApi, scenariosApi,
+  authApi, datasetsApi, documentsApi, generationApi, graphApi, jobsApi, samplesApi, scenariosApi,
 } from './api.js'
 
 const navigation = [
@@ -48,6 +48,9 @@ const statusAppearance = {
   approved: ['已通过', 'success'],
   rejected: ['已拒绝', 'danger'],
   queued: ['排队中', 'neutral'],
+  retry_wait: ['等待重试', 'warning'],
+  running: ['处理中', 'info'],
+  succeeded: ['已完成', 'success'],
   question_generation: ['生成问题', 'info'],
   think_generation: ['生成思维过程', 'info'],
   answer_generation: ['生成答案', 'info'],
@@ -69,9 +72,60 @@ const statusAppearance = {
   not_applicable: ['无图像内容', 'neutral'],
 }
 
+const JOB_STORAGE_KEY = 'graphitiBusinessJobs'
+const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
+const JOB_STAGE_LABELS = {
+  question_generation: '生成问题',
+  think_generation: '生成分析内容',
+  answer_generation: '生成答案',
+  document_ingestion: '写入图谱',
+  ingesting: '写入图谱',
+  parsing: '解析文档',
+  retry_wait: '等待自动重试',
+}
+
+function readStoredJobs() {
+  try {
+    const value = JSON.parse(localStorage.getItem(JOB_STORAGE_KEY) ?? '[]')
+    return Array.isArray(value) ? value.filter((job) => job && typeof job.job_id === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function isActiveJob(job) {
+  return ACTIVE_JOB_STATUSES.has(job?.status)
+}
+
+function describeJobStage(job) {
+  if (JOB_STAGE_LABELS[job.stage]) return JOB_STAGE_LABELS[job.stage]
+  if (job.stage) return job.stage
+  if (job.status === 'queued') return '等待工作进程领取'
+  if (job.status === 'retry_wait') return '等待自动重试'
+  if (job.status === 'running') return '正在处理'
+  return ''
+}
+
+function makeIdempotencyKey(prefix) {
+  const randomId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  return `${prefix}:${randomId}`
+}
+
 function StatusTag({ status, label }) {
   const [text, variant] = statusAppearance[status] ?? [status || '未知', 'neutral']
   return <Tag size="sm" variant={variant} text={label ?? text} />
+}
+
+function JobProgress({ job, onCancel }) {
+  return <div className="job-progress">
+    <div className="job-progress-heading">
+      <div><StatusTag status={job.status} /><span>{describeJobStage(job)}</span></div>
+      <strong>{Math.max(0, Math.min(100, job.progress ?? 0))}%</strong>
+    </div>
+    <progress max="100" value={Math.max(0, Math.min(100, job.progress ?? 0))} />
+    {(job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
+    {isActiveJob(job) && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
+  </div>
 }
 
 function PageHeader({ eyebrow, title, description, action }) {
@@ -135,6 +189,7 @@ function App() {
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentSaving, setDocumentSaving] = useState(false)
+  const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
   const [documentError, setDocumentError] = useState('')
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
@@ -147,6 +202,9 @@ function App() {
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
+  const [jobs, setJobs] = useState(readStoredJobs)
+  const jobsRef = React.useRef(jobs)
+  const handledJobsRef = React.useRef(new Set())
   const [sampleFilter, setSampleFilter] = useState('')
   const [samples, setSamples] = useState([])
   const [sampleState, setSampleState] = useState({ loading: false, error: '' })
@@ -169,6 +227,16 @@ function App() {
   const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
   const documentDetailRequest = React.useRef(0)
 
+  jobsRef.current = jobs
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs.slice(-40)))
+    } catch {
+      // Job tracking remains available for this tab when browser storage is unavailable.
+    }
+  }, [jobs])
+
   const currentNav = navigation.find((item) => item.id === page)
 
   useEffect(() => {
@@ -185,6 +253,42 @@ function App() {
     })
     return () => { active = false }
   }, [])
+
+  const activeJobKey = jobs.filter(isActiveJob).map((job) => job.job_id).join(',')
+
+  useEffect(() => {
+    if (!tokenPresent || !activeJobKey) return undefined
+    let active = true
+    let polling = false
+
+    async function pollJobs() {
+      if (polling) return
+      polling = true
+      const pending = jobsRef.current.filter(isActiveJob)
+      await Promise.all(pending.map(async (tracked) => {
+        try {
+          const latest = await jobsApi.get(tracked.job_id)
+          if (!active) return
+          const updated = { ...tracked, ...latest, pollError: '' }
+          setJobs((current) => current.map((job) => job.job_id === updated.job_id ? updated : job))
+          if (!isActiveJob(updated)) handleTerminalJob(updated)
+        } catch (error) {
+          if (!active) return
+          setJobs((current) => current.map((job) => job.job_id === tracked.job_id
+            ? { ...job, pollError: error.message }
+            : job))
+        }
+      }))
+      polling = false
+    }
+
+    pollJobs()
+    const timer = window.setInterval(pollJobs, 1800)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [tokenPresent, activeJobKey])
 
   useEffect(() => {
     const handleHash = () => {
@@ -365,6 +469,59 @@ function App() {
     }).catch((error) => setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` }))
   }
 
+  function handleTerminalJob(job) {
+    if (!['succeeded', 'failed', 'cancelled'].includes(job.status) || handledJobsRef.current.has(job.job_id)) return
+    handledJobsRef.current.add(job.job_id)
+
+    if (job.job_type === 'dataset_generation') {
+      if (job.status === 'succeeded') {
+        const result = job.result?.result ?? job.result
+        if (result?.task_id && Array.isArray(result.sample_ids)) {
+          setGenerationResult({ ...result, snapshot: job.snapshot, graphScope: job.graphScope })
+          setGenerationError('')
+          setToast(`任务已生成 ${result.question_count} 条问题样本`)
+        } else {
+          setToast('生成任务已完成，样本已写入服务端')
+        }
+      } else if (job.status === 'failed') {
+        setGenerationError(`任务 ${job.task_id} 失败：${job.error || '服务端未提供错误详情'}`)
+      } else {
+        setToast(`生成任务 ${job.task_id} 已取消`)
+      }
+      refreshGenerationTasks()
+    }
+
+    if (job.job_type === 'document_ingest') {
+      if (job.status === 'succeeded') setToast('文档内容已写入图谱')
+      if (job.status === 'failed') setToast(`图谱入库失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'cancelled') setToast('文档图谱入库已取消')
+      reloadDocuments()
+      if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
+    }
+  }
+
+  function trackJob(job, context = {}) {
+    const tracked = { ...job, ...context }
+    setJobs((current) => [tracked, ...current.filter((item) => item.job_id !== tracked.job_id)].slice(0, 40))
+    return tracked
+  }
+
+  async function cancelJob(job) {
+    setJobs((current) => current.map((item) => item.job_id === job.job_id
+      ? { ...item, cancellationSaving: true, pollError: '' }
+      : item))
+    try {
+      const latest = await jobsApi.cancel(job.job_id)
+      const updated = { ...job, ...latest, cancellationSaving: false, pollError: '' }
+      setJobs((current) => current.map((item) => item.job_id === job.job_id ? updated : item))
+      if (!isActiveJob(updated)) handleTerminalJob(updated)
+    } catch (error) {
+      setJobs((current) => current.map((item) => item.job_id === job.job_id
+        ? { ...item, cancellationSaving: false, pollError: `取消请求失败：${error.message}` }
+        : item))
+    }
+  }
+
   async function refreshDocumentDetails(documentId = documentDetailId) {
     if (!documentId) return
     const requestId = documentDetailRequest.current + 1
@@ -463,6 +620,11 @@ function App() {
   async function saveScenario(event) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
+    const simulated = form.get('simulated') === 'on'
+    if (!simulated) {
+      setScenarioError('必须明确确认态势、兵力及扩展字段均为模拟构造数据，才能保存场景版本。')
+      return
+    }
     const readJson = (key, fallback) => {
       const value = String(form.get(key) ?? '').trim()
       return value ? JSON.parse(value) : fallback
@@ -488,7 +650,7 @@ function App() {
         constraints: String(form.get('constraints') ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
         parameters,
         source_reference: String(form.get('source_reference') ?? '').trim(),
-        simulated: true,
+        simulated,
       }
     } catch (error) {
       setScenarioError(`字段格式无效：${error.message}`)
@@ -563,6 +725,7 @@ function App() {
   }
 
   async function ingestDocument(document) {
+    if (ingestSubmittingIds.has(document.document_id)) return
     const unresolved = document.unresolved_pages ?? []
     let allowUnresolved = false
     if (unresolved.length) {
@@ -572,13 +735,24 @@ function App() {
       )
       if (!allowUnresolved) return
     }
+    setIngestSubmittingIds((current) => new Set(current).add(document.document_id))
     try {
-      await documentsApi.ingest(document.document_id, allowUnresolved)
-      setToast(allowUnresolved ? '已按确认范围写入图谱，未识别页面已跳过' : '文档内容已写入图谱')
-      reloadDocuments()
+      const accepted = await documentsApi.ingest(
+        document.document_id,
+        allowUnresolved,
+        makeIdempotencyKey(`ingest-${document.document_id}`),
+      )
+      trackJob(accepted, { document_title: document.title || document.file_name })
+      setToast(allowUnresolved ? '已按确认范围提交图谱入库任务，未识别页面将跳过' : '文档图谱入库任务已排队')
     } catch (error) {
       setToast(`图谱入库失败：${error.message}`)
       reloadDocuments()
+    } finally {
+      setIngestSubmittingIds((current) => {
+        const next = new Set(current)
+        next.delete(document.document_id)
+        return next
+      })
     }
   }
 
@@ -648,7 +822,7 @@ function App() {
         idempotency_key: globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}`,
       })
       setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
-      const result = await generationApi.generate(task.task_id, {
+      const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         question_count: questionCount,
@@ -659,10 +833,9 @@ function App() {
         answer_template_version: answerTemplateVersion,
         instruction: String(form.get('instruction') ?? '').trim(),
         include_think: includeThinkValue,
-      })
-      setGenerationResult({ ...result, snapshot, graphScope })
-      setToast(`任务已生成 ${result.question_count} 条问题样本`)
-      await refreshGenerationTasks()
+      }, makeIdempotencyKey(`generation-${task.task_id}`))
+      trackJob(accepted, { snapshot, graphScope })
+      setToast('生成任务已排队，可在任务状态中查看进度')
     } catch (error) {
       setGenerationError(task
         ? `任务 ${task.task_id} 已创建，但生成未完成：${error.message}。可刷新任务列表查看服务端状态。`
@@ -840,6 +1013,8 @@ function App() {
 
   function logout() {
     authApi.logout()
+    localStorage.removeItem(JOB_STORAGE_KEY)
+    setJobs([])
     setTokenPresent(false)
     setIdentity(null)
     setLoginOpen(true)
@@ -918,7 +1093,7 @@ function App() {
           </DataTable>
           <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>生成任务应引用已发布版本和固定数据快照</span></div>
         </section>
-        {scenarioDialog && <Modal title={scenarioDialog.title} description="场景配置必须是显式模拟数据。版本不会覆盖已使用的快照。" onClose={() => setScenarioDialog(null)}>
+        {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)}>
           <form className="form-grid" onSubmit={saveScenario}>
             <Field label="场景名称"><Input name="name" defaultValue={scenarioDialog.name} required maxLength={200} /></Field>
             <Field label="场景说明"><TextArea name="description" defaultValue={scenarioDialog.description} rows={2} maxLength={2000} /></Field>
@@ -928,7 +1103,8 @@ function App() {
             <Field label="约束条件，每行一项"><TextArea name="constraints" defaultValue={scenarioDialog.constraints} rows={3} /></Field>
             <Field label="扩展参数 JSON 对象"><TextArea name="parameters" defaultValue={scenarioDialog.parameters} rows={3} /></Field>
             <Field label="来源说明"><Input name="source_reference" defaultValue={scenarioDialog.source_reference} maxLength={500} placeholder="模拟数据构造说明" /></Field>
-            <Callout variant="info" title="模拟数据声明" description="保存请求会固定将 simulated 设为 true。" />
+            <label className="checkbox-row"><input name="simulated" type="checkbox" required />我确认初始态势、兵力、目标、约束和扩展参数均为模拟构造数据，不代表真实部署或实时态势。</label>
+            <Callout variant="warning" title="模拟数据确认" description="只有明确确认以上字段均为模拟数据后，场景版本才能保存并用于训练样本生成。" />
             {scenarioError && <Callout variant="danger" title="保存失败" description={scenarioError} />}
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setScenarioDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={scenarioSaving}>{scenarioSaving ? '保存中…' : '保存草稿'}</Button></div>
           </form>
@@ -959,6 +1135,7 @@ function App() {
                 {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
                 {!documentState.loading && !documentState.error && visibleDocuments.map((document) => {
                   const unresolved = document.unresolved_pages ?? []
+                  const ingestJob = jobs.find((job) => job.job_type === 'document_ingest' && job.document_id === document.document_id && isActiveJob(job))
                   const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
                   return <React.Fragment key={document.document_id}>
                     <TableRow>
@@ -966,10 +1143,10 @@ function App() {
                       <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
                       <TableCell>{document.page_count}</TableCell>
                       <TableCell>{document.chunk_count}</TableCell>
-                      <TableCell><StatusTag status={status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
+                      <TableCell><StatusTag status={ingestJob?.status ?? status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{ingestJob && <JobProgress job={ingestJob} onCancel={cancelJob} />}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
                       <TableCell className="row-actions">
                         <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => openDocumentDetails(document.document_id)}>查看详情</Button>
-                        {document.parse_status === 'parsed' && document.ingest_status !== 'completed' && <Button variant="primary" size="small" onClick={() => ingestDocument(document)}>写入图谱</Button>}
+                        {document.parse_status === 'parsed' && document.ingest_status !== 'completed' && !ingestJob && <Button variant="primary" size="small" disabled={ingestSubmittingIds.has(document.document_id)} onClick={() => ingestDocument(document)}>{ingestSubmittingIds.has(document.document_id) ? '正在提交…' : '写入图谱'}</Button>}
                       </TableCell>
                     </TableRow>
                   </React.Fragment>
@@ -1083,9 +1260,13 @@ function App() {
           <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和明确标注的模拟场景，按规范公文结构形成离线训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
           <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
           {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
-          <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在创建快照并生成…' : '确认并生成'}</Button></div>
+          <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
         </form>}
       </section>
+      {jobs.filter((job) => job.job_type === 'dataset_generation' && isActiveJob(job)).map((job) => <section className="panel" key={job.job_id}>
+        <div className="panel-heading"><div><h2>生成任务正在处理</h2><p>任务 {job.task_id} · 图谱范围 {job.graphScope || '受服务端任务记录约束'}</p></div></div>
+        <JobProgress job={job} onCancel={cancelJob} />
+      </section>)}
       {generationResult && <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
         <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>

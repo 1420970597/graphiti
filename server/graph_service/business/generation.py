@@ -20,12 +20,15 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
 from graphiti_core.search.search_config import SearchScope
 
 LLMCall = Callable[[str], Awaitable[str]]
+JobCheck = Callable[[], None]
+JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 
 
 class GenerationRequest(BaseModel):
@@ -149,23 +152,52 @@ class DatasetSampleRepository:
         )
         self.connection.commit()
 
-    def create_many(self, samples: list[DatasetSample]) -> None:
+    def create_many(
+        self,
+        samples: list[DatasetSample],
+        *,
+        job_id: str | None = None,
+        lease_token: str | None = None,
+    ) -> None:
+        if (job_id is None) != (lease_token is None):
+            raise ValueError('job_id and lease_token must be supplied together')
         now = utc_now().isoformat()
-        self.connection.executemany(
-            'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
-            [
-                (
-                    sample.sample_id,
-                    sample.task_id,
-                    sample.status.value,
-                    sample.model_dump_json(),
-                    now,
-                    now,
-                )
-                for sample in samples
-            ],
-        )
-        self.connection.commit()
+        self.connection.execute('BEGIN IMMEDIATE')
+        try:
+            if job_id is not None and lease_token is not None:
+                row = self.connection.execute(
+                    'SELECT status, lease_token, lease_expires_at, cancellation_requested '
+                    'FROM business_jobs WHERE job_id = ?',
+                    (job_id,),
+                ).fetchone()
+                if row is not None and row['cancellation_requested']:
+                    raise JobCancelledError('job cancellation requested')
+                if (
+                    row is None
+                    or row['status'] != 'running'
+                    or row['lease_token'] != lease_token
+                    or row['lease_expires_at'] is None
+                    or row['lease_expires_at'] <= now
+                ):
+                    raise LeaseLostError('job execution lease was lost before sample persistence')
+            self.connection.executemany(
+                'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    (
+                        sample.sample_id,
+                        sample.task_id,
+                        sample.status.value,
+                        sample.model_dump_json(),
+                        now,
+                        now,
+                    )
+                    for sample in samples
+                ],
+            )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
 
     def get(self, sample_id: str) -> DatasetSample | None:
         row = self.connection.execute(
@@ -241,6 +273,11 @@ class GenerationService:
         llm_call: LLMCall,
         model_id: str,
         generator_version: str = 'single-turn.v1',
+        check_cancelled: JobCheck | None = None,
+        on_progress: JobProgress | None = None,
+        defer_task_failure: bool = False,
+        job_id: str | None = None,
+        job_lease_token: str | None = None,
     ) -> None:
         self.business_repository = business_repository
         self.sample_repository = sample_repository
@@ -250,6 +287,19 @@ class GenerationService:
         self.llm_call = llm_call
         self.model_id = model_id
         self.generator_version = generator_version
+        self.check_cancelled = check_cancelled
+        self.on_progress = on_progress
+        self.defer_task_failure = defer_task_failure
+        self.job_id = job_id
+        self.job_lease_token = job_lease_token
+
+    def _check_cancelled(self) -> None:
+        if self.check_cancelled:
+            self.check_cancelled()
+
+    def _progress(self, stage: str, progress: int, detail: dict[str, Any] | None = None) -> None:
+        if self.on_progress:
+            self.on_progress(stage, progress, detail)
 
     async def generate(self, task_id: str, request: GenerationRequest) -> GenerationResult:
         task = self.business_repository.get_task(UUID(task_id))
@@ -265,6 +315,8 @@ class GenerationService:
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
+            self._check_cancelled()
+            self._progress('retrieving_coverage_evidence', 10)
             scenario_context = _scenario_context(snapshot)
             scenario_evidence = scenario_field_evidence(snapshot)
             goal_evidence = {
@@ -282,6 +334,7 @@ class GenerationService:
             goal_questions: dict[str, list[str]] = {}
             questions_used = 0
             for goal in covered_goals:
+                self._check_cancelled()
                 budget = budgets[goal]
                 question_prompt = _question_prompt(
                     scenario_context,
@@ -290,8 +343,14 @@ class GenerationService:
                     goal_evidence[goal],
                 )
                 questions = _parse_questions(await self.llm_call(question_prompt))
+                self._check_cancelled()
                 goal_questions[goal] = _unique_questions(questions)[:budget]
                 questions_used += len(goal_questions[goal])
+                self._progress(
+                    'generating_questions',
+                    min(34, 10 + int(24 * len(goal_questions) / max(1, len(covered_goals)))),
+                    {'completed_goals': len(goal_questions), 'total_goals': len(covered_goals)},
+                )
             if not questions_used:
                 raise ValueError('question-generation model returned no usable questions')
             self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 35)
@@ -301,6 +360,7 @@ class GenerationService:
             supported_counts = dict.fromkeys(goals, 0)
             for goal in covered_goals:
                 for question in goal_questions[goal]:
+                    self._check_cancelled()
                     evidence = await self._retrieve(scope, question, limit=12)
                     if not evidence:
                         continue
@@ -311,6 +371,7 @@ class GenerationService:
                             request.think_template, question, scenario_context, evidence_context
                         )
                     )
+                    self._check_cancelled()
                     self.business_repository.update_task(
                         task.task_id, TaskStatus.ANSWER_GENERATION, 65
                     )
@@ -323,6 +384,7 @@ class GenerationService:
                             think=think,
                         )
                     )
+                    self._check_cancelled()
                     answer = answer.strip()
                     if not answer:
                         continue
@@ -366,13 +428,24 @@ class GenerationService:
                     )
                     prepared.append(sample)
                     supported_counts[goal] += 1
+                    self._progress(
+                        'generating_answers',
+                        min(89, 65 + int(24 * len(prepared) / max(1, request.question_count))),
+                        {'completed_samples': len(prepared), 'target_samples': request.question_count},
+                    )
 
             if not prepared:
                 raise ValueError(
                     'no generated question had retrievable evidence and a usable answer'
                 )
-            self.sample_repository.create_many(prepared)
+            self._check_cancelled()
+            self.sample_repository.create_many(
+                prepared, job_id=self.job_id, lease_token=self.job_lease_token
+            )
             self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+            self._progress(
+                'review', 95, {'completed_samples': len(prepared), 'target_samples': request.question_count}
+            )
             return GenerationResult(
                 task_id=task_id,
                 sample_ids=[sample.sample_id for sample in prepared],
@@ -405,19 +478,25 @@ class GenerationService:
             )
         except Exception as error:
             current = self.business_repository.get_task(task.task_id)
-            if current and current.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+            if (
+                not self.defer_task_failure
+                and current
+                and current.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+            ):
                 self.business_repository.update_task(
                     task.task_id, TaskStatus.FAILED, current.progress, _safe_error(error)
                 )
             raise
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
+        self._check_cancelled()
         result = await self.graphiti.search(
             group_ids=[group_id],
             query=query,
             scope=[SearchScope.edges, SearchScope.episodes],
             limit=limit,
         )
+        self._check_cancelled()
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
         verified = {
             episode_id: reference
