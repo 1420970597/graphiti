@@ -41,6 +41,7 @@ from graph_service.business.generation_router import (
     get_dataset_sample_repository,
     router,
 )
+from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.jobs_router import (
     _get_document_store,
@@ -348,6 +349,52 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         ref.source_title == 'Public book' for ref in sample.evidence if ref.kind != 'scenario_field'
     )
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+
+@pytest.mark.asyncio
+async def test_generation_excludes_currently_unsupported_graph_relations(app_state):
+    repository, samples, snapshot, task = app_state
+    document_store = FakeDocumentStore()
+    chunk = document_store.get('book-1').chunks[0]
+    source_reference = EvidenceRef(
+        kind='episode',
+        source_id=EPISODE_ID,
+        document_id='book-1',
+        source_title='Public book',
+        page_start=8,
+        page_end=8,
+        source_locators=chunk.source_locators,
+        excerpt=CHUNK_TEXT,
+        file_sha256=FILE_HASH,
+        chunk_id=CHUNK_ID,
+        chunk_sha256=CHUNK_HASH,
+        parser_version='test-parser-v1',
+        enrichment_model_ids=(),
+    )
+    repository.save_graph_relation_review(
+        graph_scope='books-graph',
+        edge_uuid='edge-1',
+        status='unsupported',
+        reviewer='test-reviewer',
+        note='The source does not support this relation.',
+        evidence_sha256=relation_evidence_hash('实体甲与实体乙存在关系。', [source_reference]),
+    )
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=FakeGraphiti(),
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.status is TaskStatus.FAILED
+    assert result.stop_reason == 'no_verified_graph_evidence'
+    assert result.sample_ids == []
+    assert samples.list(task_id=str(task.task_id)) == []
 
 
 @pytest.mark.asyncio
@@ -1652,6 +1699,41 @@ async def test_export_preview_validates_all_formats_without_creating_exports(
     assert payload['invalid_sample_count'] == 0
     assert payload['sample_issues'] == []
     assert export_repository.list() == []
+
+
+@pytest.mark.asyncio
+async def test_export_preview_and_export_block_currently_unsupported_graph_relations(
+    client, app_state
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    source = next(reference for reference in sample.evidence if reference.kind == 'episode')
+    relation = next(reference for reference in sample.evidence if reference.kind == 'graph_edge')
+    repository.save_graph_relation_review(
+        graph_scope='books-graph',
+        edge_uuid='edge-1',
+        status='unsupported',
+        reviewer='test-reviewer',
+        note='The source does not support this relation.',
+        evidence_sha256=relation_evidence_hash(relation.excerpt, [source]),
+    )
+    samples.create_many([sample])
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    exported = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['eligible_sample_count'] == 0
+    assert preview.json()['invalid_sample_count'] == 1
+    assert 'reviewed as unsupported' in preview.json()['sample_issues'][0]['errors'][0]
+    assert exported.status_code == 422
+    assert 'reviewed as unsupported' in exported.json()['detail']
 
 
 @pytest.mark.asyncio

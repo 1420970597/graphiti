@@ -135,12 +135,6 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .service-row > span:nth-child(2) { flex: 1; color: #364246; font-size: 11px; }
 .service-row .openui-tag { flex: 0 0 auto; }
 .status-panel .openui-callout { margin-top: 9px; }
-.format-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.format-tile { display: grid; min-width: 0; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfb; }
-.format-tile > div { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
-.format-tile strong { font-size: 12px; }
-.format-tile > span { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
-.export-formats { margin-bottom: 16px; }
 .placeholder-panel { display: flex; min-height: 100px; align-items: flex-start; gap: 12px; }
 .placeholder-panel > svg { color: var(--blue); }
 .placeholder-panel h2 { margin: 0; font-size: 13px; }
@@ -332,7 +326,6 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .page-content { padding-right: 20px; padding-left: 20px; }
   .topbar { padding-right: 20px; padding-left: 20px; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .format-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {
@@ -365,9 +358,6 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .corpus-control { width: auto; min-width: 0; flex: 1; }
   .table-footer { align-items: flex-start; flex-direction: column; gap: 4px; }
   .ops-table { min-width: 680px; }
-  .format-grid { gap: 8px; }
-  .format-tile { padding: 10px; }
-  .format-tile > div { align-items: flex-start; flex-direction: column; }
   .form-two-col { grid-template-columns: 1fr; }
   .graph-search-toolbar { align-items: stretch; }
   .graph-search-toolbar .field-control { min-width: 100%; }
@@ -391,7 +381,6 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 @media (max-width: 430px) {
   .nav-link { white-space: nowrap; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .format-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel-heading { align-items: flex-start; }
   .topbar { padding: 0 11px; }
   .page-content { padding-right: 10px; padding-left: 10px; }

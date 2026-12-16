@@ -181,7 +181,7 @@ async def register_document(
     group_id: Annotated[str, Query(min_length=1, max_length=200)],
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-    authorization_note: Annotated[str, Query(min_length=1, max_length=2_000)],
+    authorization_note: Annotated[str, Query(max_length=2_000)] = '',
     title: Annotated[str, Query(max_length=500)] = '',
     author: Annotated[str, Query(max_length=500)] = '',
     source_url: Annotated[str, Query(max_length=2_000)] = '',
@@ -191,8 +191,6 @@ async def register_document(
 ) -> DocumentSummary:
     require_corpus_scope(principal, corpus_id)
     require_graph_scope(principal, group_id)
-    if not authorization_note.strip():
-        raise HTTPException(status_code=422, detail='authorization_note must not be blank')
     if chunk_min_characters + chunk_overlap_characters >= chunk_max_characters:
         raise HTTPException(
             status_code=422,

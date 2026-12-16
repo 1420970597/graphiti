@@ -1601,8 +1601,8 @@ function App() {
         <div className="metric-grid">
           <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
           <div className="metric"><span>最近检索关系</span><strong>{graphState.loading ? '…' : graphResults?.relations.length ?? '—'}</strong><small>{graphResults ? `范围 ${graphResults.graph_scope}` : '运行查询后显示结果'}</small></div>
-          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong><small>当前令牌可访问的服务端任务</small></div>
-          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong><small>当前令牌可访问的服务端样本</small></div>
+          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong><small>当前账户可访问的服务端任务</small></div>
+          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong><small>当前账户可访问的服务端样本</small></div>
         </div>
         {documentState.error && <Callout variant="warning" title="文档服务暂不可用" description={documentState.error} />}
         {overviewStats.error && <Callout variant="warning" title="工作区统计暂不可用" description={overviewStats.error} />}
@@ -1768,7 +1768,7 @@ function App() {
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
-            <TabsTrigger value="coverage" text="覆盖分析" />
+            <TabsTrigger value="coverage" text="检索概况" />
           </TabsList>
           <TabsContent value="documents">
             <section className="panel page-panel">
@@ -1883,7 +1883,7 @@ function App() {
             <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
             <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://" /></Field>
-            <Field label="授权说明"><Input name="authorization_note" required maxLength={2000} placeholder="公开出版或授权依据" /></Field>
+            <Field label="来源与权利说明"><Input name="authorization_note" maxLength={2000} placeholder="记录来源、权利或使用说明（可选）" /></Field>
             <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
             <details className="advanced-fields"><summary>分块参数</summary><div className="form-two-col">
               <Field label="目标最小块长度"><Input name="chunk_min_characters" type="number" min="0" max="32000" step="1" defaultValue="800" required /></Field>
@@ -1901,7 +1901,7 @@ function App() {
 
   function renderGeneration() {
     return <>
-      <PageHeader eyebrow="训练样本" title="数据生成" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
+      <PageHeader eyebrow="训练样本" title="数据生成" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button></>} />
       <section className="panel">
         <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
         {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
@@ -1961,17 +1961,13 @@ function App() {
         {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
       </section>}
       <section className="panel page-panel">
-        <div className="panel-heading"><div><h2>生成任务</h2><p>服务端仅返回当前令牌授权图谱范围内的任务</p></div></div>
+        <div className="panel-heading"><div><h2>生成任务</h2><p>任务列表遵循当前账户的图谱范围权限</p></div></div>
         {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
         <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态']}>
           {generationTaskState.loading && <EmptyRow colSpan={7}>正在读取任务状态…</EmptyRow>}
           {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell></TableRow>)}
           {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={7}>当前授权范围内没有生成任务。</EmptyRow>}
         </DataTable>
-      </section>
-      <section className="panel page-panel">
-        <div className="panel-heading"><div><h2>支持的数据结构</h2><p>服务端按所选版本 schema 校验生成和导出内容</p></div></div>
-        <div className="format-grid"><FormatTile title="SFT · Alpaca" detail="JSONL" fields="instruction · input · output" /><FormatTile title="SFT · ShareGPT" detail="JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="JSONL" fields="prompt · chosen · rejected" /></div>
       </section>
     </>
   }
@@ -2045,8 +2041,7 @@ function App() {
     const previewRequestKey = JSON.stringify({ format: exportFormat, task_id: exportTaskId || null, include_think: includeThink })
     const currentExportPreview = exportPreview?.requestKey === previewRequestKey ? exportPreview : null
     return <>
-      <PageHeader eyebrow="数据集" title="数据集导出" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
-      <div className="format-grid export-formats"><FormatTile title="Alpaca" detail="SFT · JSONL" fields="instruction · input · output" /><FormatTile title="ShareGPT" detail="SFT · JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="偏好 · JSONL" fields="prompt · chosen · rejected" /></div>
+      <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
         <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端只导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
         {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
@@ -2164,7 +2159,7 @@ function App() {
         <section className="manual-section">
           <h2>工作流程</h2>
           <ol>
-            <li><strong>登记资料</strong><p>添加获得许可的公开 PDF、DOC、DOCX、TXT 或 Markdown 文件，并指定语料范围和图谱范围。</p></li>
+            <li><strong>登记资料</strong><p>添加 PDF、DOC、DOCX、TXT 或 Markdown 文件，并指定语料范围和图谱范围。</p></li>
             <li><strong>检查来源并入图</strong><p>查看页面或章节结构及原文定位。扫描 PDF 可执行 OCR，核对后提交图谱摄取。</p></li>
             <li><strong>配置场景</strong><p>创建态势、兵力、目标和约束模板，按版本提交审核。通过后发布，旧版本和已用快照保持不变。</p></li>
             <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据与样本内容，再评分并人工批准。</p></li>
@@ -2174,10 +2169,10 @@ function App() {
         <section className="manual-section">
           <h2>数据格式</h2>
           <dl>
-            <div><dt>SFT · Alpaca</dt><dd>JSONL，包含 instruction、input 和 output。</dd></div>
-            <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用 conversations 消息数组。</dd></div>
-            <div><dt>GRPO</dt><dd>Parquet，保存问题、评分标准和教师评分。</dd></div>
-            <div><dt>DPO</dt><dd>JSONL，保存 prompt、chosen 和 rejected 偏好对。</dd></div>
+            <div><dt>SFT · Alpaca</dt><dd>JSONL，使用 instruction、input 和 output 字段；是否包含 think 由导出选项决定。</dd></div>
+            <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
+            <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
+            <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
           </dl>
         </section>
         <section className="manual-section">
@@ -2649,10 +2644,6 @@ function DocumentDetailView({
 
 function PlaceholderPanel({ title, description }) {
   return <section className="panel placeholder-panel"><AlertCircle size={20} /><div><h2>{title}</h2><p>{description}</p></div></section>
-}
-
-function FormatTile({ title, detail, fields }) {
-  return <article className="format-tile"><div><strong>{title}</strong><Tag size="sm" variant="neutral" text={detail} /></div><span>{fields}</span></article>
 }
 
 createRoot(document.getElementById('app')).render(<App />)

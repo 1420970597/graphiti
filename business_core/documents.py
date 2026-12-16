@@ -311,6 +311,14 @@ def _common_section_path(locators: list[SourceLocator]) -> tuple[str, ...]:
     return tuple(common)
 
 
+def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
+    if locator.table_index is not None:
+        return 'table', locator.table_index
+    if locator.kind == 'code_block':
+        return 'code', locator.block_start
+    return 'prose', None
+
+
 def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlock]:
     """Turn PDF pages into ordered paragraph blocks without flattening page structure."""
 
@@ -484,11 +492,30 @@ def chunk_source_blocks(
         documents.setdefault(block.document_id, []).append(block)
 
     for document_id, document_blocks in documents.items():
+        heading_context_by_block: dict[int, tuple[SourceLocator, ...]] = {}
+        active_headings: list[tuple[tuple[str, ...], SourceLocator]] = []
+        for block in document_blocks:
+            block_section = block.section_path or block.locator.section_path
+            if block.block_type == 'heading' and block_section:
+                active_headings = [
+                    (path, locator)
+                    for path, locator in active_headings
+                    if len(path) < len(block_section)
+                ]
+                active_headings.append((block_section, block.locator))
+            if block.locator.block_start is not None:
+                heading_context_by_block[block.locator.block_start] = tuple(
+                    locator
+                    for path, locator in active_headings
+                    if block_section[: len(path)] == path
+                )
+
         # Keep core windows small enough to prepend an exact suffix from the preceding
         # window. A long section label reduces overlap instead of overflowing the limit.
         groups: list[tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int]] = []
         pending: list[tuple[str, SourceLocator]] = []
         pending_section: tuple[str, ...] | None = None
+        pending_structure: tuple[str, int | None] | None = None
         pending_overlap = 0
         pending_budget = max_characters
 
@@ -513,11 +540,15 @@ def chunk_source_blocks(
 
         for block in document_blocks:
             section = block.section_path or block.locator.section_path
-            if pending_section is not None and section != pending_section:
+            structure = _structure_boundary_key(block.locator)
+            if pending_section is not None and (
+                section != pending_section or structure != pending_structure
+            ):
                 if pending:
                     groups.append((pending_section, pending, pending_overlap, pending_budget))
                 pending = []
                 pending_section = None
+                pending_structure = None
 
             prefix = section_prefix(section)
             prefix_cost = len(prefix) + 1 if prefix else 0
@@ -527,6 +558,7 @@ def chunk_source_blocks(
             fragments = _split_source_block(block, fragment_limit, min_characters)
             if pending_section is None:
                 pending_section = section
+                pending_structure = structure
                 pending_overlap = effective_overlap
                 pending_budget = core_budget
 
@@ -536,6 +568,7 @@ def chunk_source_blocks(
                         groups.append((pending_section, pending, pending_overlap, pending_budget))
                     pending = []
                     pending_section = section
+                    pending_structure = structure
                     pending_overlap = effective_overlap
                     pending_budget = core_budget
                 pending.append((fragment, locator))
@@ -553,7 +586,9 @@ def chunk_source_blocks(
                     next_section, next_parts, next_overlap, next_budget = groups[index + 1]
                     combined = parts + next_parts
                     if (
-                        section == next_section
+                        _structure_boundary_key(parts[-1][1])
+                        == _structure_boundary_key(next_parts[0][1])
+                        and section == next_section
                         and overlap == next_overlap
                         and budget == next_budget
                         and len(render(combined)) <= budget
@@ -562,7 +597,9 @@ def chunk_source_blocks(
                         changed = True
                         break
                     if (
-                        section == next_section
+                        _structure_boundary_key(parts[-1][1])
+                        == _structure_boundary_key(next_parts[0][1])
+                        and section == next_section
                         and overlap == next_overlap
                         and budget == next_budget
                         and next_parts
@@ -611,7 +648,9 @@ def chunk_source_blocks(
                     ]
                     combined = previous_parts + parts
                     if (
-                        section == previous_section
+                        _structure_boundary_key(previous_parts[-1][1])
+                        == _structure_boundary_key(parts[0][1])
+                        and section == previous_section
                         and overlap == previous_overlap
                         and budget == previous_budget
                         and len(render(combined)) <= budget
@@ -661,7 +700,14 @@ def chunk_source_blocks(
             core_body = body(parts)
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
             text = f'{prefix}\n{content}' if prefix else content
-            locators = list(dict.fromkeys(overlap_locators + [locator for _, locator in parts]))
+            core_locators = [locator for _, locator in parts]
+            heading_locators = [
+                heading_locator
+                for locator in core_locators
+                if locator.block_start is not None
+                for heading_locator in heading_context_by_block.get(locator.block_start, ())
+            ]
+            locators = list(dict.fromkeys(overlap_locators + core_locators + heading_locators))
             pages = [
                 (locator.page_start, locator.page_end)
                 for locator in locators

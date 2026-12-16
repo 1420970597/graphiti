@@ -427,17 +427,12 @@ def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pdf_upload_requires_authorization_and_rejects_duplicate_in_scope(client):
+async def test_pdf_upload_keeps_rights_metadata_optional_and_rejects_duplicate_in_scope(client):
     parameters = {'corpus_id': 'public-books', 'group_id': 'public-books'}
     pdf_content = _text_pdf()
-    missing_authorization = await client.post(
+    without_rights_note = await client.post(
         '/api/v1/documents',
         params=parameters,
-        files={'file': ('book.pdf', pdf_content, 'application/pdf')},
-    )
-    first = await client.post(
-        '/api/v1/documents',
-        params={**parameters, 'authorization_note': 'Open publication'},
         files={'file': ('book.pdf', pdf_content, 'application/pdf')},
     )
     duplicate = await client.post(
@@ -446,10 +441,14 @@ async def test_pdf_upload_requires_authorization_and_rejects_duplicate_in_scope(
         files={'file': ('same-content-different-name.pdf', pdf_content, 'application/pdf')},
     )
 
-    assert missing_authorization.status_code == 422
-    assert first.status_code == 201
+    assert without_rights_note.status_code == 201
+    stored_document = await client.get(
+        f'/api/v1/documents/{without_rights_note.json()["document_id"]}'
+    )
+    assert stored_document.status_code == 200
+    assert stored_document.json()['authorization_note'] == ''
     assert duplicate.status_code == 409
-    assert first.json()['document_id'] in duplicate.json()['detail']
+    assert without_rights_note.json()['document_id'] in duplicate.json()['detail']
 
 
 @pytest.mark.asyncio

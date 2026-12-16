@@ -50,10 +50,12 @@ from graph_service.business.generation import (
     scenario_field_evidence,
     score_candidates,
 )
+from graph_service.business.graph_review import has_current_unsupported_review
 from graph_service.business.jobs import IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.models import utc_now
 from graph_service.business.provenance import verified_stored_episode_reference
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep
 from graph_service.zep_graphiti import ZepGraphitiDep
@@ -196,6 +198,35 @@ def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRe
     return []
 
 
+def _unsupported_relation_review_errors(
+    sample: DatasetSample, business_repository: BusinessRepository
+) -> list[str]:
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str):
+        return []
+    episode_references = {
+        reference.source_id: reference
+        for reference in sample.evidence
+        if reference.kind == 'episode'
+    }
+    relations = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
+    reviews = business_repository.get_graph_relation_reviews(
+        graph_scope, [reference.source_id for reference in relations]
+    )
+    errors: list[str] = []
+    for relation in relations:
+        sources = [
+            episode_references[source_id]
+            for source_id in relation.episode_source_ids
+            if source_id in episode_references
+        ]
+        if has_current_unsupported_review(
+            relation.excerpt, sources, reviews.get(relation.source_id)
+        ):
+            errors.append(f'graph relation {relation.source_id} was reviewed as unsupported')
+    return errors
+
+
 @router.post(
     '/datasets/export/preview',
     response_model=DatasetExportPreview,
@@ -226,6 +257,7 @@ async def preview_dataset_export(
             errors = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
+        errors.extend(_unsupported_relation_review_errors(sample, business_repository))
         sample_warnings = []
         if request.format in {'alpaca', 'sharegpt'} and not request.include_think and sample.think:
             sample_warnings.append('Configured output omits this sample’s think field.')
@@ -279,7 +311,9 @@ async def generate_task_samples(
     require_graph_scope(principal, task.graph_scope)
     snapshot = business_repository.get_snapshot(task.scenario_id, task.scenario_snapshot_version)
     if snapshot is None:
-        raise HTTPException(status_code=422, detail='task must reference an existing scenario snapshot')
+        raise HTTPException(
+            status_code=422, detail='task must reference an existing scenario snapshot'
+        )
     payload = {
         'task_id': str(task_id),
         'request': request.model_dump(mode='json'),
@@ -548,14 +582,15 @@ async def export_dataset(
     )
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
-    try:
-        sample_failures = [
-            (sample.sample_id, failures)
-            for sample in samples
-            if (failures := _validate_export_sample_for_preview(sample, request))
-        ]
-    except ExportPreflightUnavailable as error:
-        raise HTTPException(status_code=501, detail=str(error)) from error
+    sample_failures = []
+    for sample in samples:
+        try:
+            failures = _validate_export_sample_for_preview(sample, request)
+        except ExportPreflightUnavailable as error:
+            raise HTTPException(status_code=501, detail=str(error)) from error
+        failures.extend(_unsupported_relation_review_errors(sample, business_repository))
+        if failures:
+            sample_failures.append((sample.sample_id, failures))
     if sample_failures:
         raise HTTPException(
             status_code=422,

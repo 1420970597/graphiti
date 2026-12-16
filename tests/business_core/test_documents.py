@@ -244,6 +244,127 @@ def test_chunk_source_blocks_keeps_heading_context_without_repeating_heading_tex
     assert chunks[0].text == 'Fleet doctrine\nAlpha supports Beta.'
 
 
+def test_chunk_source_blocks_repeats_heading_locator_on_later_windows() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('Fleet doctrine',)
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='heading',
+            text='Fleet doctrine',
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=14,
+                section_path=section_path,
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='paragraph',
+            text='内容' * 200,
+            sequence=1,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=20,
+                char_end=420,
+                section_path=section_path,
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk.text.startswith('Fleet doctrine\n')
+        assert any(
+            locator.kind == 'heading' and locator.block_start == 0
+            for locator in chunk.source_locators
+        )
+
+
+def test_chunk_source_blocks_keeps_tables_separate_from_prose() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:docx:0',
+            document_id='book',
+            block_type='paragraph',
+            text='Opening paragraph.',
+            sequence=0,
+            locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+        ),
+        DocumentSourceBlock(
+            block_id='book:docx:1',
+            document_id='book',
+            block_type='table_row',
+            text='Unit | Role',
+            sequence=1,
+            locator=SourceLocator(
+                kind='table_row', block_start=1, block_end=1, table_index=0, row_index=0
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:docx:2',
+            document_id='book',
+            block_type='table_row',
+            text='Unit: Alpha | Role: Support',
+            sequence=2,
+            locator=SourceLocator(
+                kind='table_row', block_start=2, block_end=2, table_index=0, row_index=1
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:docx:3',
+            document_id='book',
+            block_type='paragraph',
+            text='Closing paragraph.',
+            sequence=3,
+            locator=SourceLocator(kind='paragraph', block_start=3, block_end=3),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='docx-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 3
+    table_chunks = [
+        chunk
+        for chunk in chunks
+        if any(locator.table_index == 0 for locator in chunk.source_locators)
+    ]
+    assert len(table_chunks) == 1
+    assert 'Unit: Alpha | Role: Support' in table_chunks[0].text
+    assert all(
+        locator.table_index == 0
+        for chunk in table_chunks
+        for locator in chunk.source_locators
+        if locator.table_index is not None
+    )
+
+
 def test_chunk_source_blocks_counts_long_section_prefix_toward_limit() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     section_path = ('第一章' * 35, '第二章' * 35)
