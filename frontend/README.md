@@ -7,7 +7,7 @@ The OpenUI integration is pinned to `@openuidev/react-ui@0.20.6` and `@openuidev
 ## Connected workflows
 
 - Scenario template list/search, create, version, and publish use the authenticated `/api/v1/scenarios/templates` API.
-- PDF registration and listing use `/api/v1/documents`. Source authorization, corpus, graph scope, and file hash remain visible in the workflow.
+- PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM registration and listing use `/api/v1/documents`. Non-PDF formats preserve their supported document structure and locators. Source authorization, corpus, graph scope, and file hash remain visible in the workflow.
 - Unresolved PDF pages are shown by page number. Each OCR/image enrichment call requires a separate confirmation before it is sent to the server-side vision model.
 - Graph ingestion with unresolved pages requires a separate explicit confirmation. The request sets `allow_unresolved_pages=true` and the UI explains that unrecognized page content is omitted.
 - Generation creates a scenario snapshot from a published template, creates a server task, invokes the task generation API, and reads authorized tasks from the server task list.

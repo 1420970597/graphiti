@@ -88,7 +88,7 @@ class DocumentManifest(BaseModel):
     source_url: str = Field(default='', max_length=2_000)
     authorization_note: str = Field(default='', max_length=2_000)
     language: str = Field(default='und', max_length=32)
-    source_format: Literal['pdf', 'doc', 'docx', 'txt', 'md'] = 'pdf'
+    source_format: Literal['pdf', 'doc', 'docx', 'txt', 'md', 'html'] = 'pdf'
     content_type: str = Field(default='application/pdf', max_length=200)
     text_encoding: str | None = Field(default=None, max_length=40)
     parser_version: str = Field(min_length=1, max_length=100)
@@ -254,7 +254,7 @@ class DocumentSourceBlock(BaseModel):
     block_id: str = Field(min_length=1, max_length=300)
     document_id: str = Field(min_length=1, max_length=200)
     block_type: Literal[
-        'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+        'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block', 'boilerplate'
     ]
     text: str = Field(min_length=1)
     sequence: int = Field(ge=0)
@@ -356,6 +356,12 @@ def _common_section_path(locators: list[SourceLocator]) -> tuple[str, ...]:
     return tuple(common)
 
 
+def _same_chunk_section(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    """Keep child headings together while preventing merges across top-level sections."""
+
+    return left[:1] == right[:1]
+
+
 def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
     if locator.table_index is not None:
         return 'table', locator.table_index
@@ -365,65 +371,211 @@ def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
 
 
 def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlock]:
-    """Turn PDF pages into ordered paragraph blocks without flattening page structure."""
+    """Turn PDF pages into ordered, section-aware source blocks."""
 
     blocks: list[DocumentSourceBlock] = []
-    sequence_by_document: dict[str, int] = {}
-    for page in sorted(pages, key=lambda item: (item.document_id, item.page_number)):
-        sequence = sequence_by_document.get(page.document_id, 0)
-        regions = (
-            page.text_blocks
-            or page.layout_regions
-            or tuple(value.strip() for value in re.split(r'\n\s*\n', page.text) if value.strip())
+    pages_by_document: dict[str, list[PageContent]] = {}
+    for page in pages:
+        pages_by_document.setdefault(page.document_id, []).append(page)
+
+    for document_id, document_pages in pages_by_document.items():
+        ordered_pages = sorted(document_pages, key=lambda item: item.page_number)
+        repeated_headers = _repeated_pdf_headers(ordered_pages)
+        first_page_regions = (
+            ordered_pages[0].text_blocks
+            or ordered_pages[0].layout_regions
+            or tuple(
+                value.strip()
+                for value in re.split(r'\n\s*\n', ordered_pages[0].text)
+                if value.strip()
+            )
         )
-        for region in regions:
-            text = region.replace('\x00', '').strip()
-            if not text:
-                continue
-            blocks.append(
-                DocumentSourceBlock(
-                    block_id=f'{page.document_id}:pdf:{page.page_number}:{sequence}',
-                    document_id=page.document_id,
-                    block_type='paragraph',
-                    text=text,
-                    sequence=sequence,
-                    locator=SourceLocator(
-                        kind='pdf_page',
-                        block_start=sequence,
-                        block_end=sequence,
-                        page_start=page.page_number,
-                        page_end=page.page_number,
-                        enrichment_model_ids=(page.enrichment_model_id,)
-                        if page.enrichment_model_id
-                        else (),
-                    ),
+        is_cover_page = (
+            len(first_page_regions) >= 3
+            and sum(len(region.strip()) for region in first_page_regions) <= 600
+            and all(
+                len(region.strip()) <= 160 and not re.search(r'[。！？!?；;]$', region.strip())
+                for region in first_page_regions
+            )
+        )
+        section_stack: list[str] = []
+        sequence = 0
+        for page in ordered_pages:
+            regions = (
+                page.text_blocks
+                or page.layout_regions
+                or tuple(
+                    value.strip() for value in re.split(r'\n\s*\n', page.text) if value.strip()
                 )
             )
-            sequence += 1
-        if page.image_description.strip():
-            text = _normalize_for_chunking(page.image_description)
-            blocks.append(
-                DocumentSourceBlock(
-                    block_id=f'{page.document_id}:pdf-image:{page.page_number}',
-                    document_id=page.document_id,
-                    block_type='text_block',
-                    text=text,
-                    sequence=sequence,
-                    locator=SourceLocator(
-                        kind='pdf_page',
-                        block_start=sequence,
-                        block_end=sequence,
-                        page_start=page.page_number,
-                        page_end=page.page_number,
-                        enrichment_model_ids=(page.enrichment_model_id,)
-                        if page.enrichment_model_id
-                        else (),
-                    ),
+            for region_index, region in enumerate(regions):
+                text = region.replace('\x00', '').strip()
+                if not text:
+                    continue
+                normalized = _normalize_pdf_furniture(text)
+                is_boilerplate = (
+                    (page.page_number == ordered_pages[0].page_number and is_cover_page)
+                    or normalized in repeated_headers
+                    or _is_pdf_toc_block(text)
+                    or (region_index < 2 or region_index >= len(regions) - 2)
+                    and _is_pdf_page_number(normalized)
                 )
-            )
-            sequence += 1
-        sequence_by_document[page.document_id] = sequence
+                segments: list[tuple[str, int, int, Literal['paragraph', 'heading']]] = [
+                    (text, 0, len(text), 'paragraph')
+                ]
+                if not is_boilerplate:
+                    heading_split = _split_pdf_heading(text)
+                    if heading_split is not None:
+                        heading_text, heading_end, body_text = heading_split
+                        segments = [
+                            (heading_text, 0, heading_end, 'heading'),
+                            (body_text, heading_end, len(text), 'paragraph'),
+                        ]
+                    elif _is_pdf_heading(text):
+                        segments = [(text, 0, len(text), 'heading')]
+
+                for segment_text, char_start, char_end, source_block_type in segments:
+                    value = segment_text.strip()
+                    if not value:
+                        continue
+                    if source_block_type == 'heading':
+                        level = _pdf_heading_level(value, has_parent=bool(section_stack))
+                        section_stack = section_stack[: level - 1]
+                        section_stack.append(value)
+                    block_type: Literal[
+                        'paragraph',
+                        'heading',
+                        'list_item',
+                        'table_row',
+                        'code_block',
+                        'text_block',
+                        'boilerplate',
+                    ] = 'boilerplate' if is_boilerplate else source_block_type
+                    blocks.append(
+                        DocumentSourceBlock(
+                            block_id=f'{document_id}:pdf:{page.page_number}:{sequence}',
+                            document_id=document_id,
+                            block_type=block_type,
+                            text=value,
+                            sequence=sequence,
+                            section_path=tuple(section_stack),
+                            locator=SourceLocator(
+                                kind='pdf_page',
+                                block_start=sequence,
+                                block_end=sequence,
+                                page_start=page.page_number,
+                                page_end=page.page_number,
+                                char_start=char_start,
+                                char_end=char_end,
+                                section_path=tuple(section_stack),
+                                enrichment_model_ids=(page.enrichment_model_id,)
+                                if page.enrichment_model_id
+                                else (),
+                            ),
+                        )
+                    )
+                    sequence += 1
+            if page.image_description.strip():
+                text = _normalize_for_chunking(page.image_description)
+                blocks.append(
+                    DocumentSourceBlock(
+                        block_id=f'{page.document_id}:pdf-image:{page.page_number}',
+                        document_id=page.document_id,
+                        block_type='text_block',
+                        text=text,
+                        sequence=sequence,
+                        locator=SourceLocator(
+                            kind='pdf_page',
+                            block_start=sequence,
+                            block_end=sequence,
+                            page_start=page.page_number,
+                            page_end=page.page_number,
+                            enrichment_model_ids=(page.enrichment_model_id,)
+                            if page.enrichment_model_id
+                            else (),
+                        ),
+                    )
+                )
+                sequence += 1
     return blocks
+
+
+def _normalize_pdf_furniture(text: str) -> str:
+    return re.sub(r'\s+', '', text).casefold()
+
+
+def _is_pdf_page_number(text: str) -> bool:
+    return len(text) <= 24 and bool(
+        re.fullmatch(r'(?:\d{1,4}|[ivxlcdm]{1,8}|\d{1,4}\s*(?:of|/)\s*\d{1,4})', text, re.I)
+    )
+
+
+def _is_pdf_toc_block(text: str) -> bool:
+    compact = re.sub(r'\s+', '', text)
+    return bool(
+        re.fullmatch(r'目(?:录|錄)', compact) or re.search(r'(?:[.·…_]){3,}\d{1,4}$', compact)
+    )
+
+
+def _repeated_pdf_headers(pages: list[PageContent]) -> set[str]:
+    """Find short blocks repeated at the top or bottom of several pages."""
+
+    if len(pages) < 3:
+        return set()
+    positions: dict[str, set[int]] = {}
+    for page in pages:
+        regions = page.text_blocks or page.layout_regions
+        for region in (*regions[:2], *regions[-2:]):
+            normalized = _normalize_pdf_furniture(region)
+            if 2 <= len(normalized) <= 120:
+                positions.setdefault(normalized, set()).add(page.page_number)
+    threshold = max(3, (len(pages) + 9) // 10)
+    return {text for text, page_numbers in positions.items() if len(page_numbers) >= threshold}
+
+
+def _split_pdf_heading(text: str) -> tuple[str, int, str] | None:
+    match = re.match(r'^\s*([^\r\n]{1,100})\r?\n[ \t]*\r?\n(\S[\s\S]*)$', text)
+    if match is None or not _is_pdf_heading(match.group(1).strip()):
+        return None
+    heading = match.group(1).strip()
+    body = match.group(2).strip()
+    body_start = text.index(body, match.start(2))
+    return heading, body_start, body
+
+
+def _is_pdf_heading(text: str) -> bool:
+    compact = re.sub(r'\s+', ' ', text).strip()
+    flattened = re.sub(r'\s+', '', text)
+    if not compact or len(compact) > 100:
+        return False
+    if '\n' in text and re.fullmatch(r'目\s*录', flattened) is None:
+        return False
+    if re.match(r'^(?:图|表)\s*[一二三四五六七八九十百\d]+\s*[:：]', compact):
+        return False
+    if compact.startswith(('“', '"', "'", '‘', '-', '—', '–')):
+        return False
+    if re.search(r'[，,。！？!?；;]', compact):
+        return False
+    if re.search(r'(?:[.·…_]){3,}', compact):
+        return False
+    return bool(
+        re.match(r'^第[一二三四五六七八九十百\d]+[章节篇部节]', flattened)
+        or re.fullmatch(r'目\s*录', flattened)
+        or re.match(r'^(?:前言|序|译序|原序|附录|附表|摘要|引言|致谢|参考文献)', flattened)
+    )
+
+
+def _pdf_heading_level(text: str, *, has_parent: bool) -> int:
+    compact = re.sub(r'\s+', '', text)
+    if re.match(r'^第[一二三四五六七八九十百\d]+[章篇部]', compact):
+        return 1
+    if re.match(r'^第[一二三四五六七八九十百\d]+节', compact):
+        return 2 if has_parent else 1
+    if re.match(r'^(?:前言|序|译序|原序|目录|附录|附表|摘要|引言|致谢|参考文献)', compact):
+        return 1
+    if not has_parent:
+        return 1
+    return 2
 
 
 def _sentence_spans(text: str) -> list[tuple[int, int]]:
@@ -534,9 +686,13 @@ def chunk_source_blocks(
     chunks: list[DocumentChunk] = []
     documents: dict[str, list[DocumentSourceBlock]] = {}
     for block in sorted(blocks, key=lambda item: (item.document_id, item.sequence)):
+        if block.block_type == 'boilerplate':
+            continue
         documents.setdefault(block.document_id, []).append(block)
 
     for document_id, document_blocks in documents.items():
+        if not document_blocks:
+            continue
         heading_context_by_block: dict[int, tuple[SourceLocator, ...]] = {}
         active_headings: list[tuple[tuple[str, ...], SourceLocator]] = []
         for block in document_blocks:
@@ -565,7 +721,7 @@ def chunk_source_blocks(
         pending_budget = max_characters
 
         def section_prefix(section: tuple[str, ...]) -> str:
-            prefix = _section_prefix(section)
+            prefix = _section_prefix(section[:1])
             return prefix if len(prefix) + 1 < max_characters else ''
 
         def body(parts: list[tuple[str, SourceLocator]]) -> str:
@@ -587,7 +743,7 @@ def chunk_source_blocks(
             section = block.section_path or block.locator.section_path
             structure = _structure_boundary_key(block.locator)
             if pending_section is not None and (
-                section != pending_section or structure != pending_structure
+                not _same_chunk_section(section, pending_section) or structure != pending_structure
             ):
                 if pending:
                     groups.append((pending_section, pending, pending_overlap, pending_budget))
@@ -620,7 +776,7 @@ def chunk_source_blocks(
         if pending and pending_section is not None:
             groups.append((pending_section, pending, pending_overlap, pending_budget))
 
-        # Merge undersized windows only within the same section and within the core budget.
+        # Merge undersized windows only within the same top-level section and core budget.
         changed = True
         while changed:
             changed = False
@@ -629,11 +785,14 @@ def chunk_source_blocks(
                     continue
                 if index + 1 < len(groups):
                     next_section, next_parts, next_overlap, next_budget = groups[index + 1]
+                    if not parts or not next_parts:
+                        continue
                     combined = parts + next_parts
+                    source_offset = next_parts[0][1].char_start
                     if (
                         _structure_boundary_key(parts[-1][1])
                         == _structure_boundary_key(next_parts[0][1])
-                        and section == next_section
+                        and _same_chunk_section(section, next_section)
                         and overlap == next_overlap
                         and budget == next_budget
                         and len(render(combined)) <= budget
@@ -644,12 +803,11 @@ def chunk_source_blocks(
                     if (
                         _structure_boundary_key(parts[-1][1])
                         == _structure_boundary_key(next_parts[0][1])
-                        and section == next_section
+                        and _same_chunk_section(section, next_section)
                         and overlap == next_overlap
                         and budget == next_budget
-                        and next_parts
                         and not (section and next_parts[0][0] == section[-1])
-                        and next_parts[0][1].char_start is not None
+                        and source_offset is not None
                     ):
                         current_length = len(body(parts))
                         needed = min_characters - current_length
@@ -664,7 +822,6 @@ def chunk_source_blocks(
                                 if needed <= match.end() <= max_transfer
                             ]
                             transfer = natural_boundaries[0] if natural_boundaries else needed
-                            source_offset = next_locator.char_start
                             moved_locator = next_locator.model_copy(
                                 update={'char_end': source_offset + transfer}
                             )
@@ -695,7 +852,7 @@ def chunk_source_blocks(
                     if (
                         _structure_boundary_key(previous_parts[-1][1])
                         == _structure_boundary_key(parts[0][1])
-                        and section == previous_section
+                        and _same_chunk_section(section, previous_section)
                         and overlap == previous_overlap
                         and budget == previous_budget
                         and len(render(combined)) <= budget
@@ -740,11 +897,15 @@ def chunk_source_blocks(
             prefix = section_prefix(section)
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
-            if previous_group is not None and previous_group[0] == section:
+            if previous_group is not None and _same_chunk_section(previous_group[0], section):
                 overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap)
             core_body = body(parts)
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
             text = f'{prefix}\n{content}' if prefix else content
+            if len(text) > max_characters:
+                raise ValueError(
+                    f'chunk exceeds max_characters after rendering ({len(text)} > {max_characters})'
+                )
             core_locators = [locator for _, locator in parts]
             heading_locators = [
                 heading_locator

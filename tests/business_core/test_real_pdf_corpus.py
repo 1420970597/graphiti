@@ -10,6 +10,7 @@ from business_core.documents import (
     build_document_integrity_report,
     chunk_pages,
     sha256_bytes,
+    source_blocks_from_pages,
 )
 from business_core.parsers import PyMuPdfPageParser
 
@@ -80,3 +81,81 @@ def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
     assert all(chunk.source_locators for chunk in chunks)
     assert all(0 <= chunk.overlap_characters <= 400 for chunk in chunks)
     assert {chunk.document_id for chunk in chunks}.issubset(parsed_document_ids)
+
+
+@pytest.mark.real_data
+def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
+    pdf_path = CORPUS_ROOT / '海军作战指南.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    document_id = sha256_bytes(pdf_bytes)
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=document_id)
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(
+        pages,
+        scope=CorpusScope(
+            corpus_id='fleet-outline-eval',
+            group_id='fleet-outline-eval',
+            display_name='Fleet outline evaluation',
+        ),
+        parser_version='real-outline-eval',
+        max_characters=1_200,
+        overlap_characters=120,
+        min_characters=400,
+    )
+    headings = [block for block in blocks if block.block_type == 'heading']
+
+    assert all(
+        block.block_type == 'boilerplate' for block in blocks if block.locator.page_start == 1
+    )
+    assert any(block.text == '目  录' and block.block_type == 'boilerplate' for block in blocks)
+    assert any(
+        block.text == '第一章 任务计划的制订' and block.section_path == ('第一章 任务计划的制订',)
+        for block in headings
+    )
+    assert not any(
+        block.block_type == 'heading'
+        and (block.text.startswith('Kilorocky') or block.text.startswith('www.'))
+        for block in blocks
+    )
+    assert chunks
+    assert all(len(chunk.text) <= 1_200 for chunk in chunks)
+    assert sum(len(chunk.text) < 400 for chunk in chunks) <= 4
+    assert not any('译序···' in chunk.text or '目录' in chunk.text for chunk in chunks)
+    assert all(chunk.page_start != 1 for chunk in chunks)
+
+
+@pytest.mark.real_data
+def test_real_pdf_chapter_and_section_headings_keep_hierarchy() -> None:
+    pdf_path = CORPUS_ROOT / '《舰队与近岸战斗：从理论到实践》.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+    blocks = source_blocks_from_pages(pages)
+    headings = [block for block in blocks if block.block_type == 'heading']
+
+    chapter = next(
+        block for block in headings if block.text == '第一章舰队与近岸战斗基础理论与演进'
+    )
+    section = next(block for block in headings if block.text == '第一节舰队与近岸战斗核心作战逻辑')
+
+    assert chapter.section_path == ('第一章舰队与近岸战斗基础理论与演进',)
+    assert section.section_path == (
+        '第一章舰队与近岸战斗基础理论与演进',
+        '第一节舰队与近岸战斗核心作战逻辑',
+    )
+
+
+@pytest.mark.real_data
+def test_real_pdf_body_sentence_starting_with_chapter_number_is_not_heading() -> None:
+    pdf_path = CORPUS_ROOT / '《水面舰艇编队作战运筹分析》.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+    blocks = source_blocks_from_pages(pages)
+    page_31_blocks = [block for block in blocks if block.locator.page_start == 31]
+    assert any('第三章“水面舰艇编队编成模式运筹分析”' in block.text for block in page_31_blocks)
+    assert all(block.block_type != 'heading' for block in page_31_blocks)
+    assert any(
+        block.block_type == 'heading'
+        and block.text == '第三章水面舰艇编队编成模式运筹分析'
+        and block.locator.page_start == 32
+        for block in blocks
+    )

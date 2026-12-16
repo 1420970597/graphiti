@@ -11,28 +11,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    File,
-    Header,
-    HTTPException,
-    Query,
-    Response,
-    UploadFile,
-    status,
-)
-from fastapi.concurrency import run_in_threadpool
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    StrictInt,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
-
 from business_core.document_formats import DocumentParseError, parse_text_document
 from business_core.documents import (
     CorpusScope,
@@ -49,6 +27,30 @@ from business_core.documents import (
     source_blocks_sha256,
 )
 from business_core.parsers import PyMuPdfPageParser
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.concurrency import run_in_threadpool
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -76,15 +78,13 @@ from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
-from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
 )
 logger = logging.getLogger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
-SUPPORTED_DOCUMENT_FORMATS = {'.pdf', '.doc', '.docx', '.txt', '.md'}
+SUPPORTED_DOCUMENT_FORMATS = {'.pdf', '.doc', '.docx', '.txt', '.md', '.html', '.htm'}
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 
 
@@ -250,7 +250,7 @@ async def register_document(
     if extension not in SUPPORTED_DOCUMENT_FORMATS:
         raise HTTPException(
             status_code=415,
-            detail='supported formats are PDF, DOC, DOCX, TXT, and Markdown',
+            detail='supported formats are PDF, DOC, DOCX, TXT, Markdown, and HTML',
         )
 
     document_id = str(uuid4())
@@ -304,7 +304,11 @@ async def register_document(
     storage_key = f'{document_id}{extension}'
     storage_path = repository.storage_path / storage_key
     await run_in_threadpool(storage_path.write_bytes, content)
-    source_format = cast(Literal['pdf', 'doc', 'docx', 'txt', 'md'], extension[1:])
+    source_format = (
+        'html'
+        if extension in {'.html', '.htm'}
+        else cast(Literal['pdf', 'doc', 'docx', 'txt', 'md'], extension[1:])
+    )
     manifest = DocumentManifest(
         document_id=document_id,
         file_name=file_name,

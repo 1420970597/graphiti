@@ -113,6 +113,46 @@ node_a -> node_b
     assert all(block.locator.char_end >= block.locator.char_start for block in parsed.source_blocks)
 
 
+@pytest.mark.parametrize('file_name', ['source.html', 'source.htm'])
+def test_html_preserves_sections_lists_tables_and_ignores_executable_content(
+    file_name: str,
+) -> None:
+    parsed = parse_text_document(
+        file_name,
+        b"""<!doctype html>
+<html><head><script>secret()</script><style>.hidden { display: none }</style></head>
+<body><h1>Fleet doctrine</h1><h2>Relations</h2>
+<p>Alpha <strong>supports</strong> Beta &amp; Gamma.</p>
+<ul><li>Alpha acts</li><li>Beta follows</li></ul>
+<table><thead><tr><th>Entity</th><th>Relation</th></tr></thead>
+<tbody><tr><td>Alpha</td><td>supports Beta</td></tr></tbody></table></body></html>""",
+        document_id='book',
+    )
+
+    assert parsed.source_format == 'html'
+    assert parsed.content_type == 'text/html'
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'heading',
+        'heading',
+        'paragraph',
+        'list_item',
+        'list_item',
+        'table_row',
+        'table_row',
+    ]
+    assert parsed.source_blocks[2].text == 'Alpha supports Beta & Gamma.'
+    assert parsed.source_blocks[2].section_path == ('Fleet doctrine', 'Relations')
+    assert parsed.source_blocks[5].text == 'Entity | Relation'
+    assert parsed.source_blocks[6].text == 'Alpha | supports Beta'
+    assert parsed.source_blocks[6].locator.table_index == 0
+    assert parsed.source_blocks[6].locator.row_index == 1
+    assert all(
+        'secret' not in block.text and 'display: none' not in block.text
+        for block in parsed.source_blocks
+    )
+    assert all(block.locator.char_end >= block.locator.char_start for block in parsed.source_blocks)
+
+
 def test_markdown_recognizes_tables_without_outer_pipes() -> None:
     parsed = parse_text_document(
         'source.md',

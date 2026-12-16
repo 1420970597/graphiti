@@ -9,7 +9,16 @@ from typing import cast
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
+from business_core.documents import (
+    CorpusScope,
+    DocumentManifest,
+    PageContent,
+    chunk_pages,
+    sha256_bytes,
+)
 from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
+
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -36,15 +45,6 @@ from graph_service.business.worker import BusinessJobWorker
 from graph_service.business_app import app
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphiti, get_graphiti
-from httpx import ASGITransport, AsyncClient
-
-from business_core.documents import (
-    CorpusScope,
-    DocumentManifest,
-    PageContent,
-    chunk_pages,
-    sha256_bytes,
-)
 
 
 @pytest.fixture
@@ -351,6 +351,39 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
         f'/api/v1/documents/{summary["document_id"]}/page-enrichment-jobs', json={}
     )
     assert page_enrichment.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_html_upload_preserves_section_and_table_locators(client):
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'chunk_min_characters': 120,
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 64,
+        },
+        files={
+            'file': (
+                'book.html',
+                '<h1>Fleet</h1><p>Alpha supports Beta.</p><table><tr><td>Alpha</td><td>Beta</td></tr></table>',
+                'text/html',
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'html'
+    assert summary['content_type'] == 'text/html'
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [block['block_type'] for block in blocks] == ['heading', 'paragraph', 'table_row']
+    assert blocks[1]['section_path'] == ['Fleet']
+    assert blocks[2]['locator']['table_index'] == 0
+    assert blocks[2]['locator']['row_index'] == 0
 
 
 @pytest.mark.asyncio

@@ -5,12 +5,24 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 import pytest_asyncio
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    GenerationProvenance,
+    GrpoExporter,
+    RewardScore,
+    Rubric,
+)
+from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
@@ -48,23 +60,12 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
+from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import get_graphiti
-from httpx import ASGITransport, AsyncClient
-
-from business_core.datasets import (
-    CandidateCompletion,
-    DatasetSample,
-    DatasetStatus,
-    GenerationProvenance,
-    GrpoExporter,
-    RewardScore,
-    Rubric,
-)
-from business_core.documents import EvidenceRef, SourceLocator
 
 CHUNK_ID = 'books:book-1:0'
 EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
@@ -274,6 +275,36 @@ class FakeDocumentStore:
         )
 
 
+def save_relation_review_for_test(
+    repository: BusinessRepository,
+    graphiti: FakeGraphiti,
+    document_store: Any,
+    *,
+    status: str = 'supported',
+    edge_uuid: str = 'edge-1',
+    fact: str = '实体甲与实体乙存在关系。',
+    is_current: bool = True,
+) -> None:
+    references = []
+    for episode_id in graphiti.edge_episode_ids:
+        reference = verified_episode_reference(
+            graphiti.episode_nodes[episode_id],
+            document_store=document_store,
+            graph_scope='books-graph',
+            allowed_corpus_ids={'books'},
+        )
+        assert reference is not None
+        references.append(reference)
+    repository.save_graph_relation_review(
+        graph_scope='books-graph',
+        edge_uuid=edge_uuid,
+        status=status,
+        reviewer='test-reviewer',
+        note='Reviewed against the source snapshot.',
+        evidence_sha256=(relation_evidence_hash(fact, references) if is_current else '0' * 64),
+    )
+
+
 @pytest.fixture
 def app_state():
     repository = BusinessRepository(':memory:')
@@ -359,6 +390,8 @@ def test_question_deduplication_normalizes_punctuation_and_compares_across_goals
 async def test_generation_uses_task_graph_scope_and_persists_provenance(app_state):
     repository, samples, snapshot, task = app_state
     graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
     outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据图谱证据整理。', '模拟分析结果。'])
 
     async def llm_call(prompt: str) -> str:
@@ -370,7 +403,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         business_repository=repository,
         sample_repository=samples,
         graphiti=graphiti,
-        document_store=cast(DocumentStore, FakeDocumentStore()),
+        document_store=cast(DocumentStore, document_store),
         allowed_corpus_ids={'books'},
         llm_call=llm_call,
         model_id='test-model',
@@ -411,43 +444,24 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
 @pytest.mark.parametrize(
     ('status', 'is_current'),
     [
+        (None, True),
         ('unsupported', True),
         ('partially_supported', True),
         ('unsupported', False),
         ('supported', False),
     ],
 )
-async def test_generation_excludes_negative_or_stale_graph_reviews(app_state, status, is_current):
+async def test_generation_requires_current_supported_graph_review(app_state, status, is_current):
     repository, samples, snapshot, task = app_state
     document_store = FakeDocumentStore()
-    chunk = document_store.get('book-1').chunks[0]
-    source_reference = EvidenceRef(
-        kind='episode',
-        source_id=EPISODE_ID,
-        document_id='book-1',
-        source_title='Public book',
-        page_start=8,
-        page_end=8,
-        source_locators=chunk.source_locators,
-        excerpt=CHUNK_TEXT,
-        file_sha256=FILE_HASH,
-        chunk_id=CHUNK_ID,
-        chunk_sha256=CHUNK_HASH,
-        parser_version='test-parser-v1',
-        enrichment_model_ids=(),
-    )
-    repository.save_graph_relation_review(
-        graph_scope='books-graph',
-        edge_uuid='edge-1',
-        status=status,
-        reviewer='test-reviewer',
-        note='The source does not support this relation.',
-        evidence_sha256=(
-            relation_evidence_hash('实体甲与实体乙存在关系。', [source_reference])
-            if is_current
-            else '0' * 64
-        ),
-    )
+    if status is not None:
+        save_relation_review_for_test(
+            repository,
+            FakeGraphiti(),
+            document_store,
+            status=status,
+            is_current=is_current,
+        )
     service = GenerationService(
         business_repository=repository,
         sample_repository=samples,
@@ -521,6 +535,7 @@ async def test_retrieval_loads_missing_episode_sources_for_cross_document_relati
         graphiti.episode_nodes[second_episode_id] = FakeGraphiti._episode(
             second_episode_id, 'book-2', second_text
         )
+        save_relation_review_for_test(repository, graphiti, document_store)
 
     service = GenerationService(
         business_repository=repository,
@@ -693,10 +708,12 @@ async def test_generation_reports_each_goal_and_skips_goals_without_evidence(app
     async def llm_call(_: str) -> str:
         return next(outputs)
 
+    graphiti = PartialEvidenceGraph()
+    save_relation_review_for_test(repository, graphiti, FakeDocumentStore())
     service = GenerationService(
         business_repository=repository,
         sample_repository=samples,
-        graphiti=PartialEvidenceGraph(),
+        graphiti=graphiti,
         document_store=FakeDocumentStore(),
         allowed_corpus_ids={'books'},
         llm_call=llm_call,
@@ -745,6 +762,16 @@ async def test_generation_reports_candidate_edges_without_claiming_they_were_cov
                 result.edges[0].fact = '实体甲与实体丙存在另一关系。'
             return result
 
+    graphiti = DifferentQuestionEvidenceGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(
+        repository,
+        graphiti,
+        document_store,
+        edge_uuid='edge-2',
+        fact='实体甲与实体丙存在另一关系。',
+    )
     outputs = iter(['["受证据支持的问题？"]', '依据图谱证据整理。', '形成回答。'])
 
     async def llm_call(_: str) -> str:
@@ -753,8 +780,8 @@ async def test_generation_reports_candidate_edges_without_claiming_they_were_cov
     service = GenerationService(
         business_repository=repository,
         sample_repository=samples,
-        graphiti=DifferentQuestionEvidenceGraph(),
-        document_store=FakeDocumentStore(),
+        graphiti=graphiti,
+        document_store=document_store,
         allowed_corpus_ids={'books'},
         llm_call=llm_call,
         model_id='test-model',
@@ -831,11 +858,14 @@ async def test_generation_reports_duplicate_and_unsupported_questions(app_state)
     async def llm_call(_: str) -> str:
         return next(outputs)
 
+    graphiti = MissingQuestionEvidenceGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
     service = GenerationService(
         business_repository=repository,
         sample_repository=samples,
-        graphiti=MissingQuestionEvidenceGraph(),
-        document_store=FakeDocumentStore(),
+        graphiti=graphiti,
+        document_store=document_store,
         allowed_corpus_ids={'books'},
         llm_call=llm_call,
         model_id='test-model',

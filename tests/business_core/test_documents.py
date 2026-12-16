@@ -163,6 +163,93 @@ def test_chunk_source_blocks_never_merges_short_chunks_across_sections() -> None
     assert [chunk.section_path for chunk in chunks] == [('Section 0',), ('Section 1',)]
 
 
+def test_chunk_source_blocks_keeps_child_headings_within_parent_section() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='heading',
+            text='Chapter One',
+            sequence=0,
+            section_path=('Chapter One',),
+            locator=SourceLocator(
+                kind='heading', block_start=0, block_end=0, section_path=('Chapter One',)
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='heading',
+            text='Section A',
+            sequence=1,
+            section_path=('Chapter One', 'Section A'),
+            locator=SourceLocator(
+                kind='heading',
+                block_start=1,
+                block_end=1,
+                section_path=('Chapter One', 'Section A'),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:2',
+            document_id='book',
+            block_type='paragraph',
+            text='A' * 80,
+            sequence=2,
+            section_path=('Chapter One', 'Section A'),
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=2,
+                block_end=2,
+                section_path=('Chapter One', 'Section A'),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:3',
+            document_id='book',
+            block_type='heading',
+            text='Section B',
+            sequence=3,
+            section_path=('Chapter One', 'Section B'),
+            locator=SourceLocator(
+                kind='heading',
+                block_start=3,
+                block_end=3,
+                section_path=('Chapter One', 'Section B'),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:4',
+            document_id='book',
+            block_type='paragraph',
+            text='B' * 80,
+            sequence=4,
+            section_path=('Chapter One', 'Section B'),
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=4,
+                block_end=4,
+                section_path=('Chapter One', 'Section B'),
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].section_path == ('Chapter One',)
+    assert 'Section A' in chunks[0].text
+    assert 'Section B' in chunks[0].text
+
+
 def test_chunk_source_blocks_rebalances_short_middle_window_with_source_offsets() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     texts = ['a' * 250, 'b' * 30, 'c' * 250]

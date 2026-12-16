@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from business_core.documents import DocumentSourceBlock, SourceLocator
 
-SourceFormat = Literal['doc', 'docx', 'txt', 'md']
+SourceFormat = Literal['doc', 'docx', 'txt', 'md', 'html']
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
 _DOCX_MAX_MEMBERS = 2_000
@@ -59,6 +60,21 @@ def parse_text_document(
         return _parse_docx(content, document_id=document_id)
     if extension == '.doc':
         return _parse_doc(content, document_id=document_id)
+    if extension in {'.html', '.htm'}:
+        text, encoding = _decode_text(content)
+        parser = _StructuredHtmlParser(document_id=document_id, source=text)
+        parser.feed(text)
+        parser.close()
+        blocks = parser.result()
+        if not blocks:
+            raise DocumentParseError('HTML document contains no extractable text')
+        return ParsedTextDocument(
+            source_format='html',
+            content_type='text/html',
+            text_encoding=encoding,
+            parser_version='html-structure-v1',
+            source_blocks=tuple(blocks),
+        )
     if extension == '.md':
         text, encoding = _decode_text(content)
         blocks = _parse_markdown(text, document_id=document_id)
@@ -80,6 +96,215 @@ def parse_text_document(
             source_blocks=tuple(blocks),
         )
     raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+
+
+class _StructuredHtmlParser(HTMLParser):
+    _BLOCK_TAGS: dict[str, tuple[str, int | None]] = {
+        'p': ('paragraph', None),
+        'h1': ('heading', 1),
+        'h2': ('heading', 2),
+        'h3': ('heading', 3),
+        'h4': ('heading', 4),
+        'h5': ('heading', 5),
+        'h6': ('heading', 6),
+        'li': ('list_item', None),
+        'pre': ('code_block', None),
+        'blockquote': ('paragraph', None),
+        'figcaption': ('paragraph', None),
+        'caption': ('paragraph', None),
+    }
+    _CONTAINER_TAGS = {
+        'article',
+        'aside',
+        'body',
+        'div',
+        'footer',
+        'header',
+        'main',
+        'nav',
+        'section',
+        'table',
+        'tbody',
+        'td',
+        'tfoot',
+        'th',
+        'thead',
+        'tr',
+        'ul',
+        'ol',
+    }
+    _IGNORED_TAGS = {'script', 'style', 'noscript', 'template'}
+
+    def __init__(self, *, document_id: str, source: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.document_id = document_id
+        self.source = source
+        self.line_offsets = [0]
+        self.line_offsets.extend(match.end() for match in re.finditer('\n', source))
+        self.blocks: list[DocumentSourceBlock] = []
+        self.heading_stack: list[str] = []
+        self.active_tag: str | None = None
+        self.active_type: (
+            Literal['paragraph', 'heading', 'list_item', 'code_block', 'text_block'] | None
+        ) = None
+        self.active_heading_level: int | None = None
+        self.active_parts: list[str] = []
+        self.active_start: int | None = None
+        self.active_end: int | None = None
+        self.ignored_depth = 0
+        self.table_index = -1
+        self.row_index = 0
+        self.row_cells: list[str] | None = None
+        self.cell_parts: list[str] | None = None
+        self.row_start: int | None = None
+        self.row_end: int | None = None
+
+    def _offset(self) -> int:
+        line, column = self.getpos()
+        return self.line_offsets[min(line - 1, len(self.line_offsets) - 1)] + column
+
+    def _flush_block(self, *, end_offset: int | None = None) -> None:
+        if self.active_type is None:
+            return
+        value = ' '.join(''.join(self.active_parts).split())
+        if value:
+            if self.active_type == 'heading' and self.active_heading_level is not None:
+                self.heading_stack = self.heading_stack[: self.active_heading_level - 1]
+                self.heading_stack.append(value)
+            start = self.active_start if self.active_start is not None else 0
+            end = end_offset if end_offset is not None else self.active_end
+            end = max(start, end if end is not None else start + len(value))
+            self.blocks.append(
+                _block(
+                    document_id=self.document_id,
+                    source_format='html',
+                    sequence=len(self.blocks),
+                    text=value,
+                    block_type=self.active_type,
+                    char_start=start,
+                    char_end=end,
+                    section_path=tuple(self.heading_stack),
+                )
+            )
+        self.active_tag = None
+        self.active_type = None
+        self.active_heading_level = None
+        self.active_parts.clear()
+        self.active_start = None
+        self.active_end = None
+
+    def _flush_row(self, *, end_offset: int | None = None) -> None:
+        if self.row_cells is None:
+            return
+        value = ' | '.join(cell for cell in self.row_cells if cell)
+        if value:
+            start = self.row_start if self.row_start is not None else 0
+            end = end_offset if end_offset is not None else self.row_end
+            end = max(start, end if end is not None else start + len(value))
+            self.blocks.append(
+                _block(
+                    document_id=self.document_id,
+                    source_format='html',
+                    sequence=len(self.blocks),
+                    text=value,
+                    block_type='table_row',
+                    char_start=start,
+                    char_end=end,
+                    section_path=tuple(self.heading_stack),
+                    table_index=self.table_index,
+                    row_index=self.row_index,
+                )
+            )
+        self.row_cells = None
+        self.cell_parts = None
+        self.row_start = None
+        self.row_end = None
+        self.row_index += 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag in self._IGNORED_TAGS:
+            self.ignored_depth += 1
+            return
+        if self.ignored_depth:
+            return
+        offset = self._offset()
+        if tag == 'table':
+            self._flush_block(end_offset=offset)
+            self.table_index += 1
+            self.row_index = 0
+            return
+        if tag == 'tr':
+            self._flush_block(end_offset=offset)
+            self._flush_row(end_offset=offset)
+            self.row_cells = []
+            self.row_start = offset
+            return
+        if tag in {'td', 'th'}:
+            if self.row_cells is not None:
+                self.cell_parts = []
+            return
+        if self.cell_parts is not None:
+            return
+        block_type = self._BLOCK_TAGS.get(tag)
+        if block_type is not None:
+            if self.active_tag == 'li' and tag == 'p':
+                return
+            self._flush_block(end_offset=offset)
+            self.active_tag = tag
+            self.active_type = block_type[0]  # type: ignore[assignment]
+            self.active_heading_level = block_type[1]
+            return
+        if tag in self._CONTAINER_TAGS:
+            self._flush_block(end_offset=offset)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._IGNORED_TAGS and self.ignored_depth:
+            self.ignored_depth -= 1
+            return
+        if self.ignored_depth:
+            return
+        offset = self._offset()
+        if tag in {'td', 'th'} and self.cell_parts is not None and self.row_cells is not None:
+            self.row_cells.append(' '.join(''.join(self.cell_parts).split()))
+            self.cell_parts = None
+            self.row_end = offset
+            return
+        if tag == 'tr':
+            self._flush_row(end_offset=offset)
+            return
+        if tag == 'table':
+            self._flush_row(end_offset=offset)
+            return
+        if tag == self.active_tag or tag in self._CONTAINER_TAGS:
+            self._flush_block(end_offset=offset)
+
+    def handle_data(self, data: str) -> None:
+        if self.ignored_depth or not data.strip():
+            return
+        offset = self._offset()
+        if self.cell_parts is not None:
+            self.cell_parts.append(data)
+            self.row_end = offset + len(data)
+            return
+        if self.active_type is None:
+            self.active_tag = None
+            self.active_type = 'text_block'
+            self.active_parts = []
+            self.active_start = offset
+        self.active_parts.append(data)
+        self.active_end = offset + len(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(f'&{name};')
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(f'&#{name};')
+
+    def result(self) -> list[DocumentSourceBlock]:
+        self._flush_block(end_offset=len(self.source))
+        self._flush_row(end_offset=len(self.source))
+        return self.blocks
 
 
 def _decode_text(content: bytes) -> tuple[str, str]:

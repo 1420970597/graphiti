@@ -1091,9 +1091,9 @@ function App() {
     const formData = new FormData(event.currentTarget)
     const file = formData.get('file')
     const supportedExtension = file instanceof File
-      && /\.(pdf|doc|docx|txt|md)$/i.test(file.name)
+      && /\.(pdf|doc|docx|txt|md|html|htm)$/i.test(file.name)
     if (!(file instanceof File) || !file.size || !supportedExtension) {
-      setDocumentError('请选择 PDF、DOC、DOCX、TXT 或 Markdown 文件。')
+      setDocumentError('请选择 PDF、DOC、DOCX、TXT、Markdown 或 HTML 文件。')
       return
     }
     const chunkMinimum = Number(formData.get('chunk_min_characters'))
@@ -1904,7 +1904,7 @@ function App() {
         </Modal>}
         {documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)}>
           <form className="form-grid" onSubmit={uploadDocument}>
-            <Field label="文档文件"><Input name="file" type="file" accept=".pdf,.doc,.docx,.txt,.md,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" required /></Field>
+            <Field label="文档文件"><Input name="file" type="file" accept=".pdf,.doc,.docx,.txt,.md,.html,.htm,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/html" required /></Field>
             <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
             <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://" /></Field>
@@ -2183,7 +2183,7 @@ function App() {
         <section className="manual-section">
           <h2>工作流程</h2>
           <ol>
-            <li><strong>登记资料</strong><p>添加 PDF、DOC、DOCX、TXT 或 Markdown 文件，并指定语料范围和图谱范围。</p></li>
+            <li><strong>登记资料</strong><p>添加 PDF、DOC、DOCX、TXT、Markdown 或 HTML 文件，并指定语料范围和图谱范围。</p></li>
             <li><strong>检查来源并入图</strong><p>查看页面或章节结构及原文定位。扫描 PDF 可执行 OCR，核对后提交图谱摄取。</p></li>
             <li><strong>配置场景</strong><p>创建态势、兵力、目标和约束模板，按版本提交审核。通过后发布，旧版本和已用快照保持不变。</p></li>
             <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据与样本内容，再评分并人工批准。</p></li>
