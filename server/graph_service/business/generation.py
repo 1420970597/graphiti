@@ -721,7 +721,15 @@ class GenerationService:
                 continue
             source_refs = [verified[episode_id] for episode_id in episode_ids]
             review = reviews.get(edge.uuid)
-            if relation_review_blocks_evidence(edge.fact, source_refs, review):
+            if relation_review_blocks_evidence(
+                edge.fact,
+                source_refs,
+                review,
+                edge_uuid=edge.uuid,
+                edge_name=edge.name,
+                source_node_uuid=edge.source_node_uuid,
+                target_node_uuid=edge.target_node_uuid,
+            ):
                 continue
             source = source_refs[0]
             evidence.append(
@@ -740,6 +748,9 @@ class GenerationService:
                     parser_version=source.parser_version,
                     enrichment_model_ids=source.enrichment_model_ids,
                     episode_source_ids=tuple(reference.source_id for reference in source_refs),
+                    relation_name=edge.name,
+                    source_node_uuid=edge.source_node_uuid,
+                    target_node_uuid=edge.target_node_uuid,
                 )
             )
             evidence.extend(source_refs)

@@ -57,6 +57,9 @@ class FakeGraphiti:
     def __init__(self):
         self.search_args = None
         self.edge_fact = 'Alpha connects to Beta'
+        self.edge_name = 'connected_to'
+        self.source_node_uuid = 'entity-1'
+        self.target_node_uuid = 'entity-2'
         self.parser_version = 'test-parser-v1'
         self.page_start = 7
         self.nodes = SimpleNamespace(
@@ -71,10 +74,10 @@ class FakeGraphiti:
         return SimpleNamespace(
             uuid=edge_id,
             group_id=graph_scope,
-            name='connected_to',
+            name=self.edge_name,
             fact=self.edge_fact,
-            source_node_uuid='entity-1',
-            target_node_uuid='entity-2',
+            source_node_uuid=self.source_node_uuid,
+            target_node_uuid=self.target_node_uuid,
             episodes=[EPISODE_ID],
         )
 
@@ -85,10 +88,10 @@ class FakeGraphiti:
             edges=[
                 SimpleNamespace(
                     uuid='edge-1',
-                    name='connected_to',
+                    name=self.edge_name,
                     fact=self.edge_fact,
-                    source_node_uuid='entity-1',
-                    target_node_uuid='entity-2',
+                    source_node_uuid=self.source_node_uuid,
+                    target_node_uuid=self.target_node_uuid,
                     episodes=[EPISODE_ID],
                 )
             ],
@@ -125,9 +128,9 @@ class FakeGraphiti:
         )
 
     async def get_entity(self, entity_id, graph_scope):
-        assert entity_id == 'entity-2'
         assert graph_scope == 'public-books-graph'
-        return SimpleNamespace(name='Beta')
+        names = {'entity-2': 'Beta', 'entity-3': 'Gamma'}
+        return SimpleNamespace(name=names[entity_id])
 
 
 class FakeDocumentStore:
@@ -306,6 +309,25 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
     assert review['note'] == 'The citation omits the stated intent.'
     assert review['stale'] is False
     assert review['history'][0]['note'] == 'The citation omits the stated intent.'
+
+    fake_graphiti.target_node_uuid = 'entity-3'
+    retargeted = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+    assert retargeted.status_code == 200
+    assert retargeted.json()['relations'][0]['evidence_review']['stale'] is True
+    stale_endpoint_review = await client.put(
+        '/api/v1/graph/relations/edge-1/review',
+        params={'graph_scope': 'public-books-graph'},
+        json={
+            'status': 'supported',
+            'note': 'The old review cannot authorize a changed endpoint.',
+            'expected_evidence_sha256': expected_fingerprint,
+        },
+    )
+    assert stale_endpoint_review.status_code == 409
+    fake_graphiti.target_node_uuid = 'entity-2'
 
     document_store.page_start = 9
     fake_graphiti.page_start = 9

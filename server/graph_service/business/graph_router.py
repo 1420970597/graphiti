@@ -214,7 +214,14 @@ async def search_graph(
             target_name = await _entity_name(
                 graphiti, edge.target_node_uuid, graph_scope, entity_names
             )
-            evidence_sha256 = relation_evidence_hash(edge.fact, _review_source_references(evidence))
+            evidence_sha256 = relation_evidence_hash(
+                edge.fact,
+                _review_source_references(evidence),
+                edge_uuid=edge.uuid,
+                edge_name=edge.name,
+                source_node_uuid=edge.source_node_uuid,
+                target_node_uuid=edge.target_node_uuid,
+            )
             relations.append(
                 GraphRelation(
                     uuid=edge.uuid,
@@ -346,7 +353,14 @@ async def review_graph_relation(
     if not evidence or len(evidence) != len(episode_ids):
         raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
 
-    evidence_sha256 = relation_evidence_hash(edge.fact, _review_source_references(evidence))
+    evidence_sha256 = relation_evidence_hash(
+        edge.fact,
+        _review_source_references(evidence),
+        edge_uuid=edge.uuid,
+        edge_name=edge.name,
+        source_node_uuid=edge.source_node_uuid,
+        target_node_uuid=edge.target_node_uuid,
+    )
     if evidence_sha256 != request.expected_evidence_sha256:
         raise HTTPException(
             status_code=409,

@@ -6,7 +6,15 @@ import json
 from business_core.documents import EvidenceRef
 
 
-def relation_evidence_hash(fact: str, evidence: list[EvidenceRef]) -> str:
+def relation_evidence_hash(
+    fact: str,
+    evidence: list[EvidenceRef],
+    *,
+    edge_uuid: str,
+    edge_name: str,
+    source_node_uuid: str,
+    target_node_uuid: str,
+) -> str:
     """Fingerprint a relation and its source episodes using the review API contract."""
     sources = sorted(
         (
@@ -29,6 +37,12 @@ def relation_evidence_hash(fact: str, evidence: list[EvidenceRef]) -> str:
         key=lambda source: json.dumps(source, sort_keys=True, separators=(',', ':')),
     )
     payload = {
+        'relation': {
+            'edge_uuid': edge_uuid,
+            'edge_name': edge_name,
+            'source_node_uuid': source_node_uuid,
+            'target_node_uuid': target_node_uuid,
+        },
         'fact_sha256': hashlib.sha256(fact.encode('utf-8')).hexdigest(),
         'sources': sources,
     }
@@ -41,10 +55,29 @@ def relation_review_blocks_evidence(
     fact: str,
     source_references: list[EvidenceRef],
     review: dict[str, str] | None,
+    *,
+    edge_uuid: str | None,
+    edge_name: str | None,
+    source_node_uuid: str | None,
+    target_node_uuid: str | None,
 ) -> bool:
-    if review is None:
+    if (
+        review is None
+        or edge_uuid is None
+        or edge_name is None
+        or source_node_uuid is None
+        or target_node_uuid is None
+    ):
         return True
     return bool(
         review.get('status') != 'supported'
-        or review.get('evidence_sha256') != relation_evidence_hash(fact, source_references)
+        or review.get('evidence_sha256')
+        != relation_evidence_hash(
+            fact,
+            source_references,
+            edge_uuid=edge_uuid,
+            edge_name=edge_name,
+            source_node_uuid=source_node_uuid,
+            target_node_uuid=target_node_uuid,
+        )
     )

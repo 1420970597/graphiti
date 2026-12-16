@@ -323,6 +323,9 @@ class EvidenceRef(BaseModel):
     parser_version: str | None = Field(default=None, max_length=100)
     enrichment_model_ids: tuple[str, ...] = ()
     episode_source_ids: tuple[str, ...] = ()
+    relation_name: str | None = Field(default=None, max_length=200)
+    source_node_uuid: str | None = Field(default=None, max_length=300)
+    target_node_uuid: str | None = Field(default=None, max_length=300)
 
     @model_validator(mode='after')
     def validate_page_reference(self) -> EvidenceRef:
@@ -336,6 +339,9 @@ class EvidenceRef(BaseModel):
             and self.page_end < self.page_start
         ):
             raise ValueError('page_end must be greater than or equal to page_start')
+        relation_identity = (self.relation_name, self.source_node_uuid, self.target_node_uuid)
+        if self.kind == 'graph_edge' and any(relation_identity) and not all(relation_identity):
+            raise ValueError('graph edge references must include complete relation identity')
         return self
 
 

@@ -72,6 +72,9 @@ EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
 FILE_HASH = 'c' * 64
 CHUNK_TEXT = '公开书籍第 8 页记载了该关系。'
 CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
+EDGE_NAME = 'relates_to'
+SOURCE_NODE_UUID = 'entity-alpha'
+TARGET_NODE_UUID = 'entity-beta'
 
 
 @pytest.mark.parametrize(
@@ -97,16 +100,62 @@ def test_relation_review_requires_current_supporting_evidence(status, is_current
         parser_version='test-parser-v1',
     )
     fact = '实体甲与实体乙存在关系。'
+    relation_identity = {
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
     review = (
         {
             'status': status,
-            'evidence_sha256': (relation_evidence_hash(fact, [source]) if is_current else '0' * 64),
+            'evidence_sha256': (
+                relation_evidence_hash(fact, [source], **relation_identity)
+                if is_current
+                else '0' * 64
+            ),
         }
         if status
         else None
     )
 
-    assert relation_review_blocks_evidence(fact, [source], review) is expected
+    assert relation_review_blocks_evidence(fact, [source], review, **relation_identity) is expected
+
+
+def test_relation_review_fingerprint_binds_edge_type_and_endpoints():
+    source = EvidenceRef(
+        kind='episode',
+        source_id=EPISODE_ID,
+        document_id='book-1',
+        file_sha256=FILE_HASH,
+        chunk_id=CHUNK_ID,
+        chunk_sha256=CHUNK_HASH,
+        page_start=8,
+        page_end=8,
+        parser_version='test-parser-v1',
+    )
+    fact = '实体甲与实体乙存在关系。'
+    relation_identity = {
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
+    fingerprint = relation_evidence_hash(fact, [source], **relation_identity)
+    changed_identities = [
+        {**relation_identity, 'edge_name': 'supports'},
+        {**relation_identity, 'source_node_uuid': 'entity-gamma'},
+        {**relation_identity, 'target_node_uuid': 'entity-delta'},
+    ]
+
+    for changed_identity in changed_identities:
+        assert relation_evidence_hash(fact, [source], **changed_identity) != fingerprint
+        assert relation_review_blocks_evidence(
+            fact,
+            [source],
+            {'status': 'supported', 'evidence_sha256': fingerprint},
+            **changed_identity,
+        )
 
 
 def publish_template_for_test(repository: BusinessRepository, template) -> None:
@@ -169,6 +218,9 @@ class FakeGraphiti:
     def __init__(self, *, with_evidence: bool = True) -> None:
         self.group_ids: list[list[str]] = []
         self.with_evidence = with_evidence
+        self.edge_name = EDGE_NAME
+        self.source_node_uuid = SOURCE_NODE_UUID
+        self.target_node_uuid = TARGET_NODE_UUID
         self.edges = SimpleNamespace(entity=SimpleNamespace(get_by_uuids=self.get_edges))
         self.edge_episode_ids = [EPISODE_ID]
         self.search_episode_ids = [EPISODE_ID]
@@ -209,6 +261,9 @@ class FakeGraphiti:
                 uuid=edge_uuid,
                 group_id=group_id,
                 fact='实体甲与实体乙存在关系。',
+                name=self.edge_name,
+                source_node_uuid=self.source_node_uuid,
+                target_node_uuid=self.target_node_uuid,
                 episodes=[EPISODE_ID],
             )
             for edge_uuid in uuids
@@ -220,7 +275,12 @@ class FakeGraphiti:
         if not self.with_evidence:
             return SimpleNamespace(edges=[], episodes=[])
         edge = SimpleNamespace(
-            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=self.edge_episode_ids
+            uuid='edge-1',
+            name=self.edge_name,
+            fact='实体甲与实体乙存在关系。',
+            source_node_uuid=self.source_node_uuid,
+            target_node_uuid=self.target_node_uuid,
+            episodes=self.edge_episode_ids,
         )
         episodes = [self.episode_nodes[episode_id] for episode_id in self.search_episode_ids]
         return SimpleNamespace(edges=[edge], episodes=episodes)
@@ -301,7 +361,18 @@ def save_relation_review_for_test(
         status=status,
         reviewer='test-reviewer',
         note='Reviewed against the source snapshot.',
-        evidence_sha256=(relation_evidence_hash(fact, references) if is_current else '0' * 64),
+        evidence_sha256=(
+            relation_evidence_hash(
+                fact,
+                references,
+                edge_uuid=edge_uuid,
+                edge_name=graphiti.edge_name,
+                source_node_uuid=graphiti.source_node_uuid,
+                target_node_uuid=graphiti.target_node_uuid,
+            )
+            if is_current
+            else '0' * 64
+        ),
     )
 
 
@@ -1474,6 +1545,9 @@ def approved_sample(
             page_start=8,
             page_end=8,
             excerpt='实体甲与实体乙存在关系。',
+            relation_name=EDGE_NAME,
+            source_node_uuid=SOURCE_NODE_UUID,
+            target_node_uuid=TARGET_NODE_UUID,
             file_sha256=FILE_HASH,
             chunk_id=CHUNK_ID,
             chunk_sha256=CHUNK_HASH,
@@ -1574,7 +1648,14 @@ def save_supported_reviews_for_sample(
             status='supported',
             reviewer='test-reviewer',
             note='The relation is supported by its cited source.',
-            evidence_sha256=relation_evidence_hash(relation.excerpt, sources),
+            evidence_sha256=relation_evidence_hash(
+                relation.excerpt,
+                sources,
+                edge_uuid=relation.source_id,
+                edge_name=relation.relation_name,
+                source_node_uuid=relation.source_node_uuid,
+                target_node_uuid=relation.target_node_uuid,
+            ),
         )
 
 
@@ -1964,7 +2045,16 @@ async def test_export_preview_and_export_require_current_supported_graph_reviews
             reviewer='test-reviewer',
             note='The source does not support this relation.',
             evidence_sha256=(
-                relation_evidence_hash(relation.excerpt, [source]) if is_current else '0' * 64
+                relation_evidence_hash(
+                    relation.excerpt,
+                    [source],
+                    edge_uuid=relation.source_id,
+                    edge_name=relation.relation_name,
+                    source_node_uuid=relation.source_node_uuid,
+                    target_node_uuid=relation.target_node_uuid,
+                )
+                if is_current
+                else '0' * 64
             ),
         )
     samples.create_many([sample])

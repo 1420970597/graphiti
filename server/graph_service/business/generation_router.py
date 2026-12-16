@@ -221,7 +221,13 @@ def _relation_review_errors(
             if source_id in episode_references
         ]
         if relation_review_blocks_evidence(
-            relation.excerpt, sources, reviews.get(relation.source_id)
+            relation.excerpt,
+            sources,
+            reviews.get(relation.source_id),
+            edge_uuid=relation.source_id,
+            edge_name=relation.relation_name,
+            source_node_uuid=relation.source_node_uuid,
+            target_node_uuid=relation.target_node_uuid,
         ):
             errors.append(
                 f'graph relation {relation.source_id} lacks a current supporting review'
@@ -1033,6 +1039,14 @@ async def _verify_graph_edges(sample: DatasetSample, graphiti: ZepGraphitiDep) -
             or edge.group_id != graph_scope
             or edge.fact[:10_000] != reference.excerpt
             or tuple(edge.episodes or []) != reference.episode_source_ids
+            or (
+                reference.relation_name is not None
+                and (
+                    reference.relation_name != edge.name
+                    or reference.source_node_uuid != edge.source_node_uuid
+                    or reference.target_node_uuid != edge.target_node_uuid
+                )
+            )
         ):
             raise HTTPException(status_code=403, detail='sample graph edge verification failed')
 
