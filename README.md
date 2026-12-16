@@ -52,8 +52,9 @@ Use Graphiti to:
 ## Business Data Preparation Application
 
 This repository also includes a separate, open-source B/S application for preparing traceable LLM training data from
-PDF, DOC, DOCX, TXT, Markdown documents and configured scenarios. The repository is licensed under [Apache License 2.0](LICENSE). The business
-application is separate from the Graphiti reference REST API and MCP server described below.
+PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM documents and configured scenarios. The repository is licensed under
+[Apache License 2.0](LICENSE). The business application is separate from the Graphiti reference REST API and MCP
+server described below.
 
 The current application supports multi-format document registration and structure-aware parsing, page-level OCR or image
 enrichment for PDF, graph ingestion and scoped retrieval with page or section-level source provenance, versioned scenario templates and snapshots, and single-turn question, `think`,
@@ -112,10 +113,12 @@ is trimmed to the configured character budget, short tails are rebalanced where 
 each chunk with its source locator, actual length, and actual overlap. Its strategy follows the structure-recursive approach described in
 [EasyDataset document processing](https://docs.easy-dataset.com/ed/en/basic/publish-your-docs/document-processing)
 and [EasyDataset text splitting](https://docs.easy-dataset.com/ed/en/advanced/editor), with parameters and validation
-chosen for Graphiti episode extraction and provenance. PDF, DOC, DOCX, TXT, and Markdown parser paths are implemented.
-DOCX currently extracts document body text, headings, lists, and table rows but omits images, headers, footers, and
-footnotes. Legacy DOC uses antiword text conversion and cannot guarantee page or table layout. Real-file verification
-for DOC and DOCX, complex PDF layouts, and chunk boundary quality remains incomplete.
+chosen for Graphiti episode extraction and provenance. Parser paths are implemented for PDF, DOC, DOCX, TXT, Markdown,
+and HTML/HTM. DOC conversion depends on `antiword` in the application container and cannot guarantee page or table
+layout. Short chunk cores use less overlap so repeated text does not exceed newly contributed text. DOCX currently
+extracts document body text, headings, lists, and table rows but omits images, headers, footers,
+and footnotes. Complex PDF layouts, including some multi-column and table layouts, are not fully covered. Real-file
+verification for DOC and DOCX and chunk boundary quality remains incomplete.
 
 Graph administrators can define versioned entity and relation types, identity properties, structured attributes,
 endpoint mappings, and extraction instructions in the graph workspace. An ingestion job records the exact profile

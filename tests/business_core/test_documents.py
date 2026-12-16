@@ -155,6 +155,70 @@ def test_chunk_source_blocks_uses_exact_overlap_and_balances_short_tail() -> Non
     assert chunks[1].source_locators[0].char_start == 100 + len(chunks[0].text) - 32
 
 
+def test_chunk_source_blocks_reduces_overlap_for_short_structure_tail() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('Chapter One',)
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text='A' * 211,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=211,
+                section_path=section_path,
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='table_row',
+            text='B' * 50,
+            sequence=1,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='table_row',
+                block_start=1,
+                block_end=1,
+                char_start=211,
+                char_end=261,
+                section_path=section_path,
+                table_index=0,
+                row_index=0,
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) == 2
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert chunks[1].overlap_characters == 25
+    assert chunks[1].text.endswith('B' * 50)
+    overlap_locator = next(
+        locator
+        for locator in chunks[1].source_locators
+        if locator.block_start == 0 and locator.char_start is not None
+    )
+    assert (overlap_locator.char_start, overlap_locator.char_end) == (186, 211)
+    assert any(
+        locator.table_index == 0 and locator.char_start == 211 and locator.char_end == 261
+        for locator in chunks[1].source_locators
+    )
+
+
 def test_chunk_source_blocks_never_merges_short_chunks_across_sections() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     blocks = [

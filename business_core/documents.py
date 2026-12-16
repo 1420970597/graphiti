@@ -912,9 +912,10 @@ def chunk_source_blocks(
             prefix = section_prefix(section)
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
-            if previous_group is not None and _same_chunk_section(previous_group[0], section):
-                overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap)
             core_body = body(parts)
+            if previous_group is not None and _same_chunk_section(previous_group[0], section):
+                overlap_limit = min(overlap, len(core_body) // 2)
+                overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap_limit)
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
             text = f'{prefix}\n{content}' if prefix else content
             if len(text) > max_characters:

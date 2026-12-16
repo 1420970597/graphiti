@@ -80,6 +80,14 @@ def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
     assert all(0 < len(chunk.text) <= 4_000 for chunk in chunks)
     assert all(chunk.source_locators for chunk in chunks)
     assert all(0 <= chunk.overlap_characters <= 400 for chunk in chunks)
+    for chunk in chunks:
+        if not chunk.overlap_characters:
+            continue
+        section_prefix = ' / '.join(chunk.section_path[:1])
+        prefix_length = len(section_prefix) + 1 if section_prefix else 0
+        separator_length = 1
+        core_length = len(chunk.text) - prefix_length - chunk.overlap_characters - separator_length
+        assert chunk.overlap_characters <= core_length // 2
     assert {chunk.document_id for chunk in chunks}.issubset(parsed_document_ids)
 
 

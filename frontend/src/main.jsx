@@ -38,6 +38,7 @@ import {
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
+import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -317,7 +318,7 @@ function App() {
   const [scenarioDiff, setScenarioDiff] = useState(null)
   const [documents, setDocuments] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
-  const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', taskCount: null, sampleCount: null })
+  const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', pendingReviewCount: null })
   const [documentSearch, setDocumentSearch] = useState('')
   const [documentCorpus, setDocumentCorpus] = useState('')
   const [documentCorpusInput, setDocumentCorpusInput] = useState('')
@@ -529,14 +530,18 @@ function App() {
   useEffect(() => {
     if (page !== 'overview' || !tokenPresent) return undefined
     let active = true
-    setOverviewStats({ loading: true, error: '', taskCount: null, sampleCount: null })
-    Promise.all([generationApi.listTasks(), samplesApi.list()]).then(([tasks, samples]) => {
+    setOverviewStats({ loading: true, error: '', pendingReviewCount: null })
+    samplesApi.list().then((samples) => {
       if (active) {
-        setOverviewStats({ loading: false, error: '', taskCount: tasks.length, sampleCount: samples.length })
+        setOverviewStats({
+          loading: false,
+          error: '',
+          pendingReviewCount: countPendingReviewSamples(samples),
+        })
       }
     }).catch((error) => {
       if (active) {
-        setOverviewStats({ loading: false, error: error.message, taskCount: null, sampleCount: null })
+        setOverviewStats({ loading: false, error: error.message, pendingReviewCount: null })
       }
     })
     return () => { active = false }
@@ -1751,14 +1756,35 @@ function App() {
   ) ?? graphResults?.relations[0]
 
   function renderOverview() {
+    const queue = summarizeOverviewWork({
+      documents,
+      jobs,
+      pendingReviewCount: overviewStats.pendingReviewCount ?? 0,
+    })
     return (
       <>
-        <PageHeader eyebrow="工作区" title="工作台" description="指标仅统计当前账户授权范围。" />
+        <PageHeader eyebrow="工作区" title="工作台" />
         <div className="metric-grid">
-          <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
-          <div className="metric"><span>最近检索关系</span><strong>{graphState.loading ? '…' : graphResults?.relations.length ?? '—'}</strong><small>{graphResults ? `范围 ${graphResults.graph_scope}` : '运行查询后显示结果'}</small></div>
-          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong></div>
-          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong></div>
+          <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
+            <span>可入图文档 <ArrowRight size={15} aria-hidden="true" /></span>
+            <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.documentsReadyForIngestion}</strong>
+            <small>打开文档处理</small>
+          </button>
+          <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
+            <span>待识别页面 <ArrowRight size={15} aria-hidden="true" /></span>
+            <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.unresolvedPageCount}</strong>
+            <small>打开文档处理</small>
+          </button>
+          <div className="metric">
+            <span>进行中任务</span>
+            <strong>{queue.activeJobCount}</strong>
+            <small>最近任务列表</small>
+          </div>
+          <button className="metric metric-action" type="button" onClick={() => navigate('review')}>
+            <span>待审核样本 <ArrowRight size={15} aria-hidden="true" /></span>
+            <strong>{overviewStats.loading ? '…' : overviewStats.error ? '—' : queue.pendingReviewCount}</strong>
+            <small>打开审核队列</small>
+          </button>
         </div>
         {documentState.error && <Callout variant="warning" title="文档服务暂不可用" description={documentState.error} />}
         {overviewStats.error && <Callout variant="warning" title="工作区统计暂不可用" description={overviewStats.error} />}

@@ -113,6 +113,11 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
 .metric { display: grid; min-height: 102px; align-content: space-between; gap: 8px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.metric-action { width: 100%; color: inherit; text-align: left; transition: border-color .14s ease, background .14s ease; }
+.metric-action:hover { border-color: #90b9ac; background: #f8fbf9; }
+.metric-action:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.metric-action > span { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.metric-action > span > svg { flex: 0 0 auto; color: #607d74; }
 .metric span { color: #586669; font-size: 12px; }
 .metric strong { font-size: 23px; font-weight: 630; line-height: 1; }
 .metric small { color: #667477; font-size: 11px; }
