@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, create_model, model_validator
 
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
@@ -33,7 +33,9 @@ from graphiti_core.utils.maintenance.dedup_helpers import (
     normalize_name_for_fuzzy,
     normalize_string_exact,
 )
+from graphiti_core.utils.maintenance.entity_type_hierarchy import PARENT_ENTITY_TYPE_ATTR
 from graphiti_core.utils.maintenance.node_operations import (
+    _collapse_exact_duplicate_extracted_nodes,
     _collect_exact_name_candidate_nodes,
     _extract_entity_attributes,
     _extract_entity_summaries_batch,
@@ -81,6 +83,14 @@ def _make_episode(group_id: str = 'group'):
         content='content',
         valid_at=utc_now(),
     )
+
+
+def _entity_types():
+    person = create_model('Person')
+    employee = create_model('Employee')
+    setattr(employee, PARENT_ENTITY_TYPE_ATTR, 'Person')
+    organization = create_model('Organization')
+    return {'Person': person, 'Employee': employee, 'Organization': organization}
 
 
 def _semantic_candidates(candidate_groups: list[list[EntityNode]]):
@@ -176,6 +186,112 @@ async def test_resolve_nodes_exact_match_promotes_generic_candidate_type(monkeyp
     assert set(candidate.labels) == {'Entity', 'Person'}
     assert uuid_map[extracted.uuid] == candidate.uuid
     llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_does_not_merge_same_name_across_entity_types(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Person'])
+    extracted = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Organization'])
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_merges_ancestor_and_descendant_entity_types(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(name='Alex Morgan', group_id='group', labels=['Entity', 'Person'])
+    extracted = EntityNode(
+        name='Alex Morgan', group_id='group', labels=['Entity', 'Person', 'Employee']
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+    )
+
+    assert resolved[0].uuid == candidate.uuid
+    assert set(resolved[0].labels) == {'Entity', 'Person', 'Employee'}
+    assert uuid_map[extracted.uuid] == candidate.uuid
+    assert duplicates == [(extracted, candidate)]
+    llm_generate.assert_not_awaited()
+
+
+def test_collapse_exact_nodes_preserves_same_name_disjoint_types():
+    entity_types = _entity_types()
+    person = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Person'])
+    organization = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Organization'])
+    person_duplicate = EntityNode(name='meridian', group_id='group', labels=['Entity', 'Person'])
+    episode_indices = {
+        person.uuid: [0],
+        organization.uuid: [1],
+        person_duplicate.uuid: [2],
+    }
+
+    collapsed = _collapse_exact_duplicate_extracted_nodes(
+        [person, organization, person_duplicate], episode_indices, entity_types
+    )
+
+    assert [node.uuid for node in collapsed] == [person.uuid, organization.uuid]
+    assert episode_indices == {person.uuid: [0, 2], organization.uuid: [1]}
+
+
+@pytest.mark.asyncio
+async def test_resolve_with_llm_rejects_incompatible_entity_type_candidate(monkeypatch):
+    extracted = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Organization'])
+    candidate = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Person'])
+    indexes = build_candidate_indexes([candidate])
+    state = DedupResolutionState(resolved_nodes=[None], uuid_map={}, unresolved_indices=[0])
+    monkeypatch.setattr(
+        default_chat_prompt_library.dedupe_nodes,
+        'nodes',
+        lambda context: ChatPrompt(
+            system=SystemMessage(content='s'), user=UserMessage(content='u')
+        ),
+    )
+    llm_client = MagicMock()
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock(
+        return_value={
+            'entity_resolutions': [{'id': 0, 'name': 'Meridian', 'duplicate_candidate_id': 0}]
+        }
+    )
+
+    await _resolve_with_llm(
+        [extracted],
+        indexes,
+        state,
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+        clients=_clients_for(llm_client),
+    )
+
+    assert state.resolved_nodes == [extracted]
+    assert state.uuid_map == {extracted.uuid: extracted.uuid}
+    assert state.duplicate_pairs == []
 
 
 def test_identity_type_for_node_uses_label_with_identity_properties():

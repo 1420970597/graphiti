@@ -204,3 +204,29 @@ def test_real_pdf_body_sentence_starting_with_chapter_number_is_not_heading() ->
         and block.locator.page_start == 32
         for block in blocks
     )
+
+
+@pytest.mark.real_data
+def test_real_pdf_toc_entries_with_chinese_page_numbers_are_excluded_from_chunks() -> None:
+    pdf_path = CORPUS_ROOT / '《水面舰艇编队作战运筹分析》.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+    blocks = source_blocks_from_pages(pages)
+    toc_blocks = [
+        block
+        for block in blocks
+        if block.locator.page_start in {2, 3, 4} and ('……' in block.text or '...' in block.text)
+    ]
+    chunks = chunk_pages(
+        pages,
+        scope=CorpusScope(
+            corpus_id='fleet-toc-eval',
+            group_id='fleet-toc-eval',
+            display_name='Fleet table of contents evaluation',
+        ),
+        parser_version='real-toc-eval',
+    )
+
+    assert len(toc_blocks) >= 20
+    assert all(block.block_type == 'boilerplate' for block in toc_blocks)
+    assert all(not any(block.text in chunk.text for block in toc_blocks) for chunk in chunks)

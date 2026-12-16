@@ -276,6 +276,7 @@ class FakeGraphiti:
             return SimpleNamespace(edges=[], episodes=[])
         edge = SimpleNamespace(
             uuid='edge-1',
+            group_id='books-graph',
             name=self.edge_name,
             fact='实体甲与实体乙存在关系。',
             source_node_uuid=self.source_node_uuid,
@@ -630,6 +631,33 @@ async def test_retrieval_loads_missing_episode_sources_for_cross_document_relati
     else:
         assert relations == []
         assert evidence == []
+
+
+@pytest.mark.asyncio
+async def test_generation_omits_relation_from_another_scope_with_accessible_episode(app_state):
+    repository, samples, _, _ = app_state
+
+    class ForeignScopeGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            result = await super().search(
+                group_ids=group_ids, query=query, scope=scope, limit=limit
+            )
+            result.edges[0].group_id = 'restricted-graph'
+            return result
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=ForeignScopeGraph(),
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'cross-scope relation', limit=10)
+
+    assert all(reference.kind != 'graph_edge' for reference in evidence)
 
 
 @pytest.mark.asyncio

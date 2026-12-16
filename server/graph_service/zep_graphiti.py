@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
@@ -8,6 +9,8 @@ from graphiti_core.driver.neo4j_driver import Neo4jDriver  # type: ignore
 from graphiti_core.edges import EntityEdge  # type: ignore
 from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
+from graphiti_core.ingestion.config import ConcurrentIngestionConfig
+from graphiti_core.ingestion.sqlite_state_store import SQLiteIngestionStateStore
 from graphiti_core.llm_client import (  # type: ignore
     LLMConfig,
     LLMRuntime,
@@ -98,6 +101,7 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             model_name=settings.graphiti_embedding_model,
             cache_dir=settings.graphiti_embedding_cache_path,
         )
+    ingestion_state_path = _graph_ingestion_state_path(settings)
     if settings.db_backend == 'falkordb':
         from graphiti_core.driver.falkordb_driver import FalkorDriver
 
@@ -117,6 +121,10 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
                 )
             ),
             llm_runtime=_create_llm_runtime(settings),
+            concurrent_ingestion=ConcurrentIngestionConfig(
+                window=settings.business_graph_ingestion_window,
+                state_store=SQLiteIngestionStateStore(ingestion_state_path),
+            ),
         )  # type: ignore
     else:
         # Validate Neo4j settings are present
@@ -140,7 +148,38 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
                 )
             ),
             llm_runtime=_create_llm_runtime(settings),
+            concurrent_ingestion=ConcurrentIngestionConfig(
+                window=settings.business_graph_ingestion_window,
+                state_store=SQLiteIngestionStateStore(ingestion_state_path),
+            ),
         )
+
+
+def _graph_ingestion_state_path(settings: ZepEnvDep) -> str:
+    configured_path = settings.business_graph_ingestion_state_path
+    if configured_path is None or not configured_path.strip():
+        if settings.business_database_path == ':memory:':
+            raise ValueError(
+                'BUSINESS_GRAPH_INGESTION_STATE_PATH is required when '
+                'BUSINESS_DATABASE_PATH is :memory:'
+            )
+        database_path = Path(settings.business_database_path)
+        state_path = database_path.with_name(f'{database_path.name}.graphiti-ingestion.sqlite3')
+    else:
+        state_path = Path(configured_path)
+
+    if str(state_path) == ':memory:':
+        raise ValueError('Graph ingestion state must use a persistent SQLite file')
+
+    if settings.business_database_path != ':memory:':
+        database_path = Path(settings.business_database_path)
+        if state_path.resolve() == database_path.resolve():
+            raise ValueError(
+                'BUSINESS_GRAPH_INGESTION_STATE_PATH must be separate from BUSINESS_DATABASE_PATH'
+            )
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(state_path)
 
 
 async def get_graphiti(settings: ZepEnvDep):

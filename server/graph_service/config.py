@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     falkordb_database: str | None = Field(None)
     db_backend: str = Field('neo4j')
     business_database_path: str = Field('business.db')
+    business_graph_ingestion_state_path: str | None = Field(None)
+    business_graph_ingestion_window: int = Field(default=4, ge=1, le=64)
     business_storage_path: str = Field('business-data/documents')
     business_auth_bootstrap_username: str | None = Field(None)
     business_auth_bootstrap_password: SecretStr | None = Field(None)

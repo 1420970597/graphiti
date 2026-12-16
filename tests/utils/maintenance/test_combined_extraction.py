@@ -10,6 +10,7 @@ from graphiti_core.prompts.extract_nodes_and_edges import (
     extract_message,
 )
 from graphiti_core.utils.datetime_utils import utc_now
+from graphiti_core.utils.maintenance import combined_extraction
 from graphiti_core.utils.maintenance.combined_extraction import (
     TIMESTAMP_BATCH_SIZE,
     extract_nodes_and_edges,
@@ -91,6 +92,51 @@ async def test_combined_extraction_excluding_default_entity_remaps_custom_type_t
     assert "'entity_type_name': 'Entity'" not in prompt_text
     assert "'entity_type_id': 0" in prompt_text
     assert "'entity_type_name': 'Company'" in prompt_text
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_preserves_same_name_entities_of_distinct_types(monkeypatch):
+    class Person(BaseModel):
+        """A named person."""
+
+    class Organization(BaseModel):
+        """A named organization."""
+
+    original_collapse = combined_extraction._collapse_exact_duplicate_extracted_nodes
+    collapse_results = []
+
+    def capture_collapse(extracted_nodes, node_episode_index_map=None, entity_types=None):
+        result = original_collapse(extracted_nodes, node_episode_index_map, entity_types)
+        collapse_results.append((entity_types, result))
+        return result
+
+    monkeypatch.setattr(
+        combined_extraction,
+        '_collapse_exact_duplicate_extracted_nodes',
+        capture_collapse,
+    )
+    clients, llm_generate = _make_clients()
+    llm_generate.return_value = {
+        'extracted_entities': [
+            {'name': 'Meridian', 'entity_type_id': 1},
+            {'name': 'Meridian', 'entity_type_id': 2},
+        ],
+        'edges': [],
+    }
+
+    await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+        entity_types={'Person': Person, 'Organization': Organization},
+    )
+
+    collapsed_entity_types, collapsed_nodes = collapse_results[0]
+    assert collapsed_entity_types == {'Person': Person, 'Organization': Organization}
+    assert {frozenset(node.labels) for node in collapsed_nodes} == {
+        frozenset({'Entity', 'Person'}),
+        frozenset({'Entity', 'Organization'}),
+    }
 
 
 @pytest.mark.asyncio

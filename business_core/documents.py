@@ -526,7 +526,9 @@ def _is_pdf_page_number(text: str) -> bool:
 def _is_pdf_toc_block(text: str) -> bool:
     compact = re.sub(r'\s+', '', text)
     return bool(
-        re.fullmatch(r'目(?:录|錄)', compact) or re.search(r'(?:[.·…_]){3,}\d{1,4}$', compact)
+        re.fullmatch(r'目(?:录|錄)', compact)
+        or re.search(r'(?:[.·…_]){3,}\d{1,4}$', compact)
+        or re.search(r'(?:[.·…_]){3,}(?:\(\d{1,4}\)|（\d{1,4}）)$', compact)
     )
 
 

@@ -2,7 +2,7 @@
 
 This is the React 19 browser application for the modular business workspace. Operational pages use the official OpenUI React controls and styles for tables, inputs, forms, buttons, feedback, tabs, and status tags. OpenUI is a generative UI runtime and component-library contract, not a fixed product design system.
 
-The OpenUI integration is pinned to `@openuidev/react-ui@0.20.6` and `@openuidev/react-lang@1.3.0`. Business forms, tables, status tags, notices, tabs, and controls use the official React UI package. The generation page also includes the official `Renderer` with a small business component library defined in `src/openui-runtime.jsx`. The API does not yet return an OpenUI Lang response, so the page displays an empty state instead of synthesized model output. The app and any future server prompt must use the same component-library version and schema.
+The OpenUI integration is pinned to `@openuidev/react-ui@0.20.6` and `@openuidev/react-lang@1.3.0`. Business forms, tables, status tags, notices, tabs, and controls use the official React UI package. `src/openui-runtime.jsx` defines a constrained renderer library, but the current business pages do not mount the OpenUI Lang `Renderer` because the API does not return OpenUI Lang messages. The renderer is not part of the active generation workflow.
 
 ## Connected workflows
 

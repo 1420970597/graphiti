@@ -89,6 +89,7 @@ class FakeGraphiti:
             edges=[
                 SimpleNamespace(
                     uuid='edge-1',
+                    group_id='public-books-graph',
                     name=self.edge_name,
                     fact=self.edge_fact,
                     source_node_uuid=self.source_node_uuid,
@@ -419,6 +420,28 @@ async def test_graph_search_omits_source_from_another_scope(client, document_sto
     assert payload['entities'] == []
     assert payload['evidence_count'] == 0
     assert payload['unverified_source_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_graph_search_omits_relation_from_another_scope_with_accessible_episode(client):
+    class ForeignScopeGraph(FakeGraphiti):
+        async def search(self, **kwargs):
+            result = await super().search(**kwargs)
+            result.edges[0].group_id = 'restricted-graph'
+            return result
+
+    app.dependency_overrides[get_graphiti] = lambda: ForeignScopeGraph()
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['relations'] == []
+    assert payload['entities'] == []
+    assert payload['evidence_count'] == 0
 
 
 @pytest.mark.asyncio

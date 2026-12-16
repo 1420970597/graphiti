@@ -212,7 +212,8 @@ async def search_graph(
         relation_fingerprints: dict[str, str] = {}
         episode_cache: dict[str, GraphEvidence | None] = {}
         unverified_source_count = 0
-        for edge in result.edges[:limit]:
+        scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
+        for edge in scoped_edges[:limit]:
             episode_ids = edge.episodes or []
             evidence: list[GraphEvidence] = []
             for episode_id in episode_ids:

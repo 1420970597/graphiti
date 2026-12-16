@@ -191,7 +191,7 @@ async def extract_nodes_and_edges(
     # Temporarily use an empty map — real attribution comes from edges below.
     node_episode_index_map: dict[str, list[int]] = {}
     extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
-        extracted_nodes, node_episode_index_map
+        extracted_nodes, node_episode_index_map, entity_types=entity_types
     )
 
     # --- Process edges ---

@@ -2867,7 +2867,8 @@ function DocumentDetailView({
         <div><strong>含视觉内容</strong><span>{integrity.visual_pages?.length ?? 0} 页</span></div>
       </div>
     </section>}
-    {isPdf && <section className="document-pages-section">
+    {isPdf && <div className="document-page-workspace">
+    <section className="document-pages-section">
       <div className="panel-heading">
         <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。待识别页支持批量提交视觉识别。</p></div>
         <span className="toolbar-count">{pageCount} 页</span>
@@ -2891,24 +2892,32 @@ function DocumentDetailView({
       </div>)}
       {latestFailedJob && <Callout variant="danger" title="最近的识别任务失败" description={`${latestFailedJob.error || '服务端未提供错误详情'}${latestFailedJob.page_numbers?.length ? `（请求页码 ${latestFailedJob.page_numbers.join('、')}）` : ''}`} />}
       {ingestionLocked && <Callout variant="warning" title="页面不可重新识别" description="图谱摄取已经开始，服务端不再接受页面内容变更，以免来源证据与已写入图谱不一致。" />}
-      <DataTable headers={[...(canEnrich ? ['选择'] : []), '页码', 'OCR 状态', '图像状态', '置信度', '文本长度', '操作']}>
-        {visiblePages.map((page) => <TableRow key={page.page_number} className={selectedPageNumber === page.page_number ? 'selected-row' : ''}>
-          {canEnrich && <TableCell><input
+      <div className="page-selector-list" role="list" aria-label="PDF 页面">
+        {visiblePages.map((page) => <div
+          className={`page-selector-row${selectedPageNumber === page.page_number ? ' is-selected' : ''}`}
+          key={page.page_number}
+          role="listitem"
+        >
+          <button
+            type="button"
+            className="page-selector-main"
+            aria-pressed={selectedPageNumber === page.page_number}
+            onClick={() => onSelectedPageChange(page.page_number)}
+          >
+            <strong>第 {page.page_number} 页</strong>
+            <span><StatusTag status={page.ocr_status} /><StatusTag status={page.image_status} /></span>
+            <small>{page.text?.length ?? 0} 字{page.ocr_confidence == null ? '' : ` · OCR ${(page.ocr_confidence * 100).toFixed(0)}%`}</small>
+          </button>
+          {canEnrich && <input
             type="checkbox"
             aria-label={`选择第 ${page.page_number} 页进行视觉识别`}
             checked={selectedPageNumbers.includes(page.page_number)}
             disabled={!pageNeedsEnrichment(page) || activePageNumbers.has(page.page_number)}
             onChange={(event) => togglePageSelection(page.page_number, event.target.checked)}
-          /></TableCell>}
-          <TableCell>第 {page.page_number} 页</TableCell>
-          <TableCell><StatusTag status={page.ocr_status} /></TableCell>
-          <TableCell><StatusTag status={page.image_status} /></TableCell>
-          <TableCell>{page.ocr_confidence == null ? '—' : `${(page.ocr_confidence * 100).toFixed(0)}%`}</TableCell>
-          <TableCell>{page.text?.length ?? 0} 字</TableCell>
-          <TableCell><Button variant={selectedPageNumber === page.page_number ? 'primary' : 'secondary'} size="small" onClick={() => onSelectedPageChange(page.page_number)}>查看内容</Button></TableCell>
-        </TableRow>)}
-        {!pageCount && <EmptyRow colSpan={canEnrich ? 7 : 6}>服务端没有返回页面解析记录。</EmptyRow>}
-      </DataTable>
+          />}
+        </div>)}
+        {!pageCount && <div className="empty-state">服务端没有返回页面解析记录。</div>}
+      </div>
       {pageCount > pagesPerView && <div className="page-batch-controls">
         <span>显示第 {pageStart + 1}–{Math.min(pageStart + pagesPerView, pageCount)} 页，共 {pageCount} 页</span>
         <div>
@@ -2916,7 +2925,7 @@ function DocumentDetailView({
           <IconButton icon={<ChevronRight size={15} />} aria-label="下一组页面" title="下一组页面" variant="secondary" disabled={pageStart + pagesPerView >= pageCount} onClick={() => showPageBatch(pageOffset + 1)} />
         </div>
       </div>}
-    </section>}
+    </section>
     {isPdf && selectedPage && <section className="selected-page-content">
       <div className="panel-heading">
         <div><h3>第 {selectedPage.page_number} 页内容</h3><p>OCR {selectedPage.ocr_confidence == null ? '置信度未提供' : `置信度 ${(selectedPage.ocr_confidence * 100).toFixed(0)}%`}{selectedPage.enrichment_model_id ? ` · 识别模型 ${selectedPage.enrichment_model_id}` : ''}</p></div>
@@ -2934,6 +2943,7 @@ function DocumentDetailView({
       </div>
       {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
     </section>}
+    </div>}
     {!isPdf && <section className="document-source-blocks">
       <div className="panel-heading"><div><h3>文档结构</h3></div><span className="toolbar-count">{sourceBlocks.length} 个来源块</span></div>
       <DataTable headers={['来源位置', '类型', '内容']}>

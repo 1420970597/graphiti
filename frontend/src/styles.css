@@ -165,7 +165,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 
 .modal-backdrop { position: fixed; z-index: 10; inset: 0; background: rgba(25, 38, 39, .38); }
 .modal-panel { position: fixed; z-index: 11; top: 50%; left: 50%; width: min(620px, calc(100vw - 28px)); max-height: calc(100vh - 28px); max-height: calc(100dvh - 28px); overflow-y: auto; overscroll-behavior: contain; padding: 18px; transform: translate(-50%, -50%); border: 1px solid var(--line); border-radius: 7px; background: #fff; box-shadow: 0 18px 50px rgba(21, 38, 37, .18); }
-.document-detail-modal { display: flex; width: min(1040px, calc(100vw - 28px)); flex-direction: column; overflow: hidden; }
+.document-detail-modal { top: 0; right: 0; bottom: 0; left: auto; display: flex; width: min(1120px, calc(100vw - 64px)); height: 100vh; height: 100dvh; max-height: none; flex-direction: column; overflow: hidden; padding: 22px 24px; transform: none; border-radius: 0; }
 .document-detail-modal > .modal-heading { flex: 0 0 auto; }
 .modal-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; margin-bottom: 15px; }
 .modal-heading h2 { margin: 0; font-size: 16px; }
@@ -191,6 +191,18 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .document-integrity-findings > div { display: grid; min-width: 0; gap: 3px; }
 .document-integrity-findings strong { color: #526063; font-size: 11px; font-weight: 600; }
 .document-pages-section { min-width: 0; }
+.document-page-workspace { display: grid; min-width: 0; grid-template-columns: minmax(290px, .8fr) minmax(0, 1.2fr); align-items: start; gap: 18px; }
+.document-page-workspace > * { min-width: 0; }
+.page-selector-list { display: grid; max-height: min(68vh, 780px); overflow: auto; border-top: 1px solid var(--line); }
+.page-selector-row { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 7px 8px; border-bottom: 1px solid #e9eeeb; }
+.page-selector-row.is-selected { background: #eef5f1; }
+.page-selector-row > input { width: 16px; height: 16px; accent-color: var(--teal); }
+.page-selector-main { display: grid; min-width: 0; gap: 5px; padding: 2px 0; border: 0; background: transparent; color: var(--ink); text-align: left; }
+.page-selector-main > span { display: flex; flex-wrap: wrap; gap: 4px; }
+.page-selector-main small { color: var(--muted); font-size: 11px; }
+.document-page-workspace .selected-page-content { min-width: 0; padding-top: 0; border-top: 0; }
+.document-page-workspace .page-content-columns { grid-template-columns: 1fr; }
+.document-page-workspace .page-image-preview { max-height: calc(100dvh - 360px); }
 .document-pages-section > .panel-heading { align-items: center; margin-bottom: 8px; }
 .document-pages-section .panel-heading h3, .selected-page-content .panel-heading h3 { margin: 0; font-size: 12px; }
 .document-pages-section .panel-heading p, .selected-page-content .panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
@@ -354,6 +366,10 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 }
 
 @media (max-width: 760px) {
+  .document-detail-modal { top: 0; right: 0; bottom: 0; left: 0; width: 100vw; height: 100vh; height: 100dvh; padding: 13px; }
+  .document-page-workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .page-selector-list { max-height: 250px; }
+  .document-page-workspace .page-content-columns { grid-template-columns: 1fr; }
   .sidebar { position: sticky; inset: 0 0 auto; width: 100%; height: auto; padding: 7px 10px 0; border-right: 0; border-bottom: 1px solid var(--line); }
   .brand { padding: 0 4px 7px; }
   .brand-mark { width: 29px; height: 29px; }
@@ -423,7 +439,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .panel-heading { align-items: flex-start; }
   .topbar { padding: 0 11px; }
   .page-content { padding-right: 10px; padding-left: 10px; }
-  .document-detail-modal { top: 8px; right: 8px; bottom: 8px; left: 8px; width: auto; max-height: none; padding: 13px; transform: none; }
+  .page-selector-list { max-height: 190px; }
   .document-detail-content { gap: 13px; }
   .page-batch-controls { align-items: flex-start; }
 }

@@ -43,6 +43,7 @@ from graphiti_core.search.search_utils import node_similarity_search
 from graphiti_core.utils.datetime_utils import utc_now
 from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attributes
 from graphiti_core.utils.maintenance.dedup_helpers import (
+    ENTITY_BASE_LABEL,
     DedupCandidateIndexes,
     DedupResolutionState,
     _resolve_with_identity_properties,
@@ -158,7 +159,7 @@ async def extract_nodes(
         filtered_entities, entity_types_context, excluded_entity_types, episodes
     )
     extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
-        extracted_nodes, node_episode_index_map
+        extracted_nodes, node_episode_index_map, entity_types=entity_types
     )
 
     logger.debug(f'Extracted nodes: {[n.uuid for n in extracted_nodes]}')
@@ -294,6 +295,44 @@ def _find_sentence_end(text: str) -> int:
     return -1
 
 
+def _entity_type_is_ancestor(
+    ancestor: str,
+    descendant: str,
+    entity_types: dict[str, type[BaseModel]],
+) -> bool:
+    current = descendant
+    visited: set[str] = set()
+    while current in entity_types and current not in visited:
+        if current == ancestor:
+            return True
+        visited.add(current)
+        parent = parent_entity_type(entity_types[current])
+        if parent is None:
+            break
+        current = parent
+    return False
+
+
+def _entity_types_compatible(
+    left: EntityNode,
+    right: EntityNode,
+    entity_types: dict[str, type[BaseModel]] | None,
+) -> bool:
+    if not entity_types:
+        return True
+
+    left_type = most_specific_entity_type_name(left.labels, entity_types)
+    right_type = most_specific_entity_type_name(right.labels, entity_types)
+    if left_type is None or right_type is None:
+        left_specific = {label for label in left.labels if label != ENTITY_BASE_LABEL}
+        right_specific = {label for label in right.labels if label != ENTITY_BASE_LABEL}
+        return not left_specific or not right_specific or bool(left_specific & right_specific)
+
+    return _entity_type_is_ancestor(left_type, right_type, entity_types) or (
+        _entity_type_is_ancestor(right_type, left_type, entity_types)
+    )
+
+
 async def _extract_nodes_single(
     episode: EpisodicNode,
     context: dict,
@@ -387,6 +426,7 @@ def _create_entity_nodes(
 def _collapse_exact_duplicate_extracted_nodes(
     extracted_nodes: list[EntityNode],
     node_episode_index_map: dict[str, list[int]] | None = None,
+    entity_types: dict[str, type[BaseModel]] | None = None,
 ) -> list[EntityNode]:
     """Collapse same-message duplicates with the same normalized name.
 
@@ -400,28 +440,59 @@ def _collapse_exact_duplicate_extracted_nodes(
     if len(extracted_nodes) < 2:
         return extracted_nodes
 
-    canonical_by_name: dict[str, EntityNode] = {}
-    ordered_names: list[str] = []
+    canonical_by_name: dict[str, list[EntityNode]] = {}
+    ordered_nodes: list[EntityNode] = []
+    ordered_positions: dict[str, int] = {}
 
     for node in extracted_nodes:
         normalized_name = normalize_string_exact(node.name)
-        existing = canonical_by_name.get(normalized_name)
-        if existing is None:
-            canonical_by_name[normalized_name] = node
-            ordered_names.append(normalized_name)
+        same_name_nodes = canonical_by_name.setdefault(normalized_name, [])
+        compatible_nodes = [
+            candidate
+            for candidate in same_name_nodes
+            if _entity_types_compatible(node, candidate, entity_types)
+        ]
+        if len(compatible_nodes) != 1:
+            same_name_nodes.append(node)
+            ordered_positions[node.uuid] = len(ordered_nodes)
+            ordered_nodes.append(node)
             continue
+        existing = compatible_nodes[0]
 
         existing_specific_labels = {label for label in existing.labels if label != 'Entity'}
         node_specific_labels = {label for label in node.labels if label != 'Entity'}
-        if len(node_specific_labels) > len(existing_specific_labels) or (
-            len(node_specific_labels) == len(existing_specific_labels)
-            and len(node.name.strip()) > len(existing.name.strip())
+        existing_type = most_specific_entity_type_name(existing.labels, entity_types)
+        node_type = most_specific_entity_type_name(node.labels, entity_types)
+        node_is_more_specific = bool(
+            existing_type
+            and node_type
+            and existing_type != node_type
+            and _entity_type_is_ancestor(existing_type, node_type, entity_types or {})
+        )
+        existing_is_more_specific = bool(
+            existing_type
+            and node_type
+            and existing_type != node_type
+            and _entity_type_is_ancestor(node_type, existing_type, entity_types or {})
+        )
+        if node_is_more_specific or (
+            not existing_is_more_specific
+            and (
+                len(node_specific_labels) > len(existing_specific_labels)
+                or (
+                    len(node_specific_labels) == len(existing_specific_labels)
+                    and len(node.name.strip()) > len(existing.name.strip())
+                )
+            )
         ):
-            old_canonical = existing
-            canonical_by_name[normalized_name] = node
+            match_index = same_name_nodes.index(existing)
+            same_name_nodes[match_index] = node
+            position = ordered_positions.pop(existing.uuid)
+            ordered_positions[node.uuid] = position
+            ordered_nodes[position] = node
             # Merge episode indices: old canonical -> new canonical
             if node_episode_index_map is not None:
-                old_indices = node_episode_index_map.pop(old_canonical.uuid, [])
+                old_indices = node_episode_index_map.pop(existing.uuid, [])
                 new_indices = node_episode_index_map.get(node.uuid, [])
                 node_episode_index_map[node.uuid] = sorted(set(new_indices + old_indices))
         elif node_episode_index_map is not None:
@@ -432,7 +503,7 @@ def _collapse_exact_duplicate_extracted_nodes(
                 set(canonical_indices + discarded_indices)
             )
 
-    return [canonical_by_name[name] for name in ordered_names]
+    return ordered_nodes
 
 
 def _merge_candidate_nodes(
@@ -486,11 +557,18 @@ async def collect_candidate_nodes(
         search_results,
         strict=True,
     ):
+        node_index = len(candidates_by_node)
+        candidates = _merge_candidate_nodes(
+            identity_result + exact_results + search_result,
+            existing_nodes_override,
+        )
+        extracted_node = extracted_nodes[node_index]
         candidates_by_node.append(
-            _merge_candidate_nodes(
-                identity_result + exact_results + search_result,
-                existing_nodes_override,
-            )
+            [
+                candidate
+                for candidate in candidates
+                if _entity_types_compatible(extracted_node, candidate, entity_types)
+            ]
         )
     return candidates_by_node
 
@@ -802,9 +880,16 @@ async def _resolve_with_llm(
         if duplicate_candidate_id < 0:
             resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
-            resolved_node = promote_resolved_node(
-                extracted_node, candidates_by_id[duplicate_candidate_id], entity_types
-            )
+            candidate = candidates_by_id[duplicate_candidate_id]
+            if _entity_types_compatible(extracted_node, candidate, entity_types):
+                resolved_node = promote_resolved_node(extracted_node, candidate, entity_types)
+            else:
+                logger.warning(
+                    'LLM selected an entity with an incompatible type for node %s; '
+                    'treating it as no duplicate.',
+                    extracted_node.uuid,
+                )
+                resolved_node = extracted_node
         else:
             logger.warning(
                 'Invalid duplicate_candidate_id %d for extracted node %s; treating as no duplicate.',
@@ -882,6 +967,14 @@ async def resolve_nodes_with_candidates(
     for idx, (node, candidates) in enumerate(
         zip(extracted_nodes, candidate_nodes_by_extracted, strict=True)
     ):
+        if not candidates:
+            continue
+
+        candidates = [
+            candidate
+            for candidate in candidates
+            if _entity_types_compatible(node, candidate, entity_types)
+        ]
         if not candidates:
             continue
 

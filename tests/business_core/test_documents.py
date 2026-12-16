@@ -10,6 +10,7 @@ from business_core.documents import (
     chunk_profile_preview_sha256,
     chunk_source_blocks,
     sha256_bytes,
+    source_blocks_from_pages,
     source_blocks_sha256,
 )
 from business_core.parsers import CallbackPageEnricher, DefaultPageEnricher
@@ -29,6 +30,30 @@ def test_source_blocks_sha256_is_stable_and_tracks_source_changes() -> None:
     assert source_blocks_sha256([block]) != source_blocks_sha256(
         [block.model_copy(update={'text': '甲支援乙。'})]
     )
+
+
+def test_pdf_toc_page_numbers_require_matching_parentheses() -> None:
+    pages = [
+        PageContent(document_id='book', page_number=3, text_blocks=('正文段落内容。',)),
+        PageContent(
+            document_id='book',
+            page_number=4,
+            text_blocks=(
+                '第一章..................（28）',
+                '第二章..................(29)',
+                '正文内容..................（30)',
+            ),
+        ),
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+
+    assert [block.block_type for block in blocks] == [
+        'paragraph',
+        'boilerplate',
+        'boilerplate',
+        'paragraph',
+    ]
 
 
 def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:

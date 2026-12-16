@@ -693,9 +693,10 @@ class GenerationService:
             limit=limit,
         )
         self._check_cancelled()
+        scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
         relation_episode_ids = list(
-            dict.fromkeys(episode_id for edge in result.edges for episode_id in edge.episodes or [])
+            dict.fromkeys(episode_id for edge in scoped_edges for episode_id in edge.episodes or [])
         )
         missing_episode_ids = [
             episode_id for episode_id in relation_episode_ids if episode_id not in episodes_by_id
@@ -713,9 +714,9 @@ class GenerationService:
         }
         evidence: list[EvidenceRef] = []
         reviews = self.business_repository.get_graph_relation_reviews(
-            group_id, [edge.uuid for edge in result.edges]
+            group_id, [edge.uuid for edge in scoped_edges]
         )
-        for edge in result.edges:
+        for edge in scoped_edges:
             episode_ids = edge.episodes or []
             if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
                 continue
@@ -755,7 +756,7 @@ class GenerationService:
             )
             evidence.extend(source_refs)
         connected_episode_ids = {
-            episode_id for edge in result.edges for episode_id in edge.episodes or []
+            episode_id for edge in scoped_edges for episode_id in edge.episodes or []
         }
         evidence.extend(
             reference
