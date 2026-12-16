@@ -217,6 +217,19 @@ def app_state():
     repository.close()
 
 
+def test_dataset_sample_repository_initialization_does_not_commit_caller_transaction():
+    repository = BusinessRepository(':memory:')
+    try:
+        repository._connection.execute('BEGIN IMMEDIATE')
+
+        DatasetSampleRepository(repository)
+
+        assert repository._connection.in_transaction
+    finally:
+        repository._connection.rollback()
+        repository.close()
+
+
 def generation_request(snapshot) -> GenerationRequest:
     return GenerationRequest(
         scenario_id=snapshot.scenario_id,

@@ -157,21 +157,6 @@ class OpenAICompatibleGenerator:
 class DatasetSampleRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
         self.connection = business_repository._connection
-        self.connection.execute(
-            """CREATE TABLE IF NOT EXISTS dataset_samples (
-                sample_id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )"""
-        )
-        self.connection.execute(
-            'CREATE INDEX IF NOT EXISTS dataset_samples_task_status '
-            'ON dataset_samples(task_id, status)'
-        )
-        self.connection.commit()
 
     def create_many(
         self,
