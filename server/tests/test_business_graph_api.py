@@ -462,6 +462,60 @@ async def test_graph_search_does_not_return_facts_from_unauthorized_corpus(clien
 
 
 @pytest.mark.asyncio
+async def test_graph_search_recovers_authorized_result_after_restricted_top_candidate(
+    client,
+):
+    class RankedGraph(FakeGraphiti):
+        async def search(self, **kwargs):
+            self.search_args = kwargs
+            return SimpleNamespace(
+                nodes=[
+                    SimpleNamespace(uuid='entity-1', name='Alpha', summary='', labels=[]),
+                    SimpleNamespace(uuid='entity-2', name='Beta', summary='', labels=[]),
+                    SimpleNamespace(
+                        uuid='entity-3', name='Restricted entity', summary='', labels=[]
+                    ),
+                ],
+                edges=[
+                    SimpleNamespace(
+                        uuid='restricted-edge',
+                        group_id='public-books-graph',
+                        name='restricted_relation',
+                        fact='Restricted corpus fact',
+                        source_node_uuid='entity-3',
+                        target_node_uuid='entity-2',
+                        episodes=['private-episode'],
+                    ),
+                    SimpleNamespace(
+                        uuid='edge-1',
+                        group_id='public-books-graph',
+                        name=self.edge_name,
+                        fact='Alpha connects to Beta',
+                        source_node_uuid='entity-1',
+                        target_node_uuid='entity-2',
+                        episodes=[EPISODE_ID],
+                    ),
+                ],
+            )
+
+    graphiti = RankedGraph()
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation', 'limit': 1},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert graphiti.search_args['limit'] == 4
+    assert [relation['fact'] for relation in payload['relations']] == ['Alpha connects to Beta']
+    assert [entity['name'] for entity in payload['entities']] == ['Alpha', 'Beta']
+    assert payload['unverified_source_count'] == 1
+    assert 'Restricted corpus fact' not in response.text
+
+
+@pytest.mark.asyncio
 async def test_graph_search_omits_relation_with_any_unauthorized_source(client):
     class MixedSourceGraph(FakeGraphiti):
         async def search(self, **kwargs):

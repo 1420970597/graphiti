@@ -19,6 +19,7 @@ from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.retrieval import authorization_search_candidate_limit
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
@@ -204,7 +205,7 @@ async def search_graph(
             query=query,
             group_ids=[graph_scope],
             scope=[SearchScope.edges, SearchScope.nodes],
-            limit=limit,
+            limit=authorization_search_candidate_limit(limit),
         )
         entity_names = {node.uuid: node.name for node in result.nodes}
         visible_entity_ids: set[str] = set()
@@ -213,7 +214,9 @@ async def search_graph(
         episode_cache: dict[str, GraphEvidence | None] = {}
         unverified_source_count = 0
         scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
-        for edge in scoped_edges[:limit]:
+        for edge in scoped_edges:
+            if len(relations) >= limit:
+                break
             episode_ids = edge.episodes or []
             evidence: list[GraphEvidence] = []
             for episode_id in episode_ids:

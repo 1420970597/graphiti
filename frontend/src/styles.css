@@ -315,6 +315,18 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-note { padding: 9px 15px; color: #586669; font-size: 11px; line-height: 1.5; }
 .graph-query-caption { margin-top: 12px; color: #5d6a6c; font-size: 11px; overflow-wrap: anywhere; }
 .selected-row .openui-table-cell { background: #eef5f1 !important; }
+.review-workspace { display: grid; grid-template-columns: minmax(270px, .34fr) minmax(0, .66fr); align-items: start; gap: 14px; }
+.review-queue, .review-detail-panel { min-width: 0; margin-bottom: 0; }
+.review-queue .toolbar { align-items: center; flex-wrap: wrap; }
+.review-queue-list { display: grid; max-height: min(68vh, 820px); overflow: auto; overscroll-behavior: contain; }
+.review-queue-item { display: grid; min-width: 0; gap: 7px; padding: 12px 14px; border: 0; border-bottom: 1px solid #e9eeeb; background: #fff; color: var(--ink); text-align: left; }
+.review-queue-item:hover { background: #f7faf8; }
+.review-queue-item:focus-visible { z-index: 1; outline: 2px solid var(--teal); outline-offset: -2px; }
+.review-queue-item.is-selected { background: #eaf4f0; box-shadow: inset 3px 0 var(--teal); }
+.review-queue-item-header { display: flex; min-width: 0; align-items: flex-start; gap: 8px; }
+.review-queue-question { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; color: #293538; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.review-queue-status { flex: 0 0 auto; }
+.review-queue-meta { color: var(--muted); font-size: 11px; line-height: 1.4; }
 .review-detail-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(340px, .95fr); gap: 22px; align-items: start; }
 .review-content, .review-actions { min-width: 0; }
 .review-actions { display: grid; gap: 18px; }
@@ -415,6 +427,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .graph-canvas { height: 300px; }
   .form-submit-row { align-items: flex-start; flex-direction: column; }
   .review-detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .review-workspace { grid-template-columns: minmax(0, 1fr); }
+  .review-queue-list { max-height: 270px; }
   .review-actions { gap: 12px; }
   .document-detail-toolbar { align-items: stretch; flex-direction: column; }
   .document-detail-provenance { grid-template-columns: 1fr; }

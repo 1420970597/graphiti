@@ -37,6 +37,7 @@ import {
   isCurrentChunkProfileRequest,
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
+import { preserveReviewSampleSelection } from './review-sample-selection.js'
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -373,6 +374,7 @@ function App() {
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
+  const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState(readStoredJobs)
   const jobsRef = React.useRef(jobs)
   const handledJobsRef = React.useRef(new Set())
@@ -590,6 +592,7 @@ function App() {
     samplesApi.list({ status: sampleFilter }).then((result) => {
       if (active) {
         setSamples(result)
+        setSelectedSampleId((current) => preserveReviewSampleSelection(result, current))
         setSampleState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -730,6 +733,7 @@ function App() {
       snapshot: job.snapshot ?? null,
       graphScope: job.graphScope ?? job.graph_scope ?? '',
     })
+    setGenerationTab('results')
     setGenerationError('')
 
     if (!job.snapshot) {
@@ -2101,39 +2105,49 @@ function App() {
   }
 
   function renderGeneration() {
+    const activeGenerationJobs = jobs.filter((job) => job.job_type === 'dataset_generation' && isActiveJob(job))
     return <>
       <PageHeader eyebrow="训练样本" title="数据生成" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button></>} />
-      <section className="panel">
-        <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
-        {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
-        {templateState.loading ? <div className="loading-state">正在读取已发布的场景版本…</div> : !publishedTemplates.length ? <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布一个版本。</div> : <form className="form-grid" onSubmit={createGenerationTask}>
-          <div className="form-two-col">
-            <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
-            <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={200} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
-          </div>
-          <div className="form-two-col">
-            <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
-            <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空，导出 schema 将使用服务端默认 instruction" /></Field>
-          </div>
-          <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
-          <div className="form-two-col">
-            <Field label="思维过程模板版本"><Input name="think_template_version" required maxLength={100} defaultValue="think.v1" /></Field>
-            <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
-          </div>
-          <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
-            <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
-            <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
-          </div></details>
-          <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
-          {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
-          <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
-        </form>}
-      </section>
-      {jobs.filter((job) => job.job_type === 'dataset_generation' && isActiveJob(job)).map((job) => <section className="panel" key={job.job_id}>
+      {activeGenerationJobs.map((job) => <section className="panel" key={job.job_id}>
         <div className="panel-heading"><div><h2>生成任务正在处理</h2><p>任务 {job.task_id} · 图谱范围 {job.graphScope || '受服务端任务记录约束'}</p></div></div>
         <JobProgress job={job} onCancel={cancelJob} />
       </section>)}
-      {generationResult && <section className="panel">
+      <Tabs value={generationTab} onValueChange={setGenerationTab} className="workflow-tabs">
+        <TabsList variant="title" aria-label="数据生成工作区">
+          <TabsTrigger value="configure" text="任务配置" />
+          <TabsTrigger value="results" text={<>最近结果 {generationResult && <span className="tab-count">1</span>}</>} />
+          <TabsTrigger value="tasks" text={<>任务历史 <span className="tab-count">{generationTasks.length}</span></>} />
+        </TabsList>
+        <TabsContent value="configure" forceMount>
+          <section className="panel">
+            <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
+            {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
+            {templateState.loading ? <div className="loading-state">正在读取已发布的场景版本…</div> : !publishedTemplates.length ? <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布一个版本。</div> : <form className="form-grid" onSubmit={createGenerationTask}>
+              <div className="form-two-col">
+                <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
+                <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={200} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
+              </div>
+              <div className="form-two-col">
+                <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
+                <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空，导出 schema 将使用服务端默认 instruction" /></Field>
+              </div>
+              <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
+              <div className="form-two-col">
+                <Field label="思维过程模板版本"><Input name="think_template_version" required maxLength={100} defaultValue="think.v1" /></Field>
+                <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
+              </div>
+              <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
+                <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
+                <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
+              </div></details>
+              <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
+              {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
+              <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
+            </form>}
+          </section>
+        </TabsContent>
+        <TabsContent value="results" forceMount>
+        {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
         <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{generationResult.snapshot ? `v${generationResult.snapshot.snapshot_version}` : '读取中'}</strong><small>{generationResult.snapshot?.scenario_id ?? generationResult.task_id}</small></div></div>
         <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
@@ -2160,16 +2174,20 @@ function App() {
           {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
         </DataTable>
         {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
-      </section>}
-      <section className="panel page-panel">
-        <div className="panel-heading"><div><h2>生成任务</h2><p>任务列表遵循当前账户的图谱范围权限</p></div></div>
-        {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
-        <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态']}>
-          {generationTaskState.loading && <EmptyRow colSpan={7}>正在读取任务状态…</EmptyRow>}
-          {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell></TableRow>)}
-          {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={7}>当前授权范围内没有生成任务。</EmptyRow>}
-        </DataTable>
-      </section>
+      </section> : <div className="empty-state">生成任务完成后，覆盖报告和来源信息会显示在这里。</div>}
+        </TabsContent>
+        <TabsContent value="tasks" forceMount>
+          <section className="panel page-panel">
+            <div className="panel-heading"><div><h2>生成任务</h2><p>任务列表遵循当前账户的图谱范围权限</p></div></div>
+            {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
+            <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态']}>
+              {generationTaskState.loading && <EmptyRow colSpan={7}>正在读取任务状态…</EmptyRow>}
+              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell></TableRow>)}
+              {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={7}>当前授权范围内没有生成任务。</EmptyRow>}
+            </DataTable>
+          </section>
+        </TabsContent>
+      </Tabs>
     </>
   }
 
@@ -2178,19 +2196,23 @@ function App() {
     return <>
       <PageHeader eyebrow="质量控制" title="审核与评分" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
-      <section className="panel page-panel">
+      <div className="review-workspace">
+      <section className="panel page-panel review-queue">
         <div className="toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${samples.length} 条样本`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
-        <DataTable headers={['问题', '来源证据', '候选数', '奖励分', '状态', '操作']}>
-          {sampleState.loading && <EmptyRow colSpan={6}>正在读取样本…</EmptyRow>}
+        <div className="review-queue-list" role="group" aria-label="待审核样本">
+          {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
           {!sampleState.loading && !sampleState.error && samples.map((sample) => {
             const bestScore = sample.completions?.length ? Math.max(...sample.completions.map((item) => item.reward.total)) : null
-            return <TableRow key={sample.sample_id} className={selectedSampleId === sample.sample_id ? 'selected-row' : ''}><TableCell><strong>{sample.question}</strong><div className="secondary-text">样本 {sample.sample_id} · 任务 {sample.task_id}</div></TableCell><TableCell>{sample.evidence?.length ?? 0} 项</TableCell><TableCell>{sample.completions?.length ?? 0}</TableCell><TableCell>{bestScore === null ? '未评分' : bestScore.toFixed(3)}</TableCell><TableCell><StatusTag status={sample.status} /></TableCell><TableCell><Button variant={selectedSampleId === sample.sample_id ? 'primary' : 'secondary'} size="small" onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>打开审核</Button></TableCell></TableRow>
+            return <button type="button" aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
+              <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
+              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScore === null ? '未评分' : `最高分 ${bestScore.toFixed(3)}`}</span>
+            </button>
           })}
-          {!sampleState.loading && !sampleState.error && !samples.length && <EmptyRow colSpan={6}>当前没有匹配的服务端样本。可先创建并运行数据生成任务。</EmptyRow>}
-        </DataTable>
+          {!sampleState.loading && !sampleState.error && !samples.length && <div className="empty-state">当前没有匹配的样本。</div>}
+        </div>
       </section>
-      {selectedSampleId && <section className="panel">
+      {selectedSampleId && <section className="panel review-detail-panel">
         <div className="panel-heading"><div><h2>样本审核详情</h2><p>{selectedSample?.sample_id ?? selectedSampleId}</p></div>{selectedSample && <StatusTag status={selectedSample.status} />}</div>
         {sampleDetailState.loading && <div className="loading-state">正在读取样本详情…</div>}
         {sampleDetailState.error && <Callout variant="danger" title="样本详情不可用" description={sampleDetailState.error} />}
@@ -2229,6 +2251,7 @@ function App() {
           </div>
         </div>}
       </section>}
+      </div>
     </>
   }
 

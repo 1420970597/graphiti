@@ -27,6 +27,7 @@ from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.retrieval import authorization_search_candidate_limit
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -690,7 +691,7 @@ class GenerationService:
             group_ids=[group_id],
             query=query,
             scope=[SearchScope.edges, SearchScope.episodes],
-            limit=limit,
+            limit=authorization_search_candidate_limit(limit),
         )
         self._check_cancelled()
         scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
@@ -716,7 +717,10 @@ class GenerationService:
         reviews = self.business_repository.get_graph_relation_reviews(
             group_id, [edge.uuid for edge in scoped_edges]
         )
+        accepted_edge_ids: set[str] = set()
         for edge in scoped_edges:
+            if len(accepted_edge_ids) >= limit:
+                break
             episode_ids = edge.episodes or []
             if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
                 continue
@@ -755,14 +759,20 @@ class GenerationService:
                 )
             )
             evidence.extend(source_refs)
+            accepted_edge_ids.add(edge.uuid)
         connected_episode_ids = {
             episode_id for edge in scoped_edges for episode_id in edge.episodes or []
         }
-        evidence.extend(
-            reference
-            for episode_id, reference in verified.items()
-            if episode_id not in connected_episode_ids
-        )
+        standalone_episode_count = 0
+        for episode in result.episodes:
+            episode_id = episode.uuid
+            reference = verified.get(episode_id)
+            if reference is None or episode_id in connected_episode_ids:
+                continue
+            evidence.append(reference)
+            standalone_episode_count += 1
+            if standalone_episode_count >= limit:
+                break
         unique: dict[tuple[str, str], EvidenceRef] = {}
         for ref in evidence:
             unique[(ref.kind, ref.source_id)] = ref

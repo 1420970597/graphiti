@@ -661,6 +661,68 @@ async def test_generation_omits_relation_from_another_scope_with_accessible_epis
 
 
 @pytest.mark.asyncio
+async def test_generation_recovers_authorized_evidence_after_restricted_top_candidate(app_state):
+    repository, samples, _, _ = app_state
+
+    class RankedGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limit = limit
+            restricted_id = 'restricted-episode'
+            self.episode_nodes[restricted_id] = self._episode(
+                restricted_id, 'restricted-book', 'Restricted source text'
+            )
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='restricted-edge',
+                        group_id='books-graph',
+                        fact='Restricted corpus relation',
+                        name=self.edge_name,
+                        source_node_uuid=SOURCE_NODE_UUID,
+                        target_node_uuid=TARGET_NODE_UUID,
+                        episodes=[restricted_id],
+                    ),
+                    SimpleNamespace(
+                        uuid='edge-1',
+                        group_id='books-graph',
+                        fact='实体甲与实体乙存在关系。',
+                        name=self.edge_name,
+                        source_node_uuid=SOURCE_NODE_UUID,
+                        target_node_uuid=TARGET_NODE_UUID,
+                        episodes=[EPISODE_ID],
+                    ),
+                ],
+                episodes=[self.episode_nodes[restricted_id], self.episode_nodes[EPISODE_ID]],
+            )
+
+    graphiti = RankedGraph()
+    document_store = FakeDocumentStore()
+    get_document = document_store.get
+    book = get_document('book-1')
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    document_store.get = lambda document_id: (
+        restricted_book if document_id == 'restricted-book' else get_document(document_id)
+    )
+    save_relation_review_for_test(repository, graphiti, document_store)
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'cross-corpus relation', limit=1)
+
+    assert graphiti.search_limit == 4
+    assert {reference.source_id for reference in evidence} == {'edge-1', EPISODE_ID}
+    assert {reference.document_id for reference in evidence} == {'book-1'}
+    assert all('Restricted' not in reference.excerpt for reference in evidence)
+
+
+@pytest.mark.asyncio
 async def test_retrieval_checks_cancellation_after_loading_relation_sources(app_state):
     repository, samples, _, _ = app_state
     graphiti = FakeGraphiti()
