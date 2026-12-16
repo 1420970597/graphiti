@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
     BUSINESS_STORAGE_PATH=/data/documents \
     PATH=/app/server/.venv/bin:$PATH
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends antiword ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system app \
     && useradd --system --gid app --home-dir /app app

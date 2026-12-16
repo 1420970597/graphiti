@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from business_core.documents import SourceLocator
 from business_core.documents import DocumentChunk
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
@@ -60,6 +61,15 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
         enrichment_model_ids=('vision-model-v2',),
         group_id='public-books-graph',
         text='A relationship described across two pages.',
+        source_locators=(
+            SourceLocator(
+                kind='pdf_page',
+                block_start=0,
+                block_end=1,
+                page_start=4,
+                page_end=5,
+            ),
+        ),
     )
 
     typed_graphiti = cast(ZepGraphiti, graphiti)
@@ -88,6 +98,21 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
         'chunk_id': 'public-books:public-book-1:0',
         'page_start': 4,
         'page_end': 5,
+        'source_locators': [
+            {
+                'kind': 'pdf_page',
+                'block_start': 0,
+                'block_end': 1,
+                'char_start': None,
+                'char_end': None,
+                'page_start': 4,
+                'page_end': 5,
+                'section_path': [],
+                'table_index': None,
+                'row_index': None,
+                'enrichment_model_ids': [],
+            }
+        ],
         'parser_version': 'pymupdf-text-v1',
         'enrichment_model_ids': ['vision-model-v2'],
         'business_ingestion_status': 'completed',

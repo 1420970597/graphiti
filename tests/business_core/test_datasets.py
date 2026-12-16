@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from business_core.datasets import (
@@ -18,7 +20,7 @@ from business_core.datasets import (
     read_sharegpt_jsonl,
     validate_export_content,
 )
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 
 
 def _sample(**overrides: object) -> DatasetSample:
@@ -49,6 +51,23 @@ def _sample(**overrides: object) -> DatasetSample:
             prompt_version='prompt-2',
             generator_version='generator-1',
             schema_version='sample.v1',
+            generation_stages={
+                'question': {
+                    'model_id': 'question-model',
+                    'prompt_version': 'question.v1',
+                    'parameters': {'temperature': 0.2},
+                },
+                'think': {
+                    'model_id': 'think-model',
+                    'prompt_version': 'think.v2.sha256',
+                    'parameters': {'temperature': 0.1},
+                },
+                'answer': {
+                    'model_id': 'answer-model',
+                    'prompt_version': 'answer.v3.sha256',
+                    'parameters': {'temperature': 0.3},
+                },
+            },
         ),
         **overrides,
     }
@@ -63,7 +82,7 @@ def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
     assert with_think['input'] == '仅模拟态势。\n\n问题：依据图谱证据说明关联事实。'
     assert with_think['output'].startswith('<think>')
     assert without_think['output'] == sample.answer
-    assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v1'
+    assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v3'
 
 
 def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> None:
@@ -77,9 +96,17 @@ def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> N
 
     metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
 
-    assert metadata['schema_version'] == 'alpaca.single-turn.v1'
+    assert metadata['schema_version'] == 'alpaca.single-turn.v3'
     assert metadata['sample_id'] == sample.sample_id
     assert metadata['provenance'] == sample.provenance.model_dump(mode='json')
+
+
+def test_generation_stages_retain_each_model_and_parameter_snapshot() -> None:
+    stages = _sample().provenance.generation_stages
+
+    assert stages['question'].model_id == 'question-model'
+    assert stages['think'].prompt_version == 'think.v2.sha256'
+    assert stages['answer'].parameters == {'temperature': 0.3}
 
 
 def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
@@ -187,6 +214,17 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
                 document_id='book',
                 page_start=2,
                 page_end=2,
+                source_locators=(
+                    SourceLocator(
+                        kind='pdf_page',
+                        block_start=3,
+                        block_end=3,
+                        page_start=2,
+                        page_end=2,
+                        char_start=0,
+                        char_end=12,
+                    ),
+                ),
                 file_sha256='a' * 64,
                 chunk_id='book:chunk:2',
                 chunk_sha256='b' * 64,
@@ -229,6 +267,12 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert evidence['parser_version'] == 'pdf-parser-v1'
     assert evidence['enrichment_model_ids'] == ['vision-v1']
     assert evidence['episode_source_ids'] == ['episode-1', 'episode-2']
+    exported_locators = json.loads(evidence['source_locators_json'])
+    assert exported_locators[0]['page_start'] == 2
+    provenance = table.column('provenance')[0].as_py()
+    exported_stages = json.loads(provenance['generation_stages_json'])
+    assert exported_stages['question']['model_id'] == 'question-model'
+    assert exported_stages['answer']['parameters'] == {'temperature': 0.3}
     assert (
         table.schema.field('completions').type.value_type.field('reward').type.field('total').type
     )

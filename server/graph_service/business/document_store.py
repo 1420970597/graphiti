@@ -12,12 +12,15 @@ from business_core.documents import (
     DocumentChunk,
     DocumentIntegrityReport,
     DocumentManifest,
+    DocumentSourceBlock,
     PageContent,
     build_document_integrity_report,
-    chunk_pages,
+    chunk_source_blocks,
+    source_blocks_from_pages,
 )
 
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
+from pydantic import Field
 
 
 class StoredDocument(DocumentManifest):
@@ -25,6 +28,7 @@ class StoredDocument(DocumentManifest):
     group_id: str
     storage_key: str
     pages: list[PageContent]
+    source_blocks: list[DocumentSourceBlock] = Field(default_factory=list)
     chunks: list[DocumentChunk]
     integrity_report: DocumentIntegrityReport | None = None
     ingest_status: Literal['not_started', 'processing', 'completed', 'failed'] = 'not_started'
@@ -221,6 +225,9 @@ class DocumentStore:
                         return document, False
                     raise RuntimeError('page changed while enrichment was running; retry available')
 
+                if page.text != current_page.text and page.text_blocks == current_page.text_blocks:
+                    page = page.model_copy(update={'text_blocks': ()})
+
                 pages = list(document.pages)
                 pages[page_index] = page
                 scope = CorpusScope(
@@ -228,9 +235,11 @@ class DocumentStore:
                     group_id=document.group_id,
                     display_name=document.corpus_id,
                 )
+                source_blocks = source_blocks_from_pages(pages)
                 updated = document.model_copy(
                     update={
                         'pages': pages,
+                        'source_blocks': source_blocks,
                         'integrity_report': build_document_integrity_report(
                             document.integrity_report.declared_page_count
                             if document.integrity_report
@@ -242,10 +251,12 @@ class DocumentStore:
                                 else False
                             ),
                         ),
-                        'chunks': chunk_pages(
-                            pages,
+                        'chunks': chunk_source_blocks(
+                            source_blocks,
                             scope=scope,
                             parser_version=document.parser_version,
+                            max_characters=document.chunk_max_characters,
+                            overlap_characters=document.chunk_overlap_characters,
                         ),
                     }
                 )
@@ -260,6 +271,11 @@ class DocumentStore:
                 raise
 
     def read_pdf(self, document_id: str) -> bytes | None:
+        """Read the original file for a registered PDF document."""
+
+        return self.read_original(document_id)
+
+    def read_original(self, document_id: str) -> bytes | None:
         document = self.get(document_id)
         if document is None:
             return None
@@ -458,7 +474,7 @@ class DocumentStore:
                 integrity_report = self._with_integrity_report(document).integrity_report
                 if integrity_report and not integrity_report.structure_complete:
                     raise DocumentIngestionPreconditionError(
-                        'PDF page structure is incomplete '
+                        'document source structure is incomplete '
                         f'(missing pages: {integrity_report.missing_pages}); '
                         're-parse the document before ingestion',
                         status_code=409,

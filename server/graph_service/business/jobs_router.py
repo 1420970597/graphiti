@@ -100,11 +100,14 @@ async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipal
 
 @router.get('/jobs/{job_id}/events', response_model=list[JobEvent])
 async def list_job_events(
-    job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep
+    job_id: UUID,
+    queue: JobQueueDep,
+    principal: BusinessPrincipalDep,
+    limit: int = Query(default=100, ge=1, le=1000),
 ) -> list[JobEvent]:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
-    return queue.list_events(job_id)
+    return queue.list_events(job_id, limit=limit)
 
 
 @router.post(

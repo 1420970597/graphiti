@@ -14,6 +14,7 @@ from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
     GenerationProvenance,
+    GenerationStageProvenance,
     RewardScore,
     Rubric,
 )
@@ -29,6 +30,13 @@ from graph_service.business.repository import BusinessRepository
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
+QUESTION_PROMPT_VERSION = 'question.v1'
+
+
+class GenerationModelParameters(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    temperature: float = Field(default=0.2, ge=0, le=2)
 
 
 class DatasetSampleConflictError(ValueError):
@@ -155,10 +163,18 @@ class ExportRequest(BaseModel):
 
 
 class OpenAICompatibleGenerator:
-    def __init__(self, *, api_key: str, base_url: str | None, model_id: str) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None,
+        model_id: str,
+        parameters: GenerationModelParameters | None = None,
+    ) -> None:
         self.api_key = api_key
         self.endpoint = f'{(base_url or "https://api.openai.com/v1").rstrip("/")}/chat/completions'
         self.model_id = model_id
+        self.parameters = parameters or GenerationModelParameters()
 
     async def __call__(self, prompt: str) -> str:
         async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
@@ -168,7 +184,7 @@ class OpenAICompatibleGenerator:
                 json={
                     'model': self.model_id,
                     'messages': [{'role': 'user', 'content': prompt}],
-                    'temperature': 0.2,
+                    **self.parameters.model_dump(mode='json'),
                 },
             )
             response.raise_for_status()
@@ -326,6 +342,7 @@ class GenerationService:
         allowed_corpus_ids: set[str] | None,
         llm_call: LLMCall,
         model_id: str,
+        generation_parameters: GenerationModelParameters | None = None,
         generator_version: str = 'single-turn.v1',
         check_cancelled: JobCheck | None = None,
         on_progress: JobProgress | None = None,
@@ -340,6 +357,7 @@ class GenerationService:
         self.allowed_corpus_ids = allowed_corpus_ids
         self.llm_call = llm_call
         self.model_id = model_id
+        self.generation_parameters = generation_parameters or GenerationModelParameters()
         self.generator_version = generator_version
         self.check_cancelled = check_cancelled
         self.on_progress = on_progress
@@ -515,13 +533,36 @@ class GenerationService:
                             scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
                             model_id=self.model_id,
                             prompt_version=(
-                                f'question.v1;think.{request.think_template_version}.'
+                                f'{QUESTION_PROMPT_VERSION};think.{request.think_template_version}.'
                                 f'{_content_digest(request.think_template)};'
                                 f'answer.{request.answer_template_version}.'
                                 f'{_content_digest(request.answer_template)}'
                             ),
                             generator_version=self.generator_version,
-                            schema_version='dataset.sample.v1',
+                            schema_version='dataset.sample.v2',
+                            generation_stages={
+                                'question': GenerationStageProvenance(
+                                    model_id=self.model_id,
+                                    prompt_version=QUESTION_PROMPT_VERSION,
+                                    parameters=self.generation_parameters.model_dump(mode='json'),
+                                ),
+                                'think': GenerationStageProvenance(
+                                    model_id=self.model_id,
+                                    prompt_version=(
+                                        f'{request.think_template_version}.'
+                                        f'{_content_digest(request.think_template)}'
+                                    ),
+                                    parameters=self.generation_parameters.model_dump(mode='json'),
+                                ),
+                                'answer': GenerationStageProvenance(
+                                    model_id=self.model_id,
+                                    prompt_version=(
+                                        f'{request.answer_template_version}.'
+                                        f'{_content_digest(request.answer_template)}'
+                                    ),
+                                    parameters=self.generation_parameters.model_dump(mode='json'),
+                                ),
+                            },
                         ),
                         metadata={
                             'think_template_version': request.think_template_version,
@@ -673,6 +714,7 @@ class GenerationService:
                     source_title=source.source_title,
                     page_start=source.page_start,
                     page_end=source.page_end,
+                    source_locators=source.source_locators,
                     excerpt=edge.fact[:10_000],
                     file_sha256=source.file_sha256,
                     chunk_id=source.chunk_id,

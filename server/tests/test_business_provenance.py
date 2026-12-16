@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
+from business_core.documents import SourceLocator
 
 from graph_service.business.provenance import verified_episode_reference
 
@@ -24,6 +25,15 @@ def provenance_fixture():
         text_sha256=TEXT_HASH,
         page_start=3,
         page_end=4,
+        source_locators=(
+            SourceLocator(
+                kind='pdf_page',
+                block_start=0,
+                block_end=1,
+                page_start=3,
+                page_end=4,
+            ),
+        ),
         parser_version='parser-v1',
         enrichment_model_ids=('vision-v1',),
     )
@@ -34,6 +44,8 @@ def provenance_fixture():
         file_sha256=FILE_HASH,
         title='Public document',
         file_name='source.pdf',
+        source_format='pdf',
+        page_count=4,
         ingest_status='completed',
         chunks=[chunk],
     )

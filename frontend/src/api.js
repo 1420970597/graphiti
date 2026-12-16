@@ -132,6 +132,10 @@ export const jobsApi = {
   get(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}`)
   },
+  events(jobId, limit = 10) {
+    const parameters = new URLSearchParams({ limit: String(limit) })
+    return request(`/jobs/${encodeURIComponent(jobId)}/events?${parameters}`)
+  },
   cancel(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
   },

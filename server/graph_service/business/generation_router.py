@@ -42,6 +42,7 @@ from graph_service.business.generation import (
     DatasetSampleConflictError,
     DatasetSampleRepository,
     ExportRequest,
+    GenerationModelParameters,
     GenerationRequest,
     OpenAICompatibleGenerator,
     SampleReview,
@@ -119,6 +120,7 @@ async def generate_task_samples(
         else [],
         'all_scopes': principal.can_access_all_scopes,
         'model_id': settings.model_name,
+        'generation_parameters': GenerationModelParameters().model_dump(mode='json'),
         'base_url': settings.openai_base_url,
         'actor': principal.subject,
     }
@@ -756,7 +758,7 @@ def _require_sample_scope(
     for evidence in sample.evidence:
         if evidence.kind == 'scenario_field' and evidence.field_path:
             continue
-        if evidence.document_id is None or evidence.page_start is None or evidence.page_end is None:
+        if evidence.document_id is None:
             raise HTTPException(status_code=403, detail='sample source provenance is incomplete')
         document = document_store.get(evidence.document_id)
         if document is None or document.group_id != graph_scope:
@@ -765,8 +767,17 @@ def _require_sample_scope(
             principal.corpus_ids is None or document.corpus_id not in principal.corpus_ids
         ):
             raise HTTPException(status_code=403, detail='sample corpus scope is not assigned')
-        if evidence.page_end > document.page_count:
-            raise HTTPException(status_code=403, detail='sample source page range is invalid')
+        if document.source_format == 'pdf':
+            if (
+                evidence.page_start is None
+                or evidence.page_end is None
+                or evidence.page_end > document.page_count
+            ):
+                raise HTTPException(status_code=403, detail='sample source page range is invalid')
+        elif not evidence.source_locators:
+            raise HTTPException(
+                status_code=403, detail='sample source block location is incomplete'
+            )
         if evidence.kind in {'episode', 'document_chunk'}:
             if not verified_stored_episode_reference(
                 evidence,
@@ -798,6 +809,7 @@ def _require_sample_scope(
             and reference.source_title == evidence.source_title
             and reference.page_start == evidence.page_start
             and reference.page_end == evidence.page_end
+            and reference.source_locators == evidence.source_locators
             and reference.file_sha256 == evidence.file_sha256
             and reference.chunk_id == evidence.chunk_id
             and reference.chunk_sha256 == evidence.chunk_sha256

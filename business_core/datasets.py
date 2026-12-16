@@ -12,7 +12,7 @@ import math
 from collections.abc import Iterable
 from enum import StrEnum
 from io import BytesIO
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -176,6 +176,14 @@ class DatasetStatus(StrEnum):
     REJECTED = 'rejected'
 
 
+class GenerationStageProvenance(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    model_id: str = Field(min_length=1)
+    prompt_version: str = Field(min_length=1)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
 class GenerationProvenance(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -185,6 +193,18 @@ class GenerationProvenance(BaseModel):
     prompt_version: str = Field(min_length=1)
     generator_version: str = Field(min_length=1)
     schema_version: str = Field(min_length=1)
+    generation_stages: dict[Literal['question', 'think', 'answer'], GenerationStageProvenance] = (
+        Field(default_factory=dict)
+    )
+
+    @field_validator('generation_stages')
+    @classmethod
+    def validate_generation_stages(
+        cls, value: dict[Literal['question', 'think', 'answer'], GenerationStageProvenance]
+    ) -> dict[Literal['question', 'think', 'answer'], GenerationStageProvenance]:
+        if value and set(value) != {'question', 'think', 'answer'}:
+            raise ValueError('generation_stages must include question, think and answer')
+        return value
 
 
 class RewardScore(BaseModel):
@@ -367,7 +387,7 @@ def _render_candidate(completion: CandidateCompletion) -> str:
 
 
 class SftAlpacaExporter:
-    schema_version = 'alpaca.single-turn.v1'
+    schema_version = 'alpaca.single-turn.v3'
 
     @classmethod
     def to_records(
@@ -396,7 +416,7 @@ class SftAlpacaExporter:
 
 
 class SftShareGptExporter:
-    schema_version = 'sharegpt.single-turn.v1'
+    schema_version = 'sharegpt.single-turn.v3'
 
     @classmethod
     def to_records(
@@ -429,7 +449,7 @@ class SftShareGptExporter:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v3'
+    schema_version = 'grpo.parquet.v5'
 
     @classmethod
     def arrow_schema(cls, pa: Any) -> Any:
@@ -464,6 +484,7 @@ class GrpoExporter:
                 ('source_title', pa.string()),
                 ('page_start', pa.int64()),
                 ('page_end', pa.int64()),
+                ('source_locators_json', pa.string()),
                 ('field_path', pa.string()),
                 ('excerpt', pa.string()),
                 ('file_sha256', pa.string()),
@@ -482,6 +503,7 @@ class GrpoExporter:
                 ('prompt_version', pa.string()),
                 ('generator_version', pa.string()),
                 ('schema_version', pa.string()),
+                ('generation_stages_json', pa.string()),
             ]
         )
         return pa.schema(
@@ -523,6 +545,11 @@ class GrpoExporter:
                 }
                 for completion in sample.completions
             ]
+            provenance = sample.provenance.model_dump(mode='json')
+            generation_stages = provenance.pop('generation_stages')
+            provenance['generation_stages_json'] = json.dumps(
+                generation_stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+            )
             rows.append(
                 {
                     'sample_id': sample.sample_id,
@@ -531,8 +558,22 @@ class GrpoExporter:
                     'scenario_version': sample.scenario_version,
                     'rubric': sample.rubric.model_dump(mode='json'),
                     'completions': completions,
-                    'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
-                    'provenance': sample.provenance.model_dump(mode='json'),
+                    'evidence_refs': [
+                        {
+                            **ref.model_dump(mode='json', exclude={'source_locators'}),
+                            'source_locators_json': json.dumps(
+                                [
+                                    locator.model_dump(mode='json')
+                                    for locator in ref.source_locators
+                                ],
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                separators=(',', ':'),
+                            ),
+                        }
+                        for ref in sample.evidence
+                    ],
+                    'provenance': provenance,
                     'status': sample.status.value,
                 }
             )
@@ -559,7 +600,7 @@ class GrpoExporter:
 
 
 class DpoExporter:
-    schema_version = 'dpo.preference.v1'
+    schema_version = 'dpo.preference.v3'
 
     @classmethod
     def to_records(

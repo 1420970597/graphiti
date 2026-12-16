@@ -57,6 +57,33 @@ def test_job_and_events_persist_after_reopening_database(tmp_path):
     assert events[-1].detail == {'completed_chunks': 2, 'total_chunks': 5}
 
 
+def test_list_events_returns_latest_bounded_window_in_ascending_order(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'events.db'))
+    job = queue.enqueue('document_ingest', {'document_id': 'doc-1', 'graph_scope': 'books'})
+    claimed = _claim(queue, 'worker-1')
+
+    for progress in range(1, 13):
+        queue.update_progress(
+            claimed.job_id,
+            _token(claimed),
+            stage='ingesting',
+            progress=progress,
+            detail={'completed_chunks': progress},
+        )
+
+    events = queue.list_events(job.job_id, limit=3)
+
+    assert [
+        event.detail['completed_chunks']
+        for event in events
+        if event.detail is not None
+    ] == [10, 11, 12]
+    assert [event.event_id for event in events] == sorted(event.event_id for event in events)
+    with pytest.raises(ValueError, match='limit must be between 1 and 1000'):
+        queue.list_events(job.job_id, limit=0)
+    queue.close()
+
+
 def test_list_jobs_returns_recent_jobs_with_status_and_type_filters(tmp_path):
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     queue.enqueue('document_ingest', {'document_id': 'doc-2', 'graph_scope': 'books'})
@@ -234,12 +261,8 @@ def test_cancel_racing_with_final_stage_does_not_discard_completed_work(tmp_path
     requested = queue.request_cancel(job.job_id)
     assert requested.cancellation_requested is True
 
-    finalizing = queue.update_progress(
-        job.job_id, _token(claimed), stage='completed', progress=100
-    )
-    completed = queue.complete(
-        job.job_id, _token(claimed), result={'document_id': 'doc-1'}
-    )
+    finalizing = queue.update_progress(job.job_id, _token(claimed), stage='completed', progress=100)
+    completed = queue.complete(job.job_id, _token(claimed), result={'document_id': 'doc-1'})
 
     assert finalizing.status is JobStatus.RUNNING
     assert finalizing.cancellation_requested is True
@@ -272,9 +295,7 @@ def test_cancel_request_is_ignored_after_final_stage_started(tmp_path):
     queue.update_progress(job.job_id, _token(claimed), stage='review', progress=95)
 
     requested = queue.request_cancel(job.job_id)
-    completed = queue.complete(
-        job.job_id, _token(claimed), result={'sample_ids': ['sample-1']}
-    )
+    completed = queue.complete(job.job_id, _token(claimed), result={'sample_ids': ['sample-1']})
 
     assert requested.status is JobStatus.RUNNING
     assert requested.cancellation_requested is False

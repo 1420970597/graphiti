@@ -2,9 +2,12 @@ import pytest
 
 from business_core.documents import (
     CorpusScope,
+    DocumentSourceBlock,
     PageContent,
+    SourceLocator,
     build_document_integrity_report,
     chunk_pages,
+    chunk_source_blocks,
     sha256_bytes,
 )
 from business_core.parsers import CallbackPageEnricher, DefaultPageEnricher
@@ -55,6 +58,84 @@ def test_chunk_pages_rejects_invalid_limits() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     with pytest.raises(ValueError, match='at least 256'):
         chunk_pages([], scope=scope, parser_version='parser-1', max_characters=32)
+
+
+def test_chunk_source_blocks_keeps_heading_context_without_repeating_heading_text() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='heading',
+            text='Fleet doctrine',
+            sequence=0,
+            section_path=('Fleet doctrine',),
+            locator=SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=14,
+                section_path=('Fleet doctrine',),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='paragraph',
+            text='Alpha supports Beta.',
+            sequence=1,
+            section_path=('Fleet doctrine',),
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=0,
+                char_end=20,
+                section_path=('Fleet doctrine',),
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(blocks, scope=scope, parser_version='markdown-v1')
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'Fleet doctrine\nAlpha supports Beta.'
+
+
+def test_chunk_source_block_offsets_remain_document_relative() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    block_text = 'Alpha supports Beta. Gamma supports Delta.'
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=block_text,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=100,
+                char_end=100 + len(block_text),
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='plain-text-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks[0].source_locators) == 2
+    assert chunks[0].source_locators[0].char_start == 100
+    assert chunks[0].source_locators[0].char_end == 100 + len('Alpha supports Beta.')
+    assert chunks[0].source_locators[1].char_start == 100 + block_text.index('Gamma')
+    assert chunks[0].source_locators[1].char_end == 100 + len(block_text)
 
 
 def test_default_enricher_exposes_ocr_and_image_gaps() -> None:

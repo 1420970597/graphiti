@@ -33,6 +33,7 @@ const navigation = [
   { id: 'generation', label: '数据生成', icon: Sparkles },
   { id: 'review', label: '审核与评分', icon: ClipboardCheck },
   { id: 'exports', label: '数据集导出', icon: PackageOpen },
+  { id: 'settings', label: '系统设置', icon: Settings },
   { id: 'help', label: '帮助手册', icon: CircleHelp },
 ]
 
@@ -111,6 +112,32 @@ function describeJobStage(job) {
   return ''
 }
 
+function sourceLocatorLabel(locators = []) {
+  return locators.map((locator) => {
+    const parts = []
+    if (locator.section_path?.length) parts.push(locator.section_path.join(' / '))
+    if (locator.page_start) {
+      parts.push(locator.page_start === locator.page_end
+        ? `第 ${locator.page_start} 页`
+        : `第 ${locator.page_start}-${locator.page_end} 页`)
+    }
+    if (locator.table_index != null && locator.row_index != null) {
+      parts.push(`表 ${locator.table_index + 1} · 行 ${locator.row_index + 1}`)
+    } else if (locator.block_start != null) {
+      parts.push(locator.block_start === locator.block_end
+        ? `块 ${locator.block_start + 1}`
+        : `块 ${locator.block_start + 1}-${locator.block_end + 1}`)
+    }
+    return parts.join(' · ')
+  }).filter(Boolean).join('；')
+}
+
+function documentContentCount(document) {
+  return document.page_count > 0
+    ? `${document.page_count} 页`
+    : `${document.source_block_count ?? 0} 个结构块`
+}
+
 function makeIdempotencyKey(prefix) {
   const randomId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
   return `${prefix}:${randomId}`
@@ -121,6 +148,95 @@ function StatusTag({ status, label }) {
   return <Tag size="sm" variant={variant} text={label ?? text} />
 }
 
+function describeJobEvent(event) {
+  const detail = event.detail ?? {}
+  const statusLabels = {
+    ingested: '已写入',
+    skipped_already_ingested: '已存在，跳过',
+    failed: '处理失败',
+    completed: '已完成',
+    claimed: '已领取',
+    enqueued: '已排队',
+    lease_reclaimed: '已恢复',
+    retry_scheduled: '等待重试',
+    succeeded: '已完成',
+    cancelled: '已取消',
+  }
+  const pageRange = detail.page_start && detail.page_end
+    ? `第 ${detail.page_start}-${detail.page_end} 页`
+    : detail.page_number
+      ? `第 ${detail.page_number} 页`
+      : ''
+
+  if (detail.chunk_status) {
+    const counts = detail.chunk_entity_count !== undefined
+      ? ` · ${detail.chunk_entity_count} 实体 / ${detail.chunk_relationship_count ?? 0} 关系`
+      : ''
+    return `${statusLabels[detail.chunk_status] ?? detail.chunk_status}${pageRange ? ` · ${pageRange}` : ''}${counts}`
+  }
+  if (detail.page_status) {
+    return `${statusLabels[detail.page_status] ?? detail.page_status}${pageRange ? ` · ${pageRange}` : ''}`
+  }
+  if (detail.completed_chunks !== undefined) {
+    return `${detail.completed_chunks}/${detail.total_chunks ?? '?'} 分块 · ${detail.entity_count ?? 0} 实体 / ${detail.relationship_count ?? 0} 关系（本次尝试）`
+  }
+  return statusLabels[event.event_type] ?? event.stage ?? event.event_type
+}
+
+function JobEventDetails({ job }) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [events, setEvents] = useState([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!isOpen) return undefined
+    let active = true
+    let requestPending = false
+    let timer
+
+    async function refreshEvents() {
+      if (requestPending) return
+      requestPending = true
+      try {
+        const result = await jobsApi.events(job.job_id)
+        if (active) {
+          setEvents(Array.isArray(result) ? result.slice(-10).reverse() : [])
+          setError('')
+        }
+      } catch (requestError) {
+        if (active) setError(requestError.message)
+      } finally {
+        requestPending = false
+        if (active) {
+          setLoading(false)
+          if (isActiveJob(job)) timer = setTimeout(refreshEvents, 10000)
+        }
+      }
+    }
+
+    setLoading(true)
+    refreshEvents()
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [isOpen, job.job_id, job.status])
+
+  return <details className="job-event-details" onToggle={(event) => setIsOpen(event.currentTarget.open)}>
+    <summary>处理记录</summary>
+    {loading && events.length === 0 && <div className="job-event-state">正在读取…</div>}
+    {error && <div className="job-event-state job-event-error">读取失败：{error}</div>}
+    {!loading && !error && events.length === 0 && <div className="job-event-state">暂无记录</div>}
+    {events.length > 0 && <ol className="job-event-list">
+      {events.map((event) => <li key={event.event_id}>
+        <time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+        <span>{describeJobEvent(event)}</span>
+      </li>)}
+    </ol>}
+  </details>
+}
+
 function JobProgress({ job, onCancel }) {
   return <div className="job-progress">
     <div className="job-progress-heading">
@@ -129,6 +245,7 @@ function JobProgress({ job, onCancel }) {
     </div>
     <progress max="100" value={Math.max(0, Math.min(100, job.progress ?? 0))} />
     {(job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
+    {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
     {isActiveJob(job) && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
   </div>
 }
@@ -139,7 +256,7 @@ function PageHeader({ eyebrow, title, description, action }) {
       <div>
         <div className="eyebrow">{eyebrow}</div>
         <h1>{title}</h1>
-        <p>{description}</p>
+        {description && <p>{description}</p>}
       </div>
       {action && <div className="page-actions">{action}</div>}
     </div>
@@ -621,7 +738,8 @@ function App() {
       if (job.status === 'succeeded') {
         const processed = job.result?.processed_pages?.length ?? 0
         const skipped = job.result?.skipped_pages?.length ?? 0
-        setToast(`视觉识别任务完成，已识别 ${processed} 页${skipped ? `，跳过 ${skipped} 页` : ''}`)
+        const countScope = job.result?.count_scope === 'current_attempt' ? '（当前尝试）' : ''
+        setToast(`视觉识别任务完成，本轮识别 ${processed} 页${skipped ? `，已有 ${skipped} 页跳过` : ''}${countScope}`)
       }
       if (job.status === 'failed') setToast(`页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
       if (job.status === 'cancelled') setToast('页面视觉识别任务已取消')
@@ -925,12 +1043,20 @@ function App() {
     event.preventDefault()
     const formData = new FormData(event.currentTarget)
     const file = formData.get('file')
-    if (!(file instanceof File) || !file.size || (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf')) {
-      setDocumentError('请选择 PDF 文件。')
+    const supportedExtension = file instanceof File
+      && /\.(pdf|doc|docx|txt|md)$/i.test(file.name)
+    if (!(file instanceof File) || !file.size || !supportedExtension) {
+      setDocumentError('请选择 PDF、DOC、DOCX、TXT 或 Markdown 文件。')
+      return
+    }
+    const chunkLimit = Number(formData.get('chunk_max_characters'))
+    const chunkOverlap = Number(formData.get('chunk_overlap_characters'))
+    if (!Number.isInteger(chunkLimit) || !Number.isInteger(chunkOverlap) || chunkOverlap >= chunkLimit) {
+      setDocumentError('重叠字符数必须小于单块最大字符数。')
       return
     }
     const metadata = Object.fromEntries(
-      ['title', 'author', 'source_url', 'authorization_note', 'corpus_id', 'group_id']
+      ['title', 'author', 'source_url', 'authorization_note', 'corpus_id', 'group_id', 'chunk_max_characters', 'chunk_overlap_characters']
         .map((key) => [key, String(formData.get(key) ?? '').trim()]),
     )
     setDocumentSaving(true)
@@ -941,7 +1067,7 @@ function App() {
       setDocumentCorpus(metadata.corpus_id)
       setDocumentCorpusInput(metadata.corpus_id)
       setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
-      setToast(`已登记 ${created.page_count} 页 PDF，生成 ${created.chunk_count} 个文本片段`)
+      setToast(`已登记 ${created.file_name}，生成 ${created.chunk_count} 个文本片段`)
     } catch (error) {
       setDocumentError(error.message)
     } finally {
@@ -979,7 +1105,7 @@ function App() {
 
   async function ingestDocument(document) {
     if (ingestSubmittingIds.has(document.document_id)) return
-    const unresolved = document.unresolved_pages ?? []
+    const unresolved = document.source_format === 'pdf' ? document.unresolved_pages ?? [] : []
     let allowUnresolved = false
     if (unresolved.length) {
       allowUnresolved = window.confirm(
@@ -1416,7 +1542,7 @@ function App() {
         <PageHeader eyebrow="工作区" title="工作台" description="公开资料、图谱与训练数据。" />
         <div className="metric-grid">
           <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
-          <div className="metric"><span>图谱检索</span><strong>可用</strong><small>按授权范围查询并追溯来源</small></div>
+          <div className="metric"><span>最近检索关系</span><strong>{graphState.loading ? '…' : graphResults?.relations.length ?? '—'}</strong><small>{graphResults ? `范围 ${graphResults.graph_scope}` : '运行查询后显示结果'}</small></div>
           <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong><small>当前令牌可访问的服务端任务</small></div>
           <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong><small>当前令牌可访问的服务端样本</small></div>
         </div>
@@ -1425,16 +1551,14 @@ function App() {
         <div className="overview-grid">
           <section className="panel">
             <div className="panel-heading"><div><h2>最近文档</h2><p>来源范围和解析状态</p></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
-            <DataTable headers={['文档', '语料范围', '页面', '状态']}>
-              {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.page_count}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
+            <DataTable headers={['文档', '语料范围', '格式', '状态']}>
+              {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.source_format.toUpperCase()} · {documentContentCount(item)}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
               {!documents.length && <EmptyRow colSpan={4}>{documentState.loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
             </DataTable>
           </section>
-          <section className="panel status-panel">
-            <div className="panel-heading"><div><h2>服务状态</h2><p>业务 API 与存储</p></div><Activity size={17} /></div>
-            <div className="service-row"><Database size={17} /><span>业务 API</span><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已连接' : '需登录'} /></div>
-            <div className="service-row"><Network size={17} /><span>图谱查询</span><StatusTag status="completed" label="已接入主题检索" /></div>
-            <div className="service-row"><HardDrive size={17} /><span>文档存储</span><StatusTag status="not_started" label="容器卷" /></div>
+          <section className="panel">
+            <div className="panel-heading"><div><h2>最近任务</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button></div>
+            {jobs.length > 0 ? <ul className="recent-job-list">{jobs.slice(0, 5).map((job) => <li key={job.job_id}><div><strong>{job.document_id || job.task_id || job.job_type}</strong><span>{describeJobStage(job)}</span></div><StatusTag status={job.status} /></li>)}</ul> : <div className="empty-state">暂无后台任务</div>}
           </section>
         </div>
       </>
@@ -1447,7 +1571,7 @@ function App() {
     const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
     return (
       <>
-        <PageHeader eyebrow="场景配置" title="场景库" description="维护版本化场景模板。" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
+        <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
         <section className="panel page-panel">
           <div className="toolbar">
             <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => setScenarioSearch(event.target.value)} /></div>
@@ -1582,7 +1706,7 @@ function App() {
   function renderDocuments() {
     return (
       <>
-        <PageHeader eyebrow="资料与知识" title="文档与图谱" description="登记 PDF，核对页面内容并写入图谱。" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记 PDF</Button>} />
+        <PageHeader eyebrow="资料与知识" title="文档与图谱" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记文档</Button>} />
         <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
@@ -1597,17 +1721,17 @@ function App() {
                 <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={reloadDocuments} />
               </div>
               {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
-              <DataTable headers={['文档', '语料 / 图谱范围', '页面', '片段', '处理状态', '操作']}>
+              <DataTable headers={['文档', '语料 / 图谱范围', '格式 / 内容量', '片段', '处理状态', '操作']}>
                 {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
                 {!documentState.loading && !documentState.error && visibleDocuments.map((document) => {
                   const unresolved = document.unresolved_pages ?? []
-                  const ingestJob = jobs.find((job) => job.job_type === 'document_ingest' && job.document_id === document.document_id && isActiveJob(job))
+                  const ingestJob = jobs.find((job) => job.job_type === 'document_ingest' && job.document_id === document.document_id)
                   const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
                   return <React.Fragment key={document.document_id}>
                     <TableRow>
                       <TableCell><div className="document-name"><FileText size={16} /><div><strong>{document.title || document.file_name}</strong><div className="secondary-text">{document.file_name} · SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
                       <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
-                      <TableCell>{document.page_count}</TableCell>
+                      <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
                       <TableCell>{document.chunk_count}</TableCell>
                       <TableCell><StatusTag status={ingestJob?.status ?? status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{ingestJob && <JobProgress job={ingestJob} onCancel={cancelJob} />}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
                       <TableCell className="row-actions">
@@ -1617,9 +1741,9 @@ function App() {
                     </TableRow>
                   </React.Fragment>
                 })}
-                {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的 PDF。登记公开出版资料并注明授权依据后开始解析。</EmptyRow>}
+                {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
               </DataTable>
-              <div className="table-footer">显示 {visibleDocuments.length} 份，共 {documents.length} 份<span>来源哈希 · 页码证据 · 语料范围隔离</span></div>
+              <div className="table-footer">显示 {visibleDocuments.length} 份，共 {documents.length} 份<span>来源哈希 · 原文定位 · 语料范围隔离</span></div>
             </section>
           </TabsContent>
           <TabsContent value="entities">
@@ -1639,7 +1763,7 @@ function App() {
                   {graphResults.relations.map((relation) => <article className="graph-relation" key={relation.uuid}>
                     <div className="graph-relation-heading"><span>{relation.source_name || relation.source_node_uuid}</span><ArrowRight size={15} /><strong>{relation.name}</strong><ArrowRight size={15} /><span>{relation.target_name || relation.target_node_uuid}</span></div>
                     <p>{relation.fact}</p>
-                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
                     {relation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
                   </article>)}
                   {graphResults.relations.length === 0 && <div className="empty-state">当前检索没有返回关系。</div>}
@@ -1667,7 +1791,7 @@ function App() {
         </Tabs>
         {documentDetailOpen && <Modal
           title={documentDetail?.title || documentDetail?.file_name || '文档详情'}
-          description="查看解析器信息、页级识别状态和带页码的文本及图像描述。"
+          description={documentDetail?.source_format === 'pdf' ? '解析状态、页面证据与原始页面预览。' : '解析状态、章节结构与来源定位。'}
           className="document-detail-modal"
           onClose={closeDocumentDetails}
         >
@@ -1687,15 +1811,19 @@ function App() {
             onLoadPageImage={documentsApi.pageImage}
           />}
         </Modal>}
-        {documentDialogOpen && <Modal title="登记公开资料 PDF" description="来源、授权依据和语料范围会随文档保留。" onClose={() => setDocumentDialogOpen(false)}>
+        {documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)}>
           <form className="form-grid" onSubmit={uploadDocument}>
-            <Field label="PDF 文件"><Input name="file" type="file" accept="application/pdf,.pdf" required /></Field>
+            <Field label="文档文件"><Input name="file" type="file" accept=".pdf,.doc,.docx,.txt,.md,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" required /></Field>
             <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
             <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://" /></Field>
             <Field label="授权说明"><Input name="authorization_note" required maxLength={2000} placeholder="公开出版或授权依据" /></Field>
             <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
-            <Callout variant="warning" title="处理边界" description="上传文件仅用于获准的公开资料。扫描件和图像页需要逐页确认后才会发送至服务端视觉模型。" />
+            <details className="advanced-fields"><summary>分块参数</summary><div className="form-two-col">
+              <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
+              <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
+            </div></details>
+            <Callout variant="warning" title="来源记录" description="文件来源和授权依据会与图谱证据一同保存。扫描 PDF 的视觉识别可在文档详情中按页提交。" />
             {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
           </form>
@@ -1706,9 +1834,9 @@ function App() {
 
   function renderGeneration() {
     return <>
-      <PageHeader eyebrow="训练样本" title="数据生成" description="依据场景快照和图谱证据生成单轮样本。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
+      <PageHeader eyebrow="训练样本" title="数据生成" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
       <section className="panel">
-        <div className="panel-heading"><div><h2>创建单轮生成任务</h2><p>任务会引用已发布场景版本、不可变快照和明确图谱范围</p></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
+        <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
         {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
         {templateState.loading ? <div className="loading-state">正在读取已发布的场景版本…</div> : !publishedTemplates.length ? <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布明确标记为模拟数据的版本。</div> : <form className="form-grid" onSubmit={createGenerationTask}>
           <div className="form-two-col">
@@ -1724,8 +1852,10 @@ function App() {
             <Field label="思维过程模板版本"><Input name="think_template_version" required maxLength={100} defaultValue="think.v1" /></Field>
             <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
           </div>
-          <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
-          <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和明确标注的模拟场景，按规范公文结构形成离线训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
+          <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
+            <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
+            <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和明确标注的模拟场景，按规范公文结构形成离线训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
+          </div></details>
           <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
           {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
           <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
@@ -1782,7 +1912,7 @@ function App() {
   function renderReview() {
     const candidateOptions = selectedSample?.completions ?? []
     return <>
-      <PageHeader eyebrow="质量控制" title="审核与评分" description="检查问题、场景快照、来源证据和候选答案，再使用已配置教师模型评分并由审核人批准或拒绝。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
+      <PageHeader eyebrow="质量控制" title="审核与评分" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验模拟数据、证据和格式。教师模型评分不是人工批准的替代。" />
       <section className="panel page-panel">
         <div className="toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${samples.length} 条样本`}</span></div>
@@ -1806,15 +1936,17 @@ function App() {
             <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
             {selectedSample.think && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
             <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
-            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.source_title || ref.document_id || ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
+            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.source_title || ref.document_id || ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}{ref.source_locators?.length ? ` · ${sourceLocatorLabel(ref.source_locators)}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
             <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">模拟数据 {selectedSample.metadata?.simulated === true ? '已确认' : '未确认'} · 场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
           </div>
           <div className="review-actions">
             <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>至少提交两个候选答案，评分结果记录模型版本。</p></div></div>
               <form className="form-grid" onSubmit={scoreSelectedSample}>
                 <Field label="评分标准版本"><Input name="rubric_version" defaultValue={selectedSample.rubric?.version ?? 'rubric.v1'} required maxLength={100} /></Field>
-                <Field label="维度名称与说明 JSON"><TextArea name="dimensions" rows={4} defaultValue={JSON.stringify(selectedSample.rubric?.dimensions ?? { evidence: '是否准确使用给定图谱证据', format: '是否符合指定表达格式', scope: '是否遵守模拟数据和证据边界' }, null, 2)} required /></Field>
-                <Field label="维度权重 JSON，可留空使用等权"><TextArea name="weights" rows={3} defaultValue={JSON.stringify(selectedSample.rubric?.weights ?? {}, null, 2)} /></Field>
+                <details className="advanced-fields"><summary>高级评分标准</summary><div className="form-grid">
+                  <Field label="维度名称与说明 JSON"><TextArea name="dimensions" rows={4} defaultValue={JSON.stringify(selectedSample.rubric?.dimensions ?? { evidence: '是否准确使用给定图谱证据', format: '是否符合指定表达格式', scope: '是否遵守模拟数据和证据边界' }, null, 2)} required /></Field>
+                  <Field label="维度权重 JSON，可留空使用等权"><TextArea name="weights" rows={3} defaultValue={JSON.stringify(selectedSample.rubric?.weights ?? {}, null, 2)} /></Field>
+                </div></details>
                 <Field label="最低通过分，可选（0–1）"><Input name="minimum_score" type="number" min="0" max="1" step="0.01" defaultValue={selectedSample.rubric?.minimum_score ?? ''} /></Field>
                 {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
                 <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: `candidate-${current.length + 1}`, answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
@@ -1847,7 +1979,7 @@ function App() {
     const invalidGrpoCount = approvedSamples.filter((sample) => !sample.rubric || !sample.completions?.length).length
     const exportBlocked = (exportFormat === 'dpo' && invalidDpoCount > 0) || (exportFormat === 'grpo' && invalidGrpoCount > 0)
     return <>
-      <PageHeader eyebrow="数据集" title="数据集导出" description="下载服务端校验后的已批准样本。导出采用所选版本 schema，并保留数据来源元信息。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
+      <PageHeader eyebrow="数据集" title="数据集导出" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
       <div className="format-grid export-formats"><FormatTile title="Alpaca" detail="SFT · JSONL" fields="instruction · input · output" /><FormatTile title="ShareGPT" detail="SFT · JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="偏好 · JSONL" fields="prompt · chosen · rejected" /></div>
       <section className="panel">
         <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端只导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
@@ -1907,7 +2039,7 @@ function App() {
   function renderSettings() {
     const isSystemAdmin = identity?.roles?.includes('system_admin')
     return <>
-      <PageHeader eyebrow="工作区管理" title="系统设置" description="身份与服务状态。" />
+      <PageHeader eyebrow="工作区管理" title="系统设置" />
       <section className="panel settings-panel"><div className="panel-heading"><div><h2>连接状态</h2></div></div>
         <div className="setting-row"><KeyRound size={17} /><div><strong>业务账户</strong><small>{identity?.subject ?? '尚未验证身份'}</small></div><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已验证' : '未连接'} /></div>
         <div className="setting-row"><Database size={17} /><div><strong>Graphiti 图谱</strong><small>文档摄取和授权范围内的主题检索已接入</small></div><StatusTag status="completed" label="已接入" /></div>
@@ -1949,15 +2081,15 @@ function App() {
 
   function renderHelp() {
     return <>
-      <PageHeader eyebrow="参考" title="帮助手册" description="工作流程、数据格式与当前范围。" />
+      <PageHeader eyebrow="参考" title="帮助手册" />
       <div className="manual-layout">
         <section className="manual-section">
           <h2>工作流程</h2>
           <ol>
-            <li><strong>登记资料</strong><p>添加获得许可的公开 PDF，为每份资料指定语料范围和图谱范围。</p></li>
-            <li><strong>检查页面并入图</strong><p>查看解析页和来源信息。扫描页可选页执行 OCR，核对后提交图谱摄取。</p></li>
+            <li><strong>登记资料</strong><p>添加获得许可的公开 PDF、DOC、DOCX、TXT 或 Markdown 文件，并指定语料范围和图谱范围。</p></li>
+            <li><strong>检查来源并入图</strong><p>查看页面或章节结构及原文定位。扫描 PDF 可执行 OCR，核对后提交图谱摄取。</p></li>
             <li><strong>配置场景</strong><p>创建态势、兵力、目标和约束模板，按版本提交审核。通过后发布，旧版本和已用快照保持不变。</p></li>
-            <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据、问题覆盖和样本内容，再评分并人工批准。</p></li>
+            <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据与样本内容，再评分并人工批准。</p></li>
             <li><strong>导出数据</strong><p>选择已批准样本、任务和 schema。导出清单记录格式、版本、来源与文件哈希。</p></li>
           </ol>
         </section>
@@ -2004,8 +2136,8 @@ function App() {
         <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
         <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div><ChevronDown size={14} /></div>
         <div className="nav-label">工作区</div>
-        <nav className="primary-nav" aria-label="主导航">{navigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
-        <div className="sidebar-bottom"><a href="#settings" className={page === 'settings' ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate('settings') }}><Settings size={17} /><span>系统设置</span></a><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
+        <nav className="primary-nav" aria-label="主导航">{navigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
+        <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
@@ -2052,16 +2184,20 @@ function DocumentDetailView({
   onLoadPageImage,
 }) {
   const [selectedPageNumbers, setSelectedPageNumbers] = useState([])
+  const [sourceBlockPage, setSourceBlockPage] = useState(0)
   const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
   const [enrichmentError, setEnrichmentError] = useState('')
   const [pageImageUrl, setPageImageUrl] = useState('')
   const [pageImageState, setPageImageState] = useState({ loading: false, error: '' })
   useEffect(() => {
     setSelectedPageNumbers([])
+    setSourceBlockPage(0)
     setEnrichmentError('')
   }, [document.document_id])
 
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
+  const sourceBlocks = [...(document.source_blocks ?? [])].sort((left, right) => left.sequence - right.sequence)
+  const isPdf = document.source_format === 'pdf'
   const integrity = document.integrity_report
   const missingPages = integrity?.missing_pages ?? []
   const duplicateTextPages = integrity?.duplicate_text_pages ?? []
@@ -2074,6 +2210,9 @@ function DocumentDetailView({
   const pageStart = pageOffset * pagesPerView
   const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
   const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
+  const sourcePageSize = 30
+  const sourcePageStart = sourceBlockPage * sourcePageSize
+  const visibleSourceBlocks = sourceBlocks.slice(sourcePageStart, sourcePageStart + sourcePageSize)
 
   useEffect(() => {
     let active = true
@@ -2183,7 +2322,9 @@ function DocumentDetailView({
       <div className="document-detail-meta">
         <span>{document.author || '作者未登记'}</span>
         <span>解析器 {document.parser_version || '未知'}</span>
-        <span>{document.page_count} 页 · {document.chunks?.length ?? 0} 个片段</span>
+        <span>{document.source_format.toUpperCase()} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {document.chunks?.length ?? 0} 个片段</span>
+        <span>分块 {document.chunk_max_characters} 字符 · 重叠 {document.chunk_overlap_characters}</span>
+        {document.text_encoding && <span>{document.text_encoding}</span>}
         <span>解析状态 <StatusTag status={document.status} label={document.status === 'parsed' ? '已解析' : undefined} /></span>
         <span>图谱状态 <StatusTag status={document.ingest_status} /></span>
       </div>
@@ -2196,7 +2337,7 @@ function DocumentDetailView({
       <div><strong>授权说明</strong><span>{document.authorization_note || '未登记'}</span></div>
       <div><strong>SHA-256</strong><span>{document.file_sha256}</span></div>
     </div>
-    {integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
+    {isPdf && integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
       <div className="document-integrity-heading">
         <div><h3>解析完整性</h3><span>{declaredPagesLabel} {integrity.declared_page_count} 页 · 实际解析 {integrity.parsed_page_count} 页</span></div>
         <Tag size="sm" variant={structureComplete ? 'success' : 'warning'} text={structureComplete ? '页码结构完整' : '需要检查'} />
@@ -2209,7 +2350,7 @@ function DocumentDetailView({
         <div><strong>含视觉内容</strong><span>{integrity.visual_pages?.length ?? 0} 页</span></div>
       </div>
     </section>}
-    <section className="document-pages-section">
+    {isPdf && <section className="document-pages-section">
       <div className="panel-heading">
         <div><h3>逐页解析状态</h3><p>选择页面查看提取文本、OCR 与图像描述。待识别页支持批量提交视觉识别。</p></div>
         <span className="toolbar-count">{pageCount} 页</span>
@@ -2258,8 +2399,8 @@ function DocumentDetailView({
           <IconButton icon={<ChevronRight size={15} />} aria-label="下一组页面" title="下一组页面" variant="secondary" disabled={pageStart + pagesPerView >= pageCount} onClick={() => showPageBatch(pageOffset + 1)} />
         </div>
       </div>}
-    </section>
-    {selectedPage && <section className="selected-page-content">
+    </section>}
+    {isPdf && selectedPage && <section className="selected-page-content">
       <div className="panel-heading">
         <div><h3>第 {selectedPage.page_number} 页内容</h3><p>OCR {selectedPage.ocr_confidence == null ? '置信度未提供' : `置信度 ${(selectedPage.ocr_confidence * 100).toFixed(0)}%`}{selectedPage.enrichment_model_id ? ` · 识别模型 ${selectedPage.enrichment_model_id}` : ''}</p></div>
         {canEnrich && pageNeedsEnrichment(selectedPage) && <Button variant="secondary" size="small" onClick={selectCurrentPage}>选择本页</Button>}
@@ -2275,6 +2416,24 @@ function DocumentDetailView({
         {!pageImageState.loading && !pageImageState.error && pageImageUrl && <img className="page-image-preview" src={pageImageUrl} alt={`第 ${selectedPage.page_number} 页原始页面预览`} />}
       </div>
       {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
+    </section>}
+    {!isPdf && <section className="document-source-blocks">
+      <div className="panel-heading"><div><h3>文档结构</h3></div><span className="toolbar-count">{sourceBlocks.length} 个来源块</span></div>
+      <DataTable headers={['来源位置', '类型', '内容']}>
+        {visibleSourceBlocks.map((block) => <TableRow key={block.block_id}>
+          <TableCell>{sourceLocatorLabel([block.locator]) || `块 ${block.sequence + 1}`}</TableCell>
+          <TableCell><Tag size="sm" variant="neutral" text={block.block_type} /></TableCell>
+          <TableCell className="source-block-text"><details><summary>{block.text.length > 260 ? `${block.text.slice(0, 260)}…` : block.text}</summary><pre>{block.text}</pre></details></TableCell>
+        </TableRow>)}
+        {!sourceBlocks.length && <EmptyRow colSpan={3}>解析器没有返回结构块。</EmptyRow>}
+      </DataTable>
+      {sourceBlocks.length > sourcePageSize && <div className="page-batch-controls">
+        <span>显示第 {sourcePageStart + 1}–{Math.min(sourcePageStart + sourcePageSize, sourceBlocks.length)} 项，共 {sourceBlocks.length} 项</span>
+        <div>
+          <IconButton icon={<ChevronLeft size={15} />} aria-label="上一组来源块" title="上一组来源块" variant="secondary" disabled={sourceBlockPage === 0} onClick={() => setSourceBlockPage((value) => value - 1)} />
+          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组来源块" title="下一组来源块" variant="secondary" disabled={sourcePageStart + sourcePageSize >= sourceBlocks.length} onClick={() => setSourceBlockPage((value) => value + 1)} />
+        </div>
+      </div>}
     </section>}
   </div>
 }

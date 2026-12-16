@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from io import BytesIO
 from typing import Protocol
@@ -143,13 +144,16 @@ class PyMuPdfPageParser:
                     if self._needs_render(extracted_text, has_embedded_images)
                     else b''
                 )
+                page_content = self._enricher.enrich(
+                    document_id=document_id,
+                    page_number=page_index + 1,
+                    extracted_text=extracted_text,
+                    page_png=page_png,
+                    has_embedded_images=has_embedded_images,
+                )
                 pages.append(
-                    self._enricher.enrich(
-                        document_id=document_id,
-                        page_number=page_index + 1,
-                        extracted_text=extracted_text,
-                        page_png=page_png,
-                        has_embedded_images=has_embedded_images,
+                    page_content.model_copy(
+                        update={'text_blocks': _extract_text_blocks(page, extracted_text)}
                     )
                 )
             return pages
@@ -219,6 +223,14 @@ class PyMuPdfPageParser:
                         extracted_text=text,
                         page_png=b'',
                         has_embedded_images=not bool(text.strip()),
+                    ).model_copy(
+                        update={
+                            'text_blocks': tuple(
+                                value.strip()
+                                for value in re.split(r'\n\s*\n', text or '')
+                                if value.strip()
+                            )
+                        }
                     )
                 )
             if pages:
@@ -249,3 +261,14 @@ def _has_visual_content(page: object) -> bool:
         page.get_images(full=True)  # type: ignore[union-attr]
         or page.get_drawings()  # type: ignore[union-attr]
     )
+
+
+def _extract_text_blocks(page: object, fallback_text: str) -> tuple[str, ...]:
+    blocks = [
+        (float(block[1]), float(block[0]), block[4].strip())
+        for block in page.get_text('blocks')  # type: ignore[union-attr]
+        if len(block) > 6 and isinstance(block[4], str) and block[4].strip() and block[6] == 0
+    ]
+    if blocks:
+        return tuple(text for _, _, text in sorted(blocks))
+    return tuple(value.strip() for value in re.split(r'\n\s*\n', fallback_text) if value.strip())

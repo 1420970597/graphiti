@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import HTTPException
 
 from graph_service.business import worker as worker_module
@@ -91,6 +91,15 @@ class FakeDocumentStore:
             text_sha256=hashlib.sha256(CHUNK_TEXT.encode()).hexdigest(),
             page_start=8,
             page_end=8,
+            source_locators=(
+                SourceLocator(
+                    kind='pdf_page',
+                    block_start=0,
+                    block_end=0,
+                    page_start=8,
+                    page_end=8,
+                ),
+            ),
             parser_version='test-parser-v1',
             enrichment_model_ids=(),
         )
@@ -101,6 +110,7 @@ class FakeDocumentStore:
             file_sha256=FILE_HASH,
             title='Public book',
             file_name='book.pdf',
+            source_format='pdf',
             ingest_status='completed',
             chunks=[chunk],
         )
@@ -443,6 +453,7 @@ async def test_worker_completes_no_evidence_diagnostic_and_fails_generation_task
     completed = queue.get(job.job_id)
     assert completed.status is JobStatus.SUCCEEDED
     assert completed.domain_reconciled is True
+    assert completed.result is not None
     assert completed.result['status'] == TaskStatus.FAILED.value
     assert completed.result['stop_reason'] == 'no_verified_graph_evidence'
     failed_task = repository.get_task(task.task_id)

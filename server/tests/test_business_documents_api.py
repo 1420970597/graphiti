@@ -10,6 +10,7 @@ import pymupdf as fitz
 import pytest
 import pytest_asyncio
 from business_core.documents import CorpusScope, DocumentManifest, PageContent, chunk_pages
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
@@ -20,7 +21,11 @@ from graph_service.business.auth import (
     get_business_user_store,
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.documents_router import get_document_store, ingest_document_work
+from graph_service.business.documents_router import (
+    DocumentIngestionResult,
+    get_document_store,
+    ingest_document_work,
+)
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
 from graph_service.business.jobs import (
     JobCancelledError,
@@ -262,10 +267,71 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.status_code == 200
     assert page_image.headers['content-type'] == 'image/png'
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
-
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_markdown_upload_preserves_section_and_block_provenance(client):
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Publicly available publication',
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 64,
+        },
+        files={
+            'file': (
+                'book.md',
+                '# Fleet doctrine\n\nAlpha supports Beta.\n',
+                'text/markdown',
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['page_count'] == 0
+    assert summary['source_block_count'] == 2
+    assert summary['chunk_count'] == 1
+    assert summary['chunk_max_characters'] == 512
+    assert summary['chunk_overlap_characters'] == 64
+    assert summary['integrity_report']['structure_complete'] is True
+
+    detail = await client.get(f"/api/v1/documents/{summary['document_id']}")
+    assert detail.status_code == 200
+    chunk = detail.json()['chunks'][0]
+    assert chunk['page_start'] is None
+    assert chunk['source_locators'][0]['section_path'] == ['Fleet doctrine']
+    assert chunk['source_locators'][0]['block_start'] == 0
+    assert detail.json()['chunk_max_characters'] == 512
+    assert detail.json()['chunk_overlap_characters'] == 64
+
+    page_enrichment = await client.post(
+        f"/api/v1/documents/{summary['document_id']}/page-enrichment-jobs", json={}
+    )
+    assert page_enrichment.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_document_upload_rejects_overlap_not_smaller_than_chunk_length(client):
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Publicly available publication',
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 512,
+        },
+        files={'file': ('book.md', '# A\n\nAlpha supports Beta.', 'text/markdown')},
+    )
+
+    assert response.status_code == 422
+    assert 'smaller than chunk_max_characters' in response.json()['detail']
 
 @pytest.mark.asyncio
 async def test_ingestion_is_blocked_when_integrity_report_has_missing_pages(
@@ -616,6 +682,7 @@ async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
     assert completed.status.value == 'succeeded'
     assert completed.progress == 100
     assert completed.result == {
+        'count_scope': 'current_attempt',
         'failed_pages': [],
         'processed_pages': [1, 2],
         'skipped_pages': [],
@@ -724,6 +791,7 @@ async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_prog
     ]
     assert completed.status.value == 'succeeded'
     assert completed.result == {
+        'count_scope': 'current_attempt',
         'failed_pages': [],
         'processed_pages': [1, 2, 3, 4],
         'skipped_pages': [],
@@ -910,6 +978,12 @@ async def test_batch_page_enrichment_retry_skips_already_persisted_pages(
     stored = document_store.get(document_id)
     assert completed.status.value == 'succeeded'
     assert calls == {1: 2, 2: 1}
+    assert completed.result == {
+        'count_scope': 'current_attempt',
+        'failed_pages': [],
+        'processed_pages': [1],
+        'skipped_pages': [2],
+    }
     assert [page.enrichment_model_id for page in stored.pages] == [
         'vision-test-model',
         'vision-test-model',
@@ -1480,6 +1554,7 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
         return None
 
     monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
+    progress_events = []
     recovered = await ingest_document_work(
         document_id,
         document_store,
@@ -1487,11 +1562,144 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
         allow_unresolved_pages=False,
         ingestion_job_id=str(retry_attempt.job_id),
         ingestion_lease_token=retry_attempt.lease_token,
+        on_progress=lambda stage, value, detail: progress_events.append((stage, value, detail)),
     )
 
+    assert isinstance(recovered, DocumentIngestionResult)
     assert recovered.ingest_status == 'completed'
+    assert recovered.chunks_ingested == 0
+    assert recovered.chunks_skipped == recovered.chunk_count == 1
+    assert recovered.count_scope == 'current_attempt'
+    skipped_detail = next(
+        detail for stage, _, detail in progress_events if detail and 'chunk_status' in detail
+    )
+    assert skipped_detail['chunk_status'] == 'skipped_already_ingested'
+    assert progress_events[-1][2]['chunks_skipped'] == 1
     assert document_store.get(document_id).ingest_job_id is None
     assert document_store.get(document_id).ingest_lease_token is None
+
+
+@pytest.mark.asyncio
+async def test_document_ingest_progress_and_result_include_chunk_provenance_counts(
+    client, document_store, monkeypatch
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('metrics.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(
+        documents_router_module,
+        'validate_graph_embedding_dimension',
+        lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            embedding_model_id='test-embedding',
+            graphiti_embedding_model='test-embedding',
+            embedding_base_url='https://embedding.example/v1',
+        ),
+    )
+
+    async def ingest_chunk(*_args, **_kwargs):
+        return ('episode-id', 2, 3)
+
+    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
+    progress_events = []
+    result = await ingest_document_work(
+        document_id,
+        document_store,
+        cast(ZepGraphiti, SimpleNamespace()),
+        allow_unresolved_pages=False,
+        on_progress=lambda stage, value, detail: progress_events.append((stage, value, detail)),
+    )
+
+    assert isinstance(result, DocumentIngestionResult)
+    assert result.chunks_ingested == 1
+    assert result.chunks_skipped == 0
+    assert result.entity_count == 2
+    assert result.relationship_count == 3
+    assert result.count_scope == 'current_attempt'
+    chunk_detail = next(
+        detail for stage, _, detail in progress_events if detail and 'chunk_status' in detail
+    )
+    assert chunk_detail['chunk_status'] == 'ingested'
+    assert chunk_detail['chunk_id'] == document_store.get(document_id).chunks[0].chunk_id
+    assert chunk_detail['page_start'] == chunk_detail['page_end'] == 1
+    assert chunk_detail['chunk_entity_count'] == 2
+    assert chunk_detail['chunk_relationship_count'] == 3
+    assert progress_events[-1][2]['entity_count'] == 2
+    assert progress_events[-1][2]['relationship_count'] == 3
+
+    replayed = await ingest_document_work(
+        document_id,
+        document_store,
+        cast(ZepGraphiti, SimpleNamespace()),
+        allow_unresolved_pages=False,
+    )
+    assert isinstance(replayed, DocumentIngestionResult)
+    assert replayed.chunks_ingested == 0
+    assert replayed.chunks_skipped == replayed.chunk_count == 1
+    assert replayed.entity_count == replayed.relationship_count == 0
+    assert replayed.count_scope == 'current_attempt'
+
+
+@pytest.mark.asyncio
+async def test_document_ingest_failure_progress_identifies_source_pages(
+    client, document_store, monkeypatch
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('failure.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(
+        documents_router_module,
+        'validate_graph_embedding_dimension',
+        lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            embedding_model_id='test-embedding',
+            graphiti_embedding_model='test-embedding',
+            embedding_base_url='https://embedding.example/v1',
+        ),
+    )
+
+    async def fail_chunk(*_args, **_kwargs):
+        raise RuntimeError('provider failure')
+
+    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', fail_chunk)
+    progress_events = []
+    with pytest.raises(HTTPException) as error:
+        await ingest_document_work(
+            document_id,
+            document_store,
+            cast(ZepGraphiti, SimpleNamespace()),
+            allow_unresolved_pages=False,
+            on_progress=lambda stage, value, detail: progress_events.append((stage, value, detail)),
+        )
+
+    assert error.value.status_code == 502
+    failed = progress_events[-1]
+    assert failed[0] == 'ingestion_chunk_failed'
+    assert failed[2]['chunk_status'] == 'failed'
+    assert failed[2]['page_start'] == failed[2]['page_end'] == 1
+    assert failed[2]['failure_type'] == 'RuntimeError'
 
 
 @pytest.mark.asyncio

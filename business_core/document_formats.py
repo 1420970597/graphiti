@@ -1,0 +1,586 @@
+"""Structure-preserving parsers for non-PDF business documents."""
+
+from __future__ import annotations
+
+import os
+import re
+import selectors
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from io import BytesIO
+from pathlib import Path
+from typing import BinaryIO, Literal, cast
+from xml.etree import ElementTree
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from business_core.documents import DocumentSourceBlock, SourceLocator
+
+SourceFormat = Literal['doc', 'docx', 'txt', 'md']
+
+_DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
+_DOCX_MAX_MEMBERS = 2_000
+_DOCX_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+_DOCX_MAX_XML_BYTES = 64 * 1024 * 1024
+_DOC_MAX_INPUT_BYTES = 128 * 1024 * 1024
+_DOC_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+_DOC_TIMEOUT_SECONDS = 30
+_W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+_NS = {'w': _W_NS}
+
+
+class ParsedTextDocument(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_format: SourceFormat
+    content_type: str
+    text_encoding: str | None = None
+    parser_version: str = Field(min_length=1, max_length=100)
+    source_blocks: tuple[DocumentSourceBlock, ...] = ()
+
+
+class DocumentParseError(ValueError):
+    """Raised when a supported source file cannot be read without data loss."""
+
+
+def parse_text_document(
+    file_name: str,
+    content: bytes,
+    *,
+    document_id: str,
+) -> ParsedTextDocument:
+    """Parse a supported non-PDF file into ordered blocks and source locators."""
+
+    extension = Path(file_name).suffix.lower()
+    if extension == '.docx':
+        return _parse_docx(content, document_id=document_id)
+    if extension == '.doc':
+        return _parse_doc(content, document_id=document_id)
+    if extension == '.md':
+        text, encoding = _decode_text(content)
+        blocks = _parse_markdown(text, document_id=document_id)
+        return ParsedTextDocument(
+            source_format='md',
+            content_type='text/markdown',
+            text_encoding=encoding,
+            parser_version='markdown-structure-v1',
+            source_blocks=tuple(blocks),
+        )
+    if extension == '.txt':
+        text, encoding = _decode_text(content)
+        blocks = _parse_plain_text(text, document_id=document_id)
+        return ParsedTextDocument(
+            source_format='txt',
+            content_type='text/plain',
+            text_encoding=encoding,
+            parser_version='plain-text-structure-v1',
+            source_blocks=tuple(blocks),
+        )
+    raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+
+
+def _decode_text(content: bytes) -> tuple[str, str]:
+    if not content:
+        raise DocumentParseError('text document is empty')
+    if content.startswith(b'\xef\xbb\xbf'):
+        encoding = 'utf-8-sig'
+    elif content.startswith(b'\xff\xfe'):
+        encoding = 'utf-16-le'
+    elif content.startswith(b'\xfe\xff'):
+        encoding = 'utf-16-be'
+    else:
+        encoding = 'utf-8'
+    try:
+        text = content.decode(encoding, errors='strict')
+    except UnicodeDecodeError:
+        if encoding != 'utf-8':
+            raise DocumentParseError(f'text cannot be decoded as {encoding}') from None
+        try:
+            text = content.decode('gb18030', errors='strict')
+            encoding = 'gb18030'
+        except UnicodeDecodeError:
+            raise DocumentParseError('text is not valid UTF-8 or GB18030') from None
+    if '\x00' in text:
+        raise DocumentParseError('text contains NUL characters and may be a binary file')
+    return text, encoding
+
+
+def _blocks_from_paragraphs(
+    text: str,
+    *,
+    document_id: str,
+    source_format: SourceFormat,
+) -> list[DocumentSourceBlock]:
+    blocks: list[DocumentSourceBlock] = []
+    for match in re.finditer(r'[^\S\r\n]*\S.*?(?=\r?\n[ \t]*\r?\n|\Z)', text, re.DOTALL):
+        value = match.group(0).strip()
+        if not value:
+            continue
+        start = match.start() + len(match.group(0)) - len(match.group(0).lstrip())
+        blocks.append(
+            _block(
+                document_id=document_id,
+                source_format=source_format,
+                sequence=len(blocks),
+                text=value,
+                block_type='paragraph',
+                char_start=start,
+                char_end=start + len(value),
+            )
+        )
+    return blocks
+
+
+def _parse_plain_text(text: str, *, document_id: str) -> list[DocumentSourceBlock]:
+    return _blocks_from_paragraphs(text, document_id=document_id, source_format='txt')
+
+
+def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]:
+    blocks: list[DocumentSourceBlock] = []
+    heading_stack: list[str] = []
+    paragraph_lines: list[tuple[str, int, int]] = []
+    code_lines: list[tuple[str, int, int]] = []
+    code_marker: str | None = None
+    table_lines: list[tuple[str, int, int]] = []
+    table_index = 0
+    offset = 0
+
+    def section_path() -> tuple[str, ...]:
+        return tuple(heading_stack)
+
+    def emit(
+        value: str,
+        block_type: Literal['paragraph', 'heading', 'list_item', 'table_row', 'code_block'],
+        start: int,
+        end: int,
+        *,
+        row_index: int | None = None,
+        current_table: int | None = None,
+    ) -> None:
+        blocks.append(
+            _block(
+                document_id=document_id,
+                source_format='md',
+                sequence=len(blocks),
+                text=value,
+                block_type=block_type,
+                char_start=start,
+                char_end=end,
+                section_path=section_path(),
+                table_index=current_table,
+                row_index=row_index,
+            )
+        )
+
+    def flush_paragraph() -> None:
+        if not paragraph_lines:
+            return
+        source_start = paragraph_lines[0][1]
+        source_end = paragraph_lines[-1][2]
+        source_text = text[source_start:source_end]
+        leading = len(source_text) - len(source_text.lstrip())
+        value = source_text.strip()
+        emit(
+            value,
+            'paragraph',
+            source_start + leading,
+            source_start + leading + len(value),
+        )
+        paragraph_lines.clear()
+
+    def flush_table() -> None:
+        nonlocal table_index
+        if not table_lines:
+            return
+        rows = [_markdown_cells(line) for line, _, _ in table_lines]
+        headers = rows[0] if rows else []
+        for row_index, (_, start, end) in enumerate(table_lines):
+            cells = rows[row_index]
+            if row_index == 1 and all(re.fullmatch(r':?-{3,}:?', cell.strip()) for cell in cells):
+                continue
+            if row_index == 0:
+                formatted = ' | '.join(cells)
+            else:
+                formatted = ' | '.join(
+                    f'{headers[index]}: {cell}' if index < len(headers) else cell
+                    for index, cell in enumerate(cells)
+                )
+            emit(
+                formatted,
+                'table_row',
+                start,
+                end,
+                row_index=row_index,
+                current_table=table_index,
+            )
+        table_index += 1
+        table_lines.clear()
+
+    lines = text.splitlines(keepends=True)
+    for line_index, line in enumerate(lines):
+        line_start = offset
+        offset += len(line)
+        line_end = offset
+        clean = line.rstrip('\r\n')
+        stripped = clean.strip()
+
+        if code_marker is not None:
+            if re.match(rf'^\s*{re.escape(code_marker)}', clean):
+                emit(
+                    '\n'.join(value for value, _, _ in code_lines),
+                    'code_block',
+                    code_lines[0][1] if code_lines else line_start,
+                    line_end,
+                )
+                code_lines.clear()
+                code_marker = None
+            else:
+                code_lines.append((clean, line_start, line_end))
+            continue
+
+        fence = re.match(r'^\s*(```+|~~~+)', clean)
+        if fence:
+            flush_paragraph()
+            flush_table()
+            code_marker = fence.group(1)
+            code_lines = []
+            continue
+
+        heading = re.match(r'^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$', clean)
+        if heading:
+            flush_paragraph()
+            flush_table()
+            level = len(heading.group(1))
+            title = heading.group(2).strip()
+            heading_stack = heading_stack[: level - 1]
+            heading_stack.append(title)
+            emit(title, 'heading', line_start, line_end)
+            continue
+
+        if not stripped:
+            flush_paragraph()
+            flush_table()
+            continue
+
+        next_line = lines[line_index + 1].strip() if line_index + 1 < len(lines) else ''
+        if _is_markdown_table_row(stripped, next_line=next_line, inside_table=bool(table_lines)):
+            flush_paragraph()
+            table_lines.append((stripped, line_start, line_end))
+            continue
+        if table_lines:
+            flush_table()
+
+        if re.match(r'^\s*(?:[-*+]\s+|\d+[.)]\s+)', clean):
+            flush_paragraph()
+            emit(stripped, 'list_item', line_start, line_end)
+            continue
+
+        paragraph_lines.append((clean, line_start, line_end))
+
+    if code_marker is not None and code_lines:
+        emit(
+            '\n'.join(value for value, _, _ in code_lines),
+            'code_block',
+            code_lines[0][1],
+            code_lines[-1][2],
+        )
+    flush_paragraph()
+    flush_table()
+    return blocks
+
+
+def _markdown_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip('|').split('|')]
+
+
+def _is_markdown_table_row(line: str, *, next_line: str, inside_table: bool) -> bool:
+    if '|' not in line:
+        return False
+    if inside_table:
+        return True
+    cells = _markdown_cells(line)
+    separator_cells = _markdown_cells(next_line)
+    return (
+        len(cells) > 1
+        and len(separator_cells) == len(cells)
+        and all(re.fullmatch(r':?-{3,}:?', cell.strip()) for cell in separator_cells)
+    )
+
+
+def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
+    if not content.startswith(b'PK'):
+        raise DocumentParseError('DOCX input is missing the ZIP package signature')
+    try:
+        archive = zipfile.ZipFile(BytesIO(content))
+    except zipfile.BadZipFile as error:
+        raise DocumentParseError('DOCX package is invalid') from error
+    with archive:
+        members = archive.infolist()
+        if len(members) > _DOCX_MAX_MEMBERS:
+            raise DocumentParseError('DOCX package contains too many members')
+        total_size = sum(item.file_size for item in members)
+        if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
+            raise DocumentParseError('DOCX package expands beyond the allowed size')
+        if any(
+            item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
+            for item in members
+        ):
+            raise DocumentParseError('DOCX package has a suspicious compression ratio')
+        try:
+            xml_bytes = archive.read('word/document.xml')
+        except KeyError as error:
+            raise DocumentParseError('DOCX package has no main document content') from error
+    if len(xml_bytes) > _DOCX_MAX_XML_BYTES:
+        raise DocumentParseError('DOCX main document content is too large')
+    if b'<!DOCTYPE' in xml_bytes.upper() or b'<!ENTITY' in xml_bytes.upper():
+        raise DocumentParseError('DOCX XML declarations are not accepted')
+    try:
+        root = ElementTree.fromstring(xml_bytes)
+    except ElementTree.ParseError as error:
+        raise DocumentParseError('DOCX main document XML is invalid') from error
+
+    body = root.find('w:body', _NS)
+    if body is None:
+        raise DocumentParseError('DOCX has no document body')
+    blocks: list[DocumentSourceBlock] = []
+    heading_stack: list[str] = []
+    table_index = 0
+    for element in body:
+        if element.tag == f'{{{_W_NS}}}p':
+            value = _docx_paragraph_text(element)
+            if not value:
+                continue
+            style_element = element.find('w:pPr/w:pStyle', _NS)
+            style = style_element.get(f'{{{_W_NS}}}val', '') if style_element is not None else ''
+            heading_match = re.search(r'heading\s*([1-9])', style, re.IGNORECASE)
+            outline_element = element.find('w:pPr/w:outlineLvl', _NS)
+            if heading_match:
+                level = int(heading_match.group(1))
+            elif outline_element is not None:
+                try:
+                    level = min(int(outline_element.get(f'{{{_W_NS}}}val', '0')) + 1, 9)
+                except ValueError:
+                    level = 1
+            else:
+                level = None
+            if level is not None:
+                heading_stack = heading_stack[: level - 1]
+                heading_stack.append(value)
+                block_type: Literal['paragraph', 'heading', 'list_item'] = 'heading'
+            elif element.find('w:pPr/w:numPr', _NS) is not None or style.lower().startswith('list'):
+                block_type = 'list_item'
+            else:
+                block_type = 'paragraph'
+            blocks.append(
+                _block(
+                    document_id=document_id,
+                    source_format='docx',
+                    sequence=len(blocks),
+                    text=value,
+                    block_type=block_type,
+                    char_start=0,
+                    char_end=len(value),
+                    section_path=tuple(heading_stack),
+                )
+            )
+        elif element.tag == f'{{{_W_NS}}}tbl':
+            rows = element.findall('w:tr', _NS)
+            header_cells = (
+                [_docx_cell_text(cell) for cell in rows[0].findall('w:tc', _NS)] if rows else []
+            )
+            for row_index, row in enumerate(rows):
+                cells = [_docx_cell_text(cell) for cell in row.findall('w:tc', _NS)]
+                if row_index == 0:
+                    value = ' | '.join(cells)
+                else:
+                    value = ' | '.join(
+                        f'{header_cells[index]}: {cell}' if index < len(header_cells) else cell
+                        for index, cell in enumerate(cells)
+                    )
+                if not value.strip():
+                    continue
+                blocks.append(
+                    _block(
+                        document_id=document_id,
+                        source_format='docx',
+                        sequence=len(blocks),
+                        text=value,
+                        block_type='table_row',
+                        char_start=0,
+                        char_end=len(value),
+                        section_path=tuple(heading_stack),
+                        table_index=table_index,
+                        row_index=row_index,
+                    )
+                )
+            table_index += 1
+
+    return ParsedTextDocument(
+        source_format='docx',
+        content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        parser_version='docx-structure-v1',
+        source_blocks=tuple(blocks),
+    )
+
+
+def _docx_paragraph_text(element: ElementTree.Element) -> str:
+    parts: list[str] = []
+    for child in element.iter():
+        if child.tag == f'{{{_W_NS}}}t':
+            parts.append(child.text or '')
+        elif child.tag == f'{{{_W_NS}}}tab':
+            parts.append('\t')
+        elif child.tag in {f'{{{_W_NS}}}br', f'{{{_W_NS}}}cr'}:
+            parts.append('\n')
+    return ''.join(parts).strip()
+
+
+def _docx_cell_text(element: ElementTree.Element) -> str:
+    paragraphs = [_docx_paragraph_text(paragraph) for paragraph in element.findall('.//w:p', _NS)]
+    return ' / '.join(value for value in paragraphs if value)
+
+
+def _parse_doc(content: bytes, *, document_id: str) -> ParsedTextDocument:
+    if not content.startswith(_DOC_OLE_MAGIC):
+        raise DocumentParseError('DOC input is missing the legacy Microsoft Office signature')
+    if len(content) > _DOC_MAX_INPUT_BYTES:
+        raise DocumentParseError('DOC input exceeds the legacy parser size limit')
+    executable = shutil.which('antiword')
+    if executable is None:
+        raise DocumentParseError('antiword is required to extract legacy DOC files')
+    with tempfile.TemporaryDirectory(prefix='graphiti-doc-') as temp_dir:
+        source_path = Path(temp_dir) / 'source.doc'
+        source_path.write_bytes(content)
+        stdout, stderr, return_code = _run_antiword(executable, source_path)
+    if return_code != 0:
+        detail = stderr[:500].decode('utf-8', errors='replace').strip()
+        raise DocumentParseError(
+            f'DOC extraction failed: {detail or "antiword exited with an error"}'
+        )
+    try:
+        text = stdout.decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        raise DocumentParseError('antiword did not return valid UTF-8 text') from None
+    blocks = _blocks_from_paragraphs(text, document_id=document_id, source_format='doc')
+    return ParsedTextDocument(
+        source_format='doc',
+        content_type='application/msword',
+        text_encoding='utf-8',
+        parser_version='antiword-utf8-structure-v1',
+        source_blocks=tuple(blocks),
+    )
+
+
+def _run_antiword(executable: str, source_path: Path) -> tuple[bytes, bytes, int]:
+    try:
+        process = subprocess.Popen(
+            [executable, '-m', 'UTF-8.txt', str(source_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            env={'PATH': str(Path(executable).parent), 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'},
+        )
+    except OSError as error:
+        raise DocumentParseError('antiword could not be started') from error
+
+    if process.stdout is None or process.stderr is None:
+        process.kill()
+        process.wait()
+        raise DocumentParseError('antiword output streams are unavailable')
+
+    outputs = {process.stdout: bytearray(), process.stderr: bytearray()}
+    limits = {process.stdout: _DOC_MAX_OUTPUT_BYTES, process.stderr: 1_000_000}
+    selector = selectors.DefaultSelector()
+    for stream in outputs:
+        selector.register(stream, selectors.EVENT_READ)
+    deadline = time.monotonic() + _DOC_TIMEOUT_SECONDS
+    failure: str | None = None
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = 'DOC conversion exceeded its 30-second limit'
+                break
+            for key, _ in selector.select(min(remaining, 1.0)):
+                stream = cast(BinaryIO, key.fileobj)
+                data = os.read(stream.fileno(), 64 * 1024)
+                if not data:
+                    selector.unregister(stream)
+                    stream.close()
+                    continue
+                output = outputs[stream]
+                if len(output) + len(data) > limits[stream]:
+                    failure = (
+                        'DOC extracted text exceeds the 32 MiB limit'
+                        if stream is process.stdout
+                        else 'antiword error output exceeds the 1 MiB limit'
+                    )
+                    break
+                output.extend(data)
+            if failure is not None:
+                break
+        if failure is not None:
+            process.kill()
+        try:
+            return_code = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            failure = failure or 'DOC conversion exceeded its 30-second limit'
+            return_code = -9
+    except OSError as error:
+        process.kill()
+        process.wait()
+        raise DocumentParseError('failed while reading antiword output') from error
+    finally:
+        selector.close()
+        for stream in outputs:
+            if not stream.closed:
+                stream.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if failure is not None:
+        raise DocumentParseError(failure)
+    return bytes(outputs[process.stdout]), bytes(outputs[process.stderr]), return_code
+
+
+def _block(
+    *,
+    document_id: str,
+    source_format: SourceFormat,
+    sequence: int,
+    text: str,
+    block_type: Literal[
+        'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+    ],
+    char_start: int,
+    char_end: int,
+    section_path: tuple[str, ...] = (),
+    table_index: int | None = None,
+    row_index: int | None = None,
+) -> DocumentSourceBlock:
+    locator_kind: Literal[
+        'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+    ] = block_type
+    return DocumentSourceBlock(
+        block_id=f'{document_id}:{source_format}:{sequence}',
+        document_id=document_id,
+        block_type=block_type,
+        text=text,
+        sequence=sequence,
+        section_path=section_path,
+        locator=SourceLocator(
+            kind=locator_kind,
+            block_start=sequence,
+            block_end=sequence,
+            char_start=char_start,
+            char_end=char_end,
+            section_path=section_path,
+            table_index=table_index,
+            row_index=row_index,
+        ),
+    )

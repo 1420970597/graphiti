@@ -36,6 +36,8 @@ def verified_episode_reference(
 
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     enrichment_model_ids = metadata.get('enrichment_model_ids')
+    expected_locators = [locator.model_dump(mode='json') for locator in chunk.source_locators]
+    stored_locators = metadata.get('source_locators')
     if (
         episode.uuid != expected_episode_id
         or episode.group_id != graph_scope
@@ -48,6 +50,8 @@ def verified_episode_reference(
         or metadata.get('page_start') != chunk.page_start
         or metadata.get('page_end') != chunk.page_end
         or metadata.get('parser_version') != chunk.parser_version
+        or (stored_locators is not None and stored_locators != expected_locators)
+        or (document.source_format != 'pdf' and stored_locators != expected_locators)
         or not isinstance(enrichment_model_ids, list | tuple)
         or tuple(enrichment_model_ids) != chunk.enrichment_model_ids
         or metadata.get('business_ingestion_status') != 'completed'
@@ -61,6 +65,7 @@ def verified_episode_reference(
         source_title=document.title or document.file_name,
         page_start=chunk.page_start,
         page_end=chunk.page_end,
+        source_locators=chunk.source_locators,
         excerpt=chunk.text[:10_000],
         file_sha256=document.file_sha256,
         chunk_id=chunk.chunk_id,
@@ -86,9 +91,6 @@ def verified_stored_episode_reference(
         or document.group_id != graph_scope
         or document.ingest_status != 'completed'
         or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
-        or reference.page_start is None
-        or reference.page_end is None
-        or reference.page_end > document.page_count
         or reference.chunk_id is None
     ):
         return False
@@ -97,12 +99,27 @@ def verified_stored_episode_reference(
         return False
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     expected_source_id = expected_episode_id if reference.kind == 'episode' else chunk.chunk_id
+    if document.source_format == 'pdf':
+        if (
+            reference.page_start is None
+            or reference.page_end is None
+            or reference.page_end > document.page_count
+            or reference.page_start != chunk.page_start
+            or reference.page_end != chunk.page_end
+        ):
+            return False
+        if reference.source_locators and reference.source_locators != chunk.source_locators:
+            return False
+    elif (
+        reference.page_start is not None
+        or reference.page_end is not None
+        or reference.source_locators != chunk.source_locators
+    ):
+        return False
     return (
         reference.source_id == expected_source_id
         and reference.document_id == document.document_id
         and reference.source_title == (document.title or document.file_name)
-        and reference.page_start == chunk.page_start
-        and reference.page_end == chunk.page_end
         and reference.excerpt == chunk.text[:10_000]
         and reference.file_sha256 == document.file_sha256
         and reference.chunk_sha256 == chunk.text_sha256
@@ -112,6 +129,5 @@ def verified_stored_episode_reference(
         and chunk.document_id == document.document_id
         and chunk.corpus_id == document.corpus_id
         and chunk.group_id == graph_scope
-        and chunk.page_start >= 1
-        and chunk.page_end <= document.page_count
+        and (document.source_format != 'pdf' or chunk.page_end is None or chunk.page_end <= document.page_count)
     )

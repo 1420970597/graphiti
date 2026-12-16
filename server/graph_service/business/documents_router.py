@@ -7,7 +7,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from functools import lru_cache
 from hashlib import sha256
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
 from business_core.documents import (
@@ -15,11 +16,15 @@ from business_core.documents import (
     DocumentChunk,
     DocumentIntegrityReport,
     DocumentManifest,
+    DocumentSourceBlock,
     PageContent,
     build_document_integrity_report,
     chunk_pages,
+    chunk_source_blocks,
     sha256_bytes,
+    source_blocks_from_pages,
 )
+from business_core.document_formats import DocumentParseError, parse_text_document
 from business_core.parsers import PyMuPdfPageParser
 from fastapi import (
     APIRouter,
@@ -68,7 +73,8 @@ router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
 )
 logger = logging.getLogger(__name__)
-MAX_PDF_BYTES = 512 * 1024 * 1024
+MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
+SUPPORTED_DOCUMENT_FORMATS = {'.pdf', '.doc', '.docx', '.txt', '.md'}
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 
 
@@ -77,15 +83,29 @@ class DocumentSummary(BaseModel):
     corpus_id: str
     group_id: str
     file_name: str
+    source_format: str
+    content_type: str
+    text_encoding: str | None = None
     file_sha256: str
     title: str
     page_count: int
     chunk_count: int
+    chunk_max_characters: int
+    chunk_overlap_characters: int
+    source_block_count: int = 0
     parse_status: str
     ingest_status: str
     ingest_error: str | None = None
     unresolved_pages: list[int] = Field(default_factory=list)
     integrity_report: DocumentIntegrityReport
+
+
+class DocumentIngestionResult(DocumentSummary):
+    chunks_ingested: int
+    chunks_skipped: int
+    entity_count: int
+    relationship_count: int
+    count_scope: Literal['current_attempt'] = 'current_attempt'
 
 
 class PageEnrichmentJobsRequest(BaseModel):
@@ -123,10 +143,16 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         corpus_id=document.corpus_id,
         group_id=document.group_id,
         file_name=document.file_name,
+        source_format=document.source_format,
+        content_type=document.content_type,
+        text_encoding=document.text_encoding,
         file_sha256=document.file_sha256,
         title=document.title,
         page_count=document.page_count,
         chunk_count=len(document.chunks),
+        chunk_max_characters=document.chunk_max_characters,
+        chunk_overlap_characters=document.chunk_overlap_characters,
+        source_block_count=len(document.source_blocks),
         parse_status=document.status,
         ingest_status=document.ingest_status,
         ingest_error=document.ingest_error,
@@ -158,34 +184,80 @@ async def register_document(
     title: Annotated[str, Query(max_length=500)] = '',
     author: Annotated[str, Query(max_length=500)] = '',
     source_url: Annotated[str, Query(max_length=2_000)] = '',
+    chunk_max_characters: Annotated[int, Query(ge=256, le=32_000)] = 4_000,
+    chunk_overlap_characters: Annotated[int, Query(ge=0, le=16_000)] = 400,
 ) -> DocumentSummary:
     require_corpus_scope(principal, corpus_id)
     require_graph_scope(principal, group_id)
     if not authorization_note.strip():
         raise HTTPException(status_code=422, detail='authorization_note must not be blank')
-    content = await file.read(MAX_PDF_BYTES + 1)
-    if len(content) > MAX_PDF_BYTES:
-        raise HTTPException(status_code=413, detail='PDF exceeds the 512 MiB upload limit')
-    if not content.startswith(b'%PDF-'):
-        raise HTTPException(status_code=415, detail='uploaded file is not a PDF')
+    if chunk_overlap_characters >= chunk_max_characters:
+        raise HTTPException(
+            status_code=422,
+            detail='chunk_overlap_characters must be smaller than chunk_max_characters',
+        )
+    content = await file.read(MAX_DOCUMENT_BYTES + 1)
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail='document exceeds the 512 MiB upload limit')
+
+    raw_file_name = (file.filename or 'document').replace('\\', '/')
+    file_name = Path(raw_file_name).name[:500]
+    extension = Path(file_name).suffix.lower()
+    if extension not in SUPPORTED_DOCUMENT_FORMATS:
+        raise HTTPException(
+            status_code=415,
+            detail='supported formats are PDF, DOC, DOCX, TXT, and Markdown',
+        )
 
     document_id = str(uuid4())
     file_hash = sha256_bytes(content)
-    file_name = (file.filename or 'document.pdf').replace('/', '_').replace('\\', '_')[:500]
-    try:
-        parser = PyMuPdfPageParser()
-        pages = await run_in_threadpool(parser.parse, content, document_id=document_id)
-        declared_page_count = await run_in_threadpool(parser.declared_page_count, content)
-    except RuntimeError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(status_code=422, detail=f'PDF parsing failed: {error}') from error
-
     scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
-    chunks = chunk_pages(pages, scope=scope, parser_version='pymupdf-text-v1')
-    storage_key = f'{document_id}.pdf'
+    pages: list[PageContent] = []
+    source_blocks: list[DocumentSourceBlock]
+    text_encoding: str | None = None
+    declared_page_count = 0
+    if extension == '.pdf':
+        if not content.startswith(b'%PDF-'):
+            raise HTTPException(status_code=415, detail='file extension and PDF content do not match')
+        parser_version = 'pymupdf-structure-v2'
+        try:
+            parser = PyMuPdfPageParser()
+            pages = await run_in_threadpool(parser.parse, content, document_id=document_id)
+            declared_page_count = await run_in_threadpool(parser.declared_page_count, content)
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except Exception as error:
+            raise HTTPException(status_code=422, detail=f'PDF parsing failed: {error}') from error
+        source_blocks = source_blocks_from_pages(pages)
+        content_type = 'application/pdf'
+    else:
+        try:
+            parsed_document = await run_in_threadpool(
+                parse_text_document,
+                file_name,
+                content,
+                document_id=document_id,
+            )
+        except DocumentParseError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        parser_version = parsed_document.parser_version
+        source_blocks = list(parsed_document.source_blocks)
+        content_type = parsed_document.content_type
+        text_encoding = parsed_document.text_encoding
+
+    chunks = chunk_source_blocks(
+        source_blocks,
+        scope=scope,
+        parser_version=parser_version,
+        max_characters=chunk_max_characters,
+        overlap_characters=chunk_overlap_characters,
+    )
+    if not chunks and extension != '.pdf':
+        raise HTTPException(status_code=422, detail='document contains no extractable text')
+    storage_key = f'{document_id}{extension}'
     storage_path = repository.storage_path / storage_key
     await run_in_threadpool(storage_path.write_bytes, content)
+    source_format = cast(Literal['pdf', 'doc', 'docx', 'txt', 'md'], extension[1:])
     manifest = DocumentManifest(
         document_id=document_id,
         file_name=file_name,
@@ -194,8 +266,13 @@ async def register_document(
         author=author,
         source_url=source_url,
         authorization_note=authorization_note,
-        parser_version='pymupdf-text-v1',
-        page_count=len(pages),
+        source_format=source_format,
+        content_type=content_type,
+        text_encoding=text_encoding,
+        parser_version=parser_version,
+        page_count=declared_page_count,
+        chunk_max_characters=chunk_max_characters,
+        chunk_overlap_characters=chunk_overlap_characters,
         status='parsed',
     )
     document = StoredDocument(
@@ -204,8 +281,13 @@ async def register_document(
         group_id=group_id,
         storage_key=storage_key,
         pages=pages,
+        source_blocks=source_blocks,
         chunks=chunks,
-        integrity_report=build_document_integrity_report(declared_page_count, pages),
+        integrity_report=build_document_integrity_report(
+            declared_page_count,
+            pages,
+            declared_page_count_verified=extension == '.pdf',
+        ),
     )
     try:
         saved, created = repository.save(document)
@@ -214,7 +296,7 @@ async def register_document(
         raise
     if not created:
         storage_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=409, detail=f'duplicate PDF: {saved.document_id}')
+        raise HTTPException(status_code=409, detail=f'duplicate document: {saved.document_id}')
     return _summary(saved)
 
 
@@ -262,6 +344,8 @@ async def get_document_page_image(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    if document.source_format != 'pdf':
+        raise HTTPException(status_code=404, detail='page images are only available for PDF files')
     if page_number < 1 or page_number > document.page_count:
         raise HTTPException(status_code=404, detail='PDF page not found')
     pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
@@ -298,6 +382,8 @@ async def enrich_document_page(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    if document.source_format != 'pdf':
+        raise HTTPException(status_code=422, detail='page enrichment is only available for PDF files')
     if document.ingest_status != 'not_started':
         raise HTTPException(
             status_code=409,
@@ -384,6 +470,8 @@ async def create_page_enrichment_job(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    if document.source_format != 'pdf':
+        raise HTTPException(status_code=422, detail='page enrichment is only available for PDF files')
     if document.ingest_status != 'not_started':
         raise HTTPException(
             status_code=409,
@@ -435,7 +523,7 @@ async def enrich_document_pages_work(
     page_concurrency: int = 2,
     check_cancelled: Callable[[], None],
     on_progress: Callable[[str, int, dict[str, Any] | None], None],
-) -> dict[str, list[int]]:
+) -> dict[str, Any]:
     if (
         isinstance(page_concurrency, bool)
         or not isinstance(page_concurrency, int)
@@ -571,9 +659,19 @@ async def enrich_document_pages_work(
     on_progress(
         'completed',
         99,
-        {'processed_pages': len(processed), 'skipped_pages': len(skipped), 'page_count': total},
+        {
+            'processed_pages': len(processed),
+            'skipped_pages': len(skipped),
+            'page_count': total,
+            'count_scope': 'current_attempt',
+        },
     )
-    return {'processed_pages': processed, 'skipped_pages': skipped, 'failed_pages': failed}
+    return {
+        'processed_pages': processed,
+        'skipped_pages': skipped,
+        'failed_pages': failed,
+        'count_scope': 'current_attempt',
+    }
 
 
 @router.post(
@@ -603,7 +701,7 @@ async def ingest_document(
         raise HTTPException(
             status_code=409,
             detail=(
-                'PDF page structure is incomplete '
+                'document source structure is incomplete '
                 f'(missing pages: {integrity_report.missing_pages}); '
                 're-parse the document before ingestion'
             ),
@@ -661,13 +759,19 @@ async def ingest_document_work(
     ingestion_job_id: str | None = None,
     ingestion_lease_token: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
-    on_progress: Callable[[str, int, dict[str, int] | None], None] | None = None,
-) -> DocumentSummary:
+    on_progress: Callable[[str, int, dict[str, Any] | None], None] | None = None,
+) -> DocumentSummary | DocumentIngestionResult:
     document = repository.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail='document not found')
     if document.ingest_status == 'completed':
-        return _summary(document)
+        return DocumentIngestionResult(
+            **_summary(document).model_dump(),
+            chunks_ingested=0,
+            chunks_skipped=len(document.chunks),
+            entity_count=0,
+            relationship_count=0,
+        )
 
     settings = get_settings()
     embedding_model_id = settings.embedding_model_id or settings.graphiti_embedding_model
@@ -713,25 +817,79 @@ async def ingest_document_work(
     if claimed is None:
         raise HTTPException(status_code=404, detail='document not found')
     if claimed.ingest_status == 'completed':
-        return _summary(claimed)
+        return DocumentIngestionResult(
+            **_summary(claimed).model_dump(),
+            chunks_ingested=0,
+            chunks_skipped=len(claimed.chunks),
+            entity_count=0,
+            relationship_count=0,
+        )
     document = claimed
     failed_chunk: DocumentChunk | None = None
+    failed_chunk_index = 0
+    chunks_ingested = 0
+    chunks_skipped = 0
+    entity_count = 0
+    relationship_count = 0
     try:
         total_chunks = len(document.chunks)
         if on_progress:
-            on_progress('ingesting', 5, {'completed_chunks': 0, 'total_chunks': total_chunks})
+            on_progress(
+                'ingesting',
+                5,
+                {
+                    'completed_chunks': 0,
+                    'total_chunks': total_chunks,
+                    'chunks_ingested': 0,
+                    'chunks_skipped': 0,
+                    'entity_count': 0,
+                    'relationship_count': 0,
+                    'count_scope': 'current_attempt',
+                },
+            )
         for index, chunk in enumerate(document.chunks):
             if check_cancelled:
                 check_cancelled()
             failed_chunk = chunk
-            await ingest_document_chunk(
+            failed_chunk_index = index
+            chunk_result = await ingest_document_chunk(
                 graphiti, document, chunk, ingestion_job_id=ingestion_job_id
             )
+            if chunk_result is None:
+                chunks_skipped += 1
+                chunk_status = 'skipped_already_ingested'
+                chunk_entity_count = 0
+                chunk_relationship_count = 0
+            else:
+                chunks_ingested += 1
+                chunk_status = 'ingested'
+                chunk_entity_count = chunk_result[1]
+                chunk_relationship_count = chunk_result[2]
+                entity_count += chunk_entity_count
+                relationship_count += chunk_relationship_count
             if on_progress:
                 on_progress(
                     'ingesting',
                     min(95, 5 + int((index + 1) * 90 / total_chunks)),
-                    {'completed_chunks': index + 1, 'total_chunks': total_chunks},
+                    {
+                        'completed_chunks': index + 1,
+                        'total_chunks': total_chunks,
+                        'chunks_ingested': chunks_ingested,
+                        'chunks_skipped': chunks_skipped,
+                        'entity_count': entity_count,
+                        'relationship_count': relationship_count,
+                        'count_scope': 'current_attempt',
+                        'chunk_id': chunk.chunk_id,
+                        'chunk_status': chunk_status,
+                        'page_start': chunk.page_start,
+                        'page_end': chunk.page_end,
+                        'section_path': list(chunk.section_path),
+                        'source_locators': [
+                            locator.model_dump(mode='json') for locator in chunk.source_locators
+                        ],
+                        'chunk_entity_count': chunk_entity_count,
+                        'chunk_relationship_count': chunk_relationship_count,
+                    },
                 )
     except JobCancelledError:
         repository.set_ingest_status(
@@ -746,6 +904,31 @@ async def ingest_document_work(
     except LeaseLostError:
         raise
     except Exception as error:
+        if on_progress and failed_chunk is not None:
+            try:
+                on_progress(
+                    'ingestion_chunk_failed',
+                    min(95, 5 + int(failed_chunk_index * 90 / len(document.chunks))),
+                    {
+                        'completed_chunks': chunks_ingested + chunks_skipped,
+                        'total_chunks': len(document.chunks),
+                        'chunks_ingested': chunks_ingested,
+                        'chunks_skipped': chunks_skipped,
+                        'entity_count': entity_count,
+                        'relationship_count': relationship_count,
+                        'count_scope': 'current_attempt',
+                        'chunk_id': failed_chunk.chunk_id,
+                        'chunk_status': 'failed',
+                        'page_start': failed_chunk.page_start,
+                        'page_end': failed_chunk.page_end,
+                        'section_path': list(failed_chunk.section_path),
+                        'failure_type': type(error).__name__,
+                    },
+                )
+            except (JobCancelledError, LeaseLostError):
+                raise
+            except Exception:
+                logger.exception('could not persist failed chunk progress for %s', document_id)
         if isinstance(error, ValidationError):
             try:
                 issue_summaries = []
@@ -765,19 +948,22 @@ async def ingest_document_work(
             issue_codes = ''
         logger.error(
             'Graphiti ingestion failed for document %s in graph scope %s: %s '
-            'at chunk %s (pages %s-%s, HTTP %s, validation codes %s)',
+            'at chunk %s (pages %s-%s, sections %s, HTTP %s, validation codes %s)',
             document_id,
             document.group_id,
             type(error).__name__,
             failed_chunk.chunk_id if failed_chunk else 'unknown',
             failed_chunk.page_start if failed_chunk else 'unknown',
             failed_chunk.page_end if failed_chunk else 'unknown',
+            '/'.join(failed_chunk.section_path) if failed_chunk and failed_chunk.section_path else '',
             getattr(error, 'status_code', None),
             issue_codes,
         )
-        failed_range = (
-            f' for pages {failed_chunk.page_start}-{failed_chunk.page_end}' if failed_chunk else ''
-        )
+        failed_range = ''
+        if failed_chunk and failed_chunk.page_start is not None and failed_chunk.page_end is not None:
+            failed_range = f' for pages {failed_chunk.page_start}-{failed_chunk.page_end}'
+        elif failed_chunk and failed_chunk.section_path:
+            failed_range = f" in section {' / '.join(failed_chunk.section_path)}"
         if isinstance(error, RefusalError):
             detail = f'configured LLM refused to process a document chunk{failed_range}'
             failure_status = status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -806,6 +992,20 @@ async def ingest_document_work(
         on_progress(
             'completed',
             100,
-            {'completed_chunks': len(document.chunks), 'total_chunks': len(document.chunks)},
+            {
+                'completed_chunks': len(document.chunks),
+                'total_chunks': len(document.chunks),
+                'chunks_ingested': chunks_ingested,
+                'chunks_skipped': chunks_skipped,
+                'entity_count': entity_count,
+                'relationship_count': relationship_count,
+                'count_scope': 'current_attempt',
+            },
         )
-    return _summary(ingested or document)
+    return DocumentIngestionResult(
+        **_summary(ingested or document).model_dump(),
+        chunks_ingested=chunks_ingested,
+        chunks_skipped=chunks_skipped,
+        entity_count=entity_count,
+        relationship_count=relationship_count,
+    )

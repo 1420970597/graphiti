@@ -6,6 +6,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from business_core.documents import SourceLocator
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
@@ -129,6 +130,15 @@ class FakeDocumentStore:
                 text_sha256=CHUNK_HASH,
                 page_start=7,
                 page_end=8,
+                source_locators=(
+                    SourceLocator(
+                        kind='pdf_page',
+                        block_start=0,
+                        block_end=1,
+                        page_start=7,
+                        page_end=8,
+                    ),
+                ),
                 parser_version='test-parser-v1',
                 enrichment_model_ids=(),
             )
@@ -139,6 +149,8 @@ class FakeDocumentStore:
                 title='Public fleet manual',
                 file_name='fleet-manual.pdf',
                 file_sha256=FILE_HASH,
+                source_format='pdf',
+                page_count=8,
                 ingest_status='completed',
                 chunks=[chunk],
             )
@@ -182,6 +194,21 @@ async def test_graph_search_returns_relation_provenance(client):
         'source_title': 'Public fleet manual',
         'page_start': 7,
         'page_end': 8,
+        'source_locators': [
+            {
+                'kind': 'pdf_page',
+                'block_start': 0,
+                'block_end': 1,
+                'char_start': None,
+                'char_end': None,
+                'page_start': 7,
+                'page_end': 8,
+                'section_path': [],
+                'table_index': None,
+                'row_index': None,
+                'enrichment_model_ids': [],
+            }
+        ],
         'parser_version': 'test-parser-v1',
         'enrichment_model_ids': [],
         'ingest_job_id': 'ingest-job-1',

@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
+from business_core.documents import SourceLocator
 from pydantic import BaseModel, Field
 
 from graph_service.business.auth import (
@@ -35,6 +36,7 @@ class GraphEvidence(BaseModel):
     source_title: str | None = None
     page_start: int | None = None
     page_end: int | None = None
+    source_locators: list[SourceLocator] = Field(default_factory=list)
     parser_version: str | None = None
     enrichment_model_ids: list[str] = Field(default_factory=list)
     ingest_job_id: str | None = None
@@ -128,6 +130,7 @@ async def search_graph(
                                 source_title=reference.source_title,
                                 page_start=reference.page_start,
                                 page_end=reference.page_end,
+                                source_locators=list(reference.source_locators),
                                 parser_version=reference.parser_version,
                                 enrichment_model_ids=list(reference.enrichment_model_ids),
                                 ingest_job_id=(

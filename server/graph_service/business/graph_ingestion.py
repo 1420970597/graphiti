@@ -54,9 +54,14 @@ async def ingest_document_chunk(
     """Ingest one source chunk into a stable, provenance-bearing Graphiti episode."""
     episode_uuid = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     reference_time = datetime.now(UTC)
+    location = (
+        f'pages={chunk.page_start}-{chunk.page_end}'
+        if chunk.page_start is not None and chunk.page_end is not None
+        else f'blocks={chunk.source_locators[0].block_start}-{chunk.source_locators[-1].block_end}'
+    )
     source_description = (
         f'document_id={document.document_id}; file={document.file_name}; '
-        f'sha256={document.file_sha256}; pages={chunk.page_start}-{chunk.page_end}; '
+        f'sha256={document.file_sha256}; {location}; '
         f'chunk_id={chunk.chunk_id}; parser={chunk.parser_version}'
     )
     metadata = {
@@ -65,6 +70,7 @@ async def ingest_document_chunk(
         'chunk_id': chunk.chunk_id,
         'page_start': chunk.page_start,
         'page_end': chunk.page_end,
+        'source_locators': [locator.model_dump(mode='json') for locator in chunk.source_locators],
         'parser_version': chunk.parser_version,
         'enrichment_model_ids': list(chunk.enrichment_model_ids),
         'business_ingestion_status': 'processing',
@@ -82,7 +88,11 @@ async def ingest_document_chunk(
         )
         episode = EpisodicNode(
             uuid=episode_uuid,
-            name=f'{document.title or document.file_name} pages {chunk.page_start}-{chunk.page_end}',
+            name=(
+                f'{document.title or document.file_name} pages {chunk.page_start}-{chunk.page_end}'
+                if chunk.page_start is not None and chunk.page_end is not None
+                else f'{document.title or document.file_name} section {chunk.sequence + 1}'
+            ),
             group_id=chunk.group_id,
             source=EpisodeType.text,
             source_description=source_description,

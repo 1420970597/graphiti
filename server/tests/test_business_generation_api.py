@@ -5,6 +5,7 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
@@ -18,7 +19,8 @@ from business_core.datasets import (
     RewardScore,
     Rubric,
 )
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
+from graph_service.business.document_store import DocumentStore
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -188,6 +190,15 @@ class FakeDocumentStore:
             text_sha256=CHUNK_HASH,
             page_start=8,
             page_end=8,
+            source_locators=(
+                SourceLocator(
+                    kind='pdf_page',
+                    block_start=0,
+                    block_end=0,
+                    page_start=8,
+                    page_end=8,
+                ),
+            ),
             parser_version='test-parser-v1',
             enrichment_model_ids=(),
         )
@@ -198,6 +209,7 @@ class FakeDocumentStore:
             title='Public book',
             file_name='public-book.pdf',
             file_sha256=FILE_HASH,
+            source_format='pdf',
             ingest_status='completed',
             parser_version='test-parser-v1',
             page_count=8,
@@ -302,7 +314,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         business_repository=repository,
         sample_repository=samples,
         graphiti=graphiti,
-        document_store=FakeDocumentStore(),
+        document_store=cast(DocumentStore, FakeDocumentStore()),
         allowed_corpus_ids={'books'},
         llm_call=llm_call,
         model_id='test-model',
@@ -321,6 +333,10 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert sample.status is DatasetStatus.NEEDS_REVIEW
     assert sample.provenance.model_id == 'test-model'
     assert sample.provenance.prompt_version.startswith('question.v1;think.think-v1.')
+    assert set(sample.provenance.generation_stages) == {'question', 'think', 'answer'}
+    assert sample.provenance.generation_stages['question'].parameters == {'temperature': 0.2}
+    assert sample.provenance.generation_stages['think'].prompt_version.startswith('think-v1.')
+    assert sample.provenance.generation_stages['answer'].prompt_version.startswith('answer-v1.')
     assert sample.provenance.graph_version.startswith('evidence-sha256:')
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
@@ -341,7 +357,7 @@ async def test_generation_reports_every_goal_when_no_verified_evidence_exists(ap
         business_repository=repository,
         sample_repository=samples,
         graphiti=FakeGraphiti(with_evidence=False),
-        document_store=FakeDocumentStore(),
+        document_store=cast(DocumentStore, FakeDocumentStore()),
         allowed_corpus_ids={'books'},
         llm_call=_unexpected_llm_call,
         model_id='test-model',
@@ -661,7 +677,7 @@ async def client(api_app):
 
 
 @pytest.mark.asyncio
-async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, app_state):
+async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, app_state, api_app):
     repository, samples, snapshot, task = app_state
     response = await client.post(
         f'/api/v1/tasks/{task.task_id}/generate',
@@ -673,6 +689,8 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert response.json()['task_id'] == str(task.task_id)
     assert response.json()['job_id']
     assert samples.list(task_id=str(task.task_id)) == []
+    queued = api_app.state.job_queue.get(response.json()['job_id'])
+    assert queued.payload['generation_parameters'] == {'temperature': 0.2}
 
     job_id = response.json()['job_id']
     visible = await client.get(f'/api/v1/jobs/{job_id}')
@@ -707,7 +725,7 @@ async def test_no_evidence_generation_job_exposes_failed_diagnostic_without_samp
     worker = BusinessJobWorker(
         queue=api_app.state.job_queue,
         business_repository=repository,
-        document_store=FakeDocumentStore(),
+        document_store=cast(DocumentStore, FakeDocumentStore()),
         settings=FakeSettings(),
         worker_id='no-evidence-test-worker',
     )
@@ -1593,7 +1611,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     assert approved.status_code == 200
     assert sft_export.status_code == 200
     assert b'<think>' in sft_export.content
-    assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v1'
+    assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v3'
     assert b'conversations' in sharegpt_export.content
 
 
@@ -1653,7 +1671,7 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
     assert history.status_code == 200
     assert manifest['export_id'] == export_id
     assert manifest['format'] == 'alpaca'
-    assert manifest['schema_version'] == 'alpaca.single-turn.v1'
+    assert manifest['schema_version'] == 'alpaca.single-turn.v3'
     assert manifest['sample_count'] == 1
     assert manifest['filters']['task_id'] == str(task.task_id)
     assert manifest['graph_scopes'] == ['books-graph']
@@ -1783,7 +1801,7 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v3'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v5'
     assert grpo_export.content[:4] == b'PAR1'
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content

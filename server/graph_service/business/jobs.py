@@ -153,8 +153,7 @@ class SQLiteJobQueue:
                 """
             )
             columns = {
-                row['name']
-                for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+                row['name'] for row in self._connection.execute('PRAGMA table_info(business_jobs)')
             }
             if 'result' not in columns:
                 self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
@@ -274,12 +273,12 @@ class SQLiteJobQueue:
         parameters: list[Any] = []
         if statuses:
             ordered_statuses = sorted(statuses, key=lambda item: item.value)
-            clauses.append(f"status IN ({','.join('?' for _ in ordered_statuses)})")
+            clauses.append(f'status IN ({",".join("?" for _ in ordered_statuses)})')
             parameters.extend(status.value for status in ordered_statuses)
         if job_type is not None:
             clauses.append('job_type = ?')
             parameters.append(job_type)
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
         parameters.append(limit)
         parameters.append(offset)
         with self._lock:
@@ -541,14 +540,16 @@ class SQLiteJobQueue:
                 )
         return self.get(job_id)
 
-    def list_events(self, job_id: UUID | str) -> list[JobEvent]:
+    def list_events(self, job_id: UUID | str, *, limit: int = 1000) -> list[JobEvent]:
+        if not 1 <= limit <= 1000:
+            raise ValueError('limit must be between 1 and 1000')
         with self._lock:
             self._get_row(self._connection, job_id)
             rows = self._connection.execute(
-                'SELECT * FROM business_job_events WHERE job_id = ? ORDER BY event_id',
-                (str(job_id),),
+                'SELECT * FROM business_job_events WHERE job_id = ? ORDER BY event_id DESC LIMIT ?',
+                (str(job_id), limit),
             ).fetchall()
-        return [self._event_from_row(row) for row in rows]
+        return [self._event_from_row(row) for row in reversed(rows)]
 
     def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
         if not 1 <= limit <= 1000:
@@ -576,8 +577,7 @@ class SQLiteJobQueue:
             }:
                 raise ValueError('only terminal jobs can be reconciled')
             connection.execute(
-                'UPDATE business_jobs SET domain_reconciled = 1, updated_at = ? '
-                'WHERE job_id = ?',
+                'UPDATE business_jobs SET domain_reconciled = 1, updated_at = ? WHERE job_id = ?',
                 (_iso(_utc_now()), row['job_id']),
             )
         return self.get(job_id)

@@ -20,6 +20,7 @@ from graph_service.business.documents_router import (
 )
 from graph_service.business.generation import (
     DatasetSampleRepository,
+    GenerationModelParameters,
     GenerationRequest,
     GenerationService,
     OpenAICompatibleGenerator,
@@ -245,10 +246,14 @@ class BusinessJobWorker:
             self.business_repository.update_task(task_id, TaskStatus.QUEUED, 0)
         request = GenerationRequest.model_validate(payload['request'])
         model_id = payload['model_id']
+        generation_parameters = GenerationModelParameters.model_validate(
+            payload.get('generation_parameters', {})
+        )
         generator = OpenAICompatibleGenerator(
             api_key=self.settings.openai_api_key,
             base_url=payload.get('base_url'),
             model_id=model_id,
+            parameters=generation_parameters,
         )
         graphiti = _create_graphiti_client(self.settings)
         try:
@@ -305,6 +310,7 @@ class BusinessJobWorker:
                 ),
                 llm_call=generator,
                 model_id=model_id,
+                generation_parameters=generation_parameters,
                 check_cancelled=check_cancelled,
                 on_progress=progress,
                 defer_task_failure=True,
@@ -331,7 +337,7 @@ class BusinessJobWorker:
             def check_cancelled() -> None:
                 self._check_job(job, cancelled)
 
-            def progress(stage: str, value: int, detail: dict[str, int] | None) -> None:
+            def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
                 self._update_progress(
                     job,
                     stage=stage,
