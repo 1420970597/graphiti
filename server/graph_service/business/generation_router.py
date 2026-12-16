@@ -531,6 +531,9 @@ async def review_sample(
         updated = DatasetSample.model_validate(values)
         if updated.status is DatasetStatus.APPROVED:
             validate_sample(updated)
+            relation_errors = _relation_review_errors(updated, business_repository)
+            if relation_errors:
+                raise DatasetValidationError('; '.join(relation_errors))
         if updated.chosen is not None:
             _set_preference_provenance(updated)
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:

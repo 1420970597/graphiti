@@ -1397,6 +1397,56 @@ async def test_sample_access_review_and_export_reject_graph_edges_without_valid_
 
 
 @pytest.mark.asyncio
+async def test_legacy_graph_evidence_cannot_be_approved_without_relation_identity(
+    client, app_state
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    evidence = list(sample.evidence)
+    edge_index = next(
+        index for index, reference in enumerate(evidence) if reference.kind == 'graph_edge'
+    )
+    relation = evidence[edge_index]
+    evidence[edge_index] = relation.model_copy(
+        update={
+            'relation_name': None,
+            'source_node_uuid': None,
+            'target_node_uuid': None,
+        }
+    )
+    sample = sample.model_copy(update={'evidence': evidence})
+    samples.create_many([sample])
+    source = next(reference for reference in sample.evidence if reference.kind == 'episode')
+    repository.save_graph_relation_review(
+        graph_scope='books-graph',
+        edge_uuid=relation.source_id,
+        status='supported',
+        reviewer='test-reviewer',
+        note='The current graph relation is supported.',
+        evidence_sha256=relation_evidence_hash(
+            relation.excerpt,
+            [source],
+            edge_uuid=relation.source_id,
+            edge_name=EDGE_NAME,
+            source_node_uuid=SOURCE_NODE_UUID,
+            target_node_uuid=TARGET_NODE_UUID,
+        ),
+    )
+
+    response = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+
+    assert response.status_code == 422
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.status is DatasetStatus.NEEDS_REVIEW
+
+
+@pytest.mark.asyncio
 async def test_sample_access_rejects_scenario_context_outside_snapshot(client, app_state):
     _, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
@@ -1440,6 +1490,7 @@ async def test_rejected_review_requires_reason_persists_reason_and_audits(client
     sample = approved_sample(str(task.task_id)).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
+    save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
 
     missing_reason = await client.patch(
@@ -1667,6 +1718,7 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
     sample = approved_sample(str(task.task_id)).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
+    save_supported_reviews_for_sample(business_repository, sample)
     samples.create_many([sample])
     outputs = iter(
         [
@@ -1781,10 +1833,11 @@ async def test_teacher_scoring_rejects_out_of_range_scores_without_persisting(
 async def test_concurrent_review_cannot_be_overwritten_by_stale_teacher_score(
     client, app_state, monkeypatch
 ):
-    _, samples, _, task = app_state
+    repository, samples, _, task = app_state
     sample = approved_sample(str(task.task_id)).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
+    save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
     review_verification_started = asyncio.Event()
     finish_review_verification = asyncio.Event()
