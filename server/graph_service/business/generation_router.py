@@ -50,7 +50,7 @@ from graph_service.business.generation import (
     scenario_field_evidence,
     score_candidates,
 )
-from graph_service.business.graph_review import has_current_unsupported_review
+from graph_service.business.graph_review import relation_review_blocks_evidence
 from graph_service.business.jobs import IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.models import utc_now
@@ -198,7 +198,7 @@ def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRe
     return []
 
 
-def _unsupported_relation_review_errors(
+def _relation_review_errors(
     sample: DatasetSample, business_repository: BusinessRepository
 ) -> list[str]:
     graph_scope = sample.metadata.get('graph_scope')
@@ -220,10 +220,12 @@ def _unsupported_relation_review_errors(
             for source_id in relation.episode_source_ids
             if source_id in episode_references
         ]
-        if has_current_unsupported_review(
+        if relation_review_blocks_evidence(
             relation.excerpt, sources, reviews.get(relation.source_id)
         ):
-            errors.append(f'graph relation {relation.source_id} was reviewed as unsupported')
+            errors.append(
+                f'graph relation {relation.source_id} lacks a current supporting review'
+            )
     return errors
 
 
@@ -257,7 +259,7 @@ async def preview_dataset_export(
             errors = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
-        errors.extend(_unsupported_relation_review_errors(sample, business_repository))
+        errors.extend(_relation_review_errors(sample, business_repository))
         sample_warnings = []
         if request.format in {'alpaca', 'sharegpt'} and not request.include_think and sample.think:
             sample_warnings.append('Configured output omits this sample’s think field.')
@@ -588,7 +590,7 @@ async def export_dataset(
             failures = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
-        failures.extend(_unsupported_relation_review_errors(sample, business_repository))
+        failures.extend(_relation_review_errors(sample, business_repository))
         if failures:
             sample_failures.append((sample.sample_id, failures))
     if sample_failures:

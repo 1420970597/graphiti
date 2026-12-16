@@ -41,7 +41,10 @@ from graph_service.business.generation_router import (
     get_dataset_sample_repository,
     router,
 )
-from graph_service.business.graph_review import relation_evidence_hash
+from graph_service.business.graph_review import (
+    relation_evidence_hash,
+    relation_review_blocks_evidence,
+)
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.jobs_router import (
     _get_document_store,
@@ -68,6 +71,43 @@ EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
 FILE_HASH = 'c' * 64
 CHUNK_TEXT = '公开书籍第 8 页记载了该关系。'
 CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ('status', 'is_current', 'expected'),
+    [
+        (None, True, False),
+        ('supported', True, False),
+        ('partially_supported', True, True),
+        ('unsupported', True, True),
+        ('supported', False, True),
+    ],
+)
+def test_relation_review_blocks_negative_or_stale_evidence(status, is_current, expected):
+    source = EvidenceRef(
+        kind='episode',
+        source_id=EPISODE_ID,
+        document_id='book-1',
+        file_sha256=FILE_HASH,
+        chunk_id=CHUNK_ID,
+        chunk_sha256=CHUNK_HASH,
+        page_start=8,
+        page_end=8,
+        parser_version='test-parser-v1',
+    )
+    fact = '实体甲与实体乙存在关系。'
+    review = (
+        {
+            'status': status,
+            'evidence_sha256': (
+                relation_evidence_hash(fact, [source]) if is_current else '0' * 64
+            ),
+        }
+        if status
+        else None
+    )
+
+    assert relation_review_blocks_evidence(fact, [source], review) is expected
 
 
 def publish_template_for_test(repository: BusinessRepository, template) -> None:
@@ -352,7 +392,16 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
 
 
 @pytest.mark.asyncio
-async def test_generation_excludes_currently_unsupported_graph_relations(app_state):
+@pytest.mark.parametrize(
+    ('status', 'is_current'),
+    [
+        ('unsupported', True),
+        ('partially_supported', True),
+        ('unsupported', False),
+        ('supported', False),
+    ],
+)
+async def test_generation_excludes_negative_or_stale_graph_reviews(app_state, status, is_current):
     repository, samples, snapshot, task = app_state
     document_store = FakeDocumentStore()
     chunk = document_store.get('book-1').chunks[0]
@@ -374,10 +423,14 @@ async def test_generation_excludes_currently_unsupported_graph_relations(app_sta
     repository.save_graph_relation_review(
         graph_scope='books-graph',
         edge_uuid='edge-1',
-        status='unsupported',
+        status=status,
         reviewer='test-reviewer',
         note='The source does not support this relation.',
-        evidence_sha256=relation_evidence_hash('实体甲与实体乙存在关系。', [source_reference]),
+        evidence_sha256=(
+            relation_evidence_hash('实体甲与实体乙存在关系。', [source_reference])
+            if is_current
+            else '0' * 64
+        ),
     )
     service = GenerationService(
         business_repository=repository,
@@ -1702,8 +1755,17 @@ async def test_export_preview_validates_all_formats_without_creating_exports(
 
 
 @pytest.mark.asyncio
-async def test_export_preview_and_export_block_currently_unsupported_graph_relations(
-    client, app_state
+@pytest.mark.parametrize(
+    ('status', 'is_current'),
+    [
+        ('unsupported', True),
+        ('partially_supported', True),
+        ('unsupported', False),
+        ('supported', False),
+    ],
+)
+async def test_export_preview_and_export_block_negative_or_stale_graph_reviews(
+    client, app_state, status, is_current
 ):
     repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot)
@@ -1712,10 +1774,12 @@ async def test_export_preview_and_export_block_currently_unsupported_graph_relat
     repository.save_graph_relation_review(
         graph_scope='books-graph',
         edge_uuid='edge-1',
-        status='unsupported',
+        status=status,
         reviewer='test-reviewer',
         note='The source does not support this relation.',
-        evidence_sha256=relation_evidence_hash(relation.excerpt, [source]),
+        evidence_sha256=(
+            relation_evidence_hash(relation.excerpt, [source]) if is_current else '0' * 64
+        ),
     )
     samples.create_many([sample])
 
@@ -1731,9 +1795,9 @@ async def test_export_preview_and_export_block_currently_unsupported_graph_relat
     assert preview.status_code == 200, preview.text
     assert preview.json()['eligible_sample_count'] == 0
     assert preview.json()['invalid_sample_count'] == 1
-    assert 'reviewed as unsupported' in preview.json()['sample_issues'][0]['errors'][0]
+    assert 'current supporting review' in preview.json()['sample_issues'][0]['errors'][0]
     assert exported.status_code == 422
-    assert 'reviewed as unsupported' in exported.json()['detail']
+    assert 'current supporting review' in exported.json()['detail']
 
 
 @pytest.mark.asyncio

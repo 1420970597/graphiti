@@ -37,13 +37,14 @@ def relation_evidence_hash(fact: str, evidence: list[EvidenceRef]) -> str:
     ).hexdigest()
 
 
-def has_current_unsupported_review(
+def relation_review_blocks_evidence(
     fact: str,
     source_references: list[EvidenceRef],
     review: dict[str, str] | None,
 ) -> bool:
+    if review is None:
+        return False
     return bool(
-        review
-        and review.get('status') == 'unsupported'
-        and review.get('evidence_sha256') == relation_evidence_hash(fact, source_references)
+        review.get('status') != 'supported'
+        or review.get('evidence_sha256') != relation_evidence_hash(fact, source_references)
     )
