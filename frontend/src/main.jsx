@@ -1605,18 +1605,18 @@ function App() {
   function renderOverview() {
     return (
       <>
-        <PageHeader eyebrow="工作区" title="工作台" description="公开资料、图谱与训练数据。" />
+        <PageHeader eyebrow="工作区" title="工作台" description="指标仅统计当前账户授权范围。" />
         <div className="metric-grid">
           <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
           <div className="metric"><span>最近检索关系</span><strong>{graphState.loading ? '…' : graphResults?.relations.length ?? '—'}</strong><small>{graphResults ? `范围 ${graphResults.graph_scope}` : '运行查询后显示结果'}</small></div>
-          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong><small>当前账户可访问的服务端任务</small></div>
-          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong><small>当前账户可访问的服务端样本</small></div>
+          <div className="metric"><span>生成任务</span><strong>{overviewStats.loading ? '…' : overviewStats.taskCount ?? '—'}</strong></div>
+          <div className="metric"><span>审核样本</span><strong>{overviewStats.loading ? '…' : overviewStats.sampleCount ?? '—'}</strong></div>
         </div>
         {documentState.error && <Callout variant="warning" title="文档服务暂不可用" description={documentState.error} />}
         {overviewStats.error && <Callout variant="warning" title="工作区统计暂不可用" description={overviewStats.error} />}
         <div className="overview-grid">
           <section className="panel">
-            <div className="panel-heading"><div><h2>最近文档</h2><p>来源范围和解析状态</p></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
+            <div className="panel-heading"><div><h2>最近文档</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
             <DataTable headers={['文档', '语料范围', '格式', '状态']}>
               {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.source_format.toUpperCase()} · {documentContentCount(item)}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
               {!documents.length && <EmptyRow colSpan={4}>{documentState.loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
@@ -1698,7 +1698,7 @@ function App() {
             })}
             {!scenarioState.loading && !scenarioState.error && scenarios.length === 0 && <EmptyRow colSpan={6}>尚无场景模板。新建模板后可以继续建立版本并发布。</EmptyRow>}
           </DataTable>
-          <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>生成任务应引用已发布版本和固定数据快照</span></div>
+          <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>任务引用已发布版本及固定快照</span></div>
         </section>
         {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)}>
           <form className="form-grid" onSubmit={saveScenario}>
@@ -1822,14 +1822,13 @@ function App() {
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
               {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。结果仅来自当前授权范围。</div>}
               {graphResults && <>
-                <div className="graph-result-summary"><strong>{graphResults.entities.length}</strong> 个实体 <strong>{graphResults.relations.length}</strong> 条关系 <strong>{graphResults.evidence_count}</strong> 条通过来源一致性校验的引用 {graphResults.unverified_source_count > 0 && <><strong>{graphResults.unverified_source_count}</strong> 条来源未通过范围校验</>}<span>{graphResults.graph_scope}</span></div>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边定位对应证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
                   <summary>命中实体 · {graphResults.entities.length}</summary>
                   <div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
                 </details>}
                 <section className="graph-section graph-relations-section">
-                  <div className="graph-section-heading"><h2>关系证据</h2><span>{graphResults.relations.length} 条关系 · 选择一条查看来源</span></div>
+                  <div className="graph-section-heading"><h2>关系证据</h2><span>选择一条查看来源</span></div>
                   {graphResults.relations.length > 0 ? <div className="graph-relation-workspace">
                     <div className="graph-relation-list" role="group" aria-label="检索关系">
                       {graphResults.relations.map((relation) => <button
@@ -1866,8 +1865,8 @@ function App() {
           </TabsContent>
           <TabsContent value="coverage">
             <section className="panel">
-              <div className="panel-heading"><div><h2>检索命中概况</h2><p>当前视图依据实体、关系和来源 episode 的实际检索结果。</p></div></div>
-              {!graphResults && <div className="empty-state">先在“实体与关系”页运行一次主题检索，再查看该查询的命中概况。</div>}
+              <div className="panel-heading"><div><h2>检索命中概况</h2></div></div>
+              {!graphResults && <div className="empty-state">暂无检索结果。请先在“实体与关系”页运行检索。</div>}
               {graphResults && <>
                 <div className="metric-grid compact-metrics">
                   <div className="metric"><span>命中实体</span><strong>{graphResults.entities.length}</strong><small>本次查询返回</small></div>
@@ -2067,7 +2066,7 @@ function App() {
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
-        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端只导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
+        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
         {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
         <form className="form-grid" onSubmit={exportDataset}>
           <div className="form-two-col"><DropdownField label="数据格式" value={exportFormat} onValueChange={(value) => { setExportFormat(value); setExportPreview(null) }} options={[{ value: 'alpaca', label: 'Alpaca SFT（JSONL）' }, { value: 'sharegpt', label: 'ShareGPT SFT（JSONL）' }, { value: 'grpo', label: 'GRPO（Parquet）' }, { value: 'dpo', label: 'DPO（JSONL）' }]} /><DropdownField label="任务范围" value={exportTaskId || '__all__'} onValueChange={(value) => { setExportTaskId(value === '__all__' ? '' : value); setExportPreview(null) }} options={[{ value: '__all__', label: '全部任务' }, ...tasks.map((taskId) => ({ value: taskId, label: taskId }))]} /></div>
@@ -2079,7 +2078,7 @@ function App() {
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          <div className="form-submit-row"><span>服务端预检校验当前已批准样本的来源和 schema。下载前会再次验证。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportPreview || currentExportPreview.invalid_sample_count > 0 || currentExportPreview.eligible_sample_count === 0} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
+          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportPreview || currentExportPreview.invalid_sample_count > 0 || currentExportPreview.eligible_sample_count === 0} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
         </form>
       </section>
       <section className="panel page-panel">
@@ -2110,7 +2109,7 @@ function App() {
         </DataTable>
         <div className="table-footer">显示 {exportHistory.length} 条清单<span>范围按当前身份权限过滤</span></div>
       </section>
-      <section className="panel"><Callout variant="info" title="服务端安全检查" description="导出服务重新筛选已批准样本，并验证来源引用和格式 schema。GRPO 需要服务端安装 Parquet 可选依赖。DPO 导出要求样本具有有效的人类偏好对。" /></section>
+      <section className="panel"><Callout variant="info" title="格式要求" description="GRPO 需要服务端安装 Parquet 可选依赖。DPO 导出要求样本具有有效的人类偏好对。" /></section>
       {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
         <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
       </Modal>}

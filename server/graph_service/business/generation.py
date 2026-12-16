@@ -22,7 +22,7 @@ from business_core.documents import EvidenceRef
 from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from graph_service.business.graph_review import relation_evidence_hash
+from graph_service.business.graph_review import relation_review_blocks_evidence
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
@@ -721,11 +721,7 @@ class GenerationService:
                 continue
             source_refs = [verified[episode_id] for episode_id in episode_ids]
             review = reviews.get(edge.uuid)
-            if (
-                review is None
-                or review.get('status') != 'supported'
-                or review.get('evidence_sha256') != relation_evidence_hash(edge.fact, source_refs)
-            ):
+            if relation_review_blocks_evidence(edge.fact, source_refs, review):
                 continue
             source = source_refs[0]
             evidence.append(

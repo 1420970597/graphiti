@@ -77,14 +77,14 @@ CHUNK_HASH = hashlib.sha256(CHUNK_TEXT.encode()).hexdigest()
 @pytest.mark.parametrize(
     ('status', 'is_current', 'expected'),
     [
-        (None, True, False),
+        (None, True, True),
         ('supported', True, False),
         ('partially_supported', True, True),
         ('unsupported', True, True),
         ('supported', False, True),
     ],
 )
-def test_relation_review_blocks_negative_or_stale_evidence(status, is_current, expected):
+def test_relation_review_requires_current_supporting_evidence(status, is_current, expected):
     source = EvidenceRef(
         kind='episode',
         source_id=EPISODE_ID,
@@ -1556,6 +1556,28 @@ def approved_sample(
     )
 
 
+def save_supported_reviews_for_sample(
+    repository: BusinessRepository, sample: DatasetSample
+) -> None:
+    episodes = {
+        reference.source_id: reference
+        for reference in sample.evidence
+        if reference.kind == 'episode'
+    }
+    for relation in sample.evidence:
+        if relation.kind != 'graph_edge':
+            continue
+        sources = [episodes[source_id] for source_id in relation.episode_source_ids]
+        repository.save_graph_relation_review(
+            graph_scope='books-graph',
+            edge_uuid=relation.source_id,
+            status='supported',
+            reviewer='test-reviewer',
+            note='The relation is supported by its cited source.',
+            evidence_sha256=relation_evidence_hash(relation.excerpt, sources),
+        )
+
+
 @pytest.mark.asyncio
 async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
     client, app_state, monkeypatch
@@ -1850,8 +1872,9 @@ def test_interrupted_generation_recovers_saved_samples_and_fails_empty_tasks(app
 
 @pytest.mark.asyncio
 async def test_review_and_exports_only_include_approved_samples(client, app_state):
-    _, samples, _, task = app_state
+    repository, samples, _, task = app_state
     sample = approved_sample(str(task.task_id))
+    save_supported_reviews_for_sample(repository, sample)
     sample.status = DatasetStatus.NEEDS_REVIEW
     samples.create_many([sample])
     draft_export = await client.post(
@@ -1895,6 +1918,7 @@ async def test_export_preview_validates_all_formats_without_creating_exports(
         with_dpo=with_dpo,
         snapshot=snapshot,
     )
+    save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
     export_repository = DatasetExportRepository(repository)
 
@@ -1918,29 +1942,31 @@ async def test_export_preview_validates_all_formats_without_creating_exports(
 @pytest.mark.parametrize(
     ('status', 'is_current'),
     [
+        (None, True),
         ('unsupported', True),
         ('partially_supported', True),
         ('unsupported', False),
         ('supported', False),
     ],
 )
-async def test_export_preview_and_export_block_negative_or_stale_graph_reviews(
+async def test_export_preview_and_export_require_current_supported_graph_reviews(
     client, app_state, status, is_current
 ):
     repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot)
     source = next(reference for reference in sample.evidence if reference.kind == 'episode')
     relation = next(reference for reference in sample.evidence if reference.kind == 'graph_edge')
-    repository.save_graph_relation_review(
-        graph_scope='books-graph',
-        edge_uuid='edge-1',
-        status=status,
-        reviewer='test-reviewer',
-        note='The source does not support this relation.',
-        evidence_sha256=(
-            relation_evidence_hash(relation.excerpt, [source]) if is_current else '0' * 64
-        ),
-    )
+    if status is not None:
+        repository.save_graph_relation_review(
+            graph_scope='books-graph',
+            edge_uuid='edge-1',
+            status=status,
+            reviewer='test-reviewer',
+            note='The source does not support this relation.',
+            evidence_sha256=(
+                relation_evidence_hash(relation.excerpt, [source]) if is_current else '0' * 64
+            ),
+        )
     samples.create_many([sample])
 
     preview = await client.post(
@@ -2004,8 +2030,10 @@ async def test_export_preview_reports_missing_parquet_dependency_as_service_unav
 
 @pytest.mark.asyncio
 async def test_export_preview_reports_think_omission_and_bounds_issue_details(client, app_state):
-    _, samples, snapshot, task = app_state
+    repository, samples, snapshot, task = app_state
     visible_samples = [approved_sample(str(task.task_id), snapshot=snapshot) for _ in range(101)]
+    for sample in visible_samples:
+        save_supported_reviews_for_sample(repository, sample)
     samples.create_many(visible_samples)
 
     response = await client.post(
@@ -2057,10 +2085,11 @@ async def test_export_preview_does_not_disclose_samples_outside_accessible_scope
 
 @pytest.mark.asyncio
 async def test_export_supports_sample_scenario_coverage_and_corpus_filters(client, app_state):
-    _, samples, snapshot, task = app_state
+    repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'coverage_units': ['关系识别', '跨文档关联']}
     )
+    save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
 
     exported = await client.post(
@@ -2096,8 +2125,10 @@ async def test_export_supports_sample_scenario_coverage_and_corpus_filters(clien
 async def test_export_manifest_history_repeat_download_and_scope_filtering(
     client, app_state, api_app
 ):
-    _, samples, snapshot, task = app_state
-    samples.create_many([approved_sample(str(task.task_id), snapshot=snapshot)])
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
 
     exported = await client.post(
         '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
@@ -2173,8 +2204,10 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
 
 @pytest.mark.asyncio
 async def test_export_can_be_revoked_and_download_is_denied(client, app_state, api_app):
-    _, samples, _, task = app_state
-    samples.create_many([approved_sample(str(task.task_id))])
+    repository, samples, _, task = app_state
+    sample = approved_sample(str(task.task_id))
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
     exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
     export_id = exported.headers['x-dataset-export-id']
     api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
@@ -2198,7 +2231,9 @@ async def test_export_can_be_revoked_and_download_is_denied(client, app_state, a
 @pytest.mark.asyncio
 async def test_export_download_is_denied_after_manifest_expiry(client, app_state):
     repository, samples, _, task = app_state
-    samples.create_many([approved_sample(str(task.task_id))])
+    sample = approved_sample(str(task.task_id))
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
     exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
     export_id = exported.headers['x-dataset-export-id']
     payload = json.loads(
@@ -2221,8 +2256,9 @@ async def test_export_download_is_denied_after_manifest_expiry(client, app_state
 
 @pytest.mark.asyncio
 async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state):
-    _, samples, snapshot, task = app_state
+    repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True, snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
     assert GrpoExporter.to_parquet_bytes([sample])[:4] == b'PAR1'
     scenario_ref = next(ref for ref in sample.evidence if ref.kind == 'scenario_field')

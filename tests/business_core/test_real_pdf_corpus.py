@@ -103,11 +103,32 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
         min_characters=400,
     )
     headings = [block for block in blocks if block.block_type == 'heading']
+    chapter_title = '第一章 任务计划的制订'
+    chapter = next(
+        block
+        for block in headings
+        if block.text == chapter_title and block.locator.page_start == 5
+    )
+    body_excerpt = '战争中所有的问题以及原则'
+    body = next(
+        block
+        for block in blocks
+        if block.block_type == 'paragraph'
+        and block.locator.page_start == 5
+        and body_excerpt in block.text
+    )
+    toc_entry = next(
+        block
+        for block in blocks
+        if block.locator.page_start == 4
+        and block.text.startswith('第一章：任务计划的制订')
+    )
 
     assert all(
         block.block_type == 'boilerplate' for block in blocks if block.locator.page_start == 1
     )
     assert any(block.text == '目  录' and block.block_type == 'boilerplate' for block in blocks)
+    assert toc_entry.block_type == 'boilerplate'
     assert any(
         block.text == '第一章 任务计划的制订' and block.section_path == ('第一章 任务计划的制订',)
         for block in headings
@@ -122,6 +143,38 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
     assert sum(len(chunk.text) < 400 for chunk in chunks) <= 4
     assert not any('译序···' in chunk.text or '目录' in chunk.text for chunk in chunks)
     assert all(chunk.page_start != 1 for chunk in chunks)
+    assert all(
+        not (chunk.page_start <= 4 <= chunk.page_end)
+        for chunk in chunks
+        if chunk.page_start is not None and chunk.page_end is not None
+    )
+
+    chapter_chunk = next(
+        chunk
+        for chunk in chunks
+        if chapter_title in chunk.text and body_excerpt in chunk.text
+    )
+    assert chapter_chunk.page_start <= 5 <= chapter_chunk.page_end
+    assert chapter_chunk.section_path == chapter.section_path
+    assert toc_entry.text not in chapter_chunk.text
+    title_locators = [
+        locator
+        for locator in chapter_chunk.source_locators
+        if locator.block_start == chapter.sequence
+    ]
+    body_locators = [
+        locator
+        for locator in chapter_chunk.source_locators
+        if locator.block_start == body.sequence
+    ]
+    assert title_locators
+    assert body_locators
+    assert all(
+        locator.page_start == locator.page_end == 5
+        and locator.block_end == locator.block_start
+        for locator in (*title_locators, *body_locators)
+    )
+    assert body_excerpt in body.text
 
 
 @pytest.mark.real_data

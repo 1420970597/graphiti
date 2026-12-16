@@ -43,7 +43,7 @@ def relation_review_blocks_evidence(
     review: dict[str, str] | None,
 ) -> bool:
     if review is None:
-        return False
+        return True
     return bool(
         review.get('status') != 'supported'
         or review.get('evidence_sha256') != relation_evidence_hash(fact, source_references)
