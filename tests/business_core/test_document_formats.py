@@ -5,7 +5,14 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
-from business_core.document_formats import DocumentParseError, parse_text_document
+from business_core import document_formats
+from business_core.document_formats import (
+    DocumentParseError,
+    ParsedTextDocument,
+    parse_text_document,
+    register_document_format_adapter,
+    supported_document_extensions,
+)
 
 
 def _docx_document() -> bytes:
@@ -218,3 +225,30 @@ def test_legacy_doc_rejects_non_ole_and_missing_converter(monkeypatch) -> None:
 def test_unknown_extension_is_rejected() -> None:
     with pytest.raises(DocumentParseError, match='unsupported document extension'):
         parse_text_document('source.rtf', b'text', document_id='book')
+
+
+def test_document_format_registry_drives_dynamic_dispatch_and_upload_allowlist(monkeypatch) -> None:
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {})
+
+    def parse_custom(content: bytes, document_id: str) -> ParsedTextDocument:
+        assert content == b'custom content'
+        assert document_id == 'book'
+        return ParsedTextDocument(
+            source_format='txt',
+            content_type='text/plain',
+            parser_version='custom-format-v1',
+        )
+
+    register_document_format_adapter(' .custom ', parse_custom)
+
+    assert '.custom' in supported_document_extensions()
+    assert '.pdf' in supported_document_extensions()
+    assert parse_text_document('source.CUSTOM', b'custom content', document_id='book') == (
+        parse_custom(b'custom content', 'book')
+    )
+    with pytest.raises(ValueError, match='already registered'):
+        register_document_format_adapter('.custom', parse_custom)
+    with pytest.raises(ValueError, match='non-PDF'):
+        register_document_format_adapter('.pdf', parse_custom)
+    with pytest.raises(ValueError, match='dotted suffix'):
+        register_document_format_adapter('custom', parse_custom)

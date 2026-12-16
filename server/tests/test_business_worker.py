@@ -58,6 +58,7 @@ class FakeGraph:
                     fact='Entity A relates to Entity B.',
                     source_node_uuid='entity-a',
                     target_node_uuid='entity-b',
+                    group_id='books-graph',
                     episodes=[episode_id],
                 )
             ],

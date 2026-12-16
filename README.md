@@ -113,8 +113,9 @@ is trimmed to the configured character budget, short tails are rebalanced where 
 each chunk with its source locator, actual length, and actual overlap. Its strategy follows the structure-recursive approach described in
 [EasyDataset document processing](https://docs.easy-dataset.com/ed/en/basic/publish-your-docs/document-processing)
 and [EasyDataset text splitting](https://docs.easy-dataset.com/ed/en/advanced/editor), with parameters and validation
-chosen for Graphiti episode extraction and provenance. Parser paths are implemented for PDF, DOC, DOCX, TXT, Markdown,
-and HTML/HTM. DOC conversion depends on `antiword` in the application container and cannot guarantee page or table
+chosen for Graphiti episode extraction and provenance. Non-PDF parsers use an extension-keyed adapter registry shared
+with the upload allowlist. Parser paths are implemented for PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM. DOC conversion
+depends on `antiword` in the application container and cannot guarantee page or table
 layout. Short chunk cores use less overlap so repeated text does not exceed newly contributed text. DOCX currently
 extracts document body text, headings, lists, and table rows but omits images, headers, footers,
 and footnotes. Complex PDF layouts, including some multi-column and table layouts, are not fully covered. Real-file

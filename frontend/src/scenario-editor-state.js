@@ -1,0 +1,65 @@
+export function isJsonObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function parseScenarioEditorJson(raw, shape) {
+  let value
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return { valid: false, value: null, error: 'JSON 格式无效。' }
+  }
+
+  const valid = shape === 'object'
+    ? isJsonObject(value)
+    : shape === 'forces'
+      ? Array.isArray(value) && value.every(isJsonObject)
+      : shape === 'strings'
+        ? Array.isArray(value) && value.every((item) => typeof item === 'string')
+        : Array.isArray(value)
+
+  return valid
+    ? { valid: true, value, error: '' }
+    : { valid: false, value, error: 'JSON 数据结构与字段类型不匹配。' }
+}
+
+export function jsonValueType(value) {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  if (typeof value === 'object') return 'object'
+  if (typeof value === 'number') return 'number'
+  if (typeof value === 'boolean') return 'boolean'
+  return 'string'
+}
+
+export function parseScenarioNumberDraft(draft) {
+  const normalized = draft.trim()
+  const isNumber = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(normalized)
+  const value = isNumber ? Number(normalized) : Number.NaN
+  return Number.isFinite(value)
+    ? { valid: true, value, error: '' }
+    : { valid: false, value: null, error: '请输入有效数字。' }
+}
+
+export function replaceObjectField(object, key, value) {
+  return { ...object, [key]: value }
+}
+
+export function renameObjectField(object, previousKey, nextKey) {
+  if (previousKey === nextKey) return object
+  return Object.fromEntries(
+    Object.entries(object).map(([key, value]) => [key === previousKey ? nextKey : key, value]),
+  )
+}
+
+export function removeObjectField(object, key) {
+  return Object.fromEntries(Object.entries(object).filter(([field]) => field !== key))
+}
+
+export function replaceArrayItem(array, index, value) {
+  return array.map((item, itemIndex) => itemIndex === index ? value : item)
+}
+
+export function removeArrayItem(array, index) {
+  return array.filter((_, itemIndex) => itemIndex !== index)
+}

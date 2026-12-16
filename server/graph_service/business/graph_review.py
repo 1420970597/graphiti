@@ -30,6 +30,7 @@ def relation_evidence_hash(
                     locator.model_dump(mode='json') for locator in reference.source_locators
                 ],
                 'parser_version': reference.parser_version,
+                'chunking_strategy_version': reference.chunking_strategy_version,
                 'enrichment_model_ids': list(reference.enrichment_model_ids),
             }
             for reference in evidence

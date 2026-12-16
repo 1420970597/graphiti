@@ -44,6 +44,7 @@ class GraphEvidence(BaseModel):
     page_end: int | None = None
     source_locators: list[SourceLocator] = Field(default_factory=list)
     parser_version: str | None = None
+    chunking_strategy_version: str
     enrichment_model_ids: list[str] = Field(default_factory=list)
     ingest_job_id: str | None = None
     excerpt: str
@@ -128,6 +129,7 @@ def _review_source_references(evidence: list[GraphEvidence]) -> list[EvidenceRef
             page_end=source.page_end,
             source_locators=tuple(source.source_locators),
             parser_version=source.parser_version,
+            chunking_strategy_version=source.chunking_strategy_version,
             enrichment_model_ids=tuple(source.enrichment_model_ids),
         )
         for source in evidence
@@ -255,6 +257,7 @@ async def search_graph(
                                 page_end=reference.page_end,
                                 source_locators=list(reference.source_locators),
                                 parser_version=reference.parser_version,
+                                chunking_strategy_version=reference.chunking_strategy_version,
                                 enrichment_model_ids=list(reference.enrichment_model_ids),
                                 ingest_job_id=(
                                     ingest_job_id if isinstance(ingest_job_id, str) else None
@@ -406,6 +409,7 @@ async def review_graph_relation(
                 page_end=reference.page_end,
                 source_locators=list(reference.source_locators),
                 parser_version=reference.parser_version,
+                chunking_strategy_version=reference.chunking_strategy_version,
                 enrichment_model_ids=list(reference.enrichment_model_ids),
                 ingest_job_id=ingest_job_id if isinstance(ingest_job_id, str) else None,
                 excerpt=reference.excerpt[:1_000],

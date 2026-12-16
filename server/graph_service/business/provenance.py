@@ -4,7 +4,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from business_core.documents import EvidenceRef
+from business_core.documents import LEGACY_CHUNKING_STRATEGY_VERSION, EvidenceRef
 
 
 def verified_episode_reference(
@@ -50,6 +50,8 @@ def verified_episode_reference(
         or metadata.get('page_start') != chunk.page_start
         or metadata.get('page_end') != chunk.page_end
         or metadata.get('parser_version') != chunk.parser_version
+        or metadata.get('chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION)
+        != getattr(chunk, 'chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION)
         or (stored_locators is not None and stored_locators != expected_locators)
         or (document.source_format != 'pdf' and stored_locators != expected_locators)
         or not isinstance(enrichment_model_ids, list | tuple)
@@ -71,6 +73,9 @@ def verified_episode_reference(
         chunk_id=chunk.chunk_id,
         chunk_sha256=chunk.text_sha256,
         parser_version=chunk.parser_version,
+        chunking_strategy_version=getattr(
+            chunk, 'chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION
+        ),
         enrichment_model_ids=chunk.enrichment_model_ids,
     )
 
@@ -125,9 +130,15 @@ def verified_stored_episode_reference(
         and reference.chunk_sha256 == chunk.text_sha256
         and sha256(chunk.text.encode()).hexdigest() == chunk.text_sha256
         and reference.parser_version == chunk.parser_version
+        and reference.chunking_strategy_version
+        == getattr(chunk, 'chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION)
         and reference.enrichment_model_ids == chunk.enrichment_model_ids
         and chunk.document_id == document.document_id
         and chunk.corpus_id == document.corpus_id
         and chunk.group_id == graph_scope
-        and (document.source_format != 'pdf' or chunk.page_end is None or chunk.page_end <= document.page_count)
+        and (
+            document.source_format != 'pdf'
+            or chunk.page_end is None
+            or chunk.page_end <= document.page_count
+        )
     )

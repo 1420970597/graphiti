@@ -1,10 +1,12 @@
 import pytest
 
 from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
     CorpusScope,
     DocumentSourceBlock,
     PageContent,
     SourceLocator,
+    _split_source_block,
     build_document_integrity_report,
     chunk_pages,
     chunk_profile_preview_sha256,
@@ -64,6 +66,7 @@ def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:
         'current_chunk_min_characters': 0,
         'current_chunk_max_characters': 4_000,
         'current_chunk_overlap_characters': 400,
+        'current_chunking_strategy_version': 'unversioned-legacy',
     }
     digest = chunk_profile_preview_sha256('a' * 64, **arguments)
 
@@ -75,6 +78,96 @@ def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:
     assert digest != chunk_profile_preview_sha256(
         'a' * 64, **(arguments | {'current_chunk_max_characters': 3_000})
     )
+    assert digest != chunk_profile_preview_sha256(
+        'a' * 64,
+        **(arguments | {'current_chunking_strategy_version': 'previous-chunker'}),
+    )
+
+
+def test_recursive_chunk_split_prefers_sentence_then_clause_boundaries() -> None:
+    text = '甲' * 50 + '。' + '乙' * 60 + '，' + '丙' * 100
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=40, char_end=40 + len(text)
+        ),
+    )
+
+    fragments = _split_source_block(block, max_characters=100, min_characters=20)
+
+    assert [fragment for fragment, _ in fragments][:2] == ['甲' * 50 + '。', '乙' * 60 + '，']
+    assert all(len(fragment) <= 100 for fragment, _ in fragments)
+    for fragment, locator in fragments:
+        assert locator.char_start is not None
+        assert locator.char_end is not None
+        start = locator.char_start - 40
+        end = locator.char_end - 40
+        assert text[start:end] == fragment
+
+
+def test_recursive_chunk_split_falls_back_to_bounded_character_ranges() -> None:
+    text = '无分隔符' * 70
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+    )
+
+    fragments = _split_source_block(block, max_characters=100)
+
+    assert ''.join(fragment for fragment, _ in fragments) == text
+    assert all(len(fragment) <= 100 for fragment, _ in fragments)
+
+
+def test_recursive_chunk_split_handles_many_short_sentences_without_deep_recursion() -> None:
+    text = '短句。' * 1_200
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+    )
+
+    fragments = _split_source_block(block, max_characters=4_000)
+
+    assert ''.join(fragment for fragment, _ in fragments) == text
+    assert len(fragments) == 1_200
+
+
+def test_recursive_chunk_split_does_not_leave_a_tiny_prefix_before_long_text() -> None:
+    text = '甲。' + '乙' * 10_000
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+    )
+
+    fragments = _split_source_block(block, max_characters=4_000, min_characters=0)
+    chunks = chunk_source_blocks(
+        [block],
+        scope=CorpusScope(corpus_id='books', group_id='books', display_name='Books'),
+        parser_version='text-v1',
+        max_characters=4_000,
+        overlap_characters=400,
+    )
+
+    assert ''.join(fragment for fragment, _ in fragments) == text
+    assert len(fragments[0][0]) >= 2_000
+    assert all(len(fragment) <= 4_000 for fragment, _ in fragments)
+    assert len(chunks[0].text) >= 2_000
+    assert all(len(chunk.text) <= 4_000 for chunk in chunks)
 
 
 def test_chunk_pages_preserves_document_scope_and_source_pages() -> None:
@@ -97,6 +190,7 @@ def test_chunk_pages_preserves_document_scope_and_source_pages() -> None:
     book_a = next(chunk for chunk in chunks if chunk.document_id == 'book-a')
     assert (book_a.page_start, book_a.page_end) == (1, 2)
     assert book_a.group_id == scope.group_id
+    assert book_a.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
     assert book_a.text_sha256 == sha256_bytes(book_a.text.encode())
 
 

@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 DOCUMENT_INTEGRITY_REPORT_VERSION = '2'
 MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
+LEGACY_CHUNKING_STRATEGY_VERSION = 'unversioned-legacy'
+CHUNKING_STRATEGY_VERSION = 'recursive-boundaries-v2'
 
 
 def sha256_bytes(content: bytes) -> str:
@@ -45,6 +47,8 @@ def chunk_profile_preview_sha256(
     current_chunk_min_characters: int,
     current_chunk_max_characters: int,
     current_chunk_overlap_characters: int,
+    current_chunking_strategy_version: str,
+    proposed_chunking_strategy_version: str = CHUNKING_STRATEGY_VERSION,
 ) -> str:
     """Bind a preview token to its source snapshot, proposed profile, and base profile."""
 
@@ -52,11 +56,13 @@ def chunk_profile_preview_sha256(
         {
             'source_blocks_sha256': source_blocks_digest,
             'proposed_profile': {
+                'chunking_strategy_version': proposed_chunking_strategy_version,
                 'chunk_min_characters': chunk_min_characters,
                 'chunk_max_characters': chunk_max_characters,
                 'chunk_overlap_characters': chunk_overlap_characters,
             },
             'current_profile': {
+                'chunking_strategy_version': current_chunking_strategy_version,
                 'chunk_min_characters': current_chunk_min_characters,
                 'chunk_max_characters': current_chunk_max_characters,
                 'chunk_overlap_characters': current_chunk_overlap_characters,
@@ -95,6 +101,9 @@ class DocumentManifest(BaseModel):
     content_type: str = Field(default='application/pdf', max_length=200)
     text_encoding: str | None = Field(default=None, max_length=40)
     parser_version: str = Field(min_length=1, max_length=100)
+    chunking_strategy_version: str = Field(
+        default=LEGACY_CHUNKING_STRATEGY_VERSION, min_length=1, max_length=100
+    )
     page_count: int = Field(ge=0)
     chunk_min_characters: int = Field(default=0, ge=0, le=32_000)
     chunk_max_characters: int = Field(default=4_000, ge=256, le=32_000)
@@ -292,6 +301,9 @@ class DocumentChunk(BaseModel):
     sequence: int = Field(ge=0)
     text_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     parser_version: str = Field(min_length=1, max_length=100)
+    chunking_strategy_version: str = Field(
+        default=LEGACY_CHUNKING_STRATEGY_VERSION, min_length=1, max_length=100
+    )
     enrichment_model_ids: tuple[str, ...] = ()
 
     @model_validator(mode='after')
@@ -321,6 +333,9 @@ class EvidenceRef(BaseModel):
     chunk_id: str | None = Field(default=None, max_length=300)
     chunk_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     parser_version: str | None = Field(default=None, max_length=100)
+    chunking_strategy_version: str = Field(
+        default=LEGACY_CHUNKING_STRATEGY_VERSION, min_length=1, max_length=100
+    )
     enrichment_model_ids: tuple[str, ...] = ()
     episode_source_ids: tuple[str, ...] = ()
     relation_name: str | None = Field(default=None, max_length=200)
@@ -593,19 +608,72 @@ def _pdf_heading_level(text: str, *, has_parent: bool) -> int:
     return 2
 
 
-def _sentence_spans(text: str) -> list[tuple[int, int]]:
+_RECURSIVE_SPLIT_SEPARATORS = (
+    re.compile(r'\n[ \t]*\n+'),
+    re.compile(r'\n'),
+    re.compile(r'[。！？!?；;]+|\.(?=\s|$)'),
+    re.compile(r'[，、：,:]+'),
+    re.compile(r'\s+'),
+)
+
+
+def _recursive_split_spans(
+    text: str, max_characters: int, min_characters: int
+) -> list[tuple[int, int]]:
+    """Split text by boundary priority until each range fits its character budget."""
+    minimum = min(min_characters, max_characters // 2)
     spans: list[tuple[int, int]] = []
-    start = 0
-    for match in re.finditer(r'[。！？；;]+|[!?]+(?=\s|$)|\.(?=\s|$)', text):
-        end = match.end()
-        while end < len(text) and text[end].isspace():
-            end += 1
-        if end > start and text[start:end].strip():
-            spans.append((start, end))
-            start = end
-    if start < len(text) and text[start:].strip():
-        spans.append((start, len(text)))
-    return spans or [(0, len(text))]
+    pending = [(0, len(text))]
+    while pending:
+        start, end = pending.pop()
+        if end - start <= max_characters:
+            for separator in _RECURSIVE_SPLIT_SEPARATORS[:3]:
+                candidates = [
+                    match.end()
+                    for match in separator.finditer(text, start, end)
+                    if start < match.end() < end
+                ]
+                if end - start > max_characters // 2:
+                    minimum_piece = min(max_characters // 4, (end - start) // 4)
+                    candidates = [
+                        candidate
+                        for candidate in candidates
+                        if candidate - start >= minimum_piece and end - candidate >= minimum_piece
+                    ]
+                if candidates:
+                    midpoint = (start + end) // 2
+                    boundary = min(candidates, key=lambda candidate: abs(candidate - midpoint))
+                    pending.append((boundary, end))
+                    pending.append((start, boundary))
+                    break
+            else:
+                spans.append((start, end))
+            continue
+
+        minimum_piece = max(
+            minimum,
+            min(max_characters // 4, (end - start) // 4),
+        )
+        safe_end = min(start + max_characters, end - minimum_piece)
+        preferred_start = start + max(1, max_characters // 2)
+        boundary: int | None = None
+        for separator in _RECURSIVE_SPLIT_SEPARATORS:
+            candidates = [
+                match.end()
+                for match in separator.finditer(text, start, safe_end)
+                if start < match.end() <= safe_end
+            ]
+            preferred = [candidate for candidate in candidates if candidate >= preferred_start]
+            if preferred:
+                boundary = max(preferred)
+                break
+
+        if boundary is None:
+            midpoint = (start + end) // 2
+            boundary = min(safe_end, max(start + minimum_piece, midpoint))
+        pending.append((boundary, end))
+        pending.append((start, boundary))
+    return spans
 
 
 def _split_source_block(
@@ -613,66 +681,31 @@ def _split_source_block(
 ) -> list[tuple[str, SourceLocator]]:
     text = block.text
     result: list[tuple[str, SourceLocator]] = []
-    for sentence_start, sentence_end in _sentence_spans(text):
-        cursor = sentence_start
-        while cursor < sentence_end:
-            stop = min(cursor + max_characters, sentence_end)
-            if stop < sentence_end:
-                earliest_boundary = cursor + int(max_characters * 0.6)
-                clause_boundaries = [
-                    cursor + match.end()
-                    for match in re.finditer(r'[，、：,:]', text[cursor:stop])
-                    if cursor + match.end() >= earliest_boundary
-                ]
-                whitespace_boundaries = [
-                    index + 1
-                    for index in range(cursor, stop)
-                    if text[index].isspace() and index + 1 >= earliest_boundary
-                ]
-                boundaries = clause_boundaries or whitespace_boundaries
-                if boundaries:
-                    stop = boundaries[-1]
-                minimum = min(min_characters, max_characters)
-                remainder = sentence_end - stop
-                available = sentence_end - cursor
-                if minimum and remainder < minimum and available >= 2 * minimum:
-                    target = sentence_end - minimum
-                    safe_boundaries = [
-                        cursor + match.end()
-                        for match in re.finditer(r'[，、：,:]|\s', text[cursor:stop])
-                        if cursor + match.end() <= target
-                        and cursor + match.end() >= cursor + minimum
-                    ]
-                    stop = safe_boundaries[-1] if safe_boundaries else target
-            raw_part = text[cursor:stop]
-            leading = len(raw_part) - len(raw_part.lstrip())
-            trailing = len(raw_part.rstrip())
-            part_start = cursor + leading
-            part_end = cursor + trailing
-            part = raw_part[leading:trailing]
-            if part:
-                source_char_start = block.locator.char_start
-                source_start = (
-                    source_char_start + part_start if source_char_start is not None else part_start
+    for start, end in _recursive_split_spans(text, max_characters, min_characters):
+        raw_part = text[start:end]
+        leading = len(raw_part) - len(raw_part.lstrip())
+        trailing = len(raw_part.rstrip())
+        part_start = start + leading
+        part_end = start + trailing
+        part = raw_part[leading:trailing]
+        if part:
+            source_char_start = block.locator.char_start
+            source_start = (
+                source_char_start + part_start if source_char_start is not None else part_start
+            )
+            source_end = source_char_start + part_end if source_char_start is not None else part_end
+            result.append(
+                (
+                    part,
+                    block.locator.model_copy(
+                        update={
+                            'char_start': source_start,
+                            'char_end': source_end,
+                            'section_path': block.section_path or block.locator.section_path,
+                        }
+                    ),
                 )
-                source_end = (
-                    source_char_start + part_end if source_char_start is not None else part_end
-                )
-                result.append(
-                    (
-                        part,
-                        block.locator.model_copy(
-                            update={
-                                'char_start': source_start,
-                                'char_end': source_end,
-                                'section_path': block.section_path or block.locator.section_path,
-                            }
-                        ),
-                    )
-                )
-            cursor = stop
-            while cursor < sentence_end and text[cursor].isspace():
-                cursor += 1
+            )
     return result
 
 
@@ -684,6 +717,7 @@ def chunk_source_blocks(
     max_characters: int = 4_000,
     overlap_characters: int = 400,
     min_characters: int = 0,
+    chunking_strategy_version: str = CHUNKING_STRATEGY_VERSION,
 ) -> list[DocumentChunk]:
     """Build bounded, section-aware windows while preserving source locators."""
 
@@ -791,6 +825,95 @@ def chunk_source_blocks(
         if pending and pending_section is not None:
             groups.append((pending_section, pending, pending_overlap, pending_budget))
 
+        def rebalance_from_previous(
+            window_groups: list[tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int]],
+            index: int,
+        ) -> bool:
+            previous = window_groups[index - 1]
+            current = window_groups[index]
+            previous_section, previous_parts, previous_overlap, previous_budget = previous
+            section, parts, overlap, budget = current
+            if (
+                not previous_parts
+                or not parts
+                or len(body(parts)) >= min_characters
+                or not _same_chunk_section(previous_section, section)
+                or previous_overlap != overlap
+                or previous_budget != budget
+                or _structure_boundary_key(previous_parts[-1][1])
+                != _structure_boundary_key(parts[0][1])
+                or (section and parts[0][0] == section[-1])
+            ):
+                return False
+
+            previous_parts = list(previous_parts)
+            parts = list(parts)
+            changed = False
+            while len(body(parts)) < min_characters and previous_parts:
+                previous_text, previous_locator = previous_parts[-1]
+                candidate_previous = previous_parts[:-1]
+                candidate_current = [(previous_text, previous_locator), *parts]
+                if (
+                    candidate_previous
+                    and len(body(candidate_previous)) >= min_characters
+                    and len(render(candidate_previous)) <= previous_budget
+                    and len(render(candidate_current)) <= budget
+                ):
+                    previous_parts = candidate_previous
+                    parts = candidate_current
+                    changed = True
+                    continue
+
+                if previous_locator.char_start is None or len(previous_text) < 2:
+                    break
+                needed = min_characters - len(body(parts)) - (1 if parts else 0)
+                if needed <= 0 or needed >= len(previous_text):
+                    break
+                desired_cut = max(1, len(previous_text) - needed)
+                natural_boundaries = [
+                    match.end()
+                    for separator in _RECURSIVE_SPLIT_SEPARATORS
+                    for match in separator.finditer(previous_text)
+                    if desired_cut <= match.end() < len(previous_text)
+                ]
+                split_at = min(natural_boundaries) if natural_boundaries else desired_cut
+                prefix = previous_text[:split_at].rstrip()
+                suffix_raw = previous_text[split_at:]
+                suffix_leading = len(suffix_raw) - len(suffix_raw.lstrip())
+                suffix = suffix_raw[suffix_leading:]
+                if not prefix or not suffix:
+                    break
+                prefix_locator = previous_locator.model_copy(
+                    update={'char_end': previous_locator.char_start + len(prefix)}
+                )
+                moved_locator = previous_locator.model_copy(
+                    update={
+                        'char_start': previous_locator.char_start + split_at + suffix_leading,
+                    }
+                )
+                candidate_previous = [*previous_parts[:-1], (prefix, prefix_locator)]
+                candidate_current = [(suffix, moved_locator), *parts]
+                if (
+                    len(body(candidate_previous)) < min_characters
+                    or len(body(candidate_current)) < min_characters
+                    or len(render(candidate_previous)) > previous_budget
+                    or len(render(candidate_current)) > budget
+                ):
+                    break
+                previous_parts = candidate_previous
+                parts = candidate_current
+                changed = True
+
+            if changed:
+                window_groups[index - 1] = (
+                    previous_section,
+                    previous_parts,
+                    previous_overlap,
+                    previous_budget,
+                )
+                window_groups[index] = (section, parts, overlap, budget)
+            return changed
+
         # Merge undersized windows only within the same top-level section and core budget.
         changed = True
         while changed:
@@ -875,6 +998,9 @@ def chunk_source_blocks(
                         groups[index - 1 : index + 1] = [(section, combined, overlap, budget)]
                         changed = True
                         break
+                    if rebalance_from_previous(groups, index):
+                        changed = True
+                        break
 
         def overlap_suffix(
             parts: list[tuple[str, SourceLocator]], limit: int
@@ -950,6 +1076,7 @@ def chunk_source_blocks(
                     sequence=sequence,
                     text_sha256=sha256_bytes(text.encode()),
                     parser_version=parser_version,
+                    chunking_strategy_version=chunking_strategy_version,
                     enrichment_model_ids=tuple(
                         sorted(
                             {

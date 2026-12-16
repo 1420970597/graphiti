@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from collections.abc import Callable
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
@@ -47,6 +48,32 @@ class DocumentParseError(ValueError):
     """Raised when a supported source file cannot be read without data loss."""
 
 
+TextDocumentParser = Callable[[bytes, str], ParsedTextDocument]
+DOCUMENT_FORMAT_ADAPTERS: dict[str, TextDocumentParser] = {}
+
+
+def register_document_format_adapter(
+    extension: str,
+    parser: TextDocumentParser,
+    *,
+    replace: bool = False,
+) -> None:
+    """Register a non-PDF parser for one filename extension."""
+
+    normalized = extension.strip().lower()
+    if not re.fullmatch(r'\.[a-z0-9]+', normalized) or normalized == '.pdf':
+        raise ValueError('document adapter extension must be a non-PDF dotted suffix')
+    if normalized in DOCUMENT_FORMAT_ADAPTERS and not replace:
+        raise ValueError(f'document adapter already registered for {normalized}')
+    DOCUMENT_FORMAT_ADAPTERS[normalized] = parser
+
+
+def supported_document_extensions() -> frozenset[str]:
+    """Return extensions accepted by the document upload workflow."""
+
+    return frozenset({'.pdf', *DOCUMENT_FORMAT_ADAPTERS})
+
+
 def parse_text_document(
     file_name: str,
     content: bytes,
@@ -56,46 +83,10 @@ def parse_text_document(
     """Parse a supported non-PDF file into ordered blocks and source locators."""
 
     extension = Path(file_name).suffix.lower()
-    if extension == '.docx':
-        return _parse_docx(content, document_id=document_id)
-    if extension == '.doc':
-        return _parse_doc(content, document_id=document_id)
-    if extension in {'.html', '.htm'}:
-        text, encoding = _decode_text(content)
-        parser = _StructuredHtmlParser(document_id=document_id, source=text)
-        parser.feed(text)
-        parser.close()
-        blocks = parser.result()
-        if not blocks:
-            raise DocumentParseError('HTML document contains no extractable text')
-        return ParsedTextDocument(
-            source_format='html',
-            content_type='text/html',
-            text_encoding=encoding,
-            parser_version='html-structure-v1',
-            source_blocks=tuple(blocks),
-        )
-    if extension == '.md':
-        text, encoding = _decode_text(content)
-        blocks = _parse_markdown(text, document_id=document_id)
-        return ParsedTextDocument(
-            source_format='md',
-            content_type='text/markdown',
-            text_encoding=encoding,
-            parser_version='markdown-structure-v1',
-            source_blocks=tuple(blocks),
-        )
-    if extension == '.txt':
-        text, encoding = _decode_text(content)
-        blocks = _parse_plain_text(text, document_id=document_id)
-        return ParsedTextDocument(
-            source_format='txt',
-            content_type='text/plain',
-            text_encoding=encoding,
-            parser_version='plain-text-structure-v1',
-            source_blocks=tuple(blocks),
-        )
-    raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+    adapter = DOCUMENT_FORMAT_ADAPTERS.get(extension)
+    if adapter is None:
+        raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+    return adapter(content, document_id)
 
 
 class _StructuredHtmlParser(HTMLParser):
@@ -809,3 +800,61 @@ def _block(
             row_index=row_index,
         ),
     )
+
+
+def _parse_docx_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
+    return _parse_docx(content, document_id=document_id)
+
+
+def _parse_doc_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
+    return _parse_doc(content, document_id=document_id)
+
+
+def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
+    text, encoding = _decode_text(content)
+    parser = _StructuredHtmlParser(document_id=document_id, source=text)
+    parser.feed(text)
+    parser.close()
+    blocks = parser.result()
+    if not blocks:
+        raise DocumentParseError('HTML document contains no extractable text')
+    return ParsedTextDocument(
+        source_format='html',
+        content_type='text/html',
+        text_encoding=encoding,
+        parser_version='html-structure-v1',
+        source_blocks=tuple(blocks),
+    )
+
+
+def _parse_markdown_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
+    text, encoding = _decode_text(content)
+    return ParsedTextDocument(
+        source_format='md',
+        content_type='text/markdown',
+        text_encoding=encoding,
+        parser_version='markdown-structure-v1',
+        source_blocks=tuple(_parse_markdown(text, document_id=document_id)),
+    )
+
+
+def _parse_plain_text_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
+    text, encoding = _decode_text(content)
+    return ParsedTextDocument(
+        source_format='txt',
+        content_type='text/plain',
+        text_encoding=encoding,
+        parser_version='plain-text-structure-v1',
+        source_blocks=tuple(_parse_plain_text(text, document_id=document_id)),
+    )
+
+
+for _extension, _adapter in (
+    ('.doc', _parse_doc_adapter),
+    ('.docx', _parse_docx_adapter),
+    ('.html', _parse_html_adapter),
+    ('.htm', _parse_html_adapter),
+    ('.md', _parse_markdown_adapter),
+    ('.txt', _parse_plain_text_adapter),
+):
+    register_document_format_adapter(_extension, _adapter)

@@ -449,7 +449,7 @@ class SftShareGptExporter:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v5'
+    schema_version = 'grpo.parquet.v6'
 
     @classmethod
     def arrow_schema(cls, pa: Any) -> Any:
@@ -491,6 +491,7 @@ class GrpoExporter:
                 ('chunk_id', pa.string()),
                 ('chunk_sha256', pa.string()),
                 ('parser_version', pa.string()),
+                ('chunking_strategy_version', pa.string()),
                 ('enrichment_model_ids', pa.list_(pa.string())),
                 ('episode_source_ids', pa.list_(pa.string())),
             ]

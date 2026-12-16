@@ -236,6 +236,7 @@ async def test_graph_search_returns_relation_provenance(client):
             }
         ],
         'parser_version': 'test-parser-v1',
+        'chunking_strategy_version': 'unversioned-legacy',
         'enrichment_model_ids': [],
         'ingest_job_id': 'ingest-job-1',
         'excerpt': 'Verified source excerpt',

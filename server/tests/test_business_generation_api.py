@@ -19,7 +19,7 @@ from business_core.datasets import (
     RewardScore,
     Rubric,
 )
-from business_core.documents import EvidenceRef, SourceLocator
+from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -241,6 +241,7 @@ class FakeGraphiti:
                 'page_start': 8 if document_id == 'book-1' else 3,
                 'page_end': 8 if document_id == 'book-1' else 3,
                 'parser_version': 'test-parser-v1',
+                'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
                 'enrichment_model_ids': [],
                 'business_ingestion_status': 'completed',
             },
@@ -319,6 +320,7 @@ class FakeDocumentStore:
                 ),
             ),
             parser_version='test-parser-v1',
+            chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
             enrichment_model_ids=(),
         )
         return SimpleNamespace(
@@ -331,6 +333,7 @@ class FakeDocumentStore:
             source_format='pdf',
             ingest_status='completed',
             parser_version='test-parser-v1',
+            chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
             page_count=8,
             chunks=[chunk],
         )
@@ -1380,6 +1383,7 @@ async def test_sample_access_rejects_forged_scenario_field_reference(client, app
         ('file_sha256', 'd' * 64),
         ('chunk_sha256', 'e' * 64),
         ('parser_version', 'old-parser'),
+        ('chunking_strategy_version', 'old-chunker'),
         ('enrichment_model_ids', ('old-vision-model',)),
     ],
 )
@@ -1455,6 +1459,7 @@ async def test_sample_access_and_export_reject_unfinished_document_source(
         ('page_end', 9),
         ('chunk_id', 'books:book-1:old'),
         ('file_sha256', 'd' * 64),
+        ('chunking_strategy_version', 'old-chunker'),
     ],
 )
 async def test_sample_access_review_and_export_reject_graph_edges_without_valid_source_links(
@@ -1675,6 +1680,7 @@ def approved_sample(
         chunk_id=CHUNK_ID,
         chunk_sha256=CHUNK_HASH,
         parser_version='test-parser-v1',
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
         enrichment_model_ids=(),
     )
     evidence = [
@@ -1693,6 +1699,7 @@ def approved_sample(
             chunk_id=CHUNK_ID,
             chunk_sha256=CHUNK_HASH,
             parser_version='test-parser-v1',
+            chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
             enrichment_model_ids=(),
             episode_source_ids=(EPISODE_ID,),
         ),
@@ -2128,7 +2135,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     [
         ('alpaca', False, False, 'alpaca.single-turn.v3'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
-        ('grpo', True, False, 'grpo.parquet.v5'),
+        ('grpo', True, False, 'grpo.parquet.v6'),
         ('dpo', False, True, 'dpo.preference.v3'),
     ],
 )
@@ -2388,6 +2395,7 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
             'graph_scope': 'books-graph',
             'file_sha256': FILE_HASH,
             'parser_version': 'test-parser-v1',
+            'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         }
     ]
     assert manifest['scenario_snapshot_versions'] == [
@@ -2509,7 +2517,7 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v5'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v6'
     assert grpo_export.content[:4] == b'PAR1'
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content

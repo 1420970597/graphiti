@@ -8,11 +8,16 @@ from contextlib import suppress
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from business_core.document_formats import DocumentParseError, parse_text_document
+from business_core.document_formats import (
+    DocumentParseError,
+    parse_text_document,
+    supported_document_extensions,
+)
 from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
     CorpusScope,
     DocumentChunk,
     DocumentIntegrityReport,
@@ -89,7 +94,6 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
-SUPPORTED_DOCUMENT_FORMATS = {'.pdf', '.doc', '.docx', '.txt', '.md', '.html', '.htm'}
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 
 
@@ -184,6 +188,7 @@ class ChunkProfilePreview(BaseModel):
     chunk_min_characters: int
     chunk_max_characters: int
     chunk_overlap_characters: int
+    chunking_strategy_version: str
     chunks: list[DocumentChunk]
 
 
@@ -267,10 +272,12 @@ async def register_document(
     raw_file_name = (file.filename or 'document').replace('\\', '/')
     file_name = Path(raw_file_name).name[:500]
     extension = Path(file_name).suffix.lower()
-    if extension not in SUPPORTED_DOCUMENT_FORMATS:
+    supported_extensions = supported_document_extensions()
+    if extension not in supported_extensions:
+        supported_formats = ', '.join(sorted(item.lstrip('.') for item in supported_extensions))
         raise HTTPException(
             status_code=415,
-            detail='supported formats are PDF, DOC, DOCX, TXT, Markdown, and HTML',
+            detail=f'supported formats are {supported_formats}',
         )
 
     document_id = str(uuid4())
@@ -278,6 +285,7 @@ async def register_document(
     scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
     pages: list[PageContent] = []
     source_blocks: list[DocumentSourceBlock]
+    source_format: Literal['pdf', 'doc', 'docx', 'txt', 'md', 'html'] = 'pdf'
     text_encoding: str | None = None
     declared_page_count = 0
     if extension == '.pdf':
@@ -310,6 +318,7 @@ async def register_document(
         source_blocks = list(parsed_document.source_blocks)
         content_type = parsed_document.content_type
         text_encoding = parsed_document.text_encoding
+        source_format = parsed_document.source_format
 
     chunks = chunk_source_blocks(
         source_blocks,
@@ -318,17 +327,13 @@ async def register_document(
         max_characters=chunk_max_characters,
         overlap_characters=chunk_overlap_characters,
         min_characters=chunk_min_characters,
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
     )
     if not chunks and extension != '.pdf':
         raise HTTPException(status_code=422, detail='document contains no extractable text')
     storage_key = f'{document_id}{extension}'
     storage_path = repository.storage_path / storage_key
     await run_in_threadpool(storage_path.write_bytes, content)
-    source_format = (
-        'html'
-        if extension in {'.html', '.htm'}
-        else cast(Literal['pdf', 'doc', 'docx', 'txt', 'md'], extension[1:])
-    )
     manifest = DocumentManifest(
         document_id=document_id,
         file_name=file_name,
@@ -341,6 +346,7 @@ async def register_document(
         content_type=content_type,
         text_encoding=text_encoding,
         parser_version=parser_version,
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
         page_count=declared_page_count,
         chunk_min_characters=chunk_min_characters,
         chunk_max_characters=chunk_max_characters,
@@ -452,6 +458,7 @@ async def preview_document_chunks(
         max_characters=request.chunk_max_characters,
         overlap_characters=request.chunk_overlap_characters,
         min_characters=request.chunk_min_characters,
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
     )
     source_digest = source_blocks_sha256(document.source_blocks)
     return ChunkProfilePreview(
@@ -464,10 +471,12 @@ async def preview_document_chunks(
             current_chunk_min_characters=document.chunk_min_characters,
             current_chunk_max_characters=document.chunk_max_characters,
             current_chunk_overlap_characters=document.chunk_overlap_characters,
+            current_chunking_strategy_version=document.chunking_strategy_version,
         ),
         chunk_min_characters=request.chunk_min_characters,
         chunk_max_characters=request.chunk_max_characters,
         chunk_overlap_characters=request.chunk_overlap_characters,
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
         chunks=chunks,
     )
 

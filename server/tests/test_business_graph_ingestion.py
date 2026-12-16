@@ -60,6 +60,7 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
         page_start=4,
         page_end=5,
         parser_version='pymupdf-text-v1',
+        chunking_strategy_version='recursive-boundaries-v2',
         enrichment_model_ids=('vision-model-v2',),
         group_id='public-books-graph',
         text='A relationship described across two pages.',
@@ -116,6 +117,7 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
             }
         ],
         'parser_version': 'pymupdf-text-v1',
+        'chunking_strategy_version': 'recursive-boundaries-v2',
         'enrichment_model_ids': ['vision-model-v2'],
         'business_ingestion_status': 'completed',
         'ingest_job_id': 'ingest-job-retry',
@@ -147,6 +149,7 @@ async def test_ingestion_passes_pinned_profile_to_graphiti() -> None:
         page_start=4,
         page_end=5,
         parser_version='pymupdf-text-v1',
+        chunking_strategy_version='recursive-boundaries-v2',
         enrichment_model_ids=(),
         group_id='public-books-graph',
         text='A relationship described across two pages.',

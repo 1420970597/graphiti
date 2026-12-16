@@ -67,7 +67,8 @@ async def ingest_document_chunk(
     source_description = (
         f'document_id={document.document_id}; file={document.file_name}; '
         f'sha256={document.file_sha256}; {location}; '
-        f'chunk_id={chunk.chunk_id}; parser={chunk.parser_version}'
+        f'chunk_id={chunk.chunk_id}; parser={chunk.parser_version}; '
+        f'chunker={chunk.chunking_strategy_version}'
     )
     metadata = {
         'document_id': document.document_id,
@@ -77,6 +78,7 @@ async def ingest_document_chunk(
         'page_end': chunk.page_end,
         'source_locators': [locator.model_dump(mode='json') for locator in chunk.source_locators],
         'parser_version': chunk.parser_version,
+        'chunking_strategy_version': chunk.chunking_strategy_version,
         'enrichment_model_ids': list(chunk.enrichment_model_ids),
         'business_ingestion_status': 'processing',
     }

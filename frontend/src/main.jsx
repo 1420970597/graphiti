@@ -38,6 +38,17 @@ import {
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
+import {
+  isJsonObject,
+  jsonValueType,
+  parseScenarioNumberDraft,
+  parseScenarioEditorJson,
+  removeArrayItem,
+  removeObjectField,
+  renameObjectField,
+  replaceArrayItem,
+  replaceObjectField,
+} from './scenario-editor-state.js'
 import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
 
 const navigation = [
@@ -1054,8 +1065,8 @@ function App() {
       description: template.description ?? '',
       initial_situation: JSON.stringify(template.initial_situation ?? {}, null, 2),
       forces: JSON.stringify(template.forces ?? [], null, 2),
-      objectives: (template.objectives ?? []).join('\n'),
-      constraints: (template.constraints ?? []).join('\n'),
+      objectives: JSON.stringify(template.objectives ?? [], null, 2),
+      constraints: JSON.stringify(template.constraints ?? [], null, 2),
       parameters: JSON.stringify(template.parameters ?? {}, null, 2),
       source_reference: template.source_reference ?? '',
     } : {
@@ -1065,8 +1076,8 @@ function App() {
       description: '',
       initial_situation: '{}',
       forces: '[]',
-      objectives: '',
-      constraints: '',
+      objectives: '[]',
+      constraints: '[]',
       parameters: '{}',
       source_reference: '',
     })
@@ -1083,10 +1094,20 @@ function App() {
     try {
       const forces = readJson('forces', [])
       const initialSituation = readJson('initial_situation', {})
+      const objectives = readJson('objectives', [])
+      const constraints = readJson('constraints', [])
       const parameters = readJson('parameters', {})
-      if (!Array.isArray(forces)) throw new Error('兵力配置必须是 JSON 数组')
+      if (!Array.isArray(forces) || !forces.every(isJsonObject)) {
+        throw new Error('兵力配置必须是对象数组')
+      }
       if (!initialSituation || Array.isArray(initialSituation) || typeof initialSituation !== 'object') {
         throw new Error('初始态势必须是 JSON 对象')
+      }
+      if (!Array.isArray(objectives) || !objectives.every((value) => typeof value === 'string' && value.trim())) {
+        throw new Error('任务目标必须是非空文本列表')
+      }
+      if (!Array.isArray(constraints) || !constraints.every((value) => typeof value === 'string' && value.trim())) {
+        throw new Error('约束条件必须是非空文本列表')
       }
       if (!parameters || Array.isArray(parameters) || typeof parameters !== 'object') {
         throw new Error('参数必须是 JSON 对象')
@@ -1096,8 +1117,8 @@ function App() {
         description: String(form.get('description') ?? '').trim(),
         initial_situation: initialSituation,
         forces,
-        objectives: String(form.get('objectives') ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
-        constraints: String(form.get('constraints') ?? '').split('\n').map((line) => line.trim()).filter(Boolean),
+        objectives: objectives.map((value) => value.trim()),
+        constraints: constraints.map((value) => value.trim()),
         parameters,
         source_reference: String(form.get('source_reference') ?? '').trim(),
       }
@@ -1878,11 +1899,38 @@ function App() {
           <form className="form-grid" onSubmit={saveScenario}>
             <Field label="场景名称"><Input name="name" defaultValue={scenarioDialog.name} required maxLength={200} /></Field>
             <Field label="场景说明"><TextArea name="description" defaultValue={scenarioDialog.description} rows={2} maxLength={2000} /></Field>
-            <Field label="初始态势 JSON 对象"><TextArea name="initial_situation" defaultValue={scenarioDialog.initial_situation} rows={5} required /></Field>
-            <Field label="兵力配置 JSON 数组"><TextArea name="forces" defaultValue={scenarioDialog.forces} rows={5} required /></Field>
-            <Field label="任务目标，每行一项"><TextArea name="objectives" defaultValue={scenarioDialog.objectives} rows={3} /></Field>
-            <Field label="约束条件，每行一项"><TextArea name="constraints" defaultValue={scenarioDialog.constraints} rows={3} /></Field>
-            <Field label="扩展参数 JSON 对象"><TextArea name="parameters" defaultValue={scenarioDialog.parameters} rows={3} /></Field>
+            <ScenarioJsonField
+              key={`situation-${scenarioDialog.templateId || 'new'}`}
+              name="initial_situation"
+              label="初始态势"
+              initialJson={scenarioDialog.initial_situation}
+              shape="object"
+            />
+            <ScenarioJsonField
+              key={`forces-${scenarioDialog.templateId || 'new'}`}
+              name="forces"
+              label="兵力配置"
+              initialJson={scenarioDialog.forces}
+              shape="forces"
+            />
+            <ScenarioJsonField
+              key={`objectives-${scenarioDialog.templateId || 'new'}`}
+              name="objectives"
+              label="任务目标"
+              initialJson={scenarioDialog.objectives}
+              shape="strings"
+            />
+            <ScenarioJsonField
+              key={`constraints-${scenarioDialog.templateId || 'new'}`}
+              name="constraints"
+              label="约束条件"
+              initialJson={scenarioDialog.constraints}
+              shape="strings"
+            />
+            <details className="advanced-fields scenario-advanced-parameters">
+              <summary>扩展参数 JSON</summary>
+              <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={scenarioDialog.parameters} rows={4} required /></Field>
+            </details>
             <Field label="来源说明"><Input name="source_reference" defaultValue={scenarioDialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
             {scenarioError && <Callout variant="danger" title="保存失败" description={scenarioError} />}
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setScenarioDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={scenarioSaving}>{scenarioSaving ? '保存中…' : '保存草稿'}</Button></div>
@@ -2488,6 +2536,200 @@ function DropdownField({ label, value, onValueChange, options, required = false 
   return <FormControl className="field-control"><Label id={`${fieldId}-label`}>{label}</Label><Select value={value} onValueChange={onValueChange} required={required}><SelectTrigger id={fieldId} aria-labelledby={`${fieldId}-label`}><SelectValue /></SelectTrigger><SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></FormControl>
 }
 
+function ScenarioJsonField({ name, label, initialJson, shape }) {
+  const initial = parseScenarioEditorJson(initialJson, shape)
+  const [value, setValue] = useState(() => initial.valid ? initial.value : shape === 'object' ? {} : [])
+  const [raw, setRaw] = useState(initialJson)
+  const [jsonError, setJsonError] = useState(initial.error)
+  const [jsonRevision, setJsonRevision] = useState(0)
+
+  function updateStructuredValue(nextValue) {
+    setValue(nextValue)
+    setRaw(JSON.stringify(nextValue, null, 2))
+    setJsonError('')
+  }
+
+  function updateJson(event) {
+    const nextRaw = event.target.value
+    const result = parseScenarioEditorJson(nextRaw, shape)
+    setRaw(nextRaw)
+    setJsonError(result.error)
+    if (result.valid) {
+      setValue(result.value)
+      setJsonRevision((revision) => revision + 1)
+    }
+  }
+
+  return <fieldset className="scenario-editor-group">
+    <legend>{label}</legend>
+    <input type="hidden" name={name} value={raw} readOnly />
+    {shape === 'object' && <ScenarioObjectFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} />}
+    {shape === 'forces' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} forceItems />}
+    {shape === 'strings' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} stringItems />}
+    <details className="advanced-fields scenario-json-advanced">
+      <summary>高级 JSON 编辑</summary>
+      <Field label={`${label} JSON`}><TextArea value={raw} onChange={updateJson} rows={5} spellCheck="false" aria-invalid={Boolean(jsonError)} /></Field>
+      {jsonError && <Callout variant="danger" title="JSON 尚未应用" description={jsonError} />}
+    </details>
+  </fieldset>
+}
+
+function ScenarioObjectFields({ value, onChange, label }) {
+  const entries = Object.entries(value)
+
+  function addField() {
+    let nextKey = `field_${entries.length + 1}`
+    while (Object.hasOwn(value, nextKey)) nextKey = `${nextKey}_1`
+    onChange(replaceObjectField(value, nextKey, ''))
+  }
+
+  return <div className="scenario-object-editor">
+    {entries.map(([key, fieldValue], index) => <div className="scenario-object-entry" key={index}>
+      <ScenarioObjectKey
+        fieldKey={key}
+        existingKeys={entries.map(([existingKey]) => existingKey)}
+        onCommit={(nextKey) => onChange(renameObjectField(value, key, nextKey))}
+      />
+      <ScenarioValueEditor
+        value={fieldValue}
+        label={`${label} ${key}`}
+        onChange={(nextValue) => onChange(replaceObjectField(value, key, nextValue))}
+      />
+      <IconButton type="button" icon={<X size={15} />} aria-label={`移除字段 ${key}`} title="移除字段" variant="tertiary" onClick={() => onChange(removeObjectField(value, key))} />
+    </div>)}
+    {!entries.length && <div className="empty-state scenario-editor-empty">尚未添加字段</div>}
+    <Button type="button" variant="secondary" size="small" iconLeft={<Plus size={15} />} onClick={addField}>添加字段</Button>
+  </div>
+}
+
+function ScenarioObjectKey({ fieldKey, existingKeys, onCommit }) {
+  const [draft, setDraft] = useState(fieldKey)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    setDraft(fieldKey)
+    setError('')
+  }, [fieldKey])
+
+  function commit(event) {
+    const nextKey = draft.trim()
+    const duplicate = nextKey !== fieldKey && existingKeys.includes(nextKey)
+    const nextError = !nextKey ? '字段名不能为空。' : duplicate ? '字段名不能重复。' : ''
+    setError(nextError)
+    event.currentTarget.setCustomValidity(nextError)
+    if (!nextError) onCommit(nextKey)
+  }
+
+  return <Field label="字段名称">
+    <Input
+      value={draft}
+      required
+      aria-invalid={Boolean(error)}
+      onChange={(event) => {
+        setDraft(event.target.value)
+        setError('')
+        event.currentTarget.setCustomValidity('')
+      }}
+      onBlur={commit}
+    />
+    {error && <span className="scenario-editor-error">{error}</span>}
+  </Field>
+}
+
+const scenarioValueTypeOptions = [
+  { value: 'string', label: '文本' },
+  { value: 'number', label: '数字' },
+  { value: 'boolean', label: '是 / 否' },
+  { value: 'null', label: '空值' },
+  { value: 'object', label: '对象' },
+  { value: 'array', label: '数组' },
+]
+
+function ScenarioValueEditor({ value, label, onChange }) {
+  const type = jsonValueType(value)
+
+  function changeType(nextType) {
+    const defaults = { string: '', number: 0, boolean: false, null: null, object: {}, array: [] }
+    onChange(defaults[nextType])
+  }
+
+  return <div className="scenario-value-editor">
+    <DropdownField label="值类型" value={type} onValueChange={changeType} options={scenarioValueTypeOptions} />
+    {type === 'string' && <Field label="字段值"><Input value={value} onChange={(event) => onChange(event.target.value)} /></Field>}
+    {type === 'number' && <ScenarioNumberInput value={value} onChange={onChange} />}
+    {type === 'boolean' && <DropdownField label="字段值" value={String(value)} onValueChange={(nextValue) => onChange(nextValue === 'true')} options={[{ value: 'true', label: '是' }, { value: 'false', label: '否' }]} />}
+    {type === 'null' && <span className="scenario-null-value">空值</span>}
+    {type === 'object' && <details className="scenario-nested-value">
+      <summary>编辑对象（{Object.keys(value).length} 个字段）</summary>
+      <ScenarioObjectFields value={value} onChange={onChange} label={label} />
+    </details>}
+    {type === 'array' && <details className="scenario-nested-value">
+      <summary>编辑数组（{value.length} 项）</summary>
+      <ScenarioArrayFields value={value} onChange={onChange} label={label} />
+    </details>}
+  </div>
+}
+
+function ScenarioNumberInput({ value, onChange }) {
+  const [draft, setDraft] = useState(String(value))
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    setDraft(String(value))
+    setError('')
+  }, [value])
+
+  return <Field label="字段值">
+    <Input
+      type="text"
+      inputMode="decimal"
+      value={draft}
+      required
+      aria-invalid={Boolean(error)}
+      onChange={(event) => {
+        const nextDraft = event.target.value
+        const parsed = parseScenarioNumberDraft(nextDraft)
+        const nextError = parsed.error
+        setDraft(nextDraft)
+        setError(nextError)
+        event.currentTarget.setCustomValidity(nextError)
+        if (parsed.valid) onChange(parsed.value)
+      }}
+    />
+    {error && <span className="scenario-editor-error">{error}</span>}
+  </Field>
+}
+
+function ScenarioArrayFields({ value, onChange, label, stringItems = false, forceItems = false }) {
+  function addItem() {
+    const next = stringItems ? '' : forceItems ? {} : null
+    onChange([...value, next])
+  }
+
+  return <div className={forceItems ? 'scenario-array-editor scenario-force-editor' : 'scenario-array-editor'}>
+    {value.map((item, index) => <div className={forceItems ? 'scenario-array-entry scenario-force-entry' : 'scenario-array-entry'} key={index}>
+      {forceItems
+        ? <>
+          <div className="scenario-force-heading"><strong>兵力记录 {index + 1}</strong><IconButton type="button" icon={<X size={15} />} aria-label={`移除兵力记录 ${index + 1}`} title="移除兵力记录" variant="tertiary" onClick={() => onChange(removeArrayItem(value, index))} /></div>
+          <ScenarioObjectFields value={item} onChange={(nextValue) => onChange(replaceArrayItem(value, index, nextValue))} label={`兵力记录 ${index + 1}`} />
+        </>
+        : stringItems
+          ? <>
+            <Field label={`${label} ${index + 1}`}><Input value={item} required onChange={(event) => onChange(replaceArrayItem(value, index, event.target.value))} /></Field>
+            <IconButton type="button" icon={<X size={15} />} aria-label={`移除${label} ${index + 1}`} title={`移除${label}`} variant="tertiary" onClick={() => onChange(removeArrayItem(value, index))} />
+          </>
+          : <>
+            <ScenarioValueEditor value={item} label={`${label} ${index + 1}`} onChange={(nextValue) => onChange(replaceArrayItem(value, index, nextValue))} />
+            <IconButton type="button" icon={<X size={15} />} aria-label={`移除数组项 ${index + 1}`} title="移除数组项" variant="tertiary" onClick={() => onChange(removeArrayItem(value, index))} />
+          </>}
+    </div>)}
+    {!value.length && <div className="empty-state scenario-editor-empty">尚未添加内容</div>}
+    <Button type="button" variant="secondary" size="small" iconLeft={<Plus size={15} />} onClick={addItem}>
+      {forceItems ? '添加兵力记录' : stringItems ? `添加${label}` : '添加数组项'}
+    </Button>
+  </div>
+}
+
 function Modal({ title, description, onClose, closeDisabled = false, className = '', children }) {
   return <DialogPrimitive.Root open onOpenChange={(open) => { if (!open && !closeDisabled) onClose() }}>
     <DialogPrimitive.Portal>
@@ -2880,6 +3122,7 @@ function DocumentDetailView({
       <div className="document-detail-meta">
         <span>{document.author || '作者未登记'}</span>
         <span>解析器 {document.parser_version || '未知'}</span>
+        <span>切片策略 {document.chunking_strategy_version || '历史未记录'}</span>
         <span>{document.source_format.toUpperCase()} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {document.chunks?.length ?? 0} 个片段</span>
         <span>目标 {document.chunk_min_characters}–{document.chunk_max_characters} 字符 · 实际 {chunks.length ? `${chunkStats.minLength}–${chunkStats.maxLength}` : '无'} · 重叠 {chunks.length ? (chunkStats.minOverlap === chunkStats.maxOverlap ? chunkStats.maxOverlap : `${chunkStats.minOverlap}–${chunkStats.maxOverlap}`) : '无'}</span>
         {document.text_encoding && <span>{document.text_encoding}</span>}

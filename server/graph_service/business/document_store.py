@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
     DOCUMENT_INTEGRITY_REPORT_VERSION,
     CorpusScope,
     DocumentChunk,
@@ -253,6 +254,7 @@ class DocumentStore:
                     current_chunk_min_characters=document.chunk_min_characters,
                     current_chunk_max_characters=document.chunk_max_characters,
                     current_chunk_overlap_characters=document.chunk_overlap_characters,
+                    current_chunking_strategy_version=document.chunking_strategy_version,
                 )
                 if current_preview_digest != expected_preview_sha256:
                     raise DocumentChunkProfilePreconditionError(
@@ -270,6 +272,7 @@ class DocumentStore:
                             'chunk_min_characters': chunk_min_characters,
                             'chunk_max_characters': chunk_max_characters,
                             'chunk_overlap_characters': chunk_overlap_characters,
+                            'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
                             'chunks': chunk_source_blocks(
                                 document.source_blocks,
                                 scope=scope,
@@ -277,6 +280,7 @@ class DocumentStore:
                                 max_characters=chunk_max_characters,
                                 overlap_characters=chunk_overlap_characters,
                                 min_characters=chunk_min_characters,
+                                chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
                             ),
                         }
                     ).model_dump()
@@ -384,6 +388,7 @@ class DocumentStore:
                     update={
                         'pages': pages,
                         'source_blocks': source_blocks,
+                        'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
                         'integrity_report': build_document_integrity_report(
                             document.integrity_report.declared_page_count
                             if document.integrity_report
@@ -402,6 +407,7 @@ class DocumentStore:
                             max_characters=document.chunk_max_characters,
                             overlap_characters=document.chunk_overlap_characters,
                             min_characters=document.chunk_min_characters,
+                            chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
                         ),
                     }
                 )

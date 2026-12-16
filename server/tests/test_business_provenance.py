@@ -35,6 +35,7 @@ def provenance_fixture():
             ),
         ),
         parser_version='parser-v1',
+        chunking_strategy_version='recursive-boundaries-v2',
         enrichment_model_ids=('vision-v1',),
     )
     document = SimpleNamespace(
@@ -61,6 +62,7 @@ def provenance_fixture():
             'page_start': 3,
             'page_end': 4,
             'parser_version': 'parser-v1',
+            'chunking_strategy_version': 'recursive-boundaries-v2',
             'enrichment_model_ids': ['vision-v1'],
             'business_ingestion_status': 'completed',
         },
@@ -80,6 +82,7 @@ def test_verified_episode_reference_requires_exact_registered_chunk():
     assert reference.page_start == 3
     assert reference.page_end == 4
     assert reference.excerpt == TEXT
+    assert reference.chunking_strategy_version == 'recursive-boundaries-v2'
 
 
 @pytest.mark.parametrize(
@@ -90,6 +93,7 @@ def test_verified_episode_reference_requires_exact_registered_chunk():
         ('page_start', 2),
         ('page_end', 5),
         ('parser_version', 'other-parser'),
+        ('chunking_strategy_version', 'different-chunker'),
         ('enrichment_model_ids', ['other-vision']),
         ('business_ingestion_status', 'processing'),
     ],
@@ -98,9 +102,7 @@ def test_verified_episode_reference_rejects_mismatched_metadata(field, value):
     episode, store, _ = provenance_fixture()
     episode.episode_metadata[field] = value
 
-    assert verified_episode_reference(
-        episode, document_store=store, graph_scope='graph'
-    ) is None
+    assert verified_episode_reference(episode, document_store=store, graph_scope='graph') is None
 
 
 def test_verified_episode_reference_rejects_mismatched_episode_identity_or_content():
@@ -119,9 +121,12 @@ def test_verified_episode_reference_rejects_incomplete_or_unauthorized_documents
     assert verified_episode_reference(episode, document_store=store, graph_scope='graph') is None
 
     episode, store, _ = provenance_fixture()
-    assert verified_episode_reference(
-        episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'other'}
-    ) is None
+    assert (
+        verified_episode_reference(
+            episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'other'}
+        )
+        is None
+    )
 
 
 def test_verified_episode_reference_rejects_modified_stored_chunk():

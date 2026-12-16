@@ -751,6 +751,7 @@ class GenerationService:
                     chunk_id=source.chunk_id,
                     chunk_sha256=source.chunk_sha256,
                     parser_version=source.parser_version,
+                    chunking_strategy_version=source.chunking_strategy_version,
                     enrichment_model_ids=source.enrichment_model_ids,
                     episode_source_ids=tuple(reference.source_id for reference in source_refs),
                     relation_name=edge.name,

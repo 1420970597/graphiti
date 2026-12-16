@@ -10,8 +10,10 @@ import pymupdf as fitz
 import pytest
 import pytest_asyncio
 from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
     CorpusScope,
     DocumentManifest,
+    LEGACY_CHUNKING_STRATEGY_VERSION,
     PageContent,
     chunk_pages,
     sha256_bytes,
@@ -462,6 +464,10 @@ async def test_chunk_profile_preview_is_read_only(client, document_store):
     assert len(preview.json()['chunks']) > 1
     assert len(preview.json()['source_blocks_sha256']) == 64
     assert len(preview.json()['preview_sha256']) == 64
+    assert preview.json()['chunking_strategy_version'] == 'recursive-boundaries-v2'
+    assert {chunk['chunking_strategy_version'] for chunk in preview.json()['chunks']} == {
+        'recursive-boundaries-v2'
+    }
     assert after_payload == before_payload
     assert stored is not None
     assert stored.chunk_max_characters == 4_000
@@ -500,7 +506,11 @@ async def test_chunk_profile_adoption_rechunks_without_changing_sources(client, 
     assert result.chunk_min_characters == 80
     assert result.chunk_max_characters == 256
     assert result.chunk_overlap_characters == 32
+    assert result.chunking_strategy_version == 'recursive-boundaries-v2'
     assert len(result.chunks) == len(preview.json()['chunks']) > len(before.chunks)
+    assert {chunk.chunking_strategy_version for chunk in result.chunks} == {
+        'recursive-boundaries-v2'
+    }
     assert result.pages == before.pages
     assert result.source_blocks == before.source_blocks
     assert result.storage_key == before.storage_key
@@ -1678,6 +1688,48 @@ async def test_page_enrichment_compare_and_swap_preserves_newer_page_state(clien
     assert persisted is False
     assert persisted_document.pages[0] == completed_page
     assert document_store.get(document_id).pages[0] == completed_page
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_migrates_legacy_chunking_strategy(client, document_store):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('legacy-page.pdf', _text_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    current = document_store.get(document_id)
+    assert current is not None
+    legacy = current.model_copy(
+        update={
+            'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION,
+            'chunks': [
+                chunk.model_copy(
+                    update={'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION}
+                )
+                for chunk in current.chunks
+            ],
+        }
+    )
+    document_store.update(legacy)
+
+    enriched_page = current.pages[0].model_copy(update={'text': 'Updated page text.'})
+    updated, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=current.pages[0],
+        page=enriched_page,
+    )
+
+    assert persisted is True
+    assert updated.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
+    assert {chunk.chunking_strategy_version for chunk in updated.chunks} == {
+        CHUNKING_STRATEGY_VERSION
+    }
+    assert document_store.get(document_id).chunking_strategy_version == CHUNKING_STRATEGY_VERSION
 
 
 @pytest.mark.asyncio

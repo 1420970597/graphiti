@@ -239,6 +239,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
                 chunk_id='book:chunk:2',
                 chunk_sha256='b' * 64,
                 parser_version='pdf-parser-v1',
+                chunking_strategy_version='recursive-boundaries-v2',
                 enrichment_model_ids=('vision-v1',),
                 episode_source_ids=('episode-1', 'episode-2'),
             )
@@ -275,6 +276,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert evidence['chunk_id'] == 'book:chunk:2'
     assert evidence['chunk_sha256'] == 'b' * 64
     assert evidence['parser_version'] == 'pdf-parser-v1'
+    assert evidence['chunking_strategy_version'] == 'recursive-boundaries-v2'
     assert evidence['enrichment_model_ids'] == ['vision-v1']
     assert evidence['episode_source_ids'] == ['episode-1', 'episode-2']
     exported_locators = json.loads(evidence['source_locators_json'])

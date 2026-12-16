@@ -669,6 +669,7 @@ async def export_dataset(
             'graph_scope': document.group_id,
             'file_sha256': document.file_sha256,
             'parser_version': document.parser_version,
+            'chunking_strategy_version': document.chunking_strategy_version,
         }
         for document in sorted(source_documents.values(), key=lambda item: item.document_id)
     ]
@@ -1006,6 +1007,7 @@ def _require_sample_scope(
             and reference.chunk_id == evidence.chunk_id
             and reference.chunk_sha256 == evidence.chunk_sha256
             and reference.parser_version == evidence.parser_version
+            and reference.chunking_strategy_version == evidence.chunking_strategy_version
             and reference.enrichment_model_ids == evidence.enrichment_model_ids
         ]
         if (
