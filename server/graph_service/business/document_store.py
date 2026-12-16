@@ -5,13 +5,11 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
-
-from pydantic import Field
+from typing import Literal, TypedDict
 
 from business_core.documents import (
-    CorpusScope,
     DOCUMENT_INTEGRITY_REPORT_VERSION,
+    CorpusScope,
     DocumentChunk,
     DocumentIntegrityReport,
     DocumentManifest,
@@ -22,6 +20,13 @@ from business_core.documents import (
     chunk_source_blocks,
     source_blocks_from_pages,
     source_blocks_sha256,
+)
+from pydantic import Field
+
+from graph_service.business.graph_extraction_profiles import (
+    DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
+    GraphExtractionProfile,
+    profile_sha256,
 )
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 
@@ -50,6 +55,21 @@ class DocumentIngestionPreconditionError(ValueError):
 
 class DocumentChunkProfilePreconditionError(ValueError):
     """Raised when a proposed chunk profile targets a stale or locked document."""
+
+
+class GraphExtractionProfileSnapshot(TypedDict):
+    version: int | None
+    sha256: str
+    profile: dict[str, object] | None
+
+
+class GraphExtractionProfileState(TypedDict):
+    profile_version: int | None
+    profile_hash: str | None
+    profile: dict[str, object] | None
+    pinned: bool
+    locked: bool
+    history: list[dict[str, object]]
 
 
 class DocumentStore:
@@ -84,6 +104,39 @@ class DocumentStore:
                 dimension INTEGER NOT NULL,
                 created_at TEXT NOT NULL
             )"""
+        )
+        self._connection.execute(
+            """CREATE TABLE IF NOT EXISTS business_graph_extraction_profiles (
+                group_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                profile_hash TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(group_id, version)
+            )"""
+        )
+        self._migrate_graph_extraction_profile_hash_uniqueness()
+        self._connection.execute(
+            """CREATE TABLE IF NOT EXISTS business_graph_extraction_profile_pins (
+                group_id TEXT PRIMARY KEY,
+                version INTEGER,
+                profile_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        self._connection.execute(
+            """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_update
+            BEFORE UPDATE ON business_graph_extraction_profiles
+            BEGIN
+                SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
+            END"""
+        )
+        self._connection.execute(
+            """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_delete
+            BEFORE DELETE ON business_graph_extraction_profiles
+            BEGIN
+                SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
+            END"""
         )
         self._migrate_integrity_reports()
         self._connection.commit()
@@ -421,6 +474,243 @@ class DocumentStore:
                 ),
             )
             self._connection.commit()
+
+    def get_graph_extraction_profile(self, group_id: str) -> GraphExtractionProfileState:
+        """Return the pinned profile, or the latest draft profile before graph writes begin."""
+
+        with self._lock:
+            pin = self._connection.execute(
+                'SELECT version, profile_hash FROM business_graph_extraction_profile_pins '
+                'WHERE group_id = ?',
+                (group_id,),
+            ).fetchone()
+            version = pin['version'] if pin else None
+            if pin and version is None:
+                row = None
+            elif pin:
+                row = self._connection.execute(
+                    'SELECT version, profile_hash, payload, created_at '
+                    'FROM business_graph_extraction_profiles WHERE group_id = ? AND version = ?',
+                    (group_id, version),
+                ).fetchone()
+            else:
+                row = self._connection.execute(
+                    'SELECT version, profile_hash, payload, created_at '
+                    'FROM business_graph_extraction_profiles WHERE group_id = ? '
+                    'ORDER BY version DESC LIMIT 1',
+                    (group_id,),
+                ).fetchone()
+            history_rows = self._connection.execute(
+                'SELECT version, profile_hash, created_at '
+                'FROM business_graph_extraction_profiles WHERE group_id = ? ORDER BY version DESC',
+                (group_id,),
+            ).fetchall()
+            previously_ingested = self._scope_has_ingestion(group_id)
+            return {
+                'profile_version': row['version'] if row else None,
+                'profile_hash': row['profile_hash']
+                if row
+                else (pin['profile_hash'] if pin else None),
+                'profile': json.loads(row['payload']) if row else None,
+                'pinned': pin is not None,
+                'locked': pin is not None or previously_ingested,
+                'history': [dict(history_row) for history_row in history_rows],
+            }
+
+    def get_graph_extraction_profile_snapshot(
+        self, group_id: str
+    ) -> GraphExtractionProfileSnapshot:
+        profile = self.get_graph_extraction_profile(group_id)
+        version = profile['profile_version']
+        profile_hash = profile['profile_hash']
+        snapshot = profile['profile']
+        return {
+            'version': version,
+            'sha256': profile_hash or DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
+            'profile': snapshot,
+        }
+
+    def create_graph_extraction_profile(
+        self, group_id: str, profile: GraphExtractionProfile
+    ) -> GraphExtractionProfileState:
+        """Persist a new profile version while the graph scope is still editable."""
+
+        profile_hash = profile_sha256(profile)
+        payload = json.dumps(
+            profile.model_dump(mode='json'),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                if self._scope_is_locked(group_id):
+                    raise ValueError(
+                        'graph scope is already pinned or contains ingested data; '
+                        'use a new graph scope to change extraction configuration'
+                    )
+                existing = self._connection.execute(
+                    'SELECT version, profile_hash, payload, created_at '
+                    'FROM business_graph_extraction_profiles WHERE group_id = ? '
+                    'ORDER BY version DESC LIMIT 1',
+                    (group_id,),
+                ).fetchone()
+                if existing and existing['profile_hash'] == profile_hash:
+                    self._connection.commit()
+                    return {
+                        'profile_version': existing['version'],
+                        'profile_hash': existing['profile_hash'],
+                        'profile': json.loads(existing['payload']),
+                        'pinned': False,
+                        'locked': False,
+                        'history': self._graph_extraction_profile_history(group_id),
+                    }
+                row = self._connection.execute(
+                    'SELECT COALESCE(MAX(version), 0) AS latest_version '
+                    'FROM business_graph_extraction_profiles WHERE group_id = ?',
+                    (group_id,),
+                ).fetchone()
+                version = row['latest_version'] + 1
+                created_at = datetime.now(UTC).isoformat()
+                self._connection.execute(
+                    'INSERT INTO business_graph_extraction_profiles '
+                    '(group_id, version, profile_hash, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+                    (group_id, version, profile_hash, payload, created_at),
+                )
+                self._connection.commit()
+                return {
+                    'profile_version': version,
+                    'profile_hash': profile_hash,
+                    'profile': json.loads(payload),
+                    'pinned': False,
+                    'locked': False,
+                    'history': self._graph_extraction_profile_history(group_id),
+                }
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def claim_graph_extraction_profile(
+        self, *, group_id: str, version: int | None, profile_hash: str
+    ) -> None:
+        """Pin the selected immutable profile before an ingestion job is accepted."""
+
+        if version is None:
+            if profile_hash != DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH:
+                raise ValueError('default graph extraction profile snapshot is invalid')
+        else:
+            with self._lock:
+                stored = self._connection.execute(
+                    'SELECT profile_hash FROM business_graph_extraction_profiles '
+                    'WHERE group_id = ? AND version = ?',
+                    (group_id, version),
+                ).fetchone()
+            if stored is None or stored['profile_hash'] != profile_hash:
+                raise ValueError('graph extraction profile changed after this job was queued')
+
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT version, profile_hash '
+                    'FROM business_graph_extraction_profile_pins WHERE group_id = ?',
+                    (group_id,),
+                ).fetchone()
+                if existing:
+                    if existing['version'] != version or existing['profile_hash'] != profile_hash:
+                        raise ValueError(
+                            'graph scope is pinned to a different extraction profile; '
+                            'use a new graph scope or rebuild the existing graph'
+                        )
+                    self._connection.commit()
+                    return
+                latest = self._connection.execute(
+                    'SELECT MAX(version) AS latest_version '
+                    'FROM business_graph_extraction_profiles WHERE group_id = ?',
+                    (group_id,),
+                ).fetchone()
+                if latest['latest_version'] != version:
+                    raise ValueError('graph extraction profile changed after this job was queued')
+                if self._scope_has_ingestion(group_id) and version is not None:
+                    raise ValueError(
+                        'graph scope contains data without a recorded extraction profile; '
+                        'only the default extraction profile can continue this graph scope; '
+                        'use a new graph scope to apply a custom profile'
+                    )
+                self._connection.execute(
+                    'INSERT INTO business_graph_extraction_profile_pins '
+                    '(group_id, version, profile_hash, created_at) VALUES (?, ?, ?, ?)',
+                    (group_id, version, profile_hash, datetime.now(UTC).isoformat()),
+                )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def _scope_has_ingestion(self, group_id: str) -> bool:
+        rows = self._connection.execute(
+            'SELECT payload FROM business_documents WHERE group_id = ?', (group_id,)
+        ).fetchall()
+        return any(
+            StoredDocument.model_validate_json(row['payload']).ingest_status != 'not_started'
+            for row in rows
+        )
+
+    def _migrate_graph_extraction_profile_hash_uniqueness(self) -> None:
+        indexes = self._connection.execute(
+            "PRAGMA index_list('business_graph_extraction_profiles')"
+        ).fetchall()
+        if not any(index['unique'] and index['origin'] == 'u' for index in indexes):
+            return
+
+        self._connection.execute('BEGIN IMMEDIATE')
+        try:
+            self._connection.execute(
+                'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_update'
+            )
+            self._connection.execute(
+                'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_delete'
+            )
+            self._connection.execute(
+                'ALTER TABLE business_graph_extraction_profiles '
+                'RENAME TO business_graph_extraction_profiles_legacy'
+            )
+            self._connection.execute(
+                """CREATE TABLE business_graph_extraction_profiles (
+                    group_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    profile_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(group_id, version)
+                )"""
+            )
+            self._connection.execute(
+                'INSERT INTO business_graph_extraction_profiles '
+                'SELECT group_id, version, profile_hash, payload, created_at '
+                'FROM business_graph_extraction_profiles_legacy'
+            )
+            self._connection.execute('DROP TABLE business_graph_extraction_profiles_legacy')
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+
+    def _scope_is_locked(self, group_id: str) -> bool:
+        pin = self._connection.execute(
+            'SELECT 1 FROM business_graph_extraction_profile_pins WHERE group_id = ?',
+            (group_id,),
+        ).fetchone()
+        return pin is not None or self._scope_has_ingestion(group_id)
+
+    def _graph_extraction_profile_history(self, group_id: str) -> list[dict[str, object]]:
+        rows = self._connection.execute(
+            'SELECT version, profile_hash, created_at '
+            'FROM business_graph_extraction_profiles WHERE group_id = ? ORDER BY version DESC',
+            (group_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def list(self, corpus_id: str | None = None) -> list[StoredDocument]:
         with self._lock:

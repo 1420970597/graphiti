@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from graph_service.business import worker as worker_module
 from graph_service.business.generation import DatasetSampleRepository, GenerationRequest
+from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.jobs import JobStatus, LeaseLostError, SQLiteJobQueue
 from graph_service.business.models import (
     ScenarioInstanceCreate,
@@ -52,7 +53,12 @@ class FakeGraph:
         return SimpleNamespace(
             edges=[
                 SimpleNamespace(
-                    uuid='edge-1', fact='Entity A relates to Entity B.', episodes=[episode_id]
+                    uuid='edge-1',
+                    name='RELATED_TO',
+                    fact='Entity A relates to Entity B.',
+                    source_node_uuid='entity-a',
+                    target_node_uuid='entity-b',
+                    episodes=[episode_id],
                 )
             ],
             episodes=[
@@ -176,6 +182,45 @@ def setup_job(
     job = queue.enqueue('dataset_generation', payload, max_attempts=max_attempts)
     samples = DatasetSampleRepository(repository)
     graph = FakeGraph(with_evidence=with_evidence, on_search=on_search)
+    if with_evidence:
+        episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
+        source_reference = EvidenceRef(
+            kind='episode',
+            source_id=episode_id,
+            document_id='book-1',
+            source_title='Public book',
+            page_start=8,
+            page_end=8,
+            source_locators=(
+                SourceLocator(
+                    kind='pdf_page',
+                    block_start=0,
+                    block_end=0,
+                    page_start=8,
+                    page_end=8,
+                ),
+            ),
+            excerpt=CHUNK_TEXT,
+            file_sha256=FILE_HASH,
+            chunk_id=CHUNK_ID,
+            chunk_sha256=hashlib.sha256(CHUNK_TEXT.encode()).hexdigest(),
+            parser_version='test-parser-v1',
+        )
+        repository.save_graph_relation_review(
+            graph_scope='books-graph',
+            edge_uuid='edge-1',
+            status='supported',
+            reviewer='test-reviewer',
+            note='Verified test relation against the source excerpt.',
+            evidence_sha256=relation_evidence_hash(
+                'Entity A relates to Entity B.',
+                [source_reference],
+                edge_uuid='edge-1',
+                edge_name='RELATED_TO',
+                source_node_uuid='entity-a',
+                target_node_uuid='entity-b',
+            ),
+        )
     settings = FakeSettings()
     settings.business_worker_concurrency = worker_concurrency
     worker = BusinessJobWorker(

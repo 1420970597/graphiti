@@ -9,6 +9,7 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
 
 from graph_service.business.document_store import StoredDocument
+from graph_service.business.graph_extraction_profiles import GraphExtractionProfile, profile_sha256
 from graph_service.business.graph_ingestion import ingest_document_chunk
 from graph_service.zep_graphiti import ZepGraphiti
 
@@ -32,11 +33,13 @@ class FakeGraphiti:
         self.episode_store = FakeEpisodeStore()
         self.nodes = SimpleNamespace(episode=self.episode_store)
         self.fail_next_add = True
+        self.add_episode_arguments = {}
 
     async def retrieve_episodes(self, *_args, **_kwargs):
         return []
 
     async def add_episode(self, *, uuid: str, **_kwargs):
+        self.add_episode_arguments = _kwargs
         if self.fail_next_add:
             self.fail_next_add = False
             raise RuntimeError('interrupted graph write')
@@ -117,3 +120,65 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
         'business_ingestion_status': 'completed',
         'ingest_job_id': 'ingest-job-retry',
     }
+
+
+@pytest.mark.asyncio
+async def test_ingestion_passes_pinned_profile_to_graphiti() -> None:
+    graphiti = FakeGraphiti()
+    graphiti.fail_next_add = False
+    profile = GraphExtractionProfile.model_validate(
+        {
+            'entities': [{'name': 'Person', 'description': 'A named person.'}],
+            'edges': [{'name': 'KNOWS', 'description': 'A direct acquaintance relation.'}],
+            'edge_type_map': [
+                {'source_type': 'Person', 'target_type': 'Person', 'edge_types': ['KNOWS']}
+            ],
+            'custom_extraction_instructions': 'Extract explicitly stated relationships.',
+        }
+    )
+    document = SimpleNamespace(
+        document_id='public-book-1',
+        file_name='public-book.pdf',
+        title='Public book',
+        file_sha256='a' * 64,
+    )
+    chunk = SimpleNamespace(
+        chunk_id='public-books:public-book-1:0',
+        page_start=4,
+        page_end=5,
+        parser_version='pymupdf-text-v1',
+        enrichment_model_ids=(),
+        group_id='public-books-graph',
+        text='A relationship described across two pages.',
+        source_locators=(
+            SourceLocator(
+                kind='pdf_page',
+                block_start=0,
+                block_end=1,
+                page_start=4,
+                page_end=5,
+            ),
+        ),
+    )
+
+    result = await ingest_document_chunk(
+        cast(ZepGraphiti, graphiti),
+        cast(StoredDocument, document),
+        cast(DocumentChunk, chunk),
+        extraction_profile=profile,
+        extraction_profile_version=3,
+        extraction_profile_hash=profile_sha256(profile),
+    )
+
+    assert result is not None
+    assert graphiti.add_episode_arguments['entity_types']['Person'].__doc__ == 'A named person.'
+    assert graphiti.add_episode_arguments['edge_types']['KNOWS'].__doc__ == (
+        'A direct acquaintance relation.'
+    )
+    assert graphiti.add_episode_arguments['edge_type_map'] == {('Person', 'Person'): ['KNOWS']}
+    assert graphiti.add_episode_arguments['custom_extraction_instructions'] == (
+        'Extract explicitly stated relationships.'
+    )
+    episode = graphiti.episode_store.episodes[result[0]]
+    assert episode.episode_metadata['graph_extraction_profile_version'] == 3
+    assert episode.episode_metadata['graph_extraction_profile_hash'] == profile_sha256(profile)

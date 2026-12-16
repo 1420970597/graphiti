@@ -14,7 +14,9 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.document_store import GraphExtractionProfileState
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.router import BusinessRepositoryDep
@@ -105,6 +107,13 @@ class GraphSearchResult(BaseModel):
     note: str
 
 
+class GraphExtractionProfileRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    graph_scope: str = Field(min_length=1, max_length=200)
+    profile: GraphExtractionProfile
+
+
 def _review_source_references(evidence: list[GraphEvidence]) -> list[EvidenceRef]:
     return [
         EvidenceRef(
@@ -130,6 +139,54 @@ def authorize_graph_scope(
 ) -> str:
     require_graph_scope(principal, graph_scope)
     return graph_scope
+
+
+@router.get('/graph/extraction-profile')
+async def get_graph_extraction_profile(
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    document_store: DocumentStoreDep,
+) -> dict[str, object]:
+    return _extraction_profile_response(document_store.get_graph_extraction_profile(graph_scope))
+
+
+@router.post(
+    '/graph/extraction-profile',
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def create_graph_extraction_profile(
+    request: GraphExtractionProfileRequest,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> dict[str, object]:
+    require_graph_scope(principal, request.graph_scope)
+    try:
+        result = document_store.create_graph_extraction_profile(
+            request.graph_scope, request.profile
+        )
+        return _extraction_profile_response(result)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _extraction_profile_response(value: GraphExtractionProfileState) -> dict[str, object]:
+    history = value.get('history', [])
+    history_items = history if isinstance(history, list) else []
+    return {
+        'profile': value.get('profile'),
+        'version': value.get('profile_version'),
+        'sha256': value.get('profile_hash'),
+        'pinned': value.get('pinned', False),
+        'locked': value.get('locked', False),
+        'history': [
+            {
+                'version': item.get('version'),
+                'sha256': item.get('profile_hash'),
+                'created_at': item.get('created_at'),
+            }
+            for item in history_items
+            if isinstance(item, dict)
+        ],
+    }
 
 
 @router.get('/graph/search', response_model=GraphSearchResult)

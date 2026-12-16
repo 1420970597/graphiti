@@ -115,7 +115,18 @@ and [EasyDataset text splitting](https://docs.easy-dataset.com/ed/en/advanced/ed
 chosen for Graphiti episode extraction and provenance. PDF, DOC, DOCX, TXT, and Markdown parser paths are implemented.
 DOCX currently extracts document body text, headings, lists, and table rows but omits images, headers, footers, and
 footnotes. Legacy DOC uses antiword text conversion and cannot guarantee page or table layout. Real-file verification
-for DOC and DOCX, complex PDF layouts, and chunk boundary quality remains incomplete. The business application is in active development. Its user and job metadata currently use SQLite and the deployment
+for DOC and DOCX, complex PDF layouts, and chunk boundary quality remains incomplete.
+
+Graph administrators can define versioned entity and relation types, identity properties, structured attributes,
+endpoint mappings, and extraction instructions in the graph workspace. An ingestion job records the exact profile
+version and hash it uses. The first accepted ingestion job pins its profile before queueing, so concurrently accepted
+jobs cannot depend on worker scheduling to choose a schema. Later schema changes require a new graph scope. Existing
+legacy scopes with graph data but no recorded profile can continue using the default Graphiti extraction profile,
+but cannot adopt a custom profile; create a new graph scope to use one. Graphiti uses endpoint mappings as extraction
+guidance and does not guarantee that every extracted relation conforms to them. Human review and evidence-based
+quality evaluation remain necessary.
+
+The business application is in active development. Its user and job metadata currently use SQLite and the deployment
 configuration is intended for single-node evaluation, without high availability. Multi-turn generation and
 dataset-wide quality evaluation are future work. Retrieval reports evidence returned for a query and does not claim
 complete graph coverage. Real-book testing includes cross-document retrieval from selected excerpts and completed

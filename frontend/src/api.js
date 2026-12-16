@@ -328,6 +328,16 @@ export const documentsApi = {
 }
 
 export const graphApi = {
+  getExtractionProfile(graphScope) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope })
+    return request(`/graph/extraction-profile?${parameters}`)
+  },
+  createExtractionProfile(graphScope, profile) {
+    return request('/graph/extraction-profile', {
+      method: 'POST',
+      body: JSON.stringify({ graph_scope: graphScope, profile }),
+    })
+  },
   search(graphScope, query, limit = 10) {
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
     return request(`/graph/search?${parameters}`)

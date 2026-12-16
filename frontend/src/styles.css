@@ -247,6 +247,10 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-search-toolbar .field-control { min-width: 180px; flex: 1; }
 .graph-feedback { padding: 12px 14px 0; }
 .graph-empty-state { margin: 12px 14px; }
+.extraction-profile-panel { display: grid; gap: 13px; }
+.extraction-profile-panel .panel-heading { margin: 0; }
+.extraction-profile-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; padding: 9px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: #586669; font-size: 11px; }
+.extraction-profile-meta code { color: #405053; overflow-wrap: anywhere; }
 .graph-result-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 13px 15px; border-bottom: 1px solid var(--line); color: #4f5e61; font-size: 12px; }
 .graph-result-summary strong { color: var(--ink); font-size: 14px; }
 .graph-result-summary span { margin-left: auto; color: var(--muted); overflow-wrap: anywhere; }

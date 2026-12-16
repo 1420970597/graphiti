@@ -8,6 +8,10 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 
 from graph_service.business.document_store import StoredDocument
+from graph_service.business.graph_extraction_profiles import (
+    GraphExtractionProfile,
+    profile_to_graphiti_arguments,
+)
 from graph_service.zep_graphiti import ZepGraphiti
 
 _VECTOR_DIMENSION_QUERIES = (
@@ -30,9 +34,7 @@ async def validate_graph_embedding_dimension(
     for query in _VECTOR_DIMENSION_QUERIES:
         records, _, _ = await graphiti.driver.execute_query(query, group_id=group_id)
         dimensions.update(
-            record['dimension']
-            for record in records
-            if isinstance(record.get('dimension'), int)
+            record['dimension'] for record in records if isinstance(record.get('dimension'), int)
         )
 
     incompatible = sorted(dimension for dimension in dimensions if dimension != expected_dimension)
@@ -50,6 +52,9 @@ async def ingest_document_chunk(
     chunk: DocumentChunk,
     *,
     ingestion_job_id: str | None = None,
+    extraction_profile: GraphExtractionProfile | None = None,
+    extraction_profile_version: int | None = None,
+    extraction_profile_hash: str | None = None,
 ) -> tuple[str, int, int] | None:
     """Ingest one source chunk into a stable, provenance-bearing Graphiti episode."""
     episode_uuid = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
@@ -75,6 +80,9 @@ async def ingest_document_chunk(
         'enrichment_model_ids': list(chunk.enrichment_model_ids),
         'business_ingestion_status': 'processing',
     }
+    if extraction_profile_hash is not None:
+        metadata['graph_extraction_profile_version'] = extraction_profile_version
+        metadata['graph_extraction_profile_hash'] = extraction_profile_hash
     if ingestion_job_id is not None:
         metadata['ingest_job_id'] = ingestion_job_id
 
@@ -123,6 +131,7 @@ async def ingest_document_chunk(
         previous_episode_uuids=[
             previous.uuid for previous in previous_episodes if previous.uuid != episode_uuid
         ],
+        **profile_to_graphiti_arguments(extraction_profile),
         group_id=chunk.group_id,
     )
     result.episode.episode_metadata = {

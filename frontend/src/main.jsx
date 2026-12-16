@@ -28,6 +28,12 @@ import {
 } from './api.js'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
+  EMPTY_EXTRACTION_PROFILE,
+  isCurrentExtractionProfileRequest,
+  normalizeExtractionProfileResponse,
+  parseExtractionProfileDraft,
+} from './graph-extraction-profile.js'
+import {
   isCurrentChunkProfileRequest,
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
@@ -322,6 +328,21 @@ function App() {
   const [detailPageOffset, setDetailPageOffset] = useState(0)
   const [selectedDetailPageNumber, setSelectedDetailPageNumber] = useState(1)
   const [graphScope, setGraphScope] = useState('public-books')
+  const [extractionProfileDraft, setExtractionProfileDraft] = useState({
+    schemaVersion: '1',
+    entities: '',
+    edges: '',
+    edgeTypeMap: '',
+    instructions: EMPTY_EXTRACTION_PROFILE.custom_extraction_instructions,
+  })
+  const [extractionProfileMeta, setExtractionProfileMeta] = useState(null)
+  const [extractionProfileState, setExtractionProfileState] = useState({ loading: false, error: '' })
+  const [extractionProfileSaving, setExtractionProfileSaving] = useState(false)
+  const [extractionProfileError, setExtractionProfileError] = useState('')
+  const extractionProfileRequest = useRef(0)
+  const extractionProfileSaveRequest = useRef(0)
+  const extractionProfileScope = useRef(graphScope)
+  extractionProfileScope.current = graphScope
   const [graphQuery, setGraphQuery] = useState('')
   const [graphResults, setGraphResults] = useState(null)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
@@ -850,6 +871,102 @@ function App() {
       setGraphState({ loading: false, error: error.message })
     }
   }
+
+  function applyExtractionProfileResponse(response) {
+    const normalized = normalizeExtractionProfileResponse(response)
+    setExtractionProfileMeta(normalized)
+    if (!normalized?.profile) {
+      setExtractionProfileDraft({
+        schemaVersion: '1',
+        entities: '',
+        edges: '',
+        edgeTypeMap: '',
+        instructions: EMPTY_EXTRACTION_PROFILE.custom_extraction_instructions,
+      })
+      return
+    }
+    setExtractionProfileDraft({
+      schemaVersion: String(normalized.profile.schema_version),
+      entities: JSON.stringify(normalized.profile.entities, null, 2),
+      edges: JSON.stringify(normalized.profile.edges, null, 2),
+      edgeTypeMap: JSON.stringify(normalized.profile.edge_type_map, null, 2),
+      instructions: normalized.profile.custom_extraction_instructions,
+    })
+  }
+
+  async function reloadExtractionProfile() {
+    const scope = graphScope.trim()
+    if (!scope) {
+      setExtractionProfileState({ loading: false, error: '请先填写图谱范围。' })
+      return
+    }
+    const requestId = ++extractionProfileRequest.current
+    setExtractionProfileState({ loading: true, error: '' })
+    setExtractionProfileError('')
+    try {
+      const result = await graphApi.getExtractionProfile(scope)
+      if (extractionProfileRequest.current !== requestId) return
+      applyExtractionProfileResponse(result)
+      setExtractionProfileState({ loading: false, error: '' })
+    } catch (error) {
+      if (extractionProfileRequest.current === requestId) {
+        setExtractionProfileMeta(null)
+        setExtractionProfileDraft({
+          schemaVersion: '1',
+          entities: '',
+          edges: '',
+          edgeTypeMap: '',
+          instructions: EMPTY_EXTRACTION_PROFILE.custom_extraction_instructions,
+        })
+        setExtractionProfileState({ loading: false, error: error.message })
+      }
+    }
+  }
+
+  async function createExtractionProfile(event) {
+    event.preventDefault()
+    const scope = graphScope.trim()
+    if (!scope) {
+      setExtractionProfileError('请先填写图谱范围。')
+      return
+    }
+    const requestId = ++extractionProfileSaveRequest.current
+    setExtractionProfileSaving(true)
+    setExtractionProfileError('')
+    try {
+      const profile = parseExtractionProfileDraft(extractionProfileDraft)
+      const result = await graphApi.createExtractionProfile(scope, profile)
+      if (!isCurrentExtractionProfileRequest(
+        scope,
+        extractionProfileScope.current,
+        requestId,
+        extractionProfileSaveRequest.current,
+      )) return
+      applyExtractionProfileResponse(result)
+      setExtractionProfileState({ loading: false, error: '' })
+      setToast('抽取配置新版本已创建')
+    } catch (error) {
+      if (isCurrentExtractionProfileRequest(
+        scope,
+        extractionProfileScope.current,
+        requestId,
+        extractionProfileSaveRequest.current,
+      )) setExtractionProfileError(error.message)
+    } finally {
+      if (requestId === extractionProfileSaveRequest.current) setExtractionProfileSaving(false)
+    }
+  }
+
+  useEffect(() => {
+    extractionProfileSaveRequest.current += 1
+    setExtractionProfileSaving(false)
+  }, [graphScope])
+
+  useEffect(() => {
+    if (page !== 'documents' || documentTab !== 'profile' || !tokenPresent) return undefined
+    void reloadExtractionProfile()
+    return () => { extractionProfileRequest.current += 1 }
+  }, [page, documentTab, graphScope, tokenPresent])
 
   async function openGraphReview(relation) {
     const requestId = ++graphReviewRequest.current
@@ -1796,6 +1913,8 @@ function App() {
 
   function renderDocuments() {
     const canReviewGraph = (identity?.roles ?? []).some((role) => ['reviewer', 'data_admin', 'system_admin'].includes(role))
+    const canManageGraphProfile = (identity?.roles ?? []).some((role) => ['data_admin', 'system_admin'].includes(role))
+    const graphProfileLocked = Boolean(extractionProfileMeta?.locked)
     return (
       <>
         <PageHeader eyebrow="资料与知识" title="文档与图谱" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记文档</Button>} />
@@ -1804,6 +1923,7 @@ function App() {
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
             <TabsTrigger value="coverage" text="检索概况" />
+            <TabsTrigger value="profile" text="抽取配置" />
           </TabsList>
           <TabsContent value="documents">
             <section className="panel page-panel">
@@ -1904,6 +2024,37 @@ function App() {
                 <Callout variant={graphResults.unverified_source_count > 0 ? 'warning' : 'info'} title={graphResults.unverified_source_count > 0 ? '部分来源未通过校验' : '覆盖范围限制'} description={graphResults.unverified_source_count > 0 ? `有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。` : '该视图只统计当前检索词返回的内容，不能推断全图谱覆盖率。数据生成任务会按配置目标另行报告证据与问题覆盖。'} />
                 <div className="graph-query-caption">检索主题：{graphResults.query}</div>
               </>}
+            </section>
+          </TabsContent>
+          <TabsContent value="profile">
+            <section className="panel page-panel extraction-profile-panel">
+              <div className="panel-heading">
+                <div><h2>图谱抽取配置</h2></div>
+                <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={reloadExtractionProfile} disabled={extractionProfileState.loading || extractionProfileSaving}>刷新</Button>
+              </div>
+              <form className="form-grid" onSubmit={createExtractionProfile}>
+                <Field label="图谱范围"><Input value={graphScope} onChange={(event) => setGraphScope(event.target.value)} required maxLength={200} /></Field>
+                {extractionProfileMeta && <div className="extraction-profile-meta">
+                  <span>{extractionProfileMeta.version ? `当前版本 v${extractionProfileMeta.version}` : '尚无已保存版本'}</span>
+                  <span>{extractionProfileMeta.pinned ? '已固定到该图谱范围' : '未固定'}</span>
+                  {extractionProfileMeta.sha256 && <code>SHA-256 {extractionProfileMeta.sha256}</code>}
+                </div>}
+                {extractionProfileState.loading && <div className="loading-state">正在读取抽取配置…</div>}
+                {extractionProfileState.error && <Callout variant="danger" title="配置读取失败" description={extractionProfileState.error} />}
+                {extractionProfileError && <Callout variant="danger" title="配置未保存" description={extractionProfileError} />}
+                {graphProfileLocked && <Callout variant="warning" title="图谱范围已锁定" description="该范围已有固定抽取配置或已写入图谱数据，不能在此范围更换配置。请使用新的图谱范围创建配置。" />}
+                <Field label="配置结构版本"><Input type="number" value="1" readOnly /></Field>
+                <div className="form-two-col">
+                  <Field label="实体类型 JSON 数组"><TextArea value={extractionProfileDraft.entities} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, entities: event.target.value }))} rows={11} spellCheck="false" placeholder={'[{"name":"Person","description":"...","properties":[{"name":"canonical_id","type":"string","description":"..."}],"identity_properties":["canonical_id"]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
+                  <Field label="关系类型 JSON 数组"><TextArea value={extractionProfileDraft.edges} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, edges: event.target.value }))} rows={11} spellCheck="false" placeholder={'[{"name":"AFFILIATED_WITH","description":"...","properties":[{"name":"role","type":"string","description":"..."}]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
+                </div>
+                <Field label="端点关系映射 JSON 数组"><TextArea value={extractionProfileDraft.edgeTypeMap} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, edgeTypeMap: event.target.value }))} rows={7} spellCheck="false" placeholder={'[{"source_type":"Person","target_type":"Organization","edge_types":["AFFILIATED_WITH"]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
+                <Field label="抽取指令"><TextArea value={extractionProfileDraft.instructions} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, instructions: event.target.value }))} rows={4} maxLength={20000} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
+                <div className="form-submit-row">
+                  <span>{graphProfileLocked ? '该范围中的配置已固定，不可修改。' : canManageGraphProfile ? '提交后生成不可变版本，已使用的版本不会被修改。' : '当前账号仅可查看抽取配置。'}</span>
+                  {canManageGraphProfile && !graphProfileLocked && <Button variant="primary" type="submit" disabled={extractionProfileSaving || extractionProfileState.loading}>{extractionProfileSaving ? '正在创建…' : '创建新版本'}</Button>}
+                </div>
+              </form>
             </section>
           </TabsContent>
         </Tabs>

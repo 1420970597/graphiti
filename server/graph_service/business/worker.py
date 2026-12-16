@@ -351,6 +351,7 @@ class BusinessJobWorker:
                 graphiti,
                 allow_unresolved_pages=bool(payload.get('allow_unresolved_pages')),
                 expected_embedding_profile_id=payload.get('embedding_profile_id'),
+                expected_graph_extraction_profile=payload.get('graph_extraction_profile'),
                 ingestion_job_id=str(job.job_id),
                 ingestion_lease_token=self._token(job),
                 check_cancelled=check_cancelled,

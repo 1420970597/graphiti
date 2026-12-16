@@ -32,6 +32,7 @@ from graph_service.business.documents_router import (
     get_document_store,
     ingest_document_work,
 )
+from graph_service.business.graph_extraction_profiles import DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
 from graph_service.business.jobs import (
     JobCancelledError,
@@ -339,11 +340,13 @@ async def test_document_chunk_endpoint_returns_full_authorized_source_chunk(clie
         ({'other-books'}, {'public-books-graph'}),
         ({'public-books'}, {'other-books-graph'}),
     ]:
-        app.dependency_overrides[get_business_principal] = lambda c=corpus_ids, g=graph_scopes: BusinessPrincipal(
-            subject='out-of-scope-reader',
-            roles={BusinessRole.READ_ONLY},
-            corpus_ids=c,
-            graph_scopes=g,
+        app.dependency_overrides[get_business_principal] = (
+            lambda c=corpus_ids, g=graph_scopes: BusinessPrincipal(
+                subject='out-of-scope-reader',
+                roles={BusinessRole.READ_ONLY},
+                corpus_ids=c,
+                graph_scopes=g,
+            )
         )
         denied = await client.post(
             f'/api/v1/documents/{document_id}/chunks/lookup',
@@ -1827,6 +1830,12 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(client, documen
     job = job_queue.get(queued.json()['job_id'])
     assert job.job_type == 'document_ingest'
     assert job.payload['corpus_id'] == 'public-books'
+    assert job.payload['graph_extraction_profile'] == {
+        'version': None,
+        'sha256': DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
+        'profile': None,
+    }
+    assert document_store.get_graph_extraction_profile('public-books-graph')['pinned'] is True
     assert 'api_key' not in job.payload
 
     cancelled = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')

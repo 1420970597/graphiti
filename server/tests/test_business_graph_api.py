@@ -9,6 +9,7 @@ from business_core.documents import SourceLocator
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
@@ -366,9 +367,12 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
         'The updated source excerpt supports the relation.',
         'The citation omits the stated intent.',
     ]
-    assert repository._connection.execute(
-        "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
-    ).fetchone()[0] == 2
+    assert (
+        repository._connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
+        ).fetchone()[0]
+        == 2
+    )
 
     fake_graphiti.edge_fact = 'Gamma connects to Beta'
     changed = await client.get(
@@ -467,6 +471,78 @@ async def test_graph_search_rejects_unassigned_scope(client):
     response = await client.get(
         '/api/v1/graph/search',
         params={'graph_scope': 'other-graph', 'query': 'Alpha relation'},
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_profile_versions_are_scope_authorized(
+    client, monkeypatch, tmp_path
+):
+    store = DocumentStore(str(tmp_path / 'business.db'), str(tmp_path / 'documents'))
+    monkeypatch.setitem(app.dependency_overrides, get_document_store, lambda: store)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_business_principal,
+        lambda: BusinessPrincipal(
+            subject='profile-admin',
+            roles={BusinessRole.DATA_ADMIN},
+            graph_scopes={'public-books-graph'},
+        ),
+    )
+    profile = {
+        'schema_version': 1,
+        'entities': [{'name': 'Person', 'description': 'A named person.'}],
+        'edges': [{'name': 'KNOWS', 'description': 'A direct acquaintance relation.'}],
+        'edge_type_map': [
+            {'source_type': 'Person', 'target_type': 'Person', 'edge_types': ['KNOWS']}
+        ],
+        'custom_extraction_instructions': 'Extract explicitly stated relationships.',
+    }
+
+    created = await client.post(
+        '/api/v1/graph/extraction-profile',
+        json={'graph_scope': 'public-books-graph', 'profile': profile},
+    )
+    loaded = await client.get(
+        '/api/v1/graph/extraction-profile', params={'graph_scope': 'public-books-graph'}
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_business_principal,
+        lambda: BusinessPrincipal(
+            subject='profile-reader',
+            roles={BusinessRole.READ_ONLY},
+            graph_scopes={'another-graph'},
+        ),
+    )
+    forbidden = await client.get(
+        '/api/v1/graph/extraction-profile', params={'graph_scope': 'other-graph'}
+    )
+
+    assert created.status_code == 200
+    assert created.json()['version'] == 1
+    assert created.json()['sha256']
+    assert created.json()['profile']['entities'][0]['name'] == 'Person'
+    assert created.json()['profile']['entities'][0]['properties'] == []
+    assert created.json()['profile']['edges'][0]['name'] == 'KNOWS'
+    assert created.json()['profile']['edges'][0]['properties'] == []
+    assert loaded.status_code == 200
+    assert loaded.json()['profile'] == created.json()['profile']
+    assert loaded.json()['history'][0]['version'] == 1
+    assert forbidden.status_code == 403
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_profile_creation_requires_admin(client):
+    response = await client.post(
+        '/api/v1/graph/extraction-profile',
+        json={
+            'graph_scope': 'public-books-graph',
+            'profile': {'custom_extraction_instructions': 'Extract named relations.'},
+        },
     )
 
     assert response.status_code == 403

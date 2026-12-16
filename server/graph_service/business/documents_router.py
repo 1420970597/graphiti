@@ -65,6 +65,11 @@ from graph_service.business.document_store import (
     StoredDocument,
     page_needs_enrichment,
 )
+from graph_service.business.graph_extraction_profiles import (
+    DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
+    GraphExtractionProfile,
+    profile_sha256,
+)
 from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
@@ -888,6 +893,17 @@ async def ingest_document(
                 'explicitly set allow_unresolved_pages=true to ingest extracted text only'
             ),
         )
+    extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
+        document.group_id
+    )
+    try:
+        repository.claim_graph_extraction_profile(
+            group_id=document.group_id,
+            version=extraction_profile_snapshot['version'],
+            profile_hash=extraction_profile_snapshot['sha256'],
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     payload = {
         'document_id': document.document_id,
         'allow_unresolved_pages': allow_unresolved_pages,
@@ -901,6 +917,7 @@ async def ingest_document(
                 f'{EMBEDDING_DIM}'
             ).encode()
         ).hexdigest(),
+        'graph_extraction_profile': extraction_profile_snapshot,
     }
     try:
         job = queue.enqueue(
@@ -929,6 +946,7 @@ async def ingest_document_work(
     *,
     allow_unresolved_pages: bool,
     expected_embedding_profile_id: str | None = None,
+    expected_graph_extraction_profile: dict[str, Any] | None = None,
     ingestion_job_id: str | None = None,
     ingestion_lease_token: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
@@ -972,6 +990,40 @@ async def ingest_document_work(
             profile_id=embedding_profile_id,
             model_id=embedding_model_id,
             dimension=EMBEDDING_DIM,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    extraction_snapshot = (
+        expected_graph_extraction_profile
+        if expected_graph_extraction_profile is not None
+        else repository.get_graph_extraction_profile_snapshot(document.group_id)
+    )
+    try:
+        profile_payload = extraction_snapshot.get('profile')
+        if profile_payload is None:
+            extraction_profile = None
+        elif isinstance(profile_payload, dict):
+            extraction_profile = GraphExtractionProfile.model_validate(profile_payload)
+        else:
+            raise ValueError('graph extraction profile snapshot payload is invalid')
+        expected_hash = extraction_snapshot.get('sha256')
+        if not isinstance(expected_hash, str):
+            raise ValueError('graph extraction profile snapshot has no hash')
+        calculated_hash = (
+            profile_sha256(extraction_profile)
+            if extraction_profile is not None
+            else DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH
+        )
+        if calculated_hash != expected_hash:
+            raise ValueError('graph extraction profile snapshot hash does not match its payload')
+        version = extraction_snapshot.get('version')
+        if version is not None and (type(version) is not int or version < 1):
+            raise ValueError('graph extraction profile snapshot version is invalid')
+        repository.claim_graph_extraction_profile(
+            group_id=document.group_id,
+            version=version,
+            profile_hash=expected_hash,
         )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1026,7 +1078,13 @@ async def ingest_document_work(
             failed_chunk = chunk
             failed_chunk_index = index
             chunk_result = await ingest_document_chunk(
-                graphiti, document, chunk, ingestion_job_id=ingestion_job_id
+                graphiti,
+                document,
+                chunk,
+                ingestion_job_id=ingestion_job_id,
+                extraction_profile=extraction_profile,
+                extraction_profile_version=version,
+                extraction_profile_hash=expected_hash,
             )
             if chunk_result is None:
                 chunks_skipped += 1
