@@ -665,6 +665,19 @@ def test_document_integrity_reports_gaps_duplicates_and_visual_work_separately()
     assert report.structure_complete is False
 
 
+def test_document_integrity_ignores_short_repeated_ocr_watermarks() -> None:
+    pages = [
+        PageContent(document_id='book', page_number=number, text='USN', ocr_status='completed')
+        for number in (9, 11, 25, 437)
+    ]
+
+    report = build_document_integrity_report(437, pages)
+
+    assert report.duplicate_text_pages == []
+    assert report.empty_text_pages == []
+    assert report.algorithm_version == '2'
+
+
 def test_blank_pages_do_not_make_complete_page_structure_incomplete() -> None:
     pages = [
         PageContent(document_id='blank-book', page_number=1, ocr_status='pending'),

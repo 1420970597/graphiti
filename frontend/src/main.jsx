@@ -26,6 +26,7 @@ import {
   authApi, datasetsApi, documentsApi, generationApi, graphApi, jobsApi, samplesApi, scenariosApi,
   usersApi,
 } from './api.js'
+import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
   isCurrentChunkProfileRequest,
   preserveChunkProfileWrite,
@@ -330,6 +331,8 @@ function App() {
   const [graphReviewNote, setGraphReviewNote] = useState('')
   const [graphReviewSaving, setGraphReviewSaving] = useState(false)
   const [graphReviewError, setGraphReviewError] = useState('')
+  const [graphReviewEvidenceState, setGraphReviewEvidenceState] = useState({ loading: false, error: '' })
+  const graphReviewRequest = useRef(0)
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentSaving, setDocumentSaving] = useState(false)
   const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
@@ -809,12 +812,13 @@ function App() {
     }
   }
 
-  async function openDocumentDetails(documentId) {
+  async function openDocumentDetails(documentId, pageNumber = 1) {
     setDocumentDetailOpen(true)
     setDocumentDetailId(documentId)
     setDocumentDetail(null)
-    setDetailPageOffset(0)
-    setSelectedDetailPageNumber(1)
+    const requestedPage = Number.isInteger(pageNumber) && pageNumber > 0 ? pageNumber : 1
+    setDetailPageOffset(Math.floor((requestedPage - 1) / 20))
+    setSelectedDetailPageNumber(requestedPage)
     await refreshDocumentDetails(documentId)
   }
 
@@ -847,11 +851,30 @@ function App() {
     }
   }
 
-  function openGraphReview(relation) {
+  async function openGraphReview(relation) {
+    const requestId = ++graphReviewRequest.current
     setGraphReviewDialog(relation)
     setGraphReviewStatus(relation.evidence_review?.status ?? 'supported')
     setGraphReviewNote(relation.evidence_review?.note ?? '')
     setGraphReviewError('')
+    setGraphReviewEvidenceState({ loading: true, error: '' })
+    try {
+      const evidence = await loadGraphReviewEvidence(relation, documentsApi.getChunks)
+      if (graphReviewRequest.current === requestId) {
+        setGraphReviewDialog({ ...relation, evidence })
+        setGraphReviewEvidenceState({ loading: false, error: '' })
+      }
+    } catch (error) {
+      if (graphReviewRequest.current === requestId) {
+        setGraphReviewEvidenceState({ loading: false, error: error.message })
+      }
+    }
+  }
+
+  function closeGraphReview() {
+    graphReviewRequest.current += 1
+    setGraphReviewDialog(null)
+    setGraphReviewEvidenceState({ loading: false, error: '' })
   }
 
   async function submitGraphReview(event) {
@@ -863,7 +886,11 @@ function App() {
       const review = await graphApi.reviewRelation(
         graphReviewDialog.uuid,
         graphResults.graph_scope,
-        { status: graphReviewStatus, note: graphReviewNote },
+        {
+          status: graphReviewStatus,
+          note: graphReviewNote,
+          expected_evidence_sha256: graphReviewDialog.evidence_sha256,
+        },
       )
       setGraphResults((current) => current ? {
         ...current,
@@ -871,7 +898,7 @@ function App() {
           ? { ...relation, evidence_review: review }
           : relation),
       } : current)
-      setGraphReviewDialog(null)
+      closeGraphReview()
       setToast('关系证据复核已保存')
     } catch (error) {
       setGraphReviewError(error.message)
@@ -1854,7 +1881,7 @@ function App() {
                       </div>
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
                       {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
-                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span>{evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}</div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
                       {selectedGraphRelation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
                     </article>}
                   </div> : <div className="empty-state">当前检索没有返回关系。</div>}
@@ -2113,14 +2140,16 @@ function App() {
       {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
         <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
       </Modal>}
-      {graphReviewDialog && <Modal title="复核关系证据" description="核对关系事实与所列来源片段的一致性。" onClose={() => { if (!graphReviewSaving) setGraphReviewDialog(null) }} closeDisabled={graphReviewSaving}>
+      {graphReviewDialog && <Modal title="复核关系证据" description="核对关系事实与所列来源片段的一致性。" onClose={() => { if (!graphReviewSaving) closeGraphReview() }} closeDisabled={graphReviewSaving}>
         <form className="form-grid" onSubmit={submitGraphReview}>
           <div className="graph-review-fact"><strong>{graphReviewDialog.name}</strong><p>{graphReviewDialog.fact}</p><span>{graphReviewDialog.evidence.length} 条来源证据 · {graphResults?.graph_scope}</span></div>
-          <div className="graph-review-evidence"><h3>来源片段</h3>{graphReviewDialog.evidence.map((evidence) => <article key={evidence.episode_id}><strong>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</strong><p>{evidence.excerpt || '来源片段没有可显示文本。'}</p></article>)}</div>
+          {graphReviewEvidenceState.loading && <div className="loading-state">正在读取完整来源分块…</div>}
+          {graphReviewEvidenceState.error && <Callout variant="danger" title="完整来源不可用" description={graphReviewEvidenceState.error} />}
+          <div className="graph-review-evidence"><h3>来源片段</h3>{graphReviewDialog.evidence.map((evidence) => <article key={evidence.episode_id}><strong>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</strong><p>{evidence.excerpt || '来源片段没有可显示文本。'}</p>{evidence.full_excerpt && <details><summary>查看完整来源分块 · {evidence.full_excerpt.length} 字</summary><p>{evidence.full_excerpt}</p></details>}</article>)}</div>
           <DropdownField label="复核结论" value={graphReviewStatus} onValueChange={setGraphReviewStatus} options={[{ value: 'supported', label: '证据支持' }, { value: 'partially_supported', label: '部分支持' }, { value: 'unsupported', label: '证据不支持' }]} />
           <Field label={graphReviewStatus === 'supported' ? '复核意见' : '复核意见（必填）'}><TextArea value={graphReviewNote} onChange={(event) => setGraphReviewNote(event.target.value)} rows={3} maxLength={2000} required={graphReviewStatus !== 'supported'} placeholder="记录关系事实与来源证据的对应情况" /></Field>
           {graphReviewError && <Callout variant="danger" title="复核未保存" description={graphReviewError} />}
-          <div className="modal-actions"><Button variant="secondary" type="button" disabled={graphReviewSaving} onClick={() => setGraphReviewDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={graphReviewSaving}>{graphReviewSaving ? '保存中…' : '保存复核'}</Button></div>
+          <div className="modal-actions"><Button variant="secondary" type="button" disabled={graphReviewSaving} onClick={closeGraphReview}>取消</Button><Button variant="primary" type="submit" disabled={graphReviewSaving || graphReviewEvidenceState.loading || Boolean(graphReviewEvidenceState.error)}>{graphReviewSaving ? '保存中…' : '保存复核'}</Button></div>
         </form>
       </Modal>}
       {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)}>

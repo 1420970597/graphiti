@@ -11,6 +11,7 @@ from pydantic import Field
 
 from business_core.documents import (
     CorpusScope,
+    DOCUMENT_INTEGRITY_REPORT_VERSION,
     DocumentChunk,
     DocumentIntegrityReport,
     DocumentManifest,
@@ -93,13 +94,20 @@ class DocumentStore:
         ).fetchall()
         for row in rows:
             payload = json.loads(row['payload'])
-            if payload.get('integrity_report') is not None:
+            report_payload = payload.get('integrity_report')
+            if (
+                isinstance(report_payload, dict)
+                and report_payload.get('algorithm_version') == DOCUMENT_INTEGRITY_REPORT_VERSION
+            ):
                 continue
             document = StoredDocument.model_validate(payload)
+            previous_report = document.integrity_report
             report = build_document_integrity_report(
-                document.page_count,
+                previous_report.declared_page_count if previous_report else document.page_count,
                 document.pages,
-                declared_page_count_verified=False,
+                declared_page_count_verified=(
+                    previous_report.declared_page_count_verified if previous_report else False
+                ),
             )
             migrated = document.model_copy(update={'integrity_report': report})
             self._connection.execute(

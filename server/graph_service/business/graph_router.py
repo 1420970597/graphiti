@@ -70,6 +70,7 @@ class GraphEvidenceReviewRequest(BaseModel):
 
     status: Literal['supported', 'partially_supported', 'unsupported']
     note: str = Field(default='', max_length=2_000)
+    expected_evidence_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
     @model_validator(mode='after')
     def require_explanation_for_negative_assessments(self) -> GraphEvidenceReviewRequest:
@@ -88,6 +89,7 @@ class GraphRelation(BaseModel):
     source_name: str | None = None
     target_node_uuid: str
     target_name: str | None = None
+    evidence_sha256: str
     fact_truncated: bool = False
     evidence: list[GraphEvidence]
     evidence_review: GraphEvidenceReview | None = None
@@ -212,6 +214,7 @@ async def search_graph(
             target_name = await _entity_name(
                 graphiti, edge.target_node_uuid, graph_scope, entity_names
             )
+            evidence_sha256 = relation_evidence_hash(edge.fact, _review_source_references(evidence))
             relations.append(
                 GraphRelation(
                     uuid=edge.uuid,
@@ -221,13 +224,12 @@ async def search_graph(
                     source_name=source_name,
                     target_node_uuid=edge.target_node_uuid,
                     target_name=target_name,
+                    evidence_sha256=evidence_sha256,
                     evidence=evidence,
                     fact_truncated=len(edge.fact) > 20_000,
                 )
             )
-            relation_fingerprints[edge.uuid] = relation_evidence_hash(
-                edge.fact, _review_source_references(evidence)
-            )
+            relation_fingerprints[edge.uuid] = evidence_sha256
         entities = [
             GraphEntity(
                 uuid=node.uuid,
@@ -345,6 +347,11 @@ async def review_graph_relation(
         raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
 
     evidence_sha256 = relation_evidence_hash(edge.fact, _review_source_references(evidence))
+    if evidence_sha256 != request.expected_evidence_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail='relation evidence changed since it was displayed; search again before reviewing',
+        )
     try:
         saved = repository.save_graph_relation_review(
             graph_scope=graph_scope,

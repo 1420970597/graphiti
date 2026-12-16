@@ -14,6 +14,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+DOCUMENT_INTEGRITY_REPORT_VERSION = '2'
+MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
+
 
 def sha256_bytes(content: bytes) -> str:
     """Return the content hash used for duplicate detection and idempotency."""
@@ -132,6 +135,9 @@ class DocumentIntegrityReport(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    algorithm_version: str = Field(
+        default=DOCUMENT_INTEGRITY_REPORT_VERSION, min_length=1, max_length=20
+    )
     declared_page_count: int = Field(ge=0)
     declared_page_count_verified: bool = True
     parsed_page_count: int = Field(ge=0)
@@ -162,10 +168,10 @@ def build_document_integrity_report(
     unresolved_visual_pages: list[int] = []
     for page in pages:
         normalized_text = re.sub(r'\s+', ' ', page.text).strip().casefold()
-        if normalized_text:
-            page_texts.setdefault(normalized_text, []).append(page.page_number)
-        else:
+        if not normalized_text:
             empty_text_pages.append(page.page_number)
+        elif len(normalized_text) >= MIN_DUPLICATE_PAGE_TEXT_CHARACTERS:
+            page_texts.setdefault(normalized_text, []).append(page.page_number)
         if page.image_status != 'not_applicable':
             visual_pages.append(page.page_number)
             if page.image_status in {'unresolved', 'failed'}:
@@ -184,6 +190,7 @@ def build_document_integrity_report(
         and all(page_number <= declared_page_count for page_number in page_numbers)
     )
     return DocumentIntegrityReport(
+        algorithm_version=DOCUMENT_INTEGRITY_REPORT_VERSION,
         declared_page_count=declared_page_count,
         declared_page_count_verified=declared_page_count_verified,
         parsed_page_count=len(pages),

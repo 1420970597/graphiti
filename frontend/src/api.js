@@ -270,6 +270,12 @@ export const documentsApi = {
   get(documentId) {
     return request(`/documents/${encodeURIComponent(documentId)}`)
   },
+  getChunks(documentId, chunkIds) {
+    return request(`/documents/${encodeURIComponent(documentId)}/chunks/lookup`, {
+      method: 'POST',
+      body: JSON.stringify({ chunk_ids: chunkIds }),
+    })
+  },
   previewChunkProfile(documentId, profile) {
     return request(`/documents/${encodeURIComponent(documentId)}/chunk-preview`, {
       method: 'POST',

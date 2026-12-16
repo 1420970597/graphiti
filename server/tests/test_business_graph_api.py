@@ -202,6 +202,7 @@ async def test_graph_search_returns_relation_provenance(client):
     assert payload['entities'][0]['name'] == 'Alpha'
     assert payload['entities'][0]['summary'] == ''
     assert payload['relations'][0]['fact'] == 'Alpha connects to Beta'
+    assert payload['relations'][0]['evidence_sha256']
     assert payload['relations'][0]['fact_truncated'] is False
     assert payload['relations'][0]['source_name'] == 'Alpha'
     assert payload['relations'][0]['target_name'] == 'Beta'
@@ -268,11 +269,20 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
     fake_graphiti = FakeGraphiti()
     fake_graphiti.edge_fact = 'Alpha connects to Beta ' + ('extended fact ' * 180)
     app.dependency_overrides[get_graphiti] = lambda: fake_graphiti
+    initial_search = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+    expected_fingerprint = initial_search.json()['relations'][0]['evidence_sha256']
 
     response = await client.put(
         '/api/v1/graph/relations/edge-1/review',
         params={'graph_scope': 'public-books-graph'},
-        json={'status': 'partially_supported', 'note': 'The citation omits the stated intent.'},
+        json={
+            'status': 'partially_supported',
+            'note': 'The citation omits the stated intent.',
+            'expected_evidence_sha256': expected_fingerprint,
+        },
     )
 
     assert response.status_code == 200
@@ -301,17 +311,33 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
     fake_graphiti.page_start = 9
     document_store.parser_version = 'test-parser-v2'
     fake_graphiti.parser_version = 'test-parser-v2'
+    stale = await client.put(
+        '/api/v1/graph/relations/edge-1/review',
+        params={'graph_scope': 'public-books-graph'},
+        json={
+            'status': 'supported',
+            'note': 'This stale source cannot support a new review.',
+            'expected_evidence_sha256': expected_fingerprint,
+        },
+    )
+    assert stale.status_code == 409
+
     moved = await client.get(
         '/api/v1/graph/search',
         params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
     )
     assert moved.status_code == 200
     assert moved.json()['relations'][0]['evidence_review']['stale'] is True
+    moved_fingerprint = moved.json()['relations'][0]['evidence_sha256']
 
     second_review = await client.put(
         '/api/v1/graph/relations/edge-1/review',
         params={'graph_scope': 'public-books-graph'},
-        json={'status': 'supported', 'note': 'The updated source excerpt supports the relation.'},
+        json={
+            'status': 'supported',
+            'note': 'The updated source excerpt supports the relation.',
+            'expected_evidence_sha256': moved_fingerprint,
+        },
     )
     assert second_review.status_code == 200
     assert [item['note'] for item in second_review.json()['history']] == [
@@ -345,7 +371,7 @@ async def test_graph_relation_review_requires_note_when_evidence_is_not_full(cli
     response = await client.put(
         '/api/v1/graph/relations/edge-1/review',
         params={'graph_scope': 'public-books-graph'},
-        json={'status': 'unsupported'},
+        json={'status': 'unsupported', 'expected_evidence_sha256': '0' * 64},
     )
 
     assert response.status_code == 422

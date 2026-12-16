@@ -286,6 +286,7 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert document['chunk_count'] == 1
     assert document['unresolved_pages'] == []
     assert document['integrity_report'] == {
+        'algorithm_version': '2',
         'declared_page_count': 1,
         'declared_page_count_verified': True,
         'parsed_page_count': 1,
@@ -303,6 +304,52 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_document_chunk_endpoint_returns_full_authorized_source_chunk(client):
+    text = 'The cited source continues beyond the short search preview. ' * 100
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('long-evidence.txt', text, 'text/plain')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    detail = await client.get(f'/api/v1/documents/{document_id}')
+    chunks = detail.json()['chunks']
+    assert len(chunks) > 1
+
+    response = await client.post(
+        f'/api/v1/documents/{document_id}/chunks/lookup',
+        json={'chunk_ids': [chunk['chunk_id'] for chunk in chunks]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == len(chunks)
+    assert len(chunks[0]['text']) > 1_000
+    assert response.json()[0]['text'] == chunks[0]['text']
+    assert response.json()[0]['text_sha256'] == chunks[0]['text_sha256']
+    missing = await client.post(
+        f'/api/v1/documents/{document_id}/chunks/lookup',
+        json={'chunk_ids': ['missing-chunk']},
+    )
+    assert missing.status_code == 404
+    for corpus_ids, graph_scopes in [
+        ({'other-books'}, {'public-books-graph'}),
+        ({'public-books'}, {'other-books-graph'}),
+    ]:
+        app.dependency_overrides[get_business_principal] = lambda c=corpus_ids, g=graph_scopes: BusinessPrincipal(
+            subject='out-of-scope-reader',
+            roles={BusinessRole.READ_ONLY},
+            corpus_ids=c,
+            graph_scopes=g,
+        )
+        denied = await client.post(
+            f'/api/v1/documents/{document_id}/chunks/lookup',
+            json={'chunk_ids': [chunks[0]['chunk_id']]},
+        )
+        assert denied.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -708,6 +755,34 @@ def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
             chunks=chunks,
         )
     )
+    watermark_page = PageContent(
+        document_id='old-watermark-report',
+        page_number=1,
+        text='USN',
+        ocr_status='completed',
+    )
+    watermark_scope = CorpusScope(corpus_id='books', group_id='books-graph', display_name='books')
+    watermark_chunks = chunk_pages(
+        [watermark_page], scope=watermark_scope, parser_version='legacy-parser'
+    )
+    watermark_manifest = DocumentManifest(
+        document_id='old-watermark-report',
+        file_name='watermark.pdf',
+        file_sha256='b' * 64,
+        parser_version='legacy-parser',
+        page_count=1,
+        status='parsed',
+    )
+    document_store.save(
+        StoredDocument(
+            **watermark_manifest.model_dump(),
+            corpus_id=watermark_scope.corpus_id,
+            group_id=watermark_scope.group_id,
+            storage_key='old-watermark-report.pdf',
+            pages=[watermark_page],
+            chunks=watermark_chunks,
+        )
+    )
     legacy_payload = json.loads(
         document_store._connection.execute(
             'SELECT payload FROM business_documents WHERE document_id = ?', ('legacy-book',)
@@ -718,6 +793,18 @@ def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
         'UPDATE business_documents SET payload = ? WHERE document_id = ?',
         (json.dumps(legacy_payload), 'legacy-book'),
     )
+    old_report_payload = json.loads(
+        document_store._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?',
+            ('old-watermark-report',),
+        ).fetchone()['payload']
+    )
+    old_report_payload['integrity_report']['algorithm_version'] = '1'
+    old_report_payload['integrity_report']['duplicate_text_pages'] = [1]
+    document_store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (json.dumps(old_report_payload), 'old-watermark-report'),
+    )
     document_store.close()
 
     migrated_store = DocumentStore(database_path, storage_path)
@@ -726,6 +813,11 @@ def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
     assert migrated.integrity_report is not None
     assert migrated.integrity_report.declared_page_count == 1
     assert migrated.integrity_report.declared_page_count_verified is False
+    migrated_watermark = migrated_store.get('old-watermark-report')
+    assert migrated_watermark is not None
+    assert migrated_watermark.integrity_report is not None
+    assert migrated_watermark.integrity_report.algorithm_version == '2'
+    assert migrated_watermark.integrity_report.duplicate_text_pages == []
     persisted_payload = json.loads(
         migrated_store._connection.execute(
             'SELECT payload FROM business_documents WHERE document_id = ?', ('legacy-book',)

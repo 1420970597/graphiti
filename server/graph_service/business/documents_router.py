@@ -156,6 +156,21 @@ class AdoptChunkProfileRequest(ChunkProfileRequest):
     preview_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
+class DocumentChunkLookupRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    chunk_ids: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator('chunk_ids')
+    @classmethod
+    def require_unique_chunk_ids(cls, values: list[str]) -> list[str]:
+        if any(not value or len(value) > 300 for value in values):
+            raise ValueError('chunk ids must contain 1 to 300 characters')
+        if len(set(values)) != len(values):
+            raise ValueError('chunk ids must be unique')
+        return values
+
+
 class ChunkProfilePreview(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -381,6 +396,25 @@ async def get_document(
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
     return document
+
+
+@router.post('/documents/{document_id}/chunks/lookup', response_model=list[DocumentChunk])
+async def get_document_chunks(
+    document_id: str,
+    request: DocumentChunkLookupRequest,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> list[DocumentChunk]:
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    chunks_by_id = {chunk.chunk_id: chunk for chunk in document.chunks}
+    chunks = [chunks_by_id[chunk_id] for chunk_id in request.chunk_ids if chunk_id in chunks_by_id]
+    if len(chunks) != len(request.chunk_ids):
+        raise HTTPException(status_code=404, detail='one or more document chunks not found')
+    return chunks
 
 
 @router.post(

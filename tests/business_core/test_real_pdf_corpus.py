@@ -105,9 +105,7 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
     headings = [block for block in blocks if block.block_type == 'heading']
     chapter_title = '第一章 任务计划的制订'
     chapter = next(
-        block
-        for block in headings
-        if block.text == chapter_title and block.locator.page_start == 5
+        block for block in headings if block.text == chapter_title and block.locator.page_start == 5
     )
     body_excerpt = '战争中所有的问题以及原则'
     body = next(
@@ -120,8 +118,7 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
     toc_entry = next(
         block
         for block in blocks
-        if block.locator.page_start == 4
-        and block.text.startswith('第一章：任务计划的制订')
+        if block.locator.page_start == 4 and block.text.startswith('第一章：任务计划的制订')
     )
 
     assert all(
@@ -150,9 +147,7 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
     )
 
     chapter_chunk = next(
-        chunk
-        for chunk in chunks
-        if chapter_title in chunk.text and body_excerpt in chunk.text
+        chunk for chunk in chunks if chapter_title in chunk.text and body_excerpt in chunk.text
     )
     assert chapter_chunk.page_start <= 5 <= chapter_chunk.page_end
     assert chapter_chunk.section_path == chapter.section_path
@@ -163,15 +158,12 @@ def test_real_pdf_outline_separates_cover_front_matter_and_chapters() -> None:
         if locator.block_start == chapter.sequence
     ]
     body_locators = [
-        locator
-        for locator in chapter_chunk.source_locators
-        if locator.block_start == body.sequence
+        locator for locator in chapter_chunk.source_locators if locator.block_start == body.sequence
     ]
     assert title_locators
     assert body_locators
     assert all(
-        locator.page_start == locator.page_end == 5
-        and locator.block_end == locator.block_start
+        locator.page_start == locator.page_end == 5 and locator.block_end == locator.block_start
         for locator in (*title_locators, *body_locators)
     )
     assert body_excerpt in body.text

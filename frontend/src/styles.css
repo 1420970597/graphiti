@@ -294,6 +294,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-review-evidence article { padding: 8px 0; border-top: 1px solid var(--line); }
 .graph-review-evidence article strong { color: #455356; font-size: 12px; overflow-wrap: anywhere; }
 .graph-review-evidence article p { margin: 5px 0 0; color: #536164; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.graph-review-evidence details { margin-top: 8px; }
+.graph-review-evidence details summary { color: var(--text-muted); cursor: pointer; font-size: 12px; }
 .graph-note { padding: 9px 15px; color: #586669; font-size: 11px; line-height: 1.5; }
 .graph-query-caption { margin-top: 12px; color: #5d6a6c; font-size: 11px; overflow-wrap: anywhere; }
 .selected-row .openui-table-cell { background: #eef5f1 !important; }
