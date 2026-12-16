@@ -9,6 +9,8 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -19,14 +21,12 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
-from graphiti_core.search.search_config import SearchScope
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
 from graph_service.business.graph_review import relation_review_blocks_evidence
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
+from graphiti_core.search.search_config import SearchScope
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -694,6 +694,18 @@ class GenerationService:
         )
         self._check_cancelled()
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
+        relation_episode_ids = list(
+            dict.fromkeys(episode_id for edge in result.edges for episode_id in edge.episodes or [])
+        )
+        missing_episode_ids = [
+            episode_id for episode_id in relation_episode_ids if episode_id not in episodes_by_id
+        ]
+        if missing_episode_ids:
+            episodes = await self.graphiti.nodes.episode.get_by_uuids(
+                missing_episode_ids, group_id=group_id
+            )
+            episodes_by_id.update({episode.uuid: episode for episode in episodes})
+        self._check_cancelled()
         verified = {
             episode_id: reference
             for episode_id, episode in episodes_by_id.items()

@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
+
 from business_core.documents import (
     CorpusScope,
     DocumentChunk,
@@ -15,11 +17,11 @@ from business_core.documents import (
     DocumentSourceBlock,
     PageContent,
     build_document_integrity_report,
+    chunk_profile_preview_sha256,
     chunk_source_blocks,
     source_blocks_from_pages,
+    source_blocks_sha256,
 )
-from pydantic import Field
-
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 
 
@@ -43,6 +45,10 @@ class DocumentIngestionPreconditionError(ValueError):
     def __init__(self, message: str, *, status_code: int) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class DocumentChunkProfilePreconditionError(ValueError):
+    """Raised when a proposed chunk profile targets a stale or locked document."""
 
 
 class DocumentStore:
@@ -146,6 +152,83 @@ class DocumentStore:
                 raise KeyError(f'document not found: {document.document_id}')
             self._connection.commit()
             return document
+
+    def adopt_chunk_profile(
+        self,
+        document_id: str,
+        *,
+        chunk_min_characters: int,
+        chunk_max_characters: int,
+        chunk_overlap_characters: int,
+        expected_source_blocks_sha256: str,
+        expected_preview_sha256: str,
+    ) -> StoredDocument:
+        """Atomically adopt a previewed profile against the current source snapshot."""
+
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                row = self._connection.execute(
+                    'SELECT payload FROM business_documents WHERE document_id = ?',
+                    (document_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f'document not found: {document_id}')
+                document = StoredDocument.model_validate_json(row['payload'])
+                if document.ingest_status != 'not_started':
+                    raise DocumentChunkProfilePreconditionError(
+                        'chunk profiles can only be adopted before graph ingestion starts'
+                    )
+                current_source_digest = source_blocks_sha256(document.source_blocks)
+                if current_source_digest != expected_source_blocks_sha256:
+                    raise DocumentChunkProfilePreconditionError(
+                        'document source blocks changed after chunk preview; generate a new preview'
+                    )
+                current_preview_digest = chunk_profile_preview_sha256(
+                    current_source_digest,
+                    chunk_min_characters=chunk_min_characters,
+                    chunk_max_characters=chunk_max_characters,
+                    chunk_overlap_characters=chunk_overlap_characters,
+                    current_chunk_min_characters=document.chunk_min_characters,
+                    current_chunk_max_characters=document.chunk_max_characters,
+                    current_chunk_overlap_characters=document.chunk_overlap_characters,
+                )
+                if current_preview_digest != expected_preview_sha256:
+                    raise DocumentChunkProfilePreconditionError(
+                        'chunk profile changed after preview; generate a new preview'
+                    )
+
+                scope = CorpusScope(
+                    corpus_id=document.corpus_id,
+                    group_id=document.group_id,
+                    display_name=document.corpus_id,
+                )
+                updated = StoredDocument.model_validate(
+                    document.model_copy(
+                        update={
+                            'chunk_min_characters': chunk_min_characters,
+                            'chunk_max_characters': chunk_max_characters,
+                            'chunk_overlap_characters': chunk_overlap_characters,
+                            'chunks': chunk_source_blocks(
+                                document.source_blocks,
+                                scope=scope,
+                                parser_version=document.parser_version,
+                                max_characters=chunk_max_characters,
+                                overlap_characters=chunk_overlap_characters,
+                                min_characters=chunk_min_characters,
+                            ),
+                        }
+                    ).model_dump()
+                )
+                self._connection.execute(
+                    'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+                    (updated.model_dump_json(), document_id),
+                )
+                self._connection.commit()
+                return updated
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     def update_page_for_job(
         self,

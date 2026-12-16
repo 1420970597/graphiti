@@ -8,6 +8,7 @@ Graphiti ingestion share the same stable identifiers and source references.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Literal
 
@@ -18,6 +19,50 @@ def sha256_bytes(content: bytes) -> str:
     """Return the content hash used for duplicate detection and idempotency."""
 
     return hashlib.sha256(content).hexdigest()
+
+
+def source_blocks_sha256(source_blocks: list[DocumentSourceBlock]) -> str:
+    """Return a deterministic digest for an ordered parser source-block snapshot."""
+
+    canonical = json.dumps(
+        [block.model_dump(mode='json') for block in source_blocks],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def chunk_profile_preview_sha256(
+    source_blocks_digest: str,
+    *,
+    chunk_min_characters: int,
+    chunk_max_characters: int,
+    chunk_overlap_characters: int,
+    current_chunk_min_characters: int,
+    current_chunk_max_characters: int,
+    current_chunk_overlap_characters: int,
+) -> str:
+    """Bind a preview token to its source snapshot, proposed profile, and base profile."""
+
+    canonical = json.dumps(
+        {
+            'source_blocks_sha256': source_blocks_digest,
+            'proposed_profile': {
+                'chunk_min_characters': chunk_min_characters,
+                'chunk_max_characters': chunk_max_characters,
+                'chunk_overlap_characters': chunk_overlap_characters,
+            },
+            'current_profile': {
+                'chunk_min_characters': current_chunk_min_characters,
+                'chunk_max_characters': current_chunk_max_characters,
+                'chunk_overlap_characters': current_chunk_overlap_characters,
+            },
+        },
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
 class CorpusScope(BaseModel):

@@ -7,10 +7,49 @@ from business_core.documents import (
     SourceLocator,
     build_document_integrity_report,
     chunk_pages,
+    chunk_profile_preview_sha256,
     chunk_source_blocks,
     sha256_bytes,
+    source_blocks_sha256,
 )
 from business_core.parsers import CallbackPageEnricher, DefaultPageEnricher
+
+
+def test_source_blocks_sha256_is_stable_and_tracks_source_changes() -> None:
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text='甲支持乙。',
+        sequence=0,
+        locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+    )
+
+    assert source_blocks_sha256([block]) == source_blocks_sha256([block])
+    assert source_blocks_sha256([block]) != source_blocks_sha256(
+        [block.model_copy(update={'text': '甲支援乙。'})]
+    )
+
+
+def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:
+    arguments = {
+        'chunk_min_characters': 100,
+        'chunk_max_characters': 1_000,
+        'chunk_overlap_characters': 100,
+        'current_chunk_min_characters': 0,
+        'current_chunk_max_characters': 4_000,
+        'current_chunk_overlap_characters': 400,
+    }
+    digest = chunk_profile_preview_sha256('a' * 64, **arguments)
+
+    assert digest == chunk_profile_preview_sha256('a' * 64, **arguments)
+    assert digest != chunk_profile_preview_sha256('b' * 64, **arguments)
+    assert digest != chunk_profile_preview_sha256(
+        'a' * 64, **(arguments | {'chunk_max_characters': 1_200})
+    )
+    assert digest != chunk_profile_preview_sha256(
+        'a' * 64, **(arguments | {'current_chunk_max_characters': 3_000})
+    )
 
 
 def test_chunk_pages_preserves_document_scope_and_source_pages() -> None:

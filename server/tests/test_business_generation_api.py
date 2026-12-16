@@ -10,19 +10,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 import pytest_asyncio
-from business_core.datasets import (
-    CandidateCompletion,
-    DatasetSample,
-    DatasetStatus,
-    GenerationProvenance,
-    GrpoExporter,
-    RewardScore,
-    Rubric,
-)
-from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
@@ -45,7 +33,7 @@ from graph_service.business.graph_review import (
     relation_evidence_hash,
     relation_review_blocks_evidence,
 )
-from graph_service.business.jobs import JobStatus, SQLiteJobQueue
+from graph_service.business.jobs import JobCancelledError, JobStatus, SQLiteJobQueue
 from graph_service.business.jobs_router import (
     _get_document_store,
     get_job_queue,
@@ -65,6 +53,18 @@ from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import get_graphiti
+from httpx import ASGITransport, AsyncClient
+
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    GenerationProvenance,
+    GrpoExporter,
+    RewardScore,
+    Rubric,
+)
+from business_core.documents import EvidenceRef, SourceLocator
 
 CHUNK_ID = 'books:book-1:0'
 EPISODE_ID = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
@@ -99,9 +99,7 @@ def test_relation_review_blocks_negative_or_stale_evidence(status, is_current, e
     review = (
         {
             'status': status,
-            'evidence_sha256': (
-                relation_evidence_hash(fact, [source]) if is_current else '0' * 64
-            ),
+            'evidence_sha256': (relation_evidence_hash(fact, [source]) if is_current else '0' * 64),
         }
         if status
         else None
@@ -171,6 +169,38 @@ class FakeGraphiti:
         self.group_ids: list[list[str]] = []
         self.with_evidence = with_evidence
         self.edges = SimpleNamespace(entity=SimpleNamespace(get_by_uuids=self.get_edges))
+        self.edge_episode_ids = [EPISODE_ID]
+        self.search_episode_ids = [EPISODE_ID]
+        self.episode_nodes = {EPISODE_ID: self._episode(EPISODE_ID, 'book-1', CHUNK_TEXT)}
+        self.requested_episode_ids: list[str] = []
+        self.nodes = SimpleNamespace(episode=SimpleNamespace(get_by_uuids=self.get_episodes))
+
+    @staticmethod
+    def _episode(episode_id, document_id, text):
+        return SimpleNamespace(
+            uuid=episode_id,
+            group_id='books-graph',
+            content=text,
+            episode_metadata={
+                'document_id': document_id,
+                'file_sha256': FILE_HASH if document_id == 'book-1' else 'd' * 64,
+                'chunk_id': CHUNK_ID if document_id == 'book-1' else 'books:book-2:0',
+                'page_start': 8 if document_id == 'book-1' else 3,
+                'page_end': 8 if document_id == 'book-1' else 3,
+                'parser_version': 'test-parser-v1',
+                'enrichment_model_ids': [],
+                'business_ingestion_status': 'completed',
+            },
+        )
+
+    async def get_episodes(self, uuids, group_id):
+        self.requested_episode_ids.extend(uuids)
+        return [
+            self.episode_nodes[episode_id]
+            for episode_id in uuids
+            if episode_id in self.episode_nodes
+            and self.episode_nodes[episode_id].group_id == group_id
+        ]
 
     async def get_edges(self, uuids, group_id):
         return [
@@ -189,24 +219,10 @@ class FakeGraphiti:
         if not self.with_evidence:
             return SimpleNamespace(edges=[], episodes=[])
         edge = SimpleNamespace(
-            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=[EPISODE_ID]
+            uuid='edge-1', fact='实体甲与实体乙存在关系。', episodes=self.edge_episode_ids
         )
-        episode = SimpleNamespace(
-            uuid=EPISODE_ID,
-            group_id='books-graph',
-            content=CHUNK_TEXT,
-            episode_metadata={
-                'document_id': 'book-1',
-                'file_sha256': FILE_HASH,
-                'chunk_id': CHUNK_ID,
-                'page_start': 8,
-                'page_end': 8,
-                'parser_version': 'test-parser-v1',
-                'enrichment_model_ids': [],
-                'business_ingestion_status': 'completed',
-            },
-        )
-        return SimpleNamespace(edges=[edge], episodes=[episode])
+        episodes = [self.episode_nodes[episode_id] for episode_id in self.search_episode_ids]
+        return SimpleNamespace(edges=[edge], episodes=episodes)
 
     async def close(self):
         return None
@@ -448,6 +464,120 @@ async def test_generation_excludes_negative_or_stale_graph_reviews(app_state, st
     assert result.stop_reason == 'no_verified_graph_evidence'
     assert result.sample_ids == []
     assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('include_supplemental_episode', [True, False])
+async def test_retrieval_loads_missing_episode_sources_for_cross_document_relations(
+    app_state, include_supplemental_episode
+):
+    repository, samples, _, _ = app_state
+    first_store = FakeDocumentStore()
+    first_document = first_store.get('book-1')
+    first_chunk = first_document.chunks[0]
+    second_text = '第二本书也记载了实体甲与实体乙之间的关系。'
+    second_chunk_id = 'books:book-2:0'
+    second_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{second_chunk_id}'))
+    second_hash = hashlib.sha256(second_text.encode()).hexdigest()
+    second_locator = SourceLocator(
+        kind='pdf_page',
+        block_start=1,
+        block_end=1,
+        page_start=3,
+        page_end=3,
+    )
+    second_chunk = SimpleNamespace(
+        **(
+            vars(first_chunk)
+            | {
+                'chunk_id': second_chunk_id,
+                'document_id': 'book-2',
+                'text': second_text,
+                'text_sha256': second_hash,
+                'page_start': 3,
+                'page_end': 3,
+                'source_locators': (second_locator,),
+            }
+        )
+    )
+    second_document = SimpleNamespace(
+        **(
+            vars(first_document)
+            | {
+                'document_id': 'book-2',
+                'title': 'Second public book',
+                'file_name': 'second-book.pdf',
+                'file_sha256': 'd' * 64,
+                'chunks': [second_chunk],
+            }
+        )
+    )
+    document_store = first_store
+    documents = {'book-1': first_document, 'book-2': second_document}
+    document_store.get = documents.get
+    graphiti = FakeGraphiti()
+    graphiti.edge_episode_ids = [EPISODE_ID, second_episode_id]
+    if include_supplemental_episode:
+        graphiti.episode_nodes[second_episode_id] = FakeGraphiti._episode(
+            second_episode_id, 'book-2', second_text
+        )
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', '跨文档关系', limit=10)
+
+    assert graphiti.requested_episode_ids == [second_episode_id]
+    relations = [reference for reference in evidence if reference.kind == 'graph_edge']
+    if include_supplemental_episode:
+        source_episodes = [reference for reference in evidence if reference.kind == 'episode']
+        assert len(relations) == 1
+        assert relations[0].episode_source_ids == (EPISODE_ID, second_episode_id)
+        assert {reference.document_id for reference in source_episodes} == {'book-1', 'book-2'}
+    else:
+        assert relations == []
+        assert evidence == []
+
+
+@pytest.mark.asyncio
+async def test_retrieval_checks_cancellation_after_loading_relation_sources(app_state):
+    repository, samples, _, _ = app_state
+    graphiti = FakeGraphiti()
+    graphiti.edge_episode_ids = [EPISODE_ID, 'missing-episode']
+    cancelled = False
+    get_episodes = graphiti.nodes.episode.get_by_uuids
+
+    async def cancel_after_source_lookup(uuids, group_id):
+        nonlocal cancelled
+        episodes = await get_episodes(uuids, group_id)
+        cancelled = True
+        return episodes
+
+    def check_cancelled():
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    graphiti.nodes.episode.get_by_uuids = cancel_after_source_lookup
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service._retrieve('books-graph', '跨文档关系', limit=10)
 
 
 @pytest.mark.asyncio

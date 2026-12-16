@@ -9,10 +9,7 @@ from typing import cast
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
-from business_core.documents import CorpusScope, DocumentManifest, PageContent, chunk_pages
 from fastapi import HTTPException
-from httpx import ASGITransport, AsyncClient
-
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -39,6 +36,15 @@ from graph_service.business.worker import BusinessJobWorker
 from graph_service.business_app import app
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphiti, get_graphiti
+from httpx import ASGITransport, AsyncClient
+
+from business_core.documents import (
+    CorpusScope,
+    DocumentManifest,
+    PageContent,
+    chunk_pages,
+    sha256_bytes,
+)
 
 
 @pytest.fixture
@@ -114,6 +120,34 @@ def _text_pdf_pages(page_count: int) -> bytes:
     content = pdf.tobytes()
     pdf.close()
     return content
+
+
+def _chunk_profile_pdf() -> bytes:
+    pdf = fitz.open()
+    for page_number in range(1, 3):
+        page = pdf.new_page()
+        for line_number in range(36):
+            page.insert_text(
+                (48, 55 + line_number * 18),
+                f'Page {page_number} line {line_number}. '
+                'Alpha supports Beta across the northern corridor. '
+                'The source describes coordinated movement and communications.',
+                fontsize=8,
+            )
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+async def _upload_chunk_profile_document(client) -> tuple[str, bytes]:
+    content = _chunk_profile_pdf()
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('profile.pdf', content, 'application/pdf')},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()['document_id'], content
 
 
 @pytest.mark.asyncio
@@ -320,6 +354,248 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
 
 
 @pytest.mark.asyncio
+async def test_chunk_profile_preview_is_read_only(client, document_store):
+    document_id, _ = await _upload_chunk_profile_document(client)
+    before = document_store.get(document_id)
+    assert before is not None
+    before_payload = document_store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', (document_id,)
+    ).fetchone()['payload']
+
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+
+    after_payload = document_store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', (document_id,)
+    ).fetchone()['payload']
+    stored = document_store.get(document_id)
+    assert preview.status_code == 200, preview.text
+    assert len(preview.json()['chunks']) > 1
+    assert len(preview.json()['source_blocks_sha256']) == 64
+    assert len(preview.json()['preview_sha256']) == 64
+    assert after_payload == before_payload
+    assert stored is not None
+    assert stored.chunk_max_characters == 4_000
+    assert stored.chunks == before.chunks
+
+
+@pytest.mark.asyncio
+async def test_chunk_profile_adoption_rechunks_without_changing_sources(client, document_store):
+    document_id, original_file = await _upload_chunk_profile_document(client)
+    before = document_store.get(document_id)
+    assert before is not None
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+
+    assert adopted.status_code == 200, adopted.text
+    result = document_store.get(document_id)
+    assert result is not None
+    assert result.chunk_min_characters == 80
+    assert result.chunk_max_characters == 256
+    assert result.chunk_overlap_characters == 32
+    assert len(result.chunks) == len(preview.json()['chunks']) > len(before.chunks)
+    assert result.pages == before.pages
+    assert result.source_blocks == before.source_blocks
+    assert result.storage_key == before.storage_key
+    assert result.file_name == before.file_name
+    assert result.file_sha256 == before.file_sha256
+    assert document_store.read_original(document_id) == original_file
+    for chunk in result.chunks:
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        assert chunk.source_locators
+
+
+@pytest.mark.asyncio
+async def test_chunk_profile_adoption_rejects_stale_source_digest(client, document_store):
+    document_id, _ = await _upload_chunk_profile_document(client)
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    before = document_store.get(document_id)
+    assert before is not None
+    changed_first_block = before.source_blocks[0].model_copy(
+        update={'text': before.source_blocks[0].text + ' OCR update.'}
+    )
+    document_store.update(
+        before.model_copy(
+            update={'source_blocks': [changed_first_block, *before.source_blocks[1:]]}
+        )
+    )
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+
+    current = document_store.get(document_id)
+    assert adopted.status_code == 409
+    assert 'source blocks changed' in adopted.json()['detail']
+    assert current is not None
+    assert current.chunk_max_characters == before.chunk_max_characters
+    assert current.chunks == before.chunks
+    assert current.source_blocks[0] == changed_first_block
+
+
+@pytest.mark.asyncio
+async def test_chunk_profile_adoption_rejects_parameters_changed_after_preview(
+    client, document_store
+):
+    document_id, _ = await _upload_chunk_profile_document(client)
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 32,
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+
+    current = document_store.get(document_id)
+    assert adopted.status_code == 409
+    assert 'chunk profile changed after preview' in adopted.json()['detail']
+    assert current is not None
+    assert current.chunk_max_characters == 4_000
+
+
+@pytest.mark.asyncio
+async def test_chunk_profile_adoption_rejects_preview_based_on_old_profile(client, document_store):
+    document_id, _ = await _upload_chunk_profile_document(client)
+    first_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+    stale_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 100,
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 64,
+        },
+    )
+    assert first_preview.status_code == stale_preview.status_code == 200
+
+    first_adoption = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+            'source_blocks_sha256': first_preview.json()['source_blocks_sha256'],
+            'preview_sha256': first_preview.json()['preview_sha256'],
+        },
+    )
+    stale_adoption = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 100,
+            'chunk_max_characters': 512,
+            'chunk_overlap_characters': 64,
+            'source_blocks_sha256': stale_preview.json()['source_blocks_sha256'],
+            'preview_sha256': stale_preview.json()['preview_sha256'],
+        },
+    )
+
+    current = document_store.get(document_id)
+    assert first_adoption.status_code == 200, first_adoption.text
+    assert stale_adoption.status_code == 409
+    assert 'chunk profile changed after preview' in stale_adoption.json()['detail']
+    assert current is not None
+    assert current.chunk_min_characters == 80
+    assert current.chunk_max_characters == 256
+    assert current.chunk_overlap_characters == 32
+
+
+@pytest.mark.asyncio
+async def test_chunk_profile_adoption_is_blocked_after_ingestion_claim(client, document_store):
+    document_id, _ = await _upload_chunk_profile_document(client)
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    before = document_store.get(document_id)
+    assert before is not None
+    claimed = document_store.claim_ingestion(document_id, allow_unresolved_pages=True)
+    assert claimed is not None
+    assert claimed.ingest_status == 'processing'
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            'chunk_min_characters': 80,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+
+    current = document_store.get(document_id)
+    assert adopted.status_code == 409
+    assert 'before graph ingestion starts' in adopted.json()['detail']
+    assert current is not None
+    assert current.ingest_status == 'processing'
+    assert current.chunk_max_characters == before.chunk_max_characters
+    assert current.chunks == before.chunks
+
+
+@pytest.mark.asyncio
 async def test_document_upload_rejects_overlap_not_smaller_than_chunk_length(client):
     response = await client.post(
         '/api/v1/documents',
@@ -470,6 +746,11 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
         files={'file': ('book.pdf', _text_pdf(), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
+    profile_values = {
+        'chunk_min_characters': 0,
+        'chunk_max_characters': 4_000,
+        'chunk_overlap_characters': 400,
+    }
     allowed_list = await client.get('/api/v1/documents', params={'corpus_id': 'public-books'})
     allowed_get = await client.get(f'/api/v1/documents/{document_id}')
 
@@ -488,6 +769,17 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     denied_get = await client.get(f'/api/v1/documents/{document_id}')
     denied_image = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
     denied_enrich = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
+    denied_graph_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=profile_values
+    )
+    denied_graph_adoption = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **profile_values,
+            'source_blocks_sha256': 'a' * 64,
+            'preview_sha256': 'b' * 64,
+        },
+    )
     app.dependency_overrides[get_graphiti] = lambda: None
     try:
         denied_ingest = await client.post(f'/api/v1/documents/{document_id}/ingest')
@@ -503,6 +795,35 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     denied_corpus_filter = await client.get(
         '/api/v1/documents', params={'corpus_id': 'public-books'}
     )
+    denied_corpus_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=profile_values
+    )
+    denied_corpus_adoption = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **profile_values,
+            'source_blocks_sha256': 'a' * 64,
+            'preview_sha256': 'b' * 64,
+        },
+    )
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='read-only',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'public-books'},
+        graph_scopes={'public-books-graph'},
+    )
+    denied_role_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=profile_values
+    )
+    denied_role_adoption = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **profile_values,
+            'source_blocks_sha256': 'a' * 64,
+            'preview_sha256': 'b' * 64,
+        },
+    )
 
     assert uploaded.status_code == 201
     assert allowed_list.status_code == 200
@@ -516,6 +837,12 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     assert denied_enrich.status_code == 403
     assert denied_ingest.status_code == 403
     assert denied_corpus_filter.status_code == 403
+    assert denied_graph_preview.status_code == 403
+    assert denied_graph_adoption.status_code == 403
+    assert denied_corpus_preview.status_code == 403
+    assert denied_corpus_adoption.status_code == 403
+    assert denied_role_preview.status_code == 403
+    assert denied_role_adoption.status_code == 403
 
 
 @pytest.mark.asyncio

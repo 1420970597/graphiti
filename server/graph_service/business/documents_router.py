@@ -11,20 +11,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
-from business_core.document_formats import DocumentParseError, parse_text_document
-from business_core.documents import (
-    CorpusScope,
-    DocumentChunk,
-    DocumentIntegrityReport,
-    DocumentManifest,
-    DocumentSourceBlock,
-    PageContent,
-    build_document_integrity_report,
-    chunk_source_blocks,
-    sha256_bytes,
-    source_blocks_from_pages,
-)
-from business_core.parsers import PyMuPdfPageParser
 from fastapi import (
     APIRouter,
     Depends,
@@ -37,10 +23,32 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
-from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from business_core.document_formats import DocumentParseError, parse_text_document
+from business_core.documents import (
+    CorpusScope,
+    DocumentChunk,
+    DocumentIntegrityReport,
+    DocumentManifest,
+    DocumentSourceBlock,
+    PageContent,
+    build_document_integrity_report,
+    chunk_profile_preview_sha256,
+    chunk_source_blocks,
+    sha256_bytes,
+    source_blocks_from_pages,
+    source_blocks_sha256,
+)
+from business_core.parsers import PyMuPdfPageParser
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -49,6 +57,7 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import (
+    DocumentChunkProfilePreconditionError,
     DocumentIngestionPreconditionError,
     DocumentStore,
     StoredDocument,
@@ -67,6 +76,8 @@ from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
+from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.llm_client.errors import RefusalError
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
@@ -121,6 +132,39 @@ class PageEnrichmentJobsRequest(BaseModel):
         if len(value) != len(set(value)):
             raise ValueError('page numbers must be unique')
         return value
+
+
+class ChunkProfileRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    chunk_min_characters: StrictInt = Field(default=0, ge=0, le=32_000)
+    chunk_max_characters: StrictInt = Field(default=4_000, ge=256, le=32_000)
+    chunk_overlap_characters: StrictInt = Field(default=400, ge=0, le=16_000)
+
+    @model_validator(mode='after')
+    def validate_chunk_profile(self) -> ChunkProfileRequest:
+        if self.chunk_min_characters + self.chunk_overlap_characters >= self.chunk_max_characters:
+            raise ValueError(
+                'chunk_min_characters plus chunk_overlap_characters must be smaller '
+                'than chunk_max_characters'
+            )
+        return self
+
+
+class AdoptChunkProfileRequest(ChunkProfileRequest):
+    source_blocks_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    preview_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class ChunkProfilePreview(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_blocks_sha256: str
+    preview_sha256: str
+    chunk_min_characters: int
+    chunk_max_characters: int
+    chunk_overlap_characters: int
+    chunks: list[DocumentChunk]
 
 
 @lru_cache
@@ -333,6 +377,89 @@ async def get_document(
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
     return document
+
+
+@router.post(
+    '/documents/{document_id}/chunk-preview',
+    response_model=ChunkProfilePreview,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def preview_document_chunks(
+    document_id: str,
+    request: ChunkProfileRequest,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> ChunkProfilePreview:
+    """Preview chunking against stored source blocks without persisting changes."""
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    scope = CorpusScope(
+        corpus_id=document.corpus_id,
+        group_id=document.group_id,
+        display_name=document.corpus_id,
+    )
+    chunks = await run_in_threadpool(
+        chunk_source_blocks,
+        document.source_blocks,
+        scope=scope,
+        parser_version=document.parser_version,
+        max_characters=request.chunk_max_characters,
+        overlap_characters=request.chunk_overlap_characters,
+        min_characters=request.chunk_min_characters,
+    )
+    source_digest = source_blocks_sha256(document.source_blocks)
+    return ChunkProfilePreview(
+        source_blocks_sha256=source_digest,
+        preview_sha256=chunk_profile_preview_sha256(
+            source_digest,
+            chunk_min_characters=request.chunk_min_characters,
+            chunk_max_characters=request.chunk_max_characters,
+            chunk_overlap_characters=request.chunk_overlap_characters,
+            current_chunk_min_characters=document.chunk_min_characters,
+            current_chunk_max_characters=document.chunk_max_characters,
+            current_chunk_overlap_characters=document.chunk_overlap_characters,
+        ),
+        chunk_min_characters=request.chunk_min_characters,
+        chunk_max_characters=request.chunk_max_characters,
+        chunk_overlap_characters=request.chunk_overlap_characters,
+        chunks=chunks,
+    )
+
+
+@router.put(
+    '/documents/{document_id}/chunk-profile',
+    response_model=StoredDocument,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def adopt_document_chunk_profile(
+    document_id: str,
+    request: AdoptChunkProfileRequest,
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> StoredDocument:
+    """Adopt a previewed profile only if its exact source snapshot is still current."""
+    document = repository.get(document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
+    try:
+        return await run_in_threadpool(
+            repository.adopt_chunk_profile,
+            document_id,
+            chunk_min_characters=request.chunk_min_characters,
+            chunk_max_characters=request.chunk_max_characters,
+            chunk_overlap_characters=request.chunk_overlap_characters,
+            expected_source_blocks_sha256=request.source_blocks_sha256,
+            expected_preview_sha256=request.preview_sha256,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail='document not found') from error
+    except DocumentChunkProfilePreconditionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.get('/documents/{document_id}/pages/{page_number}/image')
