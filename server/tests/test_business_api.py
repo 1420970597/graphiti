@@ -1,14 +1,16 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.models import (
     ScenarioInstanceCreate,
+    ScenarioTemplate,
     ScenarioTemplateCreate,
     TaskCreate,
     TaskStatus,
@@ -28,6 +30,33 @@ def repository():
     value = BusinessRepository(':memory:')
     yield value
     value.close()
+
+
+def publish_template(
+    repository: BusinessRepository, template: ScenarioTemplate
+) -> ScenarioTemplate:
+    repository.submit_template_for_review(
+        template.template_id, template.version, actor='test-admin'
+    )
+    repository.review_template(
+        template.template_id,
+        template.version,
+        approved=True,
+        actor='test-reviewer',
+    )
+    return repository.set_template_status(
+        template.template_id, template.version, TemplateStatus.PUBLISHED, actor='test-admin'
+    )
+
+
+async def publish_template_api(client: AsyncClient, template_id: str, version: int = 1) -> Response:
+    base = f'/api/v1/scenarios/templates/{template_id}/versions/{version}'
+    submitted = await client.post(f'{base}/submit')
+    reviewed = await client.post(f'{base}/review', json={'approved': True})
+    published = await client.post(f'{base}/publish')
+    assert submitted.status_code == 200
+    assert reviewed.status_code == 200
+    return published
 
 
 @pytest_asyncio.fixture
@@ -64,7 +93,7 @@ def test_template_versions_and_snapshots_are_immutable(repository):
             )
         )
 
-    published = repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    published = publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=published.template_id,
@@ -91,11 +120,96 @@ def test_template_versions_and_snapshots_are_immutable(repository):
     ] == {'area': 'west'}
 
 
+def test_legacy_invalid_scenario_data_is_readable_but_cannot_be_snapshotted(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Legacy scenario', simulated=True)
+    )
+    publish_template(repository, template)
+    persisted_payload = repository._connection.execute(
+        'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = 1',
+        (str(template.template_id),),
+    ).fetchone()['payload']
+    legacy_payload = json.loads(persisted_payload)
+    legacy_payload['initial_situation'] = {'time': 'simulated period'}
+    repository._connection.execute(
+        'UPDATE scenario_templates SET payload = ? WHERE template_id = ? AND version = 1',
+        (json.dumps(legacy_payload), str(template.template_id)),
+    )
+    repository._connection.commit()
+
+    listed = repository.list_templates()
+    persisted = repository.get_template(template.template_id, 1)
+
+    assert listed[0].initial_situation == {'time': 'simulated period'}
+    assert persisted is not None
+    assert persisted.initial_situation == {'time': 'simulated period'}
+    with pytest.raises(ValueError, match='ISO-8601 timestamp'):
+        repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='public-books',
+            )
+        )
+
+
+def test_legacy_unmarked_template_is_readable_but_cannot_be_snapshotted(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Legacy unmarked scenario', simulated=True)
+    )
+    publish_template(repository, template)
+    persisted_payload = repository._connection.execute(
+        'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = 1',
+        (str(template.template_id),),
+    ).fetchone()['payload']
+    legacy_payload = json.loads(persisted_payload)
+    legacy_payload['simulated'] = False
+    repository._connection.execute(
+        'UPDATE scenario_templates SET payload = ? WHERE template_id = ? AND version = 1',
+        (json.dumps(legacy_payload), str(template.template_id)),
+    )
+    repository._connection.commit()
+
+    persisted = repository.get_template(template.template_id, 1)
+
+    assert persisted is not None
+    assert persisted.simulated is False
+    with pytest.raises(ValueError, match='explicitly marked as simulated'):
+        repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='public-books',
+            )
+        )
+
+
+def test_template_status_change_rolls_back_when_audit_write_fails(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Atomic review', simulated=True)
+    )
+    repository._connection.execute(
+        """CREATE TRIGGER fail_template_status_audit
+           BEFORE INSERT ON audit_events
+           WHEN NEW.action = 'scenario_template_status_changed'
+           BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"""
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match='audit unavailable'):
+        repository.submit_template_for_review(
+            template.template_id, template.version, actor='test-admin'
+        )
+
+    assert repository.get_template(template.template_id, template.version).status is (
+        TemplateStatus.DRAFT
+    )
+
+
 def test_inactive_template_stops_new_instances_but_preserves_existing_snapshot(repository):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Replayable scenario', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id,
@@ -105,7 +219,9 @@ def test_inactive_template_stops_new_instances_but_preserves_existing_snapshot(r
         )
     )
 
-    repository.set_template_status(template.template_id, 1, TemplateStatus.INACTIVE)
+    repository.set_template_status(
+        template.template_id, 1, TemplateStatus.INACTIVE, actor='test-admin'
+    )
 
     with pytest.raises(ValueError, match='published'):
         repository.create_snapshot(
@@ -174,7 +290,7 @@ def test_snapshot_rejects_overriding_simulation_metadata(repository):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Training scenario', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     with pytest.raises(ValueError, match='non-editable'):
         repository.create_snapshot(
             ScenarioInstanceCreate(
@@ -190,7 +306,7 @@ def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Training scenario', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='public-books'
@@ -277,7 +393,7 @@ def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Persistent scenario', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='public-books'
@@ -300,13 +416,71 @@ def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
         reopened_repository.close()
 
 
+def test_template_review_columns_migrate_from_existing_database(tmp_path):
+    database_path = str(tmp_path / 'template-review-migration.db')
+    legacy_connection = sqlite3.connect(database_path)
+    legacy_connection.execute(
+        """CREATE TABLE scenario_templates (
+            template_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            published_at TEXT,
+            PRIMARY KEY (template_id, version)
+        )"""
+    )
+    legacy_connection.execute(
+        'INSERT INTO scenario_templates VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (
+            '10000000-0000-4000-8000-000000000001',
+            1,
+            'published',
+            json.dumps(
+                {
+                    'name': 'Existing template',
+                    'description': '',
+                    'initial_situation': {},
+                    'forces': [],
+                    'objectives': [],
+                    'constraints': [],
+                    'parameters': {},
+                    'source_reference': '',
+                    'simulated': True,
+                }
+            ),
+            '2026-01-01T00:00:00+00:00',
+            '2026-01-02T00:00:00+00:00',
+            '2026-01-02T00:00:00+00:00',
+        ),
+    )
+    legacy_connection.commit()
+    legacy_connection.close()
+
+    migrated = BusinessRepository(database_path)
+    try:
+        template = migrated.get_template(UUID('10000000-0000-4000-8000-000000000001'), 1)
+        columns = {
+            row['name']
+            for row in migrated._connection.execute('PRAGMA table_info(scenario_templates)')
+        }
+        assert template is not None
+        assert template.status is TemplateStatus.PUBLISHED
+        assert template.reviewed_at is None
+        assert template.reviewed_by is None
+        assert {'submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'} <= columns
+    finally:
+        migrated.close()
+
+
 def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_path):
     database_path = tmp_path / 'legacy-business.db'
     repository = BusinessRepository(str(database_path))
     template = repository.create_template(
         ScenarioTemplateCreate(name='Legacy migration', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     uniquely_scoped = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='scope-one'
@@ -447,6 +621,22 @@ async def test_scenario_api_validates_structured_time_and_force_fields(client):
             'simulated': True,
         },
     )
+    qualitative_strength = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Qualitative force strength',
+            'forces': [{'id': 'blue', 'strength': 'simulated'}],
+            'simulated': True,
+        },
+    )
+    negative_strength = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Negative force strength',
+            'forces': [{'id': 'blue', 'strength': -1}],
+            'simulated': True,
+        },
+    )
 
     assert invalid_time.status_code == 422
     assert 'start time must not be after end time' in invalid_time.text
@@ -454,6 +644,8 @@ async def test_scenario_api_validates_structured_time_and_force_fields(client):
     assert 'non-negative number' in invalid_force.text
     assert duplicate_force.status_code == 422
     assert 'duplicate force id' in duplicate_force.text
+    assert qualitative_strength.status_code == 201
+    assert negative_strength.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -469,7 +661,7 @@ async def test_scenario_snapshot_revalidates_overrides_and_force_references(clie
     )
     assert created.status_code == 201
     template_id = created.json()['template_id']
-    published = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/publish')
+    published = await publish_template_api(client, template_id)
     assert published.status_code == 200
 
     invalid_override = await client.post(
@@ -523,6 +715,113 @@ async def test_scenario_version_api_reports_optimistic_conflicts(client):
 
 
 @pytest.mark.asyncio
+async def test_template_review_gate_and_version_diff_are_audited(client, repository):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Coastal exercise',
+            'initial_situation': {'area': 'exercise-area', 'weather': 'clear'},
+            'simulated': True,
+        },
+    )
+    template_id = created.json()['template_id']
+    edited = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions',
+        params={'expected_version': 1},
+        json={
+            'name': 'Coastal exercise v2',
+            'initial_situation': {'area': 'exercise-area', 'phase': 'simulated'},
+            'simulated': True,
+        },
+    )
+    draft_diff = await client.get(
+        f'/api/v1/scenarios/templates/{template_id}/versions/diff',
+        params={'from_version': 1, 'to_version': 2},
+    )
+    submitted = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/2/submit')
+    premature_publish = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/2/publish'
+    )
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='scenario-reviewer', roles={BusinessRole.REVIEWER}
+    )
+    reviewed = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/2/review',
+        json={'approved': True, 'note': 'Validated simulated force references.'},
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    published = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/2/publish')
+
+    assert edited.status_code == 201
+    assert draft_diff.status_code == 200
+    changes = {item['path']: item for item in draft_diff.json()['changes']}
+    assert changes['/name']['before'] == 'Coastal exercise'
+    assert changes['/initial_situation/phase']['before_present'] is False
+    assert changes['/initial_situation/phase']['after'] == 'simulated'
+    assert submitted.status_code == 200
+    assert submitted.json()['status'] == 'in_review'
+    assert submitted.json()['submitted_at']
+    assert premature_publish.status_code == 409
+    assert reviewed.status_code == 200
+    assert reviewed.json()['status'] == 'approved'
+    assert reviewed.json()['reviewed_by'] == 'scenario-reviewer'
+    assert reviewed.json()['review_note'] == 'Validated simulated force references.'
+    assert published.status_code == 200
+    assert published.json()['status'] == 'published'
+
+    audit_rows = repository._connection.execute(
+        'SELECT actor, details_json FROM audit_events '
+        "WHERE action = 'scenario_template_status_changed' ORDER BY event_id"
+    ).fetchall()
+    assert len(audit_rows) == 3
+    assert audit_rows[0]['actor'] == 'test-admin'
+    assert 'in_review' in audit_rows[0]['details_json']
+    assert audit_rows[1]['actor'] == 'scenario-reviewer'
+    assert 'Validated simulated force references.' in audit_rows[1]['details_json']
+
+
+@pytest.mark.asyncio
+async def test_template_rejection_requires_reviewer_and_reason(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Needs revision', 'simulated': True},
+    )
+    template_id = created.json()['template_id']
+    submitted = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/submit')
+    assert submitted.status_code == 200
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='scenario-reviewer', roles={BusinessRole.REVIEWER}
+    )
+    missing_reason = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/review',
+        json={'approved': False},
+    )
+    rejected = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/review',
+        json={'approved': False, 'note': 'Force units need a source reference.'},
+    )
+
+    assert missing_reason.status_code == 422
+    assert rejected.status_code == 200
+    assert rejected.json()['status'] == 'rejected'
+    assert rejected.json()['review_note'] == 'Force units need a source reference.'
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    resubmitted = await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/submit')
+    assert resubmitted.status_code == 200
+    assert resubmitted.json()['status'] == 'in_review'
+    assert resubmitted.json()['reviewed_at'] is None
+    assert resubmitted.json()['reviewed_by'] is None
+    assert resubmitted.json()['review_note'] is None
+
+
+@pytest.mark.asyncio
 async def test_preparer_cannot_create_or_publish_scenario_templates(client):
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='test-preparer', roles={BusinessRole.DATA_PREPARER}
@@ -543,7 +842,7 @@ async def test_scoped_preparer_scenario_access_is_limited_to_published_templates
     published = repository.create_template(
         ScenarioTemplateCreate(name='Shared published', simulated=True)
     )
-    repository.set_template_status(published.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, published)
     visible_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=published.template_id, template_version=1, graph_scope='books-a'
@@ -628,7 +927,7 @@ async def test_scenario_instance_requires_explicit_scope_for_multi_scope_prepare
     template = repository.create_template(
         ScenarioTemplateCreate(name='Published template', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='multi-scope-preparer',
         roles={BusinessRole.DATA_PREPARER},
@@ -650,16 +949,29 @@ async def test_scenario_instance_requires_explicit_scope_for_multi_scope_prepare
 
 
 @pytest.mark.asyncio
-async def test_reviewer_cannot_enumerate_or_read_scenario_resources(client, repository):
+async def test_reviewer_can_read_only_pending_templates_and_cannot_instantiate(client, repository):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Published template', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='books-a'
         )
     )
+    pending = repository.create_template(
+        ScenarioTemplateCreate(name='Pending template', simulated=True)
+    )
+    repository.create_template_version(
+        pending.template_id,
+        ScenarioTemplateCreate(
+            name='Pending template v2',
+            initial_situation={'phase': 'awaiting-review'},
+            simulated=True,
+        ),
+        expected_version=1,
+    )
+    repository.submit_template_for_review(pending.template_id, 2, actor='test-admin')
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='reviewer',
         roles={BusinessRole.REVIEWER},
@@ -667,7 +979,16 @@ async def test_reviewer_cannot_enumerate_or_read_scenario_resources(client, repo
     )
 
     listed = await client.get('/api/v1/scenarios/templates')
-    detailed = await client.get(f'/api/v1/scenarios/templates/{template.template_id}')
+    published_detail = await client.get(
+        f'/api/v1/scenarios/templates/{template.template_id}', params={'version': 1}
+    )
+    pending_detail = await client.get(
+        f'/api/v1/scenarios/templates/{pending.template_id}', params={'version': 2}
+    )
+    pending_diff = await client.get(
+        f'/api/v1/scenarios/templates/{pending.template_id}/versions/diff',
+        params={'from_version': 1, 'to_version': 2},
+    )
     snapshot_read = await client.get(
         f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1'
     )
@@ -680,8 +1001,13 @@ async def test_reviewer_cannot_enumerate_or_read_scenario_resources(client, repo
         },
     )
 
-    assert listed.status_code == 403
-    assert detailed.status_code == 403
+    assert listed.status_code == 200
+    assert [item['template_id'] for item in listed.json()['items']] == [str(pending.template_id)]
+    assert published_detail.status_code == 404
+    assert pending_detail.status_code == 200
+    assert pending_detail.json()['status'] == 'in_review'
+    assert pending_diff.status_code == 200
+    assert pending_diff.json()['changes'][0]['path'] == '/initial_situation/phase'
     assert snapshot_read.status_code == 403
     assert instantiated.status_code == 403
 
@@ -692,7 +1018,8 @@ async def test_task_api_freezes_scenario_reference(client):
         '/api/v1/scenarios/templates', json={'name': 'Draft', 'simulated': True}
     )
     template_id = created.json()['template_id']
-    await client.post(f'/api/v1/scenarios/templates/{template_id}/versions/1/publish')
+    published = await publish_template_api(client, template_id)
+    assert published.status_code == 200
     snapshot_response = await client.post(
         '/api/v1/scenarios/instances',
         json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'corpus-1'},
@@ -725,7 +1052,7 @@ async def test_legacy_unscoped_snapshot_is_hidden_and_cannot_create_tasks(client
     template = repository.create_template(
         ScenarioTemplateCreate(name='Legacy unscoped snapshot', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='books-a'
@@ -766,7 +1093,7 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
     template = repository.create_template(
         ScenarioTemplateCreate(name='Scoped scenario', simulated=True)
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    publish_template(repository, template)
     assigned_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='books-a'

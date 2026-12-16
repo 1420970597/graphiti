@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
+    BusinessRole,
     get_business_principal,
     require_graph_scope,
     require_roles,
@@ -19,7 +20,9 @@ from graph_service.business.models import (
     ScenarioSnapshot,
     ScenarioTemplate,
     ScenarioTemplateCreate,
+    ScenarioTemplateDiff,
     ScenarioTemplateList,
+    ScenarioTemplateReviewDecision,
     TaskCreate,
     TaskUpdate,
     TemplateStatus,
@@ -27,6 +30,7 @@ from graph_service.business.models import (
 from graph_service.business.repository import (
     BusinessRepository,
     IdempotencyConflictError,
+    TemplateTransitionError,
     TemplateVersionConflictError,
 )
 from graph_service.config import get_settings
@@ -45,6 +49,7 @@ def get_business_repository() -> BusinessRepository:
 
 BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
 SCENARIO_ACCESS_ROLES = ('data_admin', 'data_preparer', 'system_admin')
+SCENARIO_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer')
 
 
 def _require_scenario_catalog_access(
@@ -66,7 +71,15 @@ async def business_health(repository: BusinessRepositoryDep) -> dict[str, str]:
 
 @router.get('/me')
 async def get_current_identity(principal: BusinessPrincipalDep) -> dict[str, object]:
-    return {'subject': principal.subject, 'roles': sorted(principal.roles)}
+    return {
+        'user_id': principal.user_id,
+        'subject': principal.subject,
+        'roles': sorted(role.value for role in principal.roles),
+        'corpus_ids': sorted(principal.corpus_ids) if principal.corpus_ids is not None else None,
+        'graph_scopes': sorted(principal.graph_scopes)
+        if principal.graph_scopes is not None
+        else None,
+    }
 
 
 @router.post(
@@ -84,7 +97,7 @@ async def create_template(
 @router.get(
     '/scenarios/templates',
     response_model=ScenarioTemplateList,
-    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+    dependencies=[Depends(require_roles(*SCENARIO_TEMPLATE_READ_ROLES))],
 )
 async def list_templates(
     repository: BusinessRepositoryDep,
@@ -94,18 +107,30 @@ async def list_templates(
     graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
 ) -> ScenarioTemplateList:
     if not principal.can_access_all_scopes:
-        _require_scenario_catalog_access(principal, graph_scope)
-        if template_status not in (None, TemplateStatus.PUBLISHED):
+        if BusinessRole.DATA_PREPARER in principal.roles:
+            _require_scenario_catalog_access(principal, graph_scope)
+        allowed_statuses: set[TemplateStatus] = set()
+        if BusinessRole.DATA_PREPARER in principal.roles:
+            allowed_statuses.add(TemplateStatus.PUBLISHED)
+        if BusinessRole.REVIEWER in principal.roles:
+            allowed_statuses.add(TemplateStatus.IN_REVIEW)
+        if template_status is not None and template_status not in allowed_statuses:
             return ScenarioTemplateList(items=[], total=0)
-        template_status = TemplateStatus.PUBLISHED
-    items = repository.list_templates(template_status, search)
+        items = [
+            item
+            for item in repository.list_templates(None, search)
+            if item.status in allowed_statuses
+            and (template_status is None or item.status is template_status)
+        ]
+    else:
+        items = repository.list_templates(template_status, search)
     return ScenarioTemplateList(items=items, total=len(items))
 
 
 @router.get(
     '/scenarios/templates/{template_id}',
     response_model=ScenarioTemplate,
-    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+    dependencies=[Depends(require_roles(*SCENARIO_TEMPLATE_READ_ROLES))],
 )
 async def get_template(
     template_id: UUID,
@@ -115,13 +140,62 @@ async def get_template(
     graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
 ) -> ScenarioTemplate:
     template = repository.get_template(template_id, version)
-    if template is None or (
-        not principal.can_access_all_scopes and template.status is not TemplateStatus.PUBLISHED
-    ):
+    if template is None:
         raise HTTPException(status_code=404, detail='scenario template not found')
     if not principal.can_access_all_scopes:
+        visible_statuses = set()
+        if BusinessRole.DATA_PREPARER in principal.roles:
+            visible_statuses.add(TemplateStatus.PUBLISHED)
+        if BusinessRole.REVIEWER in principal.roles:
+            visible_statuses.add(TemplateStatus.IN_REVIEW)
+        if template.status not in visible_statuses:
+            raise HTTPException(status_code=404, detail='scenario template not found')
+    if not principal.can_access_all_scopes and BusinessRole.DATA_PREPARER in principal.roles:
         _require_scenario_catalog_access(principal, graph_scope)
     return template
+
+
+@router.get(
+    '/scenarios/templates/{template_id}/versions/diff',
+    response_model=ScenarioTemplateDiff,
+    dependencies=[Depends(require_roles(*SCENARIO_TEMPLATE_READ_ROLES))],
+)
+async def diff_template_versions(
+    template_id: UUID,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    from_version: Annotated[int, Query(ge=1)],
+    to_version: Annotated[int, Query(ge=1)],
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> ScenarioTemplateDiff:
+    before = repository.get_template(template_id, from_version)
+    after = repository.get_template(template_id, to_version)
+    if before is None or after is None:
+        raise HTTPException(status_code=404, detail='scenario template version not found')
+    if not principal.can_access_all_scopes:
+        can_compare_for_review = (
+            BusinessRole.REVIEWER in principal.roles
+            and after.status is TemplateStatus.IN_REVIEW
+            and from_version < to_version
+        )
+        can_compare_published = (
+            BusinessRole.DATA_PREPARER in principal.roles
+            and before.status is TemplateStatus.PUBLISHED
+            and after.status is TemplateStatus.PUBLISHED
+        )
+        if not (can_compare_for_review or can_compare_published):
+            raise HTTPException(status_code=404, detail='scenario template version not found')
+    if not principal.can_access_all_scopes and BusinessRole.DATA_PREPARER in principal.roles:
+        _require_scenario_catalog_access(principal, graph_scope)
+    changes = repository.diff_template_versions(template_id, from_version, to_version)
+    if changes is None:
+        raise HTTPException(status_code=404, detail='scenario template version not found')
+    return ScenarioTemplateDiff(
+        template_id=template_id,
+        from_version=from_version,
+        to_version=to_version,
+        changes=changes,
+    )
 
 
 @router.post(
@@ -149,17 +223,71 @@ async def create_template_version(
 
 
 @router.post(
+    '/scenarios/templates/{template_id}/versions/{version}/submit',
+    response_model=ScenarioTemplate,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def submit_template_for_review(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> ScenarioTemplate:
+    try:
+        return repository.submit_template_for_review(template_id, version, actor=principal.subject)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/scenarios/templates/{template_id}/versions/{version}/review',
+    response_model=ScenarioTemplate,
+    dependencies=[Depends(require_roles('reviewer', 'system_admin'))],
+)
+async def review_template(
+    template_id: UUID,
+    version: int,
+    request: ScenarioTemplateReviewDecision,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> ScenarioTemplate:
+    try:
+        return repository.review_template(
+            template_id,
+            version,
+            approved=request.approved,
+            actor=principal.subject,
+            note=request.note,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
     '/scenarios/templates/{template_id}/versions/{version}/publish',
     response_model=ScenarioTemplate,
     dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
 )
 async def publish_template(
-    template_id: UUID, version: int, repository: BusinessRepositoryDep
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
 ) -> ScenarioTemplate:
     try:
-        return repository.set_template_status(template_id, version, TemplateStatus.PUBLISHED)
+        return repository.set_template_status(
+            template_id, version, TemplateStatus.PUBLISHED, actor=principal.subject
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.post(
@@ -168,12 +296,19 @@ async def publish_template(
     dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
 )
 async def deactivate_template(
-    template_id: UUID, version: int, repository: BusinessRepositoryDep
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
 ) -> ScenarioTemplate:
     try:
-        return repository.set_template_status(template_id, version, TemplateStatus.INACTIVE)
+        return repository.set_template_status(
+            template_id, version, TemplateStatus.INACTIVE, actor=principal.subject
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.post(

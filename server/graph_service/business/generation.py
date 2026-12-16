@@ -5,7 +5,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -29,6 +29,10 @@ from graph_service.business.repository import BusinessRepository
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
+
+
+class DatasetSampleConflictError(ValueError):
+    """Raised when a sample changed while a scoring or review action was in flight."""
 
 
 class GenerationRequest(BaseModel):
@@ -94,6 +98,19 @@ class CoverageResult(BaseModel):
     unsupported_question_count: int
     supported_sample_count: int
     status: str
+    candidate_coverage_unit_ids: list[str] = Field(default_factory=list)
+    covered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
+
+
+class CoverageUnit(BaseModel):
+    unit_id: str
+    unit_type: Literal['graph_edge']
+    graph_scope: str
+    source_id: str
+    label: str
+    evidence_source_ids: list[str] = Field(default_factory=list)
+    evidence_ref_sha256: str
 
 
 class GenerationResult(BaseModel):
@@ -109,6 +126,11 @@ class GenerationResult(BaseModel):
     uncovered_goals: list[str]
     stop_reason: str
     coverage_note: str
+    candidate_coverage_units: list[CoverageUnit] = Field(default_factory=list)
+    covered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    coverage_scope: str = 'configured_goal_retrieval_results'
+    coverage_exhaustive: Literal[False] = False
 
 
 class ExportRequest(BaseModel):
@@ -211,6 +233,14 @@ class DatasetSampleRepository:
         ).fetchone()
         return DatasetSample.model_validate_json(row['payload']) if row else None
 
+    def get_with_updated_at(self, sample_id: str) -> tuple[DatasetSample, str] | None:
+        row = self.connection.execute(
+            'SELECT payload, updated_at FROM dataset_samples WHERE sample_id = ?', (sample_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return DatasetSample.model_validate_json(row['payload']), row['updated_at']
+
     def list(
         self, *, task_id: str | None = None, status: DatasetStatus | None = None
     ) -> list[DatasetSample]:
@@ -233,25 +263,30 @@ class DatasetSampleRepository:
         sample: DatasetSample,
         *,
         expected_status: DatasetStatus | None = None,
+        expected_updated_at: str | None = None,
         commit: bool = True,
     ) -> DatasetSample:
-        where_status = ' AND status = ?' if expected_status is not None else ''
-        values: tuple[str, ...] = (
+        conditions = ['sample_id = ?']
+        values: list[str] = [
             sample.status.value,
             sample.model_dump_json(),
             utc_now().isoformat(),
             sample.sample_id,
-        )
+        ]
         if expected_status is not None:
-            values += (expected_status.value,)
+            conditions.append('status = ?')
+            values.append(expected_status.value)
+        if expected_updated_at is not None:
+            conditions.append('updated_at = ?')
+            values.append(expected_updated_at)
         cursor = self.connection.execute(
             'UPDATE dataset_samples SET status = ?, payload = ?, updated_at = ? '
-            f'WHERE sample_id = ?{where_status}',
+            f'WHERE {" AND ".join(conditions)}',
             values,
         )
         if cursor.rowcount != 1:
-            if expected_status is not None:
-                raise ValueError('dataset sample review status changed during review')
+            if expected_status is not None or expected_updated_at is not None:
+                raise DatasetSampleConflictError('dataset sample changed during review or scoring')
             raise KeyError('dataset sample not found')
         if commit:
             self.connection.commit()
@@ -346,9 +381,50 @@ class GenerationService:
                 )
                 for goal in goals
             }
+            goal_units = {goal: _coverage_units(scope, goal_evidence[goal]) for goal in goals}
+            candidate_units_by_id = {
+                unit.unit_id: unit for goal in goals for unit in goal_units[goal]
+            }
+            candidate_units = [
+                candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
+            ]
             covered_goals = [goal for goal in goals if goal_evidence[goal]]
             if not covered_goals:
-                raise ValueError('no graph evidence is available in the task graph scope')
+                stop_reason = 'no_verified_graph_evidence'
+                error = 'No verified graph evidence was retrieved for any coverage goal.'
+                self.business_repository.update_task(task.task_id, TaskStatus.FAILED, 10, error)
+                coverage = [
+                    CoverageResult(
+                        goal=goal,
+                        matched=False,
+                        evidence_count=0,
+                        generated_question_count=0,
+                        duplicate_question_count=0,
+                        unsupported_question_count=0,
+                        supported_sample_count=0,
+                        status='no_evidence',
+                    )
+                    for goal in goals
+                ]
+                return GenerationResult(
+                    task_id=task_id,
+                    sample_ids=[],
+                    status=TaskStatus.FAILED,
+                    question_count=0,
+                    retrieved_evidence_count=0,
+                    duplicate_question_count=0,
+                    unsupported_question_count=0,
+                    coverage_goals=goals,
+                    coverage=coverage,
+                    uncovered_goals=goals,
+                    stop_reason=stop_reason,
+                    coverage_note=(
+                        f'{error} No questions were generated and no samples were stored. '
+                        f'Stop reason: {stop_reason}. '
+                        'This report covers configured goals only and does not assert '
+                        'exhaustive graph coverage.'
+                    ),
+                )
             budgets = _allocate_question_budget(request.question_count, covered_goals)
             goal_questions: dict[str, list[str]] = {}
             accepted_questions: list[str] = []
@@ -383,6 +459,7 @@ class GenerationService:
             evidence_count = 0
             supported_counts = dict.fromkeys(goals, 0)
             unsupported_counts = dict.fromkeys(goals, 0)
+            covered_units_by_goal = {goal: set() for goal in goals}
             for goal in covered_goals:
                 for question in goal_questions[goal]:
                     self._check_cancelled()
@@ -414,6 +491,12 @@ class GenerationService:
                     answer = answer.strip()
                     if not answer:
                         continue
+                    sample_units = _coverage_units(scope, evidence)
+                    sample_unit_ids = [unit.unit_id for unit in sample_units]
+                    candidate_unit_ids = {unit.unit_id for unit in goal_units[goal]}
+                    covered_units_by_goal[goal].update(
+                        candidate_unit_ids.intersection(sample_unit_ids)
+                    )
                     sample = DatasetSample(
                         sample_id=str(uuid4()),
                         task_id=task_id,
@@ -425,7 +508,7 @@ class GenerationService:
                         instruction=request.instruction,
                         scenario_context=scenario_context,
                         evidence=[*evidence, *scenario_evidence],
-                        coverage_units=[goal],
+                        coverage_units=[goal, *sample_unit_ids],
                         status=DatasetStatus.NEEDS_REVIEW,
                         provenance=GenerationProvenance(
                             graph_version=f'evidence-sha256:{_evidence_digest(evidence)}',
@@ -486,6 +569,13 @@ class GenerationService:
                     duplicate_question_count=duplicate_counts[goal],
                     unsupported_question_count=unsupported_counts[goal],
                     supported_sample_count=supported_counts[goal],
+                    candidate_coverage_unit_ids=[unit.unit_id for unit in goal_units[goal]],
+                    covered_coverage_unit_ids=sorted(covered_units_by_goal[goal]),
+                    uncovered_coverage_unit_ids=sorted(
+                        {unit.unit_id for unit in goal_units[goal]}.difference(
+                            covered_units_by_goal[goal]
+                        )
+                    ),
                     status=(
                         'no_evidence'
                         if not goal_evidence[goal]
@@ -498,6 +588,11 @@ class GenerationService:
                 )
                 for goal in goals
             ]
+            covered_unit_ids = sorted(
+                set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
+            )
+            candidate_unit_ids = set(candidate_units_by_id)
+            uncovered_unit_ids = sorted(candidate_unit_ids.difference(covered_unit_ids))
             uncovered_goals = [item.goal for item in coverage if item.status != 'covered']
             if uncovered_goals:
                 stop_reason = 'coverage_goals_unresolved'
@@ -519,12 +614,21 @@ class GenerationService:
                 coverage=coverage,
                 uncovered_goals=uncovered_goals,
                 stop_reason=stop_reason,
+                candidate_coverage_units=candidate_units,
+                covered_coverage_unit_ids=covered_unit_ids,
+                uncovered_coverage_unit_ids=uncovered_unit_ids,
+                coverage_scope='configured_goal_retrieval_results',
+                coverage_exhaustive=False,
                 coverage_note=(
                     'Coverage reports configured-goal retrieval, duplicate questions, and '
-                    'questions without supporting evidence. '
+                    'questions without supporting evidence. Candidate relationship units are '
+                    'limited to verified edges returned by configured-goal retrieval, and '
+                    'covered units require edge evidence on a persisted sample. '
+                    f'Relationship units: {len(covered_unit_ids)}/{len(candidate_units)} covered. '
                     f'Stop reason: {stop_reason}. '
                     f'Uncovered configured goals: {json.dumps(uncovered_goals, ensure_ascii=False)}. '
-                    'This result does not assert exhaustive graph coverage.'
+                    'This report does not enumerate all graph entities or relationships and '
+                    'does not assert exhaustive graph coverage.'
                 ),
             )
         except Exception as error:
@@ -815,6 +919,24 @@ def _evidence_digest(evidence: list[EvidenceRef]) -> str:
         separators=(',', ':'),
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _coverage_units(graph_scope: str, evidence: list[EvidenceRef]) -> list[CoverageUnit]:
+    units: dict[str, CoverageUnit] = {}
+    for reference in evidence:
+        if reference.kind != 'graph_edge':
+            continue
+        unit_id = f'graph_edge:{reference.source_id}'
+        units[unit_id] = CoverageUnit(
+            unit_id=unit_id,
+            unit_type='graph_edge',
+            graph_scope=graph_scope,
+            source_id=reference.source_id,
+            label=reference.excerpt,
+            evidence_source_ids=sorted(set(reference.episode_source_ids)),
+            evidence_ref_sha256=_evidence_digest([reference]),
+        )
+    return [units[unit_id] for unit_id in sorted(units)]
 
 
 def _parse_questions(response: str) -> list[str]:

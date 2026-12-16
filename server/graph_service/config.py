@@ -3,7 +3,7 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
 
 # Before 1.0, the import of graphiti_core made this same call. The installed package
@@ -36,7 +36,12 @@ class Settings(BaseSettings):
     db_backend: str = Field('neo4j')
     business_database_path: str = Field('business.db')
     business_storage_path: str = Field('business-data/documents')
-    business_api_tokens: str = Field('')
+    business_auth_bootstrap_username: str | None = Field(None)
+    business_auth_bootstrap_password: SecretStr | None = Field(None)
+    business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
+    business_trust_proxy_headers: bool = Field(default=False)
+    business_worker_concurrency: int = Field(default=4, ge=1, le=16)
+    business_page_enrichment_concurrency: int = Field(default=2, ge=1, le=4)
 
     @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
     @classmethod

@@ -14,6 +14,7 @@ from graph_service.business.models import (
     ScenarioSnapshot,
     ScenarioTemplate,
     ScenarioTemplateCreate,
+    ScenarioTemplateFieldChange,
     TaskCreate,
     TaskStatus,
     TemplateStatus,
@@ -28,6 +29,10 @@ class IdempotencyConflictError(ValueError):
 
 class TemplateVersionConflictError(ValueError):
     """Raised when a scenario template changed since an edit was opened."""
+
+
+class TemplateTransitionError(ValueError):
+    """Raised when a scenario template lifecycle transition is not allowed."""
 
 
 class BusinessRepository:
@@ -95,6 +100,14 @@ class BusinessRepository:
             );
             CREATE INDEX IF NOT EXISTS dataset_samples_task_status
                 ON dataset_samples(task_id, status);
+            CREATE TABLE IF NOT EXISTS dataset_exports (
+                export_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                content BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dataset_exports_created_at
+                ON dataset_exports(created_at DESC);
             CREATE TABLE IF NOT EXISTS audit_events (
                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 actor TEXT NOT NULL,
@@ -124,6 +137,12 @@ class BusinessRepository:
             self._connection.execute(
                 "ALTER TABLE audit_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'"
             )
+        template_columns = {
+            row['name'] for row in self._connection.execute('PRAGMA table_info(scenario_templates)')
+        }
+        for column in ('submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'):
+            if column not in template_columns:
+                self._connection.execute(f'ALTER TABLE scenario_templates ADD COLUMN {column} TEXT')
         self._connection.execute(
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)',
             (utc_now().isoformat(),),
@@ -159,6 +178,10 @@ class BusinessRepository:
         )
         self._connection.execute(
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)',
+            (utc_now().isoformat(),),
+        )
+        self._connection.execute(
+            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)',
             (utc_now().isoformat(),),
         )
         self._connection.commit()
@@ -219,7 +242,9 @@ class BusinessRepository:
         now = utc_now()
         payload = request.model_dump(exclude={'template_id'})
         self._connection.execute(
-            'INSERT INTO scenario_templates VALUES (?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO scenario_templates '
+            '(template_id, version, status, payload, created_at, updated_at, published_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
             (
                 str(template_id),
                 1,
@@ -271,6 +296,63 @@ class BusinessRepository:
             ).fetchone()
         return self._template_from_row(row) if row else None
 
+    def diff_template_versions(
+        self, template_id: UUID, from_version: int, to_version: int
+    ) -> list[ScenarioTemplateFieldChange] | None:
+        before_row = self._connection.execute(
+            'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = ?',
+            (str(template_id), from_version),
+        ).fetchone()
+        after_row = self._connection.execute(
+            'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = ?',
+            (str(template_id), to_version),
+        ).fetchone()
+        if before_row is None or after_row is None:
+            return None
+
+        changes: list[ScenarioTemplateFieldChange] = []
+
+        def collect(
+            path: str,
+            before: object,
+            after: object,
+            before_present: bool = True,
+            after_present: bool = True,
+        ) -> None:
+            if (
+                before_present
+                and after_present
+                and isinstance(before, dict)
+                and isinstance(after, dict)
+            ):
+                for key in sorted(before.keys() | after.keys()):
+                    child_path = f'{path}/{str(key).replace("~", "~0").replace("/", "~1")}'
+                    before_has_key = key in before
+                    after_has_key = key in after
+                    collect(
+                        child_path,
+                        before[key] if before_has_key else None,
+                        after[key] if after_has_key else None,
+                        before_has_key,
+                        after_has_key,
+                    )
+                return
+            if not before_present or not after_present or before != after:
+                changes.append(
+                    ScenarioTemplateFieldChange(
+                        path=path,
+                        before=before,
+                        after=after,
+                        before_present=before_present,
+                        after_present=after_present,
+                    )
+                )
+
+        before_payload = json.loads(before_row['payload'])
+        after_payload = json.loads(after_row['payload'])
+        collect('', before_payload, after_payload)
+        return changes
+
     def create_template_version(
         self,
         template_id: UUID,
@@ -295,7 +377,9 @@ class BusinessRepository:
                 now = utc_now()
                 payload = request.model_dump(exclude={'template_id'})
                 self._connection.execute(
-                    'INSERT INTO scenario_templates VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO scenario_templates '
+                    '(template_id, version, status, payload, created_at, updated_at, published_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
                     (
                         str(template_id),
                         version,
@@ -312,28 +396,134 @@ class BusinessRepository:
                 raise
             return self.get_template(template_id, version)  # type: ignore[return-value]
 
-    def set_template_status(
-        self, template_id: UUID, version: int, status: TemplateStatus
+    def submit_template_for_review(
+        self, template_id: UUID, version: int, *, actor: str
     ) -> ScenarioTemplate:
-        template = self.get_template(template_id, version)
-        if template is None:
-            raise KeyError('scenario template version not found')
-        now = utc_now()
-        published_at = (
-            now.isoformat() if status is TemplateStatus.PUBLISHED else template.published_at
+        return self._transition_template(
+            template_id, version, TemplateStatus.IN_REVIEW, actor=actor
         )
-        self._connection.execute(
-            'UPDATE scenario_templates SET status = ?, updated_at = ?, published_at = ? '
-            'WHERE template_id = ? AND version = ?',
-            (status.value, now.isoformat(), published_at, str(template_id), version),
+
+    def review_template(
+        self,
+        template_id: UUID,
+        version: int,
+        *,
+        approved: bool,
+        actor: str,
+        note: str = '',
+    ) -> ScenarioTemplate:
+        if not approved and not note.strip():
+            raise ValueError('a review note is required when rejecting a scenario template')
+        target = TemplateStatus.APPROVED if approved else TemplateStatus.REJECTED
+        return self._transition_template(
+            template_id, version, target, actor=actor, review_note=note.strip()
         )
-        self._connection.commit()
+
+    def set_template_status(
+        self,
+        template_id: UUID,
+        version: int,
+        status: TemplateStatus,
+        *,
+        actor: str = 'system',
+    ) -> ScenarioTemplate:
+        if status not in (TemplateStatus.PUBLISHED, TemplateStatus.INACTIVE):
+            raise ValueError('use the submission and review operations for this template state')
+        return self._transition_template(template_id, version, status, actor=actor)
+
+    def _transition_template(
+        self,
+        template_id: UUID,
+        version: int,
+        target: TemplateStatus,
+        *,
+        actor: str,
+        review_note: str = '',
+    ) -> ScenarioTemplate:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                template = self.get_template(template_id, version)
+                if template is None:
+                    raise KeyError('scenario template version not found')
+                allowed_sources = {
+                    TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
+                    TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.REJECTED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
+                    TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
+                }
+                if template.status not in allowed_sources.get(target, set()):
+                    raise TemplateTransitionError(
+                        f'cannot transition scenario template from {template.status.value} '
+                        f'to {target.value}'
+                    )
+
+                now = utc_now().isoformat()
+                submitted_at = (
+                    now
+                    if target is TemplateStatus.IN_REVIEW
+                    else (template.submitted_at.isoformat() if template.submitted_at else None)
+                )
+                reviewed_at = template.reviewed_at.isoformat() if template.reviewed_at else None
+                reviewed_by = template.reviewed_by
+                stored_review_note = template.review_note
+                published_at = template.published_at.isoformat() if template.published_at else None
+                if target is TemplateStatus.IN_REVIEW:
+                    reviewed_at = None
+                    reviewed_by = None
+                    stored_review_note = None
+                elif target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED):
+                    reviewed_at = now
+                    reviewed_by = actor
+                    stored_review_note = review_note
+                elif target is TemplateStatus.PUBLISHED:
+                    published_at = now
+
+                cursor = self._connection.execute(
+                    'UPDATE scenario_templates SET status = ?, updated_at = ?, published_at = ?, '
+                    'submitted_at = ?, reviewed_at = ?, reviewed_by = ?, review_note = ? '
+                    'WHERE template_id = ? AND version = ? AND status = ?',
+                    (
+                        target.value,
+                        now,
+                        published_at,
+                        submitted_at,
+                        reviewed_at,
+                        reviewed_by,
+                        stored_review_note,
+                        str(template_id),
+                        version,
+                        template.status.value,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise TemplateTransitionError('scenario template status changed concurrently')
+                self.record_audit(
+                    actor=actor,
+                    action='scenario_template_status_changed',
+                    object_ref=f'scenario-template:{template_id}:v{version}',
+                    method='POST',
+                    status_code=200,
+                    commit=False,
+                    details={
+                        'from_status': template.status.value,
+                        'to_status': target.value,
+                        'review_note': review_note,
+                    },
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
         return self.get_template(template_id, version)  # type: ignore[return-value]
 
     def create_snapshot(self, request: ScenarioInstanceCreate) -> ScenarioSnapshot:
         template = self.get_template(request.template_id, request.template_version)
         if template is None or template.status is not TemplateStatus.PUBLISHED:
             raise ValueError('scenario instances require a published template version')
+        if template.simulated is not True:
+            raise ValueError('scenario data must be explicitly marked as simulated')
         scenario_id = request.scenario_id or uuid4()
         existing = self._connection.execute(
             'SELECT MAX(snapshot_version) AS version FROM scenario_snapshots WHERE scenario_id = ?',
@@ -506,6 +696,12 @@ class BusinessRepository:
             status=row['status'],
             created_at=datetime.fromisoformat(row['created_at']),
             updated_at=datetime.fromisoformat(row['updated_at']),
+            submitted_at=datetime.fromisoformat(row['submitted_at'])
+            if row['submitted_at']
+            else None,
+            reviewed_at=datetime.fromisoformat(row['reviewed_at']) if row['reviewed_at'] else None,
+            reviewed_by=row['reviewed_by'],
+            review_note=row['review_note'],
             published_at=datetime.fromisoformat(row['published_at'])
             if row['published_at']
             else None,

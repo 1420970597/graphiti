@@ -45,7 +45,7 @@
       "status": "partial",
       "implementation": ["server/graph_service/business/models.py", "server/graph_service/business/repository.py", "server/graph_service/business/router.py", "frontend/src/main.jsx"],
       "tests": ["server/tests/test_business_api.py"],
-      "gaps": "模板审核、差异比较和完整领域单位校验待完成"
+      "gaps": "模板审核和差异比较已实现，完整领域单位、引用和跨字段一致性校验待完成"
     },
     {
       "id": "FR-06",
@@ -108,7 +108,7 @@
       "status": "partial",
       "implementation": ["server/graph_service/business/jobs.py", "server/graph_service/business/worker.py", "server/graph_service/business/jobs_router.py", "frontend/src/main.jsx"],
       "tests": ["server/tests/test_business_jobs.py", "server/tests/test_business_worker.py"],
-      "gaps": "多副本高可用队列与生产恢复演练待完成"
+      "gaps": "多副本高可用队列、瞬时队列故障恢复和生产恢复演练待完成"
     },
     {
       "id": "FR-13",
@@ -117,15 +117,15 @@
       "status": "partial",
       "implementation": ["frontend/src/openui-runtime.jsx", "frontend/src/styles.css", "frontend/src/main.jsx"],
       "tests": ["frontend/package.json"],
-      "gaps": "无障碍、键盘操作和完整浏览器验收待完成"
+      "gaps": "帮助手册页面已增加；无障碍、键盘操作和完整浏览器验收待完成"
     },
     {
       "id": "FR-14",
       "type": "functional",
       "title": "B/S 架构与模块化",
       "status": "partial",
-      "implementation": ["server/graph_service/business/router.py", "docker-compose.business.yml", "docker-compose.dev.yml"],
-      "tests": ["server/tests/test_api_contracts.py"],
+      "implementation": ["server/graph_service/business/router.py", "server/graph_service/business/auth_router.py", "server/graph_service/business/identity.py", "docker-compose.business.yml", "docker-compose.dev.yml"],
+      "tests": ["server/tests/test_api_contracts.py", "server/tests/test_business_auth.py"],
       "gaps": "正式环境部署、恢复和对象存储拓扑待完成"
     },
     {
@@ -180,7 +180,7 @@
       "status": "partial",
       "implementation": ["server/graph_service/business/repository.py", "server/graph_service/business/router.py", "frontend/src/main.jsx"],
       "tests": ["server/tests/test_business_api.py"],
-      "gaps": "审核和差异比较待完成"
+      "gaps": "审核和版本差异已实现；完整领域校验和场景实例差异待完成"
     },
     {
       "id": "AC-07",
@@ -260,8 +260,8 @@
       "title": "浏览器工作流和 API 权限一致",
       "status": "partial",
       "implementation": ["server/graph_service/business/auth.py", "frontend/src/api.js", "frontend/src/main.jsx"],
-      "tests": ["server/tests/test_business_api.py", "server/tests/test_api_contracts.py"],
-      "gaps": "完整角色矩阵和辅助技术检查待完成"
+      "tests": ["server/tests/test_business_api.py", "server/tests/test_business_auth.py", "server/tests/test_api_contracts.py"],
+      "gaps": "完整角色矩阵、辅助技术检查和跨范围浏览器验收待完成"
     }
   ]
 }

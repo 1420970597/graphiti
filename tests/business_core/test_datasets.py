@@ -66,6 +66,22 @@ def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
     assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v1'
 
 
+def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> None:
+    sample = _sample(
+        metadata={
+            'schema_version': 'forged.v9',
+            'sample_id': 'forged-sample',
+            'provenance': {'model_id': 'unverified'},
+        }
+    )
+
+    metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
+
+    assert metadata['schema_version'] == 'alpaca.single-turn.v1'
+    assert metadata['sample_id'] == sample.sample_id
+    assert metadata['provenance'] == sample.provenance.model_dump(mode='json')
+
+
 def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
     record = SftShareGptExporter.to_records([_sample()])[0]
     assert [message['from'] for message in record['conversations']] == ['system', 'human', 'gpt']
@@ -164,6 +180,21 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     parquet = pytest.importorskip('pyarrow.parquet')
 
     sample = _sample(
+        evidence=[
+            EvidenceRef(
+                kind='graph_edge',
+                source_id='edge-1',
+                document_id='book',
+                page_start=2,
+                page_end=2,
+                file_sha256='a' * 64,
+                chunk_id='book:chunk:2',
+                chunk_sha256='b' * 64,
+                parser_version='pdf-parser-v1',
+                enrichment_model_ids=('vision-v1',),
+                episode_source_ids=('episode-1', 'episode-2'),
+            )
+        ],
         rubric=Rubric(
             version='rubric-typed',
             dimensions={'evidence': 'Evidence use'},
@@ -192,6 +223,12 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert completion['reward']['total'] == 0.9
     assert completion['reward']['dimensions'] == [('evidence', 0.9)]
     assert evidence['document_id'] == 'book'
+    assert evidence['file_sha256'] == 'a' * 64
+    assert evidence['chunk_id'] == 'book:chunk:2'
+    assert evidence['chunk_sha256'] == 'b' * 64
+    assert evidence['parser_version'] == 'pdf-parser-v1'
+    assert evidence['enrichment_model_ids'] == ['vision-v1']
+    assert evidence['episode_source_ids'] == ['episode-1', 'episode-2']
     assert (
         table.schema.field('completions').type.value_type.field('reward').type.field('total').type
     )
@@ -199,6 +236,56 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([sample]))
     assert rows[0]['sample_id'] == sample.sample_id
     validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
+
+
+def test_grpo_reader_rejects_invalid_arrow_field_types() -> None:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    table = pa.Table.from_pylist(
+        [
+            {
+                'sample_id': 'sample-1',
+                'prompt': 'question',
+                'scenario_id': 'scenario-1',
+                'scenario_version': 3,
+                'rubric': 'not a rubric struct',
+                'completions': ['not a completion struct'],
+                'evidence_refs': ['not an evidence struct'],
+                'provenance': 'not a provenance struct',
+                'status': 'approved',
+            }
+        ]
+    )
+    sink = pa.BufferOutputStream()
+    parquet.write_table(table, sink)
+
+    with pytest.raises(DatasetValidationError, match='schema'):
+        read_grpo_parquet(sink.getvalue().to_pybytes())
+
+
+def test_grpo_reader_rejects_unknown_schema_version() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    sample = _sample(
+        rubric=Rubric(version='rubric-version', dimensions={'quality': 'quality'}),
+        completions=[
+            CandidateCompletion(
+                completion_id='completion-1',
+                answer='candidate',
+                reward=RewardScore(total=0.8, reward_model_version='teacher-v1'),
+            )
+        ],
+    )
+    table = parquet.read_table(BytesIO(GrpoExporter.to_parquet_bytes([sample])))
+    sink = pa.BufferOutputStream()
+    parquet.write_table(
+        table.replace_schema_metadata({b'schema_version': b'grpo.parquet.v2'}), sink
+    )
+
+    with pytest.raises(DatasetValidationError, match='schema'):
+        read_grpo_parquet(sink.getvalue().to_pybytes())
 
 
 def test_rubric_rejects_non_finite_weights_and_thresholds() -> None:

@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
+    BusinessRole,
     get_business_principal,
     require_corpus_scope,
     require_graph_scope,
@@ -38,6 +39,7 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.generation import (
+    DatasetSampleConflictError,
     DatasetSampleRepository,
     ExportRequest,
     GenerationRequest,
@@ -80,6 +82,8 @@ def get_dataset_export_repository(
 DatasetExportRepositoryDep = Annotated[
     DatasetExportRepository, Depends(get_dataset_export_repository)
 ]
+
+SAMPLE_READ_ROLES = ('reviewer', 'data_preparer', 'data_admin', 'system_admin', 'read_only')
 
 
 @router.post(
@@ -138,7 +142,11 @@ async def generate_task_samples(
     )
 
 
-@router.get('/samples', response_model=list[DatasetSample])
+@router.get(
+    '/samples',
+    response_model=list[DatasetSample],
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
 async def list_samples(
     repository: DatasetSampleRepositoryDep,
     business_repository: BusinessRepositoryDep,
@@ -148,6 +156,10 @@ async def list_samples(
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
 ) -> list[DatasetSample]:
+    if not _can_read_unapproved_samples(principal):
+        if sample_status not in (None, DatasetStatus.APPROVED):
+            return []
+        sample_status = DatasetStatus.APPROVED
     samples = repository.list(task_id=task_id, status=sample_status)
     visible: list[DatasetSample] = []
     for sample in samples:
@@ -156,7 +168,11 @@ async def list_samples(
     return visible
 
 
-@router.get('/samples/{sample_id}', response_model=DatasetSample)
+@router.get(
+    '/samples/{sample_id}',
+    response_model=DatasetSample,
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
 async def get_sample(
     sample_id: str,
     repository: DatasetSampleRepositoryDep,
@@ -167,6 +183,8 @@ async def get_sample(
 ) -> DatasetSample:
     sample = repository.get(sample_id)
     if sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    if not _can_read_unapproved_samples(principal) and sample.status is not DatasetStatus.APPROVED:
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
     await _verify_graph_edges(sample, graphiti)
@@ -188,9 +206,10 @@ async def score_sample(
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> DatasetSample:
-    sample = repository.get(sample_id)
-    if sample is None:
+    versioned_sample = repository.get_with_updated_at(sample_id)
+    if versioned_sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
+    sample, sample_updated_at = versioned_sample
     _require_sample_scope(sample, principal, document_store, business_repository)
     await _verify_graph_edges(sample, graphiti)
     if not settings.model_name:
@@ -206,7 +225,58 @@ async def score_sample(
             ),
             reward_model_version=settings.model_name,
         )
-        return repository.update_review(updated)
+        evidence_payload = json.dumps(
+            [reference.model_dump(mode='json') for reference in sample.evidence],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+        scoring_recorded_at = utc_now().isoformat()
+        updated.metadata = {
+            **updated.metadata,
+            'teacher_scoring': {
+                'actor': principal.subject,
+                'model_id': settings.model_name,
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': request.rubric.version,
+                'evidence_sha256': evidence_sha256,
+                'scored_at': scoring_recorded_at,
+            },
+        }
+        database = business_repository._connection
+        database.execute('BEGIN IMMEDIATE')
+        try:
+            persisted = repository.update_review(
+                updated,
+                expected_status=sample.status,
+                expected_updated_at=sample_updated_at,
+                commit=False,
+            )
+            business_repository.record_audit(
+                actor=principal.subject,
+                action='dataset_sample_scored',
+                object_ref=sample.sample_id,
+                method='POST',
+                status_code=200,
+                commit=False,
+                details={
+                    'model_id': settings.model_name,
+                    'prompt_version': 'teacher-score.v1',
+                    'rubric_version': request.rubric.version,
+                    'completion_ids': [
+                        candidate.completion_id for candidate in updated.completions
+                    ],
+                    'evidence_sha256': evidence_sha256,
+                },
+            )
+            database.commit()
+        except BaseException:
+            database.rollback()
+            raise
+        return persisted
+    except DatasetSampleConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception as error:
@@ -229,9 +299,10 @@ async def review_sample(
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> DatasetSample:
-    sample = repository.get(sample_id)
-    if sample is None:
+    versioned_sample = repository.get_with_updated_at(sample_id)
+    if versioned_sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
+    sample, sample_updated_at = versioned_sample
     _require_sample_scope(sample, principal, document_store, business_repository)
     await _verify_graph_edges(sample, graphiti)
     try:
@@ -257,7 +328,10 @@ async def review_sample(
         database.execute('BEGIN IMMEDIATE')
         try:
             persisted = repository.update_review(
-                updated, expected_status=sample.status, commit=False
+                updated,
+                expected_status=sample.status,
+                expected_updated_at=sample_updated_at,
+                commit=False,
             )
             business_repository.record_audit(
                 actor=principal.subject,
@@ -607,6 +681,19 @@ def _dataset_export_visible(manifest: DatasetExportManifest, principal: Business
         and manifest.corpus_ids
         and principal.corpus_ids is not None
         and set(manifest.corpus_ids).issubset(principal.corpus_ids)
+    )
+
+
+def _can_read_unapproved_samples(principal: BusinessPrincipal) -> bool:
+    return bool(
+        principal.roles.intersection(
+            {
+                BusinessRole.DATA_ADMIN,
+                BusinessRole.DATA_PREPARER,
+                BusinessRole.REVIEWER,
+                BusinessRole.SYSTEM_ADMIN,
+            }
+        )
     )
 
 

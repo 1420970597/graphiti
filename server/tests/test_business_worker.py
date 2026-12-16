@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
 from business_core.documents import EvidenceRef
+from fastapi import HTTPException
 
 from graph_service.business import worker as worker_module
 from graph_service.business.generation import DatasetSampleRepository, GenerationRequest
@@ -33,6 +35,7 @@ class FakeSettings:
     openai_api_key = 'test-key'
     openai_base_url = 'https://llm.example/v1'
     model_name = 'test-model'
+    business_worker_concurrency = 4
 
 
 class FakeGraph:
@@ -47,7 +50,11 @@ class FakeGraph:
             return SimpleNamespace(edges=[], episodes=[])
         episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{CHUNK_ID}'))
         return SimpleNamespace(
-            edges=[SimpleNamespace(uuid='edge-1', fact='Entity A relates to Entity B.', episodes=[episode_id])],
+            edges=[
+                SimpleNamespace(
+                    uuid='edge-1', fact='Entity A relates to Entity B.', episodes=[episode_id]
+                )
+            ],
             episodes=[
                 SimpleNamespace(
                     uuid=episode_id,
@@ -99,7 +106,9 @@ class FakeDocumentStore:
         )
 
 
-def setup_job(tmp_path, *, with_evidence=True, on_search=None, max_attempts=3):
+def setup_job(
+    tmp_path, *, with_evidence=True, on_search=None, max_attempts=3, worker_concurrency=4
+):
     database = str(tmp_path / 'business.db')
     queue = SQLiteJobQueue(database)
     repository = BusinessRepository(database)
@@ -111,7 +120,16 @@ def setup_job(tmp_path, *, with_evidence=True, on_search=None, max_attempts=3):
             simulated=True,
         )
     )
-    repository.set_template_status(template.template_id, 1, TemplateStatus.PUBLISHED)
+    repository.submit_template_for_review(template.template_id, 1, actor='test-admin')
+    repository.review_template(
+        template.template_id,
+        1,
+        approved=True,
+        actor='test-reviewer',
+    )
+    repository.set_template_status(
+        template.template_id, 1, TemplateStatus.PUBLISHED, actor='test-admin'
+    )
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id,
@@ -149,11 +167,13 @@ def setup_job(tmp_path, *, with_evidence=True, on_search=None, max_attempts=3):
     job = queue.enqueue('dataset_generation', payload, max_attempts=max_attempts)
     samples = DatasetSampleRepository(repository)
     graph = FakeGraph(with_evidence=with_evidence, on_search=on_search)
+    settings = FakeSettings()
+    settings.business_worker_concurrency = worker_concurrency
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=repository,
         document_store=FakeDocumentStore(),  # type: ignore[arg-type]
-        settings=FakeSettings(),
+        settings=settings,
         worker_id='worker-test',
     )
     return queue, repository, samples, task, job, worker, graph
@@ -163,7 +183,11 @@ def setup_job(tmp_path, *, with_evidence=True, on_search=None, max_attempts=3):
 async def test_worker_completes_generation_and_persists_result(tmp_path, monkeypatch):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
     answers = iter(
-        ['["What relationship is documented between the entities?"]', 'Evidence reasoning.', 'Training answer.']
+        [
+            '["What relationship is documented between the entities?"]',
+            'Evidence reasoning.',
+            'Training answer.',
+        ]
     )
 
     class FakeGenerator:
@@ -189,17 +213,238 @@ async def test_worker_completes_generation_and_persists_result(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_worker_marks_permanent_generation_failure(tmp_path, monkeypatch):
-    queue, repository, samples, task, job, worker, graph = setup_job(
-        tmp_path, with_evidence=False
+async def test_worker_starts_only_configured_number_of_concurrent_slots(tmp_path, monkeypatch):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=3)
+    started = asyncio.Event()
+    slot_ids = []
+
+    async def initialize(_settings):
+        return None
+
+    async def wait_in_slot(*, worker_id=None):
+        slot_ids.append(worker_id)
+        if len(slot_ids) == 3:
+            started.set()
+        await asyncio.Event().wait()
+        return False
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, 'run_once', wait_in_slot)
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert len(slot_ids) == 3
+        assert len(set(slot_ids)) == 3
+        assert slot_ids == ['worker-test-1', 'worker-test-2', 'worker-test-3']
+    finally:
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.parametrize('failure_point', ['reconcile', 'claim'])
+@pytest.mark.asyncio
+async def test_worker_pool_recovers_from_transient_sqlite_errors(
+    tmp_path, monkeypatch, failure_point
+):
+    queue, repository, _, _, job, worker, _ = setup_job(tmp_path, worker_concurrency=2)
+    monkeypatch.setattr(worker_module, 'QUEUE_ERROR_BACKOFF_SECONDS', 0.01)
+    monkeypatch.setattr(worker_module, 'MAX_QUEUE_ERROR_BACKOFF_SECONDS', 0.02)
+    monkeypatch.setattr(worker_module, 'POLL_SECONDS', 0.01)
+
+    async def initialize(_settings):
+        return None
+
+    async def dispatch(_job, _cancelled):
+        return {'ok': True}
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, '_dispatch', dispatch)
+
+    failed_slot = None
+    failed_worker_id = None
+    recovered = asyncio.Event()
+    sibling_progressed = asyncio.Event()
+    original_reconcile = worker._reconcile_terminal_jobs
+    original_claim_next = queue.claim_next
+
+    def reconcile_with_temporary_lock():
+        nonlocal failed_slot
+        current_task = asyncio.current_task()
+        if failed_slot is None:
+            failed_slot = current_task
+            raise sqlite3.OperationalError('database is locked')
+        if current_task is failed_slot:
+            recovered.set()
+        return original_reconcile()
+
+    def claim_with_temporary_lock(worker_id, **kwargs):
+        nonlocal failed_worker_id
+        current_task = asyncio.current_task()
+        if failure_point == 'claim' and failed_worker_id is None:
+            failed_worker_id = worker_id
+            raise sqlite3.OperationalError('database is locked')
+        if failure_point == 'claim' and worker_id == failed_worker_id:
+            recovered.set()
+        if failure_point == 'reconcile' and current_task is failed_slot:
+            recovered.set()
+        elif (failure_point == 'reconcile' and failed_slot is not None) or (
+            failure_point == 'claim' and worker_id != failed_worker_id
+        ):
+            sibling_progressed.set()
+        return original_claim_next(worker_id, **kwargs)
+
+    if failure_point == 'reconcile':
+        monkeypatch.setattr(worker, '_reconcile_terminal_jobs', reconcile_with_temporary_lock)
+    monkeypatch.setattr(queue, 'claim_next', claim_with_temporary_lock)
+
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(recovered.wait(), sibling_progressed.wait()), timeout=2
+        )
+        for _ in range(100):
+            if queue.get(job.job_id).status is JobStatus.SUCCEEDED:
+                break
+            await asyncio.sleep(0.01)
+        assert queue.get(job.job_id).status is JobStatus.SUCCEEDED
+        assert not run_task.done()
+    finally:
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+        queue.close()
+        repository.close()
+
+
+def test_worker_sqlite_error_retry_only_handles_lock_errors_and_caps_backoff():
+    assert worker_module._is_retryable_sqlite_error(sqlite3.OperationalError('database is locked'))
+    assert not worker_module._is_retryable_sqlite_error(
+        sqlite3.OperationalError('no such table: business_jobs')
     )
+    assert worker_module._queue_error_backoff(1) == 0.25
+    assert worker_module._queue_error_backoff(20) == worker_module.MAX_QUEUE_ERROR_BACKOFF_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_worker_lease_heartbeat_retries_sqlite_contention(tmp_path, monkeypatch):
+    queue, repository, _, _, job, worker, _ = setup_job(tmp_path)
+    claimed = queue.claim_next('heartbeat-worker', lease_seconds=0.1)
+    assert claimed is not None
+    monkeypatch.setattr(worker_module, 'LEASE_SECONDS', 0.03)
+    monkeypatch.setattr(worker_module, '_queue_error_backoff', lambda _errors: 0.001)
+    original_renew = queue.renew_lease
+    attempts = 0
+    recovered = asyncio.Event()
+    cancelled = Event()
+
+    def renew_after_temporary_lock(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError('database is locked')
+        result = original_renew(*args, **kwargs)
+        recovered.set()
+        return result
+
+    monkeypatch.setattr(queue, 'renew_lease', renew_after_temporary_lock)
+    heartbeat = asyncio.create_task(worker._maintain_lease(claimed, cancelled))
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=0.5)
+        assert attempts == 2
+        assert not cancelled.is_set()
+        assert queue.get(job.job_id).status is JobStatus.RUNNING
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_document_ingest_retry_keeps_progress_monotonic_and_chunk_details(
+    tmp_path, monkeypatch
+):
+    database = str(tmp_path / 'business.db')
+    queue = SQLiteJobQueue(database)
+    repository = BusinessRepository(database)
+    job = queue.enqueue(
+        'document_ingest',
+        {
+            'document_id': 'book-1',
+            'corpus_id': 'books',
+            'graph_scope': 'books-graph',
+            'allow_unresolved_pages': False,
+        },
+        max_attempts=2,
+    )
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=FakeDocumentStore(),  # type: ignore[arg-type]
+        settings=FakeSettings(),
+        worker_id='retry-worker',
+    )
+    graph = FakeGraph()
+    attempts = 0
+    original_fail = queue.fail
+
+    def retry_immediately(job_id, lease_token, error, **kwargs):
+        kwargs['retry_delay_seconds'] = 0
+        return original_fail(job_id, lease_token, error, **kwargs)
+
+    async def ingest_with_retry(_document_id, _store, _graph, *, on_progress, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            on_progress('ingesting', 5, {'completed_chunks': 0, 'total_chunks': 27})
+            on_progress('ingesting', 68, {'completed_chunks': 18, 'total_chunks': 27})
+            raise HTTPException(status_code=502, detail='upstream unavailable')
+        on_progress('ingesting', 5, {'completed_chunks': 0, 'total_chunks': 27})
+        on_progress('ingesting', 8, {'completed_chunks': 1, 'total_chunks': 27})
+        return SimpleNamespace(model_dump=lambda mode: {'document_id': 'book-1'})
+
+    monkeypatch.setattr(queue, 'fail', retry_immediately)
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(worker_module, 'ingest_document_work', ingest_with_retry)
+
+    try:
+        assert await worker.run_once() is True
+        retrying = queue.get(job.job_id)
+        assert retrying.status is JobStatus.RETRY_WAIT
+        assert retrying.progress == 68
+        assert await worker.run_once() is True
+
+        completed = queue.get(job.job_id)
+        assert completed.status is JobStatus.SUCCEEDED
+        assert completed.attempt == 2
+        progress_events = [
+            event for event in queue.list_events(job.job_id) if event.event_type == 'progress'
+        ]
+        assert [event.progress for event in progress_events] == [5, 68, 68, 68]
+        assert progress_events[-2].detail == {'completed_chunks': 0, 'total_chunks': 27}
+        assert progress_events[-1].detail == {'completed_chunks': 1, 'total_chunks': 27}
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_completes_no_evidence_diagnostic_and_fails_generation_task(
+    tmp_path, monkeypatch
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
     monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
 
     assert await worker.run_once() is True
 
-    failed = queue.get(job.job_id)
-    assert failed.status is JobStatus.FAILED
-    assert failed.domain_reconciled is True
+    completed = queue.get(job.job_id)
+    assert completed.status is JobStatus.SUCCEEDED
+    assert completed.domain_reconciled is True
+    assert completed.result['status'] == TaskStatus.FAILED.value
+    assert completed.result['stop_reason'] == 'no_verified_graph_evidence'
     failed_task = repository.get_task(task.task_id)
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
@@ -312,9 +557,7 @@ def test_sample_persistence_rejects_reclaimed_job_lease(tmp_path):
     )
 
     with pytest.raises(LeaseLostError, match='lease was lost'):
-        samples.create_many(
-            [sample], job_id=str(job.job_id), lease_token=stale.lease_token
-        )
+        samples.create_many([sample], job_id=str(job.job_id), lease_token=stale.lease_token)
 
     assert samples.list(task_id=str(task.task_id)) == []
     queue.close()
@@ -344,12 +587,14 @@ async def test_worker_reconciles_final_expired_lease_on_following_cycle(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_worker_preserves_completed_samples_after_late_cancel_request(
-    tmp_path, monkeypatch
-):
+async def test_worker_preserves_completed_samples_after_late_cancel_request(tmp_path, monkeypatch):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
     answers = iter(
-        ['["What relationship is documented between the entities?"]', 'Evidence reasoning.', 'Training answer.']
+        [
+            '["What relationship is documented between the entities?"]',
+            'Evidence reasoning.',
+            'Training answer.',
+        ]
     )
 
     class FakeGenerator:
@@ -382,7 +627,11 @@ async def test_worker_preserves_completed_samples_after_late_cancel_request(
 async def test_worker_finalizes_cancellation_before_sample_persistence(tmp_path, monkeypatch):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
     answers = iter(
-        ['["What relationship is documented between the entities?"]', 'Evidence reasoning.', 'Training answer.']
+        [
+            '["What relationship is documented between the entities?"]',
+            'Evidence reasoning.',
+            'Training answer.',
+        ]
     )
 
     class FakeGenerator:

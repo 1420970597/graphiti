@@ -46,19 +46,6 @@ class DatasetExportRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
         self.business_repository = business_repository
         self.connection = business_repository._connection
-        self.connection.execute(
-            """CREATE TABLE IF NOT EXISTS dataset_exports (
-                export_id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                content BLOB NOT NULL
-            )"""
-        )
-        self.connection.execute(
-            'CREATE INDEX IF NOT EXISTS dataset_exports_created_at '
-            'ON dataset_exports(created_at DESC)'
-        )
-        self.connection.commit()
 
     def create(self, manifest: DatasetExportManifest, content: bytes) -> None:
         self.connection.execute(

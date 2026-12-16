@@ -1,7 +1,7 @@
-import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react'
+import React, { useEffect, useId, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight,
+  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
   ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon, Network,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
@@ -23,6 +23,7 @@ import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
 import {
   authApi, datasetsApi, documentsApi, generationApi, graphApi, jobsApi, samplesApi, scenariosApi,
+  usersApi,
 } from './api.js'
 
 const navigation = [
@@ -32,18 +33,12 @@ const navigation = [
   { id: 'generation', label: '数据生成', icon: Sparkles },
   { id: 'review', label: '审核与评分', icon: ClipboardCheck },
   { id: 'exports', label: '数据集导出', icon: PackageOpen },
+  { id: 'help', label: '帮助手册', icon: CircleHelp },
 ]
-
-const OpenUIRenderer = lazy(async () => {
-  const [{ Renderer }, { businessOpenUILibrary }] = await Promise.all([
-    import('@openuidev/react-lang'),
-    import('./openui-runtime.jsx'),
-  ])
-  return { default: ({ response, onAction }) => <Renderer response={response} library={businessOpenUILibrary} onAction={onAction} /> }
-})
 
 const statusAppearance = {
   draft: ['草稿', 'warning'],
+  in_review: ['待审核', 'warning'],
   needs_review: ['待审核', 'warning'],
   approved: ['已通过', 'success'],
   rejected: ['已拒绝', 'danger'],
@@ -76,6 +71,14 @@ const JOB_STORAGE_KEY = 'graphitiBusinessJobs'
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
 const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
+const JOB_POLL_INTERVAL_MS = 5000
+const USER_ROLES = [
+  ['data_admin', '数据管理员'],
+  ['data_preparer', '数据制备'],
+  ['reviewer', '审核员'],
+  ['read_only', '只读'],
+  ['system_admin', '系统管理员'],
+]
 const JOB_STAGE_LABELS = {
   question_generation: '生成问题',
   think_generation: '生成分析内容',
@@ -173,6 +176,11 @@ function App() {
   const [scenarioSaving, setScenarioSaving] = useState(false)
   const [scenarioError, setScenarioError] = useState('')
   const [scenarioAction, setScenarioAction] = useState('')
+  const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
+  const [scenarioReviewNote, setScenarioReviewNote] = useState('')
+  const [scenarioReviewError, setScenarioReviewError] = useState('')
+  const [scenarioReviewSaving, setScenarioReviewSaving] = useState(false)
+  const [scenarioDiff, setScenarioDiff] = useState(null)
   const [documents, setDocuments] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
   const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', taskCount: null, sampleCount: null })
@@ -196,7 +204,11 @@ function App() {
   const [documentError, setDocumentError] = useState('')
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
-  const [runtimeResponse] = useState(null)
+  const [users, setUsers] = useState([])
+  const [usersState, setUsersState] = useState({ loading: false, error: '' })
+  const [userDialog, setUserDialog] = useState(null)
+  const [userSaving, setUserSaving] = useState(false)
+  const [userError, setUserError] = useState('')
   const [publishedTemplates, setPublishedTemplates] = useState([])
   const [generationTemplateKey, setGenerationTemplateKey] = useState('')
   const [templateState, setTemplateState] = useState({ loading: false, error: '' })
@@ -252,7 +264,7 @@ function App() {
     const savedToken = sessionStorage.getItem('graphitiBusinessToken')
     if (!savedToken) return undefined
     let active = true
-    authApi.login(savedToken).then((result) => {
+    authApi.me().then((result) => {
       if (active) setIdentity(result)
     }).catch(() => {
       if (active) {
@@ -268,14 +280,21 @@ function App() {
     let active = true
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!active || !Array.isArray(remoteJobs)) return
-      setJobs((current) => {
-        const localById = new Map(current.map((job) => [job.job_id, job]))
-        const merged = remoteJobs.map((job) => ({ ...localById.get(job.job_id), ...job }))
-        for (const job of current) {
-          if (!merged.some((item) => item.job_id === job.job_id)) merged.push(job)
-        }
-        return merged.slice(0, 100)
-      })
+      const current = jobsRef.current
+      const localById = new Map(current.map((job) => [job.job_id, job]))
+      const merged = remoteJobs.map((job) => ({ ...localById.get(job.job_id), ...job }))
+      for (const job of current) {
+        if (!merged.some((item) => item.job_id === job.job_id)) merged.push(job)
+      }
+      setJobs(merged.slice(0, 100))
+      if (!generationResult) {
+        const completedGeneration = merged.find((job) => (
+          job.job_type === 'dataset_generation'
+          && job.status === 'succeeded'
+          && hasGenerationResult(job)
+        ))
+        if (completedGeneration) restoreGenerationResult(completedGeneration)
+      }
     }).catch(() => {
       // Local records still support polling when the recovery endpoint is unavailable.
     })
@@ -311,7 +330,7 @@ function App() {
     }
 
     pollJobs()
-    const timer = window.setInterval(pollJobs, 1800)
+    const timer = window.setInterval(pollJobs, JOB_POLL_INTERVAL_MS)
     return () => {
       active = false
       window.clearInterval(timer)
@@ -494,6 +513,24 @@ function App() {
   }, [page, documentCorpus, tokenPresent])
 
   useEffect(() => {
+    if (page !== 'settings' || !tokenPresent || !identity?.roles?.includes('system_admin')) {
+      setUsers([])
+      return undefined
+    }
+    let active = true
+    setUsersState({ loading: true, error: '' })
+    usersApi.list().then((result) => {
+      if (active) {
+        setUsers(result)
+        setUsersState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setUsersState({ loading: false, error: error.message })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent, identity])
+
+  useEffect(() => {
     if (!toast) return undefined
     const timer = window.setTimeout(() => setToast(''), 3200)
     return () => window.clearTimeout(timer)
@@ -512,6 +549,44 @@ function App() {
     }).catch((error) => setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` }))
   }
 
+  function reloadUsers() {
+    setUsersState({ loading: true, error: '' })
+    usersApi.list().then((result) => {
+      setUsers(result)
+      setUsersState({ loading: false, error: '' })
+    }).catch((error) => setUsersState({ loading: false, error: error.message }))
+  }
+
+  function hasGenerationResult(job) {
+    const result = job.result?.result ?? job.result
+    return Boolean(result?.task_id && Array.isArray(result.sample_ids))
+  }
+
+  function restoreGenerationResult(job) {
+    const result = job.result?.result ?? job.result
+    if (!result?.task_id || !Array.isArray(result.sample_ids)) return false
+
+    setGenerationResult({
+      ...result,
+      snapshot: job.snapshot ?? null,
+      graphScope: job.graphScope ?? job.graph_scope ?? '',
+    })
+    setGenerationError('')
+
+    if (!job.snapshot) {
+      generationApi.getTask(result.task_id)
+        .then((task) => scenariosApi.getSnapshot(task.scenario_id, task.scenario_snapshot_version)
+          .then((snapshot) => ({ task, snapshot })))
+        .then(({ task, snapshot }) => {
+          setGenerationResult((current) => current?.task_id === result.task_id
+            ? { ...current, snapshot, graphScope: task.graph_scope }
+            : current)
+        })
+        .catch(() => {})
+    }
+    return true
+  }
+
   function handleTerminalJob(job) {
     if (!['succeeded', 'failed', 'cancelled'].includes(job.status) || handledJobsRef.current.has(job.job_id)) return
     handledJobsRef.current.add(job.job_id)
@@ -519,10 +594,10 @@ function App() {
     if (job.job_type === 'dataset_generation') {
       if (job.status === 'succeeded') {
         const result = job.result?.result ?? job.result
-        if (result?.task_id && Array.isArray(result.sample_ids)) {
-          setGenerationResult({ ...result, snapshot: job.snapshot, graphScope: job.graphScope })
-          setGenerationError('')
-          setToast(`任务已生成 ${result.question_count} 条问题样本`)
+        if (restoreGenerationResult(job)) {
+          setToast(result.status === 'failed'
+            ? '未生成样本：请查看覆盖报告和停止原因'
+            : `任务已生成 ${result.question_count} 条问题样本`)
         } else {
           setToast('生成任务已完成，样本已写入服务端')
         }
@@ -749,6 +824,84 @@ function App() {
       setToast(`发布失败：${error.message}`)
     } finally {
       setScenarioAction('')
+    }
+  }
+
+  async function submitScenarioForReview(templateId, version) {
+    if (!window.confirm(`确认提交场景版本 v${version} 供审核？提交后需要审核通过才能发布。`)) return
+    const actionKey = `${templateId}:${version}:submit`
+    setScenarioAction(actionKey)
+    try {
+      await scenariosApi.submitForReview(templateId, version)
+      const result = await scenariosApi.list(scenarioSearch.trim())
+      setScenarios(result.items ?? [])
+      setToast(`v${version} 已提交审核`)
+    } catch (error) {
+      setToast(`提交审核失败：${error.message}`)
+    } finally {
+      setScenarioAction('')
+    }
+  }
+
+  function openScenarioReview(scenario) {
+    setScenarioReviewDialog({
+      templateId: scenario.template_id,
+      version: scenario.version,
+      name: scenario.name,
+    })
+    setScenarioReviewNote('')
+    setScenarioReviewError('')
+  }
+
+  async function decideScenarioReview(approved) {
+    if (!scenarioReviewDialog) return
+    const note = scenarioReviewNote.trim()
+    if (!approved && !note) {
+      setScenarioReviewError('拒绝场景版本时必须填写审核理由。')
+      return
+    }
+    setScenarioReviewSaving(true)
+    setScenarioReviewError('')
+    try {
+      await scenariosApi.review(
+        scenarioReviewDialog.templateId,
+        scenarioReviewDialog.version,
+        { approved, note },
+      )
+      setScenarioReviewDialog(null)
+      setScenarioReviewNote('')
+      setToast(approved ? '场景审核通过，可由管理员发布' : '场景版本已退回')
+      await reloadScenarios()
+    } catch (error) {
+      setScenarioReviewError(error.message)
+    } finally {
+      setScenarioReviewSaving(false)
+    }
+  }
+
+  async function loadScenarioDiff(templateId, name, fromVersion, toVersion) {
+    setScenarioDiff({
+      templateId,
+      name,
+      fromVersion,
+      toVersion,
+      changes: [],
+      loading: true,
+      error: '',
+    })
+    try {
+      const result = await scenariosApi.diff(templateId, fromVersion, toVersion)
+      setScenarioDiff((current) => current?.templateId === templateId
+        && current.toVersion === toVersion
+        && current.fromVersion === fromVersion
+        ? { ...current, changes: result.changes ?? [], loading: false }
+        : current)
+    } catch (error) {
+      setScenarioDiff((current) => current?.templateId === templateId
+        && current.toVersion === toVersion
+        && current.fromVersion === fromVersion
+        ? { ...current, loading: false, error: error.message }
+        : current)
     }
   }
 
@@ -1147,11 +1300,13 @@ function App() {
 
   async function login(event) {
     event.preventDefault()
-    const value = String(new FormData(event.currentTarget).get('token') ?? '').trim()
+    const formData = new FormData(event.currentTarget)
+    const username = String(formData.get('username') ?? '').trim()
+    const password = String(formData.get('password') ?? '')
     setLoginSaving(true)
     setLoginError('')
     try {
-      const result = await authApi.login(value)
+      const result = await authApi.login(username, password)
       setIdentity(result)
       setTokenPresent(true)
       setLoginOpen(false)
@@ -1163,8 +1318,79 @@ function App() {
     }
   }
 
+  function openUserForm(user = null) {
+    setUserDialog(user ? { ...user } : {
+      username: '',
+      roles: ['data_preparer'],
+      corpus_ids: null,
+      graph_scopes: null,
+    })
+    setUserError('')
+  }
+
+  async function saveUser(event) {
+    event.preventDefault()
+    const formData = new FormData(event.currentTarget)
+    const roles = formData.getAll('roles').map(String)
+    if (!roles.length) {
+      setUserError('请选择至少一个角色。')
+      return
+    }
+    const parseScopes = (value) => {
+      const items = String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+      return items.length ? items : null
+    }
+    const password = String(formData.get('password') ?? '')
+    const corpusIds = parseScopes(formData.get('corpus_ids'))
+    const graphScopes = parseScopes(formData.get('graph_scopes'))
+    const hasUnrestrictedScopeRole = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
+    if (!hasUnrestrictedScopeRole && (!corpusIds || !graphScopes)) {
+      setUserError('非管理员账户必须分配语料范围和图谱范围。')
+      return
+    }
+    const payload = {
+      roles,
+      corpus_ids: corpusIds,
+      graph_scopes: graphScopes,
+    }
+    if (password) payload.password = password
+    setUserSaving(true)
+    setUserError('')
+    try {
+      if (userDialog.user_id) {
+        await usersApi.update(userDialog.user_id, payload)
+      } else {
+        await usersApi.create({
+          ...payload,
+          username: String(formData.get('username') ?? '').trim(),
+          password,
+        })
+      }
+      setUserDialog(null)
+      setToast(userDialog.user_id ? '用户信息已更新' : '用户已创建')
+      reloadUsers()
+    } catch (error) {
+      setUserError(error.message)
+    } finally {
+      setUserSaving(false)
+    }
+  }
+
+  async function toggleUserActive(user) {
+    setUserSaving(true)
+    try {
+      await usersApi.update(user.user_id, { is_active: !user.is_active })
+      setToast(user.is_active ? '用户已停用' : '用户已启用')
+      reloadUsers()
+    } catch (error) {
+      setUsersState({ loading: false, error: error.message })
+    } finally {
+      setUserSaving(false)
+    }
+  }
+
   function logout() {
-    authApi.logout()
+    authApi.logout().catch(() => {})
     localStorage.removeItem(JOB_STORAGE_KEY)
     setJobs([])
     setTokenPresent(false)
@@ -1187,7 +1413,7 @@ function App() {
   function renderOverview() {
     return (
       <>
-        <PageHeader eyebrow="工作区" title="工作台" description="管理公开资料、模拟场景与训练数据制备任务。" />
+        <PageHeader eyebrow="工作区" title="工作台" description="公开资料、图谱与训练数据。" />
         <div className="metric-grid">
           <div className="metric"><span>知识文档</span><strong>{documentState.error ? '—' : documents.length}</strong><small>{documentState.loading ? '正在同步' : '已登记'}</small></div>
           <div className="metric"><span>图谱检索</span><strong>可用</strong><small>按授权范围查询并追溯来源</small></div>
@@ -1205,11 +1431,10 @@ function App() {
             </DataTable>
           </section>
           <section className="panel status-panel">
-            <div className="panel-heading"><div><h2>服务状态</h2><p>业务 API 与运行边界</p></div><Activity size={17} /></div>
+            <div className="panel-heading"><div><h2>服务状态</h2><p>业务 API 与存储</p></div><Activity size={17} /></div>
             <div className="service-row"><Database size={17} /><span>业务 API</span><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已连接' : '需登录'} /></div>
             <div className="service-row"><Network size={17} /><span>图谱查询</span><StatusTag status="completed" label="已接入主题检索" /></div>
             <div className="service-row"><HardDrive size={17} /><span>文档存储</span><StatusTag status="not_started" label="容器卷" /></div>
-            <Callout variant="info" title="数据范围" description="工作流仅面向许可公开资料及显式模拟的场景、态势和兵力数据。" />
           </section>
         </div>
       </>
@@ -1217,9 +1442,12 @@ function App() {
   }
 
   function renderScenarios() {
+    const roles = identity?.roles ?? []
+    const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
+    const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
     return (
       <>
-        <PageHeader eyebrow="模拟配置" title="场景库" description="管理可复用模板中的初始态势、兵力、目标和限制。模板版本独立保存。" action={<Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
+        <PageHeader eyebrow="场景配置" title="场景库" description="维护版本化场景模板。" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
         <section className="panel page-panel">
           <div className="toolbar">
             <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => setScenarioSearch(event.target.value)} /></div>
@@ -1235,21 +1463,33 @@ function App() {
                 <TableCell>v{scenario.version}</TableCell>
                 <TableCell>{configCount} 项</TableCell>
                 <TableCell>{new Date(scenario.updated_at).toLocaleDateString('zh-CN')}</TableCell>
-                <TableCell><StatusTag status={scenario.status} /></TableCell>
+                <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
                 <TableCell className="row-actions">
-                  {scenario.status === 'draft' && <Button
+                  {canManageScenarios && scenario.status === 'draft' && <Button
+                    variant="secondary"
+                    size="small"
+                    disabled={Boolean(scenarioAction)}
+                    onClick={() => submitScenarioForReview(scenario.template_id, scenario.version)}
+                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:submit` ? '提交中…' : '提交审核'}</Button>}
+                  {canReviewScenarios && scenario.status === 'in_review' && <Button
+                    variant="primary"
+                    size="small"
+                    disabled={Boolean(scenarioAction) || scenarioReviewSaving}
+                    onClick={() => openScenarioReview(scenario)}
+                  >审核</Button>}
+                  {canManageScenarios && scenario.status === 'approved' && <Button
                     variant="secondary"
                     size="small"
                     disabled={Boolean(scenarioAction)}
                     onClick={() => publishScenario(scenario.template_id, scenario.version)}
                   >{scenarioAction === `${scenario.template_id}:${scenario.version}:publish` ? '发布中…' : '发布版本'}</Button>}
-                  {scenario.status === 'published' && <>
-                    <Button
-                      variant="secondary"
-                      size="small"
-                      disabled={Boolean(scenarioAction)}
-                      onClick={() => openScenarioForm(scenario)}
-                    >复制为新版本</Button>
+                  {canManageScenarios && ['approved', 'published', 'inactive', 'rejected'].includes(scenario.status) && <Button
+                    variant="secondary"
+                    size="small"
+                    disabled={Boolean(scenarioAction)}
+                    onClick={() => openScenarioForm(scenario)}
+                  >复制为新版本</Button>}
+                  {canManageScenarios && scenario.status === 'published' && <>
                     <Button
                       variant="tertiary"
                       size="small"
@@ -1257,12 +1497,12 @@ function App() {
                       onClick={() => deactivateScenario(scenario.template_id, scenario.version)}
                     >{scenarioAction === `${scenario.template_id}:${scenario.version}:deactivate` ? '停用中…' : '停用版本'}</Button>
                   </>}
-                  {scenario.status === 'inactive' && <Button
+                  {scenario.version > 1 && <Button
                     variant="secondary"
                     size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => openScenarioForm(scenario)}
-                  >复制为新版本</Button>}
+                    disabled={scenarioDiff?.loading}
+                    onClick={() => loadScenarioDiff(scenario.template_id, scenario.name, scenario.version - 1, scenario.version)}
+                  >查看差异</Button>}
                 </TableCell>
               </TableRow>
             })}
@@ -1286,6 +1526,55 @@ function App() {
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setScenarioDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={scenarioSaving}>{scenarioSaving ? '保存中…' : '保存草稿'}</Button></div>
           </form>
         </Modal>}
+        {scenarioReviewDialog && <Modal
+          title={`审核「${scenarioReviewDialog.name}」v${scenarioReviewDialog.version}`}
+          description="审核通过后，数据管理员还需单独发布此版本。拒绝时必须记录审核理由。"
+          onClose={() => setScenarioReviewDialog(null)}
+          closeDisabled={scenarioReviewSaving}
+        >
+          <div className="form-grid">
+            <Field label="审核意见（拒绝时必填）"><TextArea value={scenarioReviewNote} onChange={(event) => setScenarioReviewNote(event.target.value)} rows={4} maxLength={2000} placeholder="记录需要修订的场景字段或拒绝原因" /></Field>
+            {scenarioReviewError && <Callout variant="danger" title="审核未完成" description={scenarioReviewError} />}
+            <div className="modal-actions">
+              <Button variant="secondary" type="button" onClick={() => setScenarioReviewDialog(null)} disabled={scenarioReviewSaving}>取消</Button>
+              <Button variant="tertiary" type="button" onClick={() => decideScenarioReview(false)} disabled={scenarioReviewSaving || !scenarioReviewNote.trim()} iconLeft={<X size={15} />}>{scenarioReviewSaving ? '正在保存…' : '退回修改'}</Button>
+              <Button variant="primary" type="button" onClick={() => decideScenarioReview(true)} disabled={scenarioReviewSaving} iconLeft={<Check size={15} />}>{scenarioReviewSaving ? '正在保存…' : '审核通过'}</Button>
+            </div>
+          </div>
+        </Modal>}
+        {scenarioDiff && <Modal
+          title={`版本差异 · ${scenarioDiff.name}`}
+          description={`对比 v${scenarioDiff.fromVersion} 与 v${scenarioDiff.toVersion}`}
+          onClose={() => setScenarioDiff(null)}
+          className="export-manifest-modal"
+        >
+          <div className="form-grid">
+            <DropdownField
+              label="基准版本"
+              value={String(scenarioDiff.fromVersion)}
+              onValueChange={(value) => loadScenarioDiff(
+                scenarioDiff.templateId,
+                scenarioDiff.name,
+                Number(value),
+                scenarioDiff.toVersion,
+              )}
+              options={Array.from({ length: scenarioDiff.toVersion - 1 }, (_, index) => ({
+                value: String(index + 1),
+                label: `v${index + 1}`,
+              }))}
+            />
+            {scenarioDiff.loading && <div className="loading-state">正在读取版本差异…</div>}
+            {scenarioDiff.error && <Callout variant="danger" title="版本差异读取失败" description={scenarioDiff.error} />}
+            {!scenarioDiff.loading && !scenarioDiff.error && !scenarioDiff.changes.length && <div className="empty-state">这两个版本没有字段差异。</div>}
+            {!scenarioDiff.loading && !scenarioDiff.error && scenarioDiff.changes.map((change) => <div className="detail-block" key={change.path}>
+              <h3>{change.path || '根对象'}</h3>
+              <div className="form-two-col">
+                <div><div className="muted-copy">v{scenarioDiff.fromVersion}</div><pre>{change.before_present ? JSON.stringify(change.before, null, 2) : '（未设置）'}</pre></div>
+                <div><div className="muted-copy">v{scenarioDiff.toVersion}</div><pre>{change.after_present ? JSON.stringify(change.after, null, 2) : '（未设置）'}</pre></div>
+              </div>
+            </div>)}
+          </div>
+        </Modal>}
       </>
     )
   }
@@ -1293,7 +1582,7 @@ function App() {
   function renderDocuments() {
     return (
       <>
-        <PageHeader eyebrow="资料与知识" title="文档与图谱" description="登记公开 PDF，逐页核对 OCR / 图像识别状态，再选择是否写入图谱。" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记 PDF</Button>} />
+        <PageHeader eyebrow="资料与知识" title="文档与图谱" description="登记 PDF，核对页面内容并写入图谱。" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记 PDF</Button>} />
         <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
@@ -1417,8 +1706,7 @@ function App() {
 
   function renderGeneration() {
     return <>
-      <PageHeader eyebrow="训练样本" title="数据生成" description="从已发布的模拟场景模板创建固定快照，再按图谱范围与覆盖目标制备单轮问题、think 和答案。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
-      <Callout variant="info" title="数据边界" description="生成内容用于许可公开资料与显式模拟数据的离线训练制备。问题覆盖受图谱证据、覆盖目标和生成预算限制，不代表穷尽全部主题。多轮对话生成尚属后续计划。" />
+      <PageHeader eyebrow="训练样本" title="数据生成" description="依据场景快照和图谱证据生成单轮样本。" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button>} />
       <section className="panel">
         <div className="panel-heading"><div><h2>创建单轮生成任务</h2><p>任务会引用已发布场景版本、不可变快照和明确图谱范围</p></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
         {templateState.error && <Callout variant="danger" title="场景模板读取失败" description={templateState.error} />}
@@ -1449,9 +1737,17 @@ function App() {
       </section>)}
       {generationResult && <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>v{generationResult.snapshot.snapshot_version}</strong><small>{generationResult.snapshot.scenario_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{generationResult.snapshot ? `v${generationResult.snapshot.snapshot_version}` : '读取中'}</strong><small>{generationResult.snapshot?.scenario_id ?? generationResult.task_id}</small></div></div>
         <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
         <div className="provenance-line">停止原因：{generationResult.stop_reason || '服务端未返回'} · 未覆盖配置目标：{generationResult.uncovered_goals?.length ? generationResult.uncovered_goals.join('、') : '无'}</div>
+        <div className="provenance-line">关系覆盖：{generationResult.covered_coverage_unit_ids?.length ?? 0} / {generationResult.candidate_coverage_units?.length ?? 0} · 未覆盖 {generationResult.uncovered_coverage_unit_ids?.length ?? 0} · 范围仅限本次目标检索返回的关系</div>
+        {!!generationResult.uncovered_coverage_unit_ids?.length && <details className="coverage-uncovered">
+          <summary>查看未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</summary>
+          <ul>{generationResult.uncovered_coverage_unit_ids.map((unitId) => {
+            const unit = generationResult.candidate_coverage_units?.find((candidate) => candidate.unit_id === unitId)
+            return <li key={unitId}><span>{unit?.label || unitId}</span><code>{unitId}</code></li>
+          })}</ul>
+        </details>}
         <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
           {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
             <TableCell><strong>{item.goal}</strong></TableCell>
@@ -1465,7 +1761,7 @@ function App() {
           </TableRow>)}
           {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
         </DataTable>
-        <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope} · 模拟数据 {generationResult.snapshot.simulated ? '已确认' : '未确认'}</div>
+        {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope} · 模拟数据 {generationResult.snapshot.simulated ? '已确认' : '未确认'}</div>}
       </section>}
       <section className="panel page-panel">
         <div className="panel-heading"><div><h2>生成任务</h2><p>服务端仅返回当前令牌授权图谱范围内的任务</p></div></div>
@@ -1479,10 +1775,6 @@ function App() {
       <section className="panel page-panel">
         <div className="panel-heading"><div><h2>支持的数据结构</h2><p>服务端按所选版本 schema 校验生成和导出内容</p></div></div>
         <div className="format-grid"><FormatTile title="SFT · Alpaca" detail="JSONL" fields="instruction · input · output" /><FormatTile title="SFT · ShareGPT" detail="JSONL" fields="conversations 消息数组" /><FormatTile title="GRPO" detail="Parquet" fields="问题 · 评分标准 · 教师分数" /><FormatTile title="DPO" detail="JSONL" fields="prompt · chosen · rejected" /></div>
-      </section>
-      <section className="panel runtime-panel">
-        <div className="panel-heading"><div><h2>OpenUI 渲染接入点</h2><p>后端暂未返回 OpenUI Lang 响应，当前页面采用已接入的 OpenUI React 控件</p></div><Tag size="sm" variant="info" text="react-lang 1.3.0" /></div>
-        {runtimeResponse ? <Suspense fallback={<div className="runtime-empty">正在载入 OpenUI 渲染器…</div>}><OpenUIRenderer response={runtimeResponse} onAction={(event) => setToast(`OpenUI 交互事件：${event.humanFriendlyMessage}`)} /></Suspense> : <div className="runtime-empty"><Sparkles size={18} /><span>尚无服务端 OpenUI Lang 响应，本页面不会合成模型输出。</span></div>}
       </section>
     </>
   }
@@ -1613,14 +1905,85 @@ function App() {
   }
 
   function renderSettings() {
+    const isSystemAdmin = identity?.roles?.includes('system_admin')
     return <>
-      <PageHeader eyebrow="工作区管理" title="系统设置" description="查看身份、服务和运行边界。服务凭据由容器环境注入。" />
-      <section className="panel settings-panel"><div className="panel-heading"><div><h2>连接状态</h2><p>连接令牌不会展示或写入应用配置</p></div></div>
-        <div className="setting-row"><KeyRound size={17} /><div><strong>业务访问</strong><small>{identity?.subject ?? '尚未验证身份'}</small></div><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已验证' : '未连接'} /></div>
+      <PageHeader eyebrow="工作区管理" title="系统设置" description="身份与服务状态。" />
+      <section className="panel settings-panel"><div className="panel-heading"><div><h2>连接状态</h2></div></div>
+        <div className="setting-row"><KeyRound size={17} /><div><strong>业务账户</strong><small>{identity?.subject ?? '尚未验证身份'}</small></div><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已验证' : '未连接'} /></div>
         <div className="setting-row"><Database size={17} /><div><strong>Graphiti 图谱</strong><small>文档摄取和授权范围内的主题检索已接入</small></div><StatusTag status="completed" label="已接入" /></div>
         <div className="setting-row"><HardDrive size={17} /><div><strong>文档存储</strong><small>开发环境使用持久化容器卷</small></div><StatusTag status="not_started" label="本地卷" /></div>
-        <div className="setting-row"><ShieldCheck size={17} /><div><strong>数据范围</strong><small>许可公开来源与显式模拟数据</small></div><StatusTag status="completed" label="已启用" /></div>
+        <div className="setting-row"><ShieldCheck size={17} /><div><strong>数据范围</strong><small>许可公开来源与版本化模拟场景</small></div><StatusTag status="completed" label="已启用" /></div>
       </section>
+      {isSystemAdmin && <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>用户与角色</h2></div><div className="page-actions"><IconButton icon={<RefreshCw size={15} />} aria-label="刷新用户" title="刷新用户" variant="secondary" onClick={reloadUsers} /><Button variant="primary" size="small" iconLeft={<Plus size={15} />} onClick={() => openUserForm()}>创建用户</Button></div></div>
+        {usersState.error && <div className="graph-feedback"><Callout variant="danger" title="用户读取失败" description={usersState.error} /></div>}
+        <DataTable headers={['账户', '角色', '语料范围', '图谱范围', '状态', '操作']}>
+          {usersState.loading && <EmptyRow colSpan={6}>正在读取用户…</EmptyRow>}
+          {!usersState.loading && users.map((user) => <TableRow key={user.user_id}>
+            <TableCell><strong>{user.username}</strong><div className="secondary-text">{user.user_id}</div></TableCell>
+            <TableCell>{user.roles.map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ')}</TableCell>
+            <TableCell>{user.corpus_ids?.join(' · ') || '未分配'}</TableCell>
+            <TableCell>{user.graph_scopes?.join(' · ') || '未分配'}</TableCell>
+            <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
+            <TableCell className="row-actions">
+              <Button variant="secondary" size="small" disabled={userSaving} onClick={() => openUserForm(user)}>编辑</Button>
+              <Button variant="tertiary" size="small" disabled={userSaving || (user.username === identity?.subject && user.is_active)} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
+            </TableCell>
+          </TableRow>)}
+          {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
+        </DataTable>
+      </section>}
+      {userDialog && <Modal title={userDialog.user_id ? `编辑用户 · ${userDialog.username}` : '创建用户'} onClose={() => setUserDialog(null)} closeDisabled={userSaving}>
+        <form className="form-grid" onSubmit={saveUser}>
+          <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
+          <Field label={userDialog.user_id ? '重设密码（可留空）' : '初始密码'}><Input name="password" type="password" autoComplete="new-password" minLength={12} required={!userDialog.user_id} /></Field>
+          <fieldset className="role-field"><legend>角色</legend><div className="user-role-grid">{USER_ROLES.map(([value, label]) => <label className="checkbox-row" key={value}><input type="checkbox" name="roles" value={value} defaultChecked={userDialog.roles?.includes(value)} />{label}</label>)}</div></fieldset>
+          <Field label="语料范围 ID"><Input name="corpus_ids" defaultValue={userDialog.corpus_ids?.join(', ') ?? ''} placeholder="多个 ID 用逗号分隔" /></Field>
+          <Field label="图谱范围 ID"><Input name="graph_scopes" defaultValue={userDialog.graph_scopes?.join(', ') ?? ''} placeholder="多个 ID 用逗号分隔" /></Field>
+          {userError && <Callout variant="danger" title="保存失败" description={userError} />}
+          <div className="modal-actions"><Button variant="secondary" type="button" disabled={userSaving} onClick={() => setUserDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={userSaving}>{userSaving ? '保存中…' : '保存'}</Button></div>
+        </form>
+      </Modal>}
+    </>
+  }
+
+  function renderHelp() {
+    return <>
+      <PageHeader eyebrow="参考" title="帮助手册" description="工作流程、数据格式与当前范围。" />
+      <div className="manual-layout">
+        <section className="manual-section">
+          <h2>工作流程</h2>
+          <ol>
+            <li><strong>登记资料</strong><p>添加获得许可的公开 PDF，为每份资料指定语料范围和图谱范围。</p></li>
+            <li><strong>检查页面并入图</strong><p>查看解析页和来源信息。扫描页可选页执行 OCR，核对后提交图谱摄取。</p></li>
+            <li><strong>配置场景</strong><p>创建态势、兵力、目标和约束模板，按版本提交审核。通过后发布，旧版本和已用快照保持不变。</p></li>
+            <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据、问题覆盖和样本内容，再评分并人工批准。</p></li>
+            <li><strong>导出数据</strong><p>选择已批准样本、任务和 schema。导出清单记录格式、版本、来源与文件哈希。</p></li>
+          </ol>
+        </section>
+        <section className="manual-section">
+          <h2>数据格式</h2>
+          <dl>
+            <div><dt>SFT · Alpaca</dt><dd>JSONL，包含 instruction、input 和 output。</dd></div>
+            <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用 conversations 消息数组。</dd></div>
+            <div><dt>GRPO</dt><dd>Parquet，保存问题、评分标准和教师评分。</dd></div>
+            <div><dt>DPO</dt><dd>JSONL，保存 prompt、chosen 和 rejected 偏好对。</dd></div>
+          </dl>
+        </section>
+        <section className="manual-section">
+          <h2>账户与范围</h2>
+          <ul><li>系统管理员在系统设置中创建用户并分配角色。非管理员账户必须配置语料范围和图谱范围。</li></ul>
+        </section>
+        <section className="manual-section">
+          <h2>边界与限制</h2>
+          <ul>
+            <li>资料仅限许可公开来源，场景、态势与兵力字段必须是显式模拟数据。</li>
+            <li>图谱、来源、样本和导出均按授权范围隔离，并保留来源页码及版本记录。</li>
+            <li>覆盖报告受证据、配置目标和任务预算约束，不能据此宣称穷尽整个图谱。</li>
+            <li>当前支持单轮生成。多轮对话生成和数据集整体质量评测列入后续计划。</li>
+          </ul>
+        </section>
+      </div>
     </>
   }
 
@@ -1631,6 +1994,7 @@ function App() {
     generation: renderGeneration,
     review: renderReview,
     exports: renderExports,
+    help: renderHelp,
     settings: renderSettings,
   }[page]?.() ?? renderOverview()
 
@@ -1638,19 +2002,19 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
-        <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>公开资料 · 模拟数据</small></div><ChevronDown size={14} /></div>
+        <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div><ChevronDown size={14} /></div>
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{navigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
-        <div className="sidebar-bottom"><div className="simulation-mark"><span />模拟数据环境</div><a href="#settings" className={page === 'settings' ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate('settings') }}><Settings size={17} /><span>系统设置</span></a><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? 'API 令牌验证'}</small></div></div></div>
+        <div className="sidebar-bottom"><a href="#settings" className={page === 'settings' ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate('settings') }}><Settings size={17} /><span>系统设置</span></a><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><Tag size="sm" variant="neutral" text="模拟环境" /><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '断开业务工作区' : '连接业务工作区'} title={tokenPresent ? '断开业务工作区' : '连接业务工作区'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
         <div className="page-content">{pageBody}</div>
-        <footer className="app-footer"><span>Graphiti Studio</span><span>许可公开资料 · 模拟场景 · 可追溯数据制备</span></footer>
+        <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => { event.preventDefault(); navigate('help') }}>帮助手册</a></footer>
       </main>
       {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
-      {loginOpen && <Modal title="连接业务工作区" description="使用由系统管理员分配的访问令牌。令牌仅保存在当前会话。" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
-        <form className="form-grid" onSubmit={login}><Field label="访问令牌"><Input name="token" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="验证失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '验证中…' : '连接'}</Button></div></form>
+      {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
+        <form className="form-grid" onSubmit={login}><Field label="用户名"><Input name="username" autoComplete="username" required /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
       </Modal>}
     </div>
   )
@@ -1669,7 +2033,7 @@ function DropdownField({ label, value, onValueChange, options, required = false 
 
 function Modal({ title, description, onClose, closeDisabled = false, className = '', children }) {
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}><section className={`modal-panel ${className}`} role="dialog" aria-modal="true" aria-label={title}>
-    <div className="modal-heading"><div><h2>{title}</h2><p>{description}</p></div><IconButton icon={<X size={18} />} aria-label="关闭对话框" variant="tertiary" onClick={onClose} disabled={closeDisabled} /></div>
+    <div className="modal-heading"><div><h2>{title}</h2>{description && <p>{description}</p>}</div><IconButton icon={<X size={18} />} aria-label="关闭对话框" variant="tertiary" onClick={onClose} disabled={closeDisabled} /></div>
     {children}
   </section></div>
 }

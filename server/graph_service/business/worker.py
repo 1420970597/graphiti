@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 from contextlib import suppress
 from threading import Event
 from typing import Any
@@ -38,6 +39,30 @@ from graph_service.zep_graphiti import _create_graphiti_client, initialize_graph
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 180
 POLL_SECONDS = 1
+DEFAULT_WORKER_CONCURRENCY = 4
+MAX_WORKER_CONCURRENCY = 16
+QUEUE_ERROR_BACKOFF_SECONDS = 0.25
+MAX_QUEUE_ERROR_BACKOFF_SECONDS = 30.0
+
+
+def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
+    error_code = getattr(error, 'sqlite_errorcode', None)
+    if isinstance(error_code, int):
+        return (error_code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(error).lower()
+    return message in {
+        'database is locked',
+        'database table is locked',
+        'database schema is locked',
+    }
+
+
+def _queue_error_backoff(consecutive_errors: int) -> float:
+    exponent = min(max(consecutive_errors - 1, 0), 16)
+    return min(
+        MAX_QUEUE_ERROR_BACKOFF_SECONDS,
+        QUEUE_ERROR_BACKOFF_SECONDS * (2**exponent),
+    )
 
 
 class BusinessJobWorker:
@@ -55,12 +80,39 @@ class BusinessJobWorker:
         self.document_store = document_store
         self.settings = settings
         self.worker_id = worker_id or f'business-worker-{os.getpid()}'
+        concurrency = getattr(settings, 'business_worker_concurrency', DEFAULT_WORKER_CONCURRENCY)
+        if (
+            isinstance(concurrency, bool)
+            or not isinstance(concurrency, int)
+            or not 1 <= concurrency <= MAX_WORKER_CONCURRENCY
+        ):
+            raise ValueError(
+                f'business_worker_concurrency must be between 1 and {MAX_WORKER_CONCURRENCY}'
+            )
+        self.concurrency = concurrency
 
     @staticmethod
     def _token(job: Job) -> str:
         if job.lease_token is None:
             raise LeaseLostError('job lease token is missing')
         return job.lease_token
+
+    def _update_progress(
+        self,
+        job: Job,
+        *,
+        stage: str,
+        progress: int,
+        detail: dict[str, Any] | None,
+    ) -> None:
+        current_progress = self.queue.get(job.job_id).progress
+        self.queue.update_progress(
+            job.job_id,
+            self._token(job),
+            stage=stage,
+            progress=max(current_progress, progress),
+            detail=detail,
+        )
 
     def _check_job(self, job: Job, stop_requested: Event) -> None:
         if stop_requested.is_set():
@@ -78,13 +130,36 @@ class BusinessJobWorker:
 
     async def run_forever(self) -> None:
         await initialize_graphiti(self.settings)
+        await asyncio.gather(*(self._run_slot(slot) for slot in range(self.concurrency)))
+
+    async def _run_slot(self, slot: int) -> None:
+        worker_id = f'{self.worker_id}-{slot + 1}'
+        consecutive_queue_errors = 0
         while True:
-            if not await self.run_once():
+            try:
+                processed = await self.run_once(worker_id=worker_id)
+            except sqlite3.OperationalError as error:
+                if not _is_retryable_sqlite_error(error):
+                    raise
+                consecutive_queue_errors += 1
+                delay = _queue_error_backoff(consecutive_queue_errors)
+                logger.warning(
+                    'worker slot %s encountered a recoverable SQLite error on poll %s; '
+                    'retrying in %.2f seconds',
+                    worker_id,
+                    consecutive_queue_errors,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            consecutive_queue_errors = 0
+            if not processed:
                 await asyncio.sleep(POLL_SECONDS)
 
-    async def run_once(self) -> bool:
+    async def run_once(self, *, worker_id: str | None = None) -> bool:
         self._reconcile_terminal_jobs()
-        job = self.queue.claim_next(self.worker_id, lease_seconds=LEASE_SECONDS)
+        job = self.queue.claim_next(worker_id or self.worker_id, lease_seconds=LEASE_SECONDS)
         if job is None:
             return False
         cancelled = Event()
@@ -213,9 +288,8 @@ class BusinessJobWorker:
                 self._check_job(job, cancelled)
 
             def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
-                self.queue.update_progress(
-                    job.job_id,
-                    self._token(job),
+                self._update_progress(
+                    job,
                     stage=stage,
                     progress=value,
                     detail=detail,
@@ -258,9 +332,8 @@ class BusinessJobWorker:
                 self._check_job(job, cancelled)
 
             def progress(stage: str, value: int, detail: dict[str, int] | None) -> None:
-                self.queue.update_progress(
-                    job.job_id,
-                    self._token(job),
+                self._update_progress(
+                    job,
                     stage=stage,
                     progress=value,
                     detail=detail,
@@ -298,12 +371,10 @@ class BusinessJobWorker:
             self._check_job(job, cancelled)
 
         def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
-            current = self.queue.get(job.job_id).progress
-            self.queue.update_progress(
-                job.job_id,
-                self._token(job),
+            self._update_progress(
+                job,
                 stage=stage,
-                progress=max(current, value),
+                progress=value,
                 detail=detail,
             )
 
@@ -316,6 +387,7 @@ class BusinessJobWorker:
             base_url=payload.get('base_url'),
             job_id=str(job.job_id),
             lease_token=self._token(job),
+            page_concurrency=getattr(self.settings, 'business_page_enrichment_concurrency', 2),
             check_cancelled=check_cancelled,
             on_progress=progress,
         )
@@ -323,19 +395,38 @@ class BusinessJobWorker:
     async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
         while True:
             await asyncio.sleep(LEASE_SECONDS / 3)
-            try:
-                await asyncio.to_thread(
-                    self.queue.renew_lease,
-                    job.job_id,
-                    self._token(job),
-                    lease_seconds=LEASE_SECONDS,
-                )
-            except JobCancelledError:
-                cancelled.set()
-                return
-            except LeaseLostError:
-                cancelled.set()
-                return
+            consecutive_queue_errors = 0
+            while True:
+                try:
+                    await asyncio.to_thread(
+                        self.queue.renew_lease,
+                        job.job_id,
+                        self._token(job),
+                        lease_seconds=LEASE_SECONDS,
+                    )
+                    break
+                except JobCancelledError:
+                    cancelled.set()
+                    return
+                except LeaseLostError:
+                    cancelled.set()
+                    return
+                except sqlite3.OperationalError as error:
+                    if not _is_retryable_sqlite_error(error):
+                        cancelled.set()
+                        raise
+                    consecutive_queue_errors += 1
+                    delay = _queue_error_backoff(consecutive_queue_errors)
+                    logger.warning(
+                        'worker could not renew lease for job %s due to SQLite contention; '
+                        'retrying in %.2f seconds',
+                        job.job_id,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                except Exception:
+                    cancelled.set()
+                    raise
 
     def _reconcile_terminal_jobs(self) -> None:
         for job in self.queue.list_unreconciled_terminal_jobs():

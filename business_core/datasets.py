@@ -64,7 +64,9 @@ def read_alpaca_jsonl(content: bytes | str) -> list[dict[str, Any]]:
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
-        _require_schema_metadata(record, schema_version=SftAlpacaExporter.schema_version, index=index)
+        _require_schema_metadata(
+            record, schema_version=SftAlpacaExporter.schema_version, index=index
+        )
     return records
 
 
@@ -106,10 +108,11 @@ def read_dpo_jsonl(content: bytes | str) -> list[dict[str, Any]]:
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
         text_fields = required - {'metadata'}
         if any(
-            not isinstance(record[field], str) or not record[field].strip()
-            for field in text_fields
+            not isinstance(record[field], str) or not record[field].strip() for field in text_fields
         ):
-            raise DatasetValidationError(f'DPO record {index} text fields must be non-empty strings')
+            raise DatasetValidationError(
+                f'DPO record {index} text fields must be non-empty strings'
+            )
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         _require_schema_metadata(record, schema_version=DpoExporter.schema_version, index=index)
@@ -120,6 +123,7 @@ def read_grpo_parquet(content: bytes) -> list[dict[str, Any]]:
     """Read and validate the typed GRPO Parquet export."""
 
     try:
+        import pyarrow as pa
         import pyarrow.parquet as parquet
     except ImportError as exc:
         raise RuntimeError(
@@ -129,20 +133,14 @@ def read_grpo_parquet(content: bytes) -> list[dict[str, Any]]:
         table = parquet.read_table(BytesIO(content))
     except Exception as exc:
         raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
-    required = {
-        'sample_id',
-        'prompt',
-        'scenario_id',
-        'scenario_version',
-        'rubric',
-        'completions',
-        'evidence_refs',
-        'provenance',
-        'status',
-    }
-    missing = required - set(table.schema.names)
-    if missing:
-        raise DatasetValidationError(f'GRPO export is missing columns: {sorted(missing)}')
+    expected_schema = GrpoExporter.arrow_schema(pa)
+    actual_schema_version = (table.schema.metadata or {}).get(b'schema_version')
+    if actual_schema_version != GrpoExporter.schema_version.encode(
+        'ascii'
+    ) or not table.schema.equals(expected_schema):
+        raise DatasetValidationError(
+            f'GRPO export schema does not match {GrpoExporter.schema_version}'
+        )
     rows = table.to_pylist()
     if not rows:
         raise DatasetValidationError('GRPO export must contain at least one record')
@@ -431,7 +429,75 @@ class SftShareGptExporter:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v2'
+    schema_version = 'grpo.parquet.v3'
+
+    @classmethod
+    def arrow_schema(cls, pa: Any) -> Any:
+        rubric_type = pa.struct(
+            [
+                ('version', pa.string()),
+                ('dimensions', pa.map_(pa.string(), pa.string())),
+                ('weights', pa.map_(pa.string(), pa.float64())),
+                ('minimum_score', pa.float64()),
+            ]
+        )
+        reward_type = pa.struct(
+            [
+                ('total', pa.float64()),
+                ('dimensions', pa.map_(pa.string(), pa.float64())),
+                ('rationale', pa.string()),
+                ('reward_model_version', pa.string()),
+            ]
+        )
+        completion_type = pa.struct(
+            [
+                ('completion_id', pa.string()),
+                ('text', pa.string()),
+                ('reward', reward_type),
+            ]
+        )
+        evidence_type = pa.struct(
+            [
+                ('kind', pa.string()),
+                ('source_id', pa.string()),
+                ('document_id', pa.string()),
+                ('source_title', pa.string()),
+                ('page_start', pa.int64()),
+                ('page_end', pa.int64()),
+                ('field_path', pa.string()),
+                ('excerpt', pa.string()),
+                ('file_sha256', pa.string()),
+                ('chunk_id', pa.string()),
+                ('chunk_sha256', pa.string()),
+                ('parser_version', pa.string()),
+                ('enrichment_model_ids', pa.list_(pa.string())),
+                ('episode_source_ids', pa.list_(pa.string())),
+            ]
+        )
+        provenance_type = pa.struct(
+            [
+                ('graph_version', pa.string()),
+                ('scenario_snapshot_id', pa.string()),
+                ('model_id', pa.string()),
+                ('prompt_version', pa.string()),
+                ('generator_version', pa.string()),
+                ('schema_version', pa.string()),
+            ]
+        )
+        return pa.schema(
+            [
+                ('sample_id', pa.string()),
+                ('prompt', pa.string()),
+                ('scenario_id', pa.string()),
+                ('scenario_version', pa.string()),
+                ('rubric', rubric_type),
+                ('completions', pa.list_(completion_type)),
+                ('evidence_refs', pa.list_(evidence_type)),
+                ('provenance', provenance_type),
+                ('status', pa.string()),
+            ],
+            metadata={b'schema_version': cls.schema_version.encode('ascii')},
+        )
 
     @classmethod
     def to_rows(
@@ -485,64 +551,7 @@ class GrpoExporter:
             ) from exc
 
         rows = cls.to_rows(samples, **kwargs)
-        rubric_type = pa.struct(
-            [
-                ('version', pa.string()),
-                ('dimensions', pa.map_(pa.string(), pa.string())),
-                ('weights', pa.map_(pa.string(), pa.float64())),
-                ('minimum_score', pa.float64()),
-            ]
-        )
-        reward_type = pa.struct(
-            [
-                ('total', pa.float64()),
-                ('dimensions', pa.map_(pa.string(), pa.float64())),
-                ('rationale', pa.string()),
-                ('reward_model_version', pa.string()),
-            ]
-        )
-        completion_type = pa.struct(
-            [
-                ('completion_id', pa.string()),
-                ('text', pa.string()),
-                ('reward', reward_type),
-            ]
-        )
-        evidence_type = pa.struct(
-            [
-                ('kind', pa.string()),
-                ('source_id', pa.string()),
-                ('document_id', pa.string()),
-                ('source_title', pa.string()),
-                ('page_start', pa.int64()),
-                ('page_end', pa.int64()),
-                ('field_path', pa.string()),
-                ('excerpt', pa.string()),
-            ]
-        )
-        provenance_type = pa.struct(
-            [
-                ('graph_version', pa.string()),
-                ('scenario_snapshot_id', pa.string()),
-                ('model_id', pa.string()),
-                ('prompt_version', pa.string()),
-                ('generator_version', pa.string()),
-                ('schema_version', pa.string()),
-            ]
-        )
-        schema = pa.schema(
-            [
-                ('sample_id', pa.string()),
-                ('prompt', pa.string()),
-                ('scenario_id', pa.string()),
-                ('scenario_version', pa.string()),
-                ('rubric', rubric_type),
-                ('completions', pa.list_(completion_type)),
-                ('evidence_refs', pa.list_(evidence_type)),
-                ('provenance', provenance_type),
-                ('status', pa.string()),
-            ]
-        )
+        schema = cls.arrow_schema(pa)
         table = pa.Table.from_pylist(rows, schema=schema)
         sink = pa.BufferOutputStream()
         parquet.write_table(table, sink)
@@ -589,6 +598,7 @@ def _join_input(sample: DatasetSample) -> str:
 
 def _metadata(sample: DatasetSample, schema_version: str) -> dict[str, Any]:
     return {
+        **sample.metadata,
         'sample_id': sample.sample_id,
         'task_id': sample.task_id,
         'scenario_id': sample.scenario_id,
@@ -597,5 +607,4 @@ def _metadata(sample: DatasetSample, schema_version: str) -> dict[str, Any]:
         'coverage_units': sample.coverage_units,
         'provenance': sample.provenance.model_dump(mode='json'),
         'schema_version': schema_version,
-        **sample.metadata,
     }

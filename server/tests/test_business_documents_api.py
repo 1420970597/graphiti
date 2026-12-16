@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from typing import cast
 
@@ -12,7 +13,12 @@ from business_core.documents import CorpusScope, DocumentManifest, PageContent, 
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
-from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessRole,
+    get_business_principal,
+    get_business_user_store,
+)
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import get_document_store, ingest_document_work
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
@@ -114,47 +120,108 @@ async def test_business_api_requires_bearer_token():
 
 
 @pytest.mark.asyncio
-async def test_business_api_authenticates_configured_roles_and_hides_schema(monkeypatch, tmp_path):
-    monkeypatch.setenv(
-        'BUSINESS_API_TOKENS',
-        json.dumps(
-            {
-                'test-secret': {
-                    'subject': 'reader',
-                    'roles': ['read_only'],
-                    'corpus_ids': ['public-books'],
-                    'graph_scopes': ['public-books-graph'],
-                }
-            }
-        ),
-    )
+async def test_business_api_authenticates_persisted_users_and_hides_schema(monkeypatch, tmp_path):
     monkeypatch.setenv('BUSINESS_DATABASE_PATH', str(tmp_path / 'business.db'))
     monkeypatch.setenv('BUSINESS_STORAGE_PATH', str(tmp_path / 'documents'))
+    monkeypatch.setenv('BUSINESS_AUTH_BOOTSTRAP_USERNAME', 'reader')
+    monkeypatch.setenv('BUSINESS_AUTH_BOOTSTRAP_PASSWORD', 'reader-test-password-2026')
     monkeypatch.setenv('OPENAI_API_KEY', 'test-placeholder')
     get_settings.cache_clear()
     get_business_repository.cache_clear()
+    get_business_user_store.cache_clear()
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
-            identity = await value.get(
-                '/api/v1/me', headers={'Authorization': 'Bearer test-secret'}
+            login = await value.post(
+                '/api/v1/auth/login',
+                json={
+                    'username': 'reader',
+                    'password': 'reader-test-password-2026',
+                },
             )
+            admin_headers = {'Authorization': f'Bearer {login.json()["access_token"]}'}
+            created = await value.post(
+                '/api/v1/users',
+                headers=admin_headers,
+                json={
+                    'username': 'book-preparer',
+                    'password': 'book-preparer-password',
+                    'roles': ['data_preparer'],
+                    'corpus_ids': ['public-books'],
+                    'graph_scopes': ['public-books-graph'],
+                },
+            )
+            scoped_login = await value.post(
+                '/api/v1/auth/login',
+                json={
+                    'username': 'book-preparer',
+                    'password': 'book-preparer-password',
+                },
+            )
+            headers = {'Authorization': f'Bearer {scoped_login.json()["access_token"]}'}
+            identity = await value.get('/api/v1/me', headers=headers)
             scoped_documents = await value.get(
                 '/api/v1/documents',
                 params={'corpus_id': 'public-books'},
-                headers={'Authorization': 'Bearer test-secret'},
+                headers=headers,
             )
+            unassigned_documents = await value.get(
+                '/api/v1/documents',
+                params={'corpus_id': 'private-books'},
+                headers=headers,
+            )
+            disabled = await value.patch(
+                f'/api/v1/users/{created.json()["user_id"]}',
+                headers=admin_headers,
+                json={
+                    'is_active': False,
+                    'password': 'a-new-book-preparer-password',
+                },
+            )
+            revoked_session = await value.get('/api/v1/me', headers=headers)
+            audit_rows = (
+                get_business_repository()
+                ._connection.execute(
+                    'SELECT action, details_json FROM audit_events '
+                    "WHERE action IN ('business_user_created', 'business_user_updated') "
+                    'ORDER BY event_id'
+                )
+                .fetchall()
+            )
+            logout = await value.post('/api/v1/auth/logout', headers=admin_headers)
+            expired_admin_session = await value.get('/api/v1/me', headers=admin_headers)
             docs = await value.get('/docs')
     finally:
         get_business_repository().close()
         get_business_repository.cache_clear()
         get_document_store().close()
         get_document_store.cache_clear()
+        get_business_user_store().close()
+        get_business_user_store.cache_clear()
         get_settings.cache_clear()
 
+    assert login.status_code == 200
+    assert created.status_code == 201
+    assert scoped_login.status_code == 200
     assert identity.status_code == 200
-    assert identity.json() == {'subject': 'reader', 'roles': ['read_only']}
+    assert identity.json()['subject'] == 'book-preparer'
+    assert identity.json()['roles'] == ['data_preparer']
+    assert identity.json()['corpus_ids'] == ['public-books']
+    assert identity.json()['graph_scopes'] == ['public-books-graph']
     assert scoped_documents.status_code == 200
     assert scoped_documents.json() == []
+    assert unassigned_documents.status_code == 403
+    assert disabled.status_code == 200
+    assert revoked_session.status_code == 401
+    assert [row['action'] for row in audit_rows] == [
+        'business_user_created',
+        'business_user_updated',
+    ]
+    assert 'book-preparer-password' not in audit_rows[0]['details_json']
+    assert 'password' not in audit_rows[0]['details_json']
+    assert 'a-new-book-preparer-password' not in audit_rows[1]['details_json']
+    assert 'password_reset' in audit_rows[1]['details_json']
+    assert logout.status_code == 204
+    assert expired_admin_session.status_code == 401
     assert docs.status_code == 404
 
 
@@ -562,7 +629,10 @@ async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
     assert [(chunk.page_start, chunk.page_end) for chunk in stored.chunks] == [(1, 2)]
     events = job_queue.list_events(completed.job_id)
     page_updates = [event for event in events if event.event_type == 'progress']
-    assert [event.detail['page_number'] for event in page_updates[:2]] == [1, 2]
+    assert sorted(event.detail['page_number'] for event in page_updates[:2]) == [1, 2]
+    assert [event.progress for event in page_updates] == sorted(
+        event.progress for event in page_updates
+    )
 
     repeated_after_completion = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
@@ -570,6 +640,198 @@ async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
         headers={'Idempotency-Key': 'batch-vision-1'},
     )
     assert repeated_after_completion.json()['job_id'] == queued.json()['job_id']
+
+
+@pytest.mark.asyncio
+async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_progress(
+    client, document_store, repository, job_queue, monkeypatch
+):
+    active = 0
+    maximum_active = 0
+    state_lock = Lock()
+    paired_requests = Barrier(2)
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            nonlocal active, maximum_active
+            with state_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                paired_requests.wait(timeout=5)
+                page_number = kwargs['page_number']
+                return PageContent(
+                    document_id=kwargs['document_id'],
+                    page_number=page_number,
+                    text=f'Recognized page {page_number}.',
+                    ocr_status='completed',
+                    image_status='completed',
+                    image_description=f'Diagram on page {page_number}.',
+                    enrichment_model_id=self.model_id,
+                )
+            finally:
+                with state_lock:
+                    active -= 1
+
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://example.invalid/v1',
+        business_page_enrichment_concurrency=2,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('concurrent.pdf', _blank_pdf_pages(4), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    queued = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [1, 2, 3, 4]},
+    )
+    worker = BusinessJobWorker(
+        queue=job_queue,
+        business_repository=repository,
+        document_store=document_store,
+        settings=settings,
+        worker_id='bounded-vision-worker',
+    )
+
+    assert queued.status_code == 202
+    assert await worker.run_once() is True
+
+    completed = job_queue.get(queued.json()['job_id'])
+    stored = document_store.get(document_id)
+    page_updates = [
+        event
+        for event in job_queue.list_events(completed.job_id)
+        if event.event_type == 'progress' and event.detail.get('page_number') is not None
+    ]
+    assert completed.status.value == 'succeeded'
+    assert completed.result == {
+        'failed_pages': [],
+        'processed_pages': [1, 2, 3, 4],
+        'skipped_pages': [],
+    }
+    assert maximum_active == 2
+    assert [page.enrichment_model_id for page in stored.pages] == [
+        'vision-test-model',
+        'vision-test-model',
+        'vision-test-model',
+        'vision-test-model',
+    ]
+    assert [event.detail['page_index'] for event in page_updates] == [1, 2, 3, 4]
+    assert [event.progress for event in page_updates] == sorted(
+        event.progress for event in page_updates
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelling_concurrent_page_enrichment_awaits_inflight_pages(
+    client, document_store, repository, job_queue, monkeypatch
+):
+    active = 0
+    state_lock = Lock()
+    both_started = Event()
+    release_pages = Event()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            nonlocal active
+            with state_lock:
+                active += 1
+                if active == 2:
+                    both_started.set()
+            try:
+                if not release_pages.wait(timeout=5):
+                    raise TimeoutError('test did not release in-flight page requests')
+                page_number = kwargs['page_number']
+                return PageContent(
+                    document_id=kwargs['document_id'],
+                    page_number=page_number,
+                    text=f'Recognized page {page_number}.',
+                    ocr_status='completed',
+                    image_status='completed',
+                    image_description=f'Diagram on page {page_number}.',
+                    enrichment_model_id=self.model_id,
+                )
+            finally:
+                with state_lock:
+                    active -= 1
+
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+        business_page_enrichment_concurrency=2,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('cancel-concurrent.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    before = document_store.get(document_id)
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    queued = await client.post(
+        f'/api/v1/documents/{document_id}/page-enrichment-jobs',
+        json={'page_numbers': [1, 2]},
+    )
+    worker = BusinessJobWorker(
+        queue=job_queue,
+        business_repository=repository,
+        document_store=document_store,
+        settings=settings,
+        worker_id='cancel-concurrent-vision-worker',
+    )
+    worker_task = asyncio.create_task(worker.run_once())
+
+    try:
+        assert queued.status_code == 202
+        started = await asyncio.wait_for(asyncio.to_thread(both_started.wait, 5), timeout=6)
+        assert started
+        cancellation = await client.post(f'/api/v1/jobs/{queued.json()["job_id"]}/cancel')
+        assert cancellation.status_code == 200
+        assert cancellation.json()['cancellation_requested'] is True
+    finally:
+        release_pages.set()
+        if not worker_task.done():
+            await asyncio.wait_for(worker_task, timeout=6)
+
+    assert await asyncio.wait_for(worker_task, timeout=6) is True
+    completed = job_queue.get(queued.json()['job_id'])
+    assert completed.status.value == 'cancelled'
+    assert active == 0
+    assert document_store.get(document_id).pages == before.pages
 
 
 @pytest.mark.asyncio
@@ -831,6 +1093,59 @@ async def test_page_enrichment_persistence_is_fenced_by_cancel_and_lease(
             lease_token=replacement.lease_token,
         )
     assert document_store.get(document_id).pages[0] == expected_page
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_compare_and_swap_preserves_newer_page_state(client, document_store):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('page-cas.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    document_id = uploaded.json()['document_id']
+    original_page = document_store.get(document_id).pages[0]
+    newer_unresolved_page = original_page.model_copy(update={'text': 'New page text.'})
+    document_store.update_page(
+        document_id=document_id,
+        expected_page=original_page,
+        page=newer_unresolved_page,
+    )
+
+    stale_failed_page = original_page.model_copy(update={'ocr_status': 'failed'})
+    with pytest.raises(RuntimeError, match='page changed while enrichment was running'):
+        document_store.update_page(
+            document_id=document_id,
+            expected_page=original_page,
+            page=stale_failed_page,
+        )
+    assert document_store.get(document_id).pages[0] == newer_unresolved_page
+
+    completed_page = newer_unresolved_page.model_copy(
+        update={
+            'ocr_status': 'completed',
+            'image_status': 'completed',
+            'image_description': 'Reviewed page image.',
+            'enrichment_model_id': 'vision-test-model',
+        }
+    )
+    document_store.update_page(
+        document_id=document_id,
+        expected_page=newer_unresolved_page,
+        page=completed_page,
+    )
+    persisted_document, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=newer_unresolved_page,
+        page=stale_failed_page,
+    )
+
+    assert persisted is False
+    assert persisted_document.pages[0] == completed_page
+    assert document_store.get(document_id).pages[0] == completed_page
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,611 @@
+import asyncio
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Event
+
+import pytest
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+from httpx import ASGITransport, AsyncClient
+from starlette.requests import Request
+
+from graph_service.business.auth import (
+    BusinessRole,
+    get_business_principal,
+    get_business_user_store,
+    require_corpus_scope,
+    require_graph_scope,
+)
+from graph_service.business.identity import BusinessUserStore
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+
+def test_user_password_and_session_storage_are_hashed_and_revocable(tmp_path):
+    database_path = str(tmp_path / 'identity.db')
+    store = BusinessUserStore(
+        database_path,
+        bootstrap_username='root-admin',
+        bootstrap_password='a-strong-bootstrap-password',
+    )
+    try:
+        admin = store.list_users()[0]
+        assert admin['roles'] == ['system_admin']
+        session = store.create_session('ROOT-ADMIN', 'a-strong-bootstrap-password')
+        assert session is not None
+        token, _ = session
+        raw_user = store._connection.execute(
+            'SELECT password_hash FROM business_users WHERE user_id = ?',
+            (admin['user_id'],),
+        ).fetchone()['password_hash']
+        stored_session = store._connection.execute(
+            'SELECT token_hash FROM business_sessions'
+        ).fetchone()['token_hash']
+
+        assert 'a-strong-bootstrap-password' not in raw_user
+        assert token != stored_session
+        authenticated = store.get_session_user(token)
+        assert authenticated is not None
+        assert authenticated['username'] == 'root-admin'
+        assert store.create_session('root-admin', 'wrong-password') is None
+        assert store.revoke_session(token)
+        assert store.get_session_user(token) is None
+    finally:
+        store.close()
+
+    reopened = BusinessUserStore(
+        database_path,
+        bootstrap_username='replacement-admin',
+        bootstrap_password='a-different-bootstrap-password',
+    )
+    try:
+        assert [user['username'] for user in reopened.list_users()] == ['root-admin']
+        assert reopened.create_session('root-admin', 'a-strong-bootstrap-password') is not None
+    finally:
+        reopened.close()
+
+
+def test_database_user_roles_control_corpus_and_graph_scope(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'scopes.db'))
+    user = store.create_user(
+        username='analyst',
+        password='a-strong-user-password',
+        roles=['data_preparer'],
+        corpus_ids={'public-books'},
+        graph_scopes={'book-graph'},
+    )
+    session = store.create_session('analyst', 'a-strong-user-password')
+    assert session is not None
+    token, _ = session
+    request = Request({'type': 'http', 'headers': []})
+    principal = asyncio.run(
+        get_business_principal(
+            request,
+            HTTPAuthorizationCredentials(scheme='Bearer', credentials=token),
+            store,
+        )
+    )
+
+    assert principal.user_id == user['user_id']
+    assert principal.roles == {BusinessRole.DATA_PREPARER}
+    require_corpus_scope(principal, 'public-books')
+    require_graph_scope(principal, 'book-graph')
+    with pytest.raises(HTTPException) as error:
+        require_corpus_scope(principal, 'other-corpus')
+    assert error.value.status_code == 403
+    with pytest.raises(HTTPException) as error:
+        require_graph_scope(principal, 'other-graph')
+    assert error.value.status_code == 403
+    store.close()
+
+
+def test_user_updates_revoke_sessions_and_preserve_last_admin(tmp_path):
+    store = BusinessUserStore(
+        str(tmp_path / 'account-state.db'),
+        bootstrap_username='admin-one',
+        bootstrap_password='a-strong-admin-password',
+    )
+    try:
+        admin_session = store.create_session('admin-one', 'a-strong-admin-password')
+        assert admin_session is not None
+        token, _ = admin_session
+        admin = store.list_users()[0]
+        with pytest.raises(ValueError, match='last active system administrator'):
+            store.update_user(admin['user_id'], {'is_active': False})
+
+        user = store.create_user(
+            username='reader',
+            password='a-strong-reader-password',
+            roles=['read_only'],
+            corpus_ids={'corpus-a'},
+            graph_scopes={'graph-a'},
+        )
+        reader_session = store.create_session('reader', 'a-strong-reader-password')
+        assert reader_session is not None
+        reader_token, _ = reader_session
+        updated = store.update_user(
+            user['user_id'], {'roles': ['reviewer'], 'password': 'a-new-strong-password'}
+        )
+
+        assert updated is not None
+        assert updated['roles'] == ['reviewer']
+        assert store.get_session_user(reader_token) is None
+        assert store.create_session('reader', 'a-strong-reader-password') is None
+        assert store.create_session('reader', 'a-new-strong-password') is not None
+        active_admin = store.get_session_user(token)
+        assert active_admin is not None
+        assert active_admin['username'] == 'admin-one'
+    finally:
+        store.close()
+
+
+def test_password_reset_wins_against_a_login_verifying_an_old_hash(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'password-reset-race.db'))
+    user = store.create_user(
+        username='race-user',
+        password='old-password-long-enough',
+        roles=['read_only'],
+        corpus_ids=set(),
+        graph_scopes=set(),
+    )
+    verification_started = Event()
+    continue_login = Event()
+    original_verify = store._verify_password
+
+    def delayed_verify(password, encoded):
+        verification_started.set()
+        assert continue_login.wait(timeout=10)
+        return original_verify(password, encoded)
+
+    store._verify_password = delayed_verify
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            login = executor.submit(store.create_session, 'race-user', 'old-password-long-enough')
+            assert verification_started.wait(timeout=10)
+            store.update_user(user['user_id'], {'password': 'new-password-long-enough'})
+            continue_login.set()
+            assert login.result(timeout=10) is None
+
+        store._verify_password = original_verify
+        assert store.create_session('race-user', 'old-password-long-enough') is None
+        assert store.create_session('race-user', 'new-password-long-enough') is not None
+    finally:
+        continue_login.set()
+        store._verify_password = original_verify
+        store.close()
+
+
+def test_login_attempt_limiter_has_user_and_address_limits_and_resets(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'login-limits.db'))
+
+    def fail_attempt(username, address):
+        reservation = store.begin_login_attempt(username, address)
+        assert reservation is not None
+        store.finish_login_attempt(reservation, succeeded=False)
+
+    try:
+        for _ in range(store._LOGIN_USER_IP_LIMIT):
+            fail_attempt('analyst', '192.0.2.1')
+        assert store.begin_login_attempt('ANALYST', '192.0.2.1') is None
+
+        reservation = store.begin_login_attempt('analyst', '192.0.2.1')
+        assert reservation is None
+
+        for index in range(store._LOGIN_IP_LIMIT - store._LOGIN_USER_IP_LIMIT):
+            fail_attempt(f'user-{index}', '192.0.2.1')
+        assert store.begin_login_attempt('another-user', '192.0.2.1') is None
+
+        expired_at = (datetime.now(UTC) - store._LOGIN_WINDOW - timedelta(seconds=1)).isoformat()
+        with store._lock:
+            store._connection.execute(
+                'UPDATE business_login_attempts SET window_started_at = ?, '
+                'failed_attempts = ?, pending_attempts = 0',
+                (expired_at, store._LOGIN_IP_LIMIT),
+            )
+            store._connection.commit()
+        reservation = store.begin_login_attempt('another-user', '192.0.2.1')
+        assert reservation is not None
+        store.finish_login_attempt(reservation, succeeded=True)
+
+        user_ip_hash = store._login_bucket_hash('address-user', '192.0.2.1\0another-user')
+        row = store._connection.execute(
+            'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
+            'WHERE bucket_hash = ?',
+            (user_ip_hash,),
+        ).fetchone()
+        assert row['failed_attempts'] == 0
+        assert row['pending_attempts'] == 0
+    finally:
+        store.close()
+
+
+def test_login_attempt_failures_survive_store_restart(tmp_path):
+    database_path = str(tmp_path / 'persistent-login-limits.db')
+    store = BusinessUserStore(database_path)
+    for _ in range(store._LOGIN_USER_IP_LIMIT // 2):
+        reservation = store.begin_login_attempt('restart-user', '192.0.2.2')
+        assert reservation is not None
+        store.finish_login_attempt(reservation, succeeded=False)
+    store.close()
+
+    reopened = BusinessUserStore(database_path)
+    try:
+        for _ in range(store._LOGIN_USER_IP_LIMIT // 2):
+            reservation = reopened.begin_login_attempt('restart-user', '192.0.2.2')
+            assert reservation is not None
+            reopened.finish_login_attempt(reservation, succeeded=False)
+        assert reopened.begin_login_attempt('restart-user', '192.0.2.2') is None
+    finally:
+        reopened.close()
+
+
+def test_account_login_limit_persists_across_source_addresses_and_restart(tmp_path):
+    database_path = str(tmp_path / 'account-login-limit.db')
+    store = BusinessUserStore(database_path)
+    account_hash = store._login_bucket_hash('account', 'distributed-user')
+    try:
+        for index in range(store._LOGIN_ACCOUNT_LIMIT):
+            reservation = store.begin_login_attempt('Distributed-User', f'192.0.2.{index + 1}')
+            assert reservation is not None
+            store.finish_login_attempt(reservation, succeeded=False)
+
+        row = store._connection.execute(
+            'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
+            'WHERE bucket_hash = ?',
+            (account_hash,),
+        ).fetchone()
+        assert row['failed_attempts'] == store._LOGIN_ACCOUNT_LIMIT
+        assert row['pending_attempts'] == 0
+        assert store.begin_login_attempt('distributed-user', '198.51.100.200') is None
+    finally:
+        store.close()
+
+    reopened = BusinessUserStore(database_path)
+    try:
+        assert reopened.begin_login_attempt('distributed-user', '203.0.113.200') is None
+    finally:
+        reopened.close()
+
+
+def test_login_bucket_capacity_preserves_active_limit_state(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'bounded-login-limits.db'))
+    store._LOGIN_BUCKET_MAX_ROWS = 3
+    store._LOGIN_BUCKET_CLEANUP_INTERVAL = 1
+    try:
+        for _ in range(store._LOGIN_USER_IP_LIMIT):
+            reservation = store.begin_login_attempt('locked-user', '192.0.2.8')
+            assert reservation is not None
+            store.finish_login_attempt(reservation, succeeded=False)
+
+        assert store.begin_login_attempt('locked-user', '192.0.2.8') is None
+        assert store.begin_login_attempt('new-user', '192.0.2.8') is None
+        assert (
+            store._connection.execute('SELECT COUNT(*) FROM business_login_attempts').fetchone()[0]
+            == store._LOGIN_BUCKET_MAX_ROWS
+        )
+    finally:
+        store.close()
+
+
+def test_unicode_usernames_have_independent_login_limits(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'unicode-login-limits.db'))
+    store._LOGIN_ACCOUNT_LIMIT = 1
+    store.create_user(
+        username='Straße',
+        password='a-long-password-for-sharp-s',
+        roles=['read_only'],
+        corpus_ids=set(),
+        graph_scopes=set(),
+    )
+    store.create_user(
+        username='STRASSE',
+        password='a-long-password-for-double-s',
+        roles=['read_only'],
+        corpus_ids=set(),
+        graph_scopes=set(),
+    )
+    try:
+        first = store.begin_login_attempt('Straße', '192.0.2.9')
+        assert first is not None
+        store.finish_login_attempt(first, succeeded=False)
+
+        assert store.begin_login_attempt('STRAßE', '192.0.2.9') is None
+        second = store.begin_login_attempt('STRASSE', '192.0.2.9')
+        assert second is not None
+        store.finish_login_attempt(second, succeeded=False)
+    finally:
+        store.close()
+
+
+def test_aborted_login_attempt_releases_reservations_without_counting_failure(
+    tmp_path, monkeypatch
+):
+    store = BusinessUserStore(str(tmp_path / 'aborted-login.db'))
+
+    def fail_session_creation(*args, **kwargs):
+        raise sqlite3.OperationalError('database unavailable')
+
+    monkeypatch.setattr(store, 'create_session', fail_session_creation)
+    app.dependency_overrides[get_business_user_store] = lambda: store
+    try:
+
+        async def send_login_request():
+            async with AsyncClient(
+                transport=ASGITransport(app=app, raise_app_exceptions=False),
+                base_url='http://test',
+            ) as client:
+                return await client.post(
+                    '/api/v1/auth/login',
+                    json={'username': 'interrupted-user', 'password': 'any-password'},
+                )
+
+        response = asyncio.run(send_login_request())
+        rows = store._connection.execute(
+            'SELECT failed_attempts, pending_attempts FROM business_login_attempts'
+        ).fetchall()
+
+        assert response.status_code == 500
+        assert len(rows) == 3
+        assert all(row['pending_attempts'] == 0 for row in rows)
+        assert all(row['failed_attempts'] == 0 for row in rows)
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        store.close()
+
+
+def test_successful_login_resets_account_and_account_address_failure_buckets(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'login-success-reset.db'))
+    store.create_user(
+        username='reset-user',
+        password='a-successful-login-password',
+        roles=['read_only'],
+        corpus_ids={'public-books'},
+        graph_scopes={'books'},
+    )
+
+    def fail_attempt():
+        reservation = store.begin_login_attempt('reset-user', '192.0.2.4')
+        assert reservation is not None
+        store.finish_login_attempt(reservation, succeeded=False)
+
+    try:
+        for _ in range(store._LOGIN_USER_IP_LIMIT - 1):
+            fail_attempt()
+
+        reservation = store.begin_login_attempt('reset-user', '192.0.2.4')
+        assert reservation is not None
+        session = store.create_session('reset-user', 'a-successful-login-password')
+        assert session is not None
+        store.finish_login_attempt(reservation, succeeded=True)
+
+        account_hash = store._login_bucket_hash('account', 'reset-user')
+        account_row = store._connection.execute(
+            'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
+            'WHERE bucket_hash = ?',
+            (account_hash,),
+        ).fetchone()
+        assert account_row['failed_attempts'] == 0
+        assert account_row['pending_attempts'] == 0
+
+        for _ in range(store._LOGIN_USER_IP_LIMIT):
+            fail_attempt()
+        assert store.begin_login_attempt('reset-user', '192.0.2.4') is None
+    finally:
+        store.close()
+
+
+def test_login_attempt_schema_migrates_existing_window_counts(tmp_path):
+    database_path = str(tmp_path / 'legacy-login-limits.db')
+    bucket_hash = BusinessUserStore._login_bucket_hash('address-user', '192.0.2.3\0legacy-user')
+    legacy_connection = sqlite3.connect(database_path)
+    legacy_connection.execute(
+        'CREATE TABLE business_login_attempts ('
+        'bucket_hash TEXT PRIMARY KEY, window_started_at TEXT NOT NULL, '
+        'attempts INTEGER NOT NULL CHECK (attempts > 0))'
+    )
+    legacy_connection.execute(
+        'CREATE INDEX business_login_attempts_window ON business_login_attempts(window_started_at)'
+    )
+    legacy_connection.execute(
+        'INSERT INTO business_login_attempts VALUES (?, ?, ?)',
+        (bucket_hash, datetime.now(UTC).isoformat(), 10),
+    )
+    legacy_connection.commit()
+    legacy_connection.close()
+
+    store = BusinessUserStore(database_path)
+    try:
+        row = store._connection.execute(
+            'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
+            'WHERE bucket_hash = ?',
+            (bucket_hash,),
+        ).fetchone()
+        assert row['failed_attempts'] == 10
+        assert row['pending_attempts'] == 0
+        assert store.begin_login_attempt('legacy-user', '192.0.2.3') is None
+    finally:
+        store.close()
+
+
+def test_password_hash_format_is_not_recoverable_as_plaintext(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'password.db'))
+    try:
+        store.create_user(
+            username='hash-check',
+            password='a-strong-password',
+            roles=['read_only'],
+            corpus_ids=None,
+            graph_scopes=None,
+        )
+        row = store._connection.execute(
+            'SELECT password_hash FROM business_users WHERE username = ?', ('hash-check',)
+        ).fetchone()
+        assert row['password_hash'].startswith('scrypt$')
+        assert row['password_hash'] != 'a-strong-password'
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_path):
+    database_path = str(tmp_path / 'business-auth-api.db')
+    repository = BusinessRepository(database_path)
+    user_store = BusinessUserStore(
+        database_path,
+        bootstrap_username='api-admin',
+        bootstrap_password='a-strong-api-admin-password',
+        audit_repository=repository,
+    )
+    app.dependency_overrides[get_business_user_store] = lambda: user_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            invalid_login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'api-admin', 'password': 'incorrect-password'},
+            )
+            user_store.create_user(
+                username='throttle-target',
+                password='a-strong-target-password',
+                roles=['read_only'],
+                corpus_ids=set(),
+                graph_scopes=set(),
+            )
+            last_failed_login = None
+            for _ in range(user_store._LOGIN_USER_IP_LIMIT):
+                last_failed_login = await client.post(
+                    '/api/v1/auth/login',
+                    json={'username': 'throttle-target', 'password': 'incorrect-password'},
+                )
+            throttled_login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'throttle-target', 'password': 'incorrect-password'},
+            )
+            login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'API-ADMIN', 'password': 'a-strong-api-admin-password'},
+            )
+            assert invalid_login.status_code == 401
+            assert last_failed_login is not None and last_failed_login.status_code == 401
+            assert throttled_login.status_code == invalid_login.status_code
+            assert throttled_login.json() == invalid_login.json()
+            assert login.status_code == 200
+            token = login.json()['access_token']
+            headers = {'Authorization': f'Bearer {token}'}
+
+            identity = await client.get('/api/v1/me', headers=headers)
+            created = await client.post(
+                '/api/v1/users',
+                headers=headers,
+                json={
+                    'username': 'api-reader',
+                    'password': 'a-strong-reader-password',
+                    'roles': ['read_only'],
+                    'corpus_ids': ['corpus-a'],
+                    'graph_scopes': ['graph-a'],
+                },
+            )
+            listed = await client.get('/api/v1/users', headers=headers)
+            audit = repository._connection.execute(
+                'SELECT action, details_json FROM audit_events '
+                "WHERE action = 'business_user_created'"
+            ).fetchone()
+            logged_out = await client.post('/api/v1/auth/logout', headers=headers)
+            after_logout = await client.get('/api/v1/me', headers=headers)
+
+        assert identity.status_code == 200
+        assert identity.json()['subject'] == 'api-admin'
+        assert identity.json()['roles'] == ['system_admin']
+        assert identity.json()['user_id']
+        assert created.status_code == 201
+        assert created.json()['roles'] == ['read_only']
+        assert created.json()['corpus_ids'] == ['corpus-a']
+        assert created.json()['graph_scopes'] == ['graph-a']
+        assert 'password' not in created.json()
+        assert len(listed.json()) == 3
+        assert audit is not None
+        assert 'api-reader' in audit['details_json']
+        assert 'a-strong-reader-password' not in audit['details_json']
+        assert logged_out.status_code == 204
+        assert after_logout.status_code == 401
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        repository.close()
+        user_store.close()
+
+
+@pytest.mark.asyncio
+async def test_user_mutations_roll_back_when_detailed_audit_fails(tmp_path, monkeypatch):
+    database_path = str(tmp_path / 'business-auth-audit-rollback.db')
+    repository = BusinessRepository(database_path)
+    user_store = BusinessUserStore(
+        database_path,
+        bootstrap_username='audit-admin',
+        bootstrap_password='a-strong-audit-admin-password',
+        audit_repository=repository,
+    )
+    app.dependency_overrides[get_business_user_store] = lambda: user_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    original_record_audit = repository.record_audit
+
+    def fail_detailed_user_audits(*, action: str, **kwargs):
+        if action in {'business_user_created', 'business_user_updated'}:
+            original_record_audit(action=action, **kwargs)
+            raise sqlite3.OperationalError('audit storage unavailable')
+        original_record_audit(action=action, **kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', fail_detailed_user_audits)
+    user = user_store.create_user(
+        username='audit-target',
+        password='a-strong-target-password',
+        roles=['read_only'],
+        corpus_ids={'corpus-a'},
+        graph_scopes={'graph-a'},
+    )
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url='http://test',
+        ) as client:
+            login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'audit-admin', 'password': 'a-strong-audit-admin-password'},
+            )
+            headers = {'Authorization': f'Bearer {login.json()["access_token"]}'}
+            failed_create = await client.post(
+                '/api/v1/users',
+                headers=headers,
+                json={
+                    'username': 'audit-create-target',
+                    'password': 'a-strong-created-password',
+                    'roles': ['read_only'],
+                },
+            )
+            failed_update = await client.patch(
+                f'/api/v1/users/{user["user_id"]}',
+                headers=headers,
+                json={'roles': ['reviewer']},
+            )
+
+        assert login.status_code == 200
+        assert failed_create.status_code == 500
+        assert not any(
+            record['username'] == 'audit-create-target' for record in user_store.list_users()
+        )
+        assert failed_update.status_code == 500
+        unchanged = user_store.get_user(user['user_id'])
+        assert unchanged is not None
+        assert unchanged['roles'] == ['read_only']
+        detail_audits = repository._connection.execute(
+            'SELECT action FROM audit_events WHERE action IN '
+            "('business_user_created', 'business_user_updated')"
+        ).fetchall()
+        assert detail_audits == []
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        repository.close()
+        user_store.close()

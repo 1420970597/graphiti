@@ -15,6 +15,9 @@ def utc_now() -> datetime:
 
 class TemplateStatus(StrEnum):
     DRAFT = 'draft'
+    IN_REVIEW = 'in_review'
+    APPROVED = 'approved'
+    REJECTED = 'rejected'
     PUBLISHED = 'published'
     INACTIVE = 'inactive'
 
@@ -66,6 +69,14 @@ def _validate_non_negative_number(value: Any, field_name: str) -> None:
         raise ValueError(f'{field_name} must be a non-negative number')
 
 
+def _validate_strength(value: Any, field_name: str) -> None:
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f'{field_name} must be non-empty text or a non-negative number')
+        return
+    _validate_non_negative_number(value, field_name)
+
+
 def _identifier(value: Any, field_name: str) -> str | None:
     if value is None:
         return None
@@ -104,9 +115,11 @@ def validate_scenario_payload(
                 raise ValueError(f'duplicate force id: {force_id}')
             force_ids.add(force_id)
 
-        for count_key in ('count', 'quantity', 'strength'):
+        for count_key in ('count', 'quantity'):
             if count_key in force and force[count_key] is not None:
                 _validate_non_negative_number(force[count_key], f'{context}.{count_key}')
+        if force.get('strength') is not None:
+            _validate_strength(force['strength'], f'{context}.strength')
 
         units = force.get('units')
         if units is not None:
@@ -117,18 +130,18 @@ def validate_scenario_payload(
                 if not isinstance(unit, dict):
                     raise ValueError(f'{unit_context} must be an object')
                 _validate_time_fields(unit, unit_context)
-                unit_id = _identifier(
-                    unit.get('id', unit.get('unit_id')), f'{unit_context}.id'
-                )
+                unit_id = _identifier(unit.get('id', unit.get('unit_id')), f'{unit_context}.id')
                 if unit_id is not None:
                     if unit_id in unit_ids:
                         raise ValueError(f'duplicate unit id: {unit_id}')
                     unit_ids.add(unit_id)
-                for count_key in ('count', 'quantity', 'strength'):
+                for count_key in ('count', 'quantity'):
                     if count_key in unit and unit[count_key] is not None:
                         _validate_non_negative_number(
                             unit[count_key], f'{unit_context}.{count_key}'
                         )
+                if unit.get('strength') is not None:
+                    _validate_strength(unit['strength'], f'{unit_context}.strength')
 
         references = force.get('unit_ids')
         if references is not None and (
@@ -171,7 +184,7 @@ class BusinessModel(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
-class ScenarioTemplateInput(BusinessModel):
+class ScenarioTemplateFields(BusinessModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(default='', max_length=2000)
     initial_situation: dict[str, Any] = Field(default_factory=dict)
@@ -181,6 +194,9 @@ class ScenarioTemplateInput(BusinessModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
     source_reference: str = Field(default='', max_length=500)
     simulated: bool
+
+
+class ScenarioTemplateInput(ScenarioTemplateFields):
 
     @field_validator('simulated')
     @classmethod
@@ -205,13 +221,43 @@ class ScenarioTemplateCreate(ScenarioTemplateInput):
     template_id: UUID | None = None
 
 
-class ScenarioTemplate(ScenarioTemplateInput):
+class ScenarioTemplate(ScenarioTemplateFields):
     template_id: UUID
     version: int = Field(ge=1)
     status: TemplateStatus
     created_at: datetime
     updated_at: datetime
+    submitted_at: datetime | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
+    review_note: str | None = None
     published_at: datetime | None = None
+
+
+class ScenarioTemplateReviewDecision(BusinessModel):
+    approved: bool
+    note: str = Field(default='', max_length=2000)
+
+    @model_validator(mode='after')
+    def require_rejection_note(self) -> ScenarioTemplateReviewDecision:
+        if not self.approved and not self.note.strip():
+            raise ValueError('a review note is required when rejecting a scenario template')
+        return self
+
+
+class ScenarioTemplateFieldChange(BusinessModel):
+    path: str
+    before: Any = None
+    after: Any = None
+    before_present: bool
+    after_present: bool
+
+
+class ScenarioTemplateDiff(BusinessModel):
+    template_id: UUID
+    from_version: int = Field(ge=1)
+    to_version: int = Field(ge=1)
+    changes: list[ScenarioTemplateFieldChange]
 
 
 class ScenarioTemplateList(BaseModel):

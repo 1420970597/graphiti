@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import hmac
-import json
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from graph_service.business.identity import BusinessUserStore
+from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -28,6 +29,7 @@ class BusinessPrincipal(BaseModel):
     roles: set[BusinessRole] = Field(min_length=1)
     corpus_ids: set[str] | None = None
     graph_scopes: set[str] | None = None
+    user_id: str | None = None
 
     @property
     def can_access_all_scopes(self) -> bool:
@@ -48,50 +50,55 @@ def require_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
         raise HTTPException(status_code=403, detail='graph scope is not assigned')
 
 
+@lru_cache
+def get_business_user_store() -> BusinessUserStore:
+    settings = get_settings()
+    bootstrap_password = (
+        settings.business_auth_bootstrap_password.get_secret_value()
+        if settings.business_auth_bootstrap_password is not None
+        else None
+    )
+    return BusinessUserStore(
+        settings.business_database_path,
+        bootstrap_username=settings.business_auth_bootstrap_username,
+        bootstrap_password=bootstrap_password,
+        audit_repository=BusinessRepository(settings.business_database_path),
+    )
+
+
 async def get_business_principal(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    user_store: Annotated[BusinessUserStore, Depends(get_business_user_store)],
 ) -> BusinessPrincipal:
     if credentials is None or credentials.scheme.lower() != 'bearer':
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='business API token required',
+            detail='business login required',
             headers={'WWW-Authenticate': 'Bearer'},
         )
-    try:
-        configured = json.loads(get_settings().business_api_tokens)
-    except (json.JSONDecodeError, TypeError) as error:
-        raise HTTPException(
-            status_code=503, detail='business API token configuration is invalid'
-        ) from error
-    if (
-        not isinstance(configured, dict)
-        or not configured
-        or not all(
-            isinstance(candidate, str) and isinstance(value, dict)
-            for candidate, value in configured.items()
-        )
-    ):
-        raise HTTPException(status_code=503, detail='business API authentication is not configured')
-
     token = credentials.credentials
-    user_data = next(
-        (value for candidate, value in configured.items() if hmac.compare_digest(token, candidate)),
-        None,
-    )
-    if not isinstance(user_data, dict):
+    user_data = user_store.get_session_user(token)
+    if user_data is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='business API token is invalid',
+            detail='business session is invalid or expired',
             headers={'WWW-Authenticate': 'Bearer'},
         )
     try:
-        principal = BusinessPrincipal.model_validate(user_data)
+        principal = BusinessPrincipal(
+            user_id=user_data['user_id'],
+            subject=user_data['username'],
+            roles=user_data['roles'],
+            corpus_ids=user_data['corpus_ids'],
+            graph_scopes=user_data['graph_scopes'],
+        )
     except Exception as error:
         raise HTTPException(
             status_code=503, detail='business API role configuration is invalid'
         ) from error
     request.state.business_principal = principal
+    request.state.business_session_token = token
     return principal
 
 

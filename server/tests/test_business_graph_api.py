@@ -177,6 +177,8 @@ async def test_graph_search_returns_relation_provenance(client):
         'episode_id': EPISODE_ID,
         'document_id': 'document-1',
         'chunk_id': CHUNK_ID,
+        'file_sha256': FILE_HASH,
+        'chunk_sha256': CHUNK_HASH,
         'source_title': 'Public fleet manual',
         'page_start': 7,
         'page_end': 8,

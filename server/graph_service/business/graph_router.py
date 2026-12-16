@@ -30,6 +30,8 @@ class GraphEvidence(BaseModel):
     episode_id: str
     document_id: str | None = None
     chunk_id: str | None = None
+    file_sha256: str
+    chunk_sha256: str
     source_title: str | None = None
     page_start: int | None = None
     page_end: int | None = None
@@ -109,7 +111,11 @@ async def search_graph(
                                 else principal.corpus_ids or set()
                             ),
                         )
-                        if reference is None:
+                        if (
+                            reference is None
+                            or reference.file_sha256 is None
+                            or reference.chunk_sha256 is None
+                        ):
                             episode_cache[episode_id] = None
                         else:
                             ingest_job_id = (episode.episode_metadata or {}).get('ingest_job_id')
@@ -117,6 +123,8 @@ async def search_graph(
                                 episode_id=episode.uuid,
                                 document_id=reference.document_id,
                                 chunk_id=reference.chunk_id,
+                                file_sha256=reference.file_sha256,
+                                chunk_sha256=reference.chunk_sha256,
                                 source_title=reference.source_title,
                                 page_start=reference.page_start,
                                 page_end=reference.page_end,

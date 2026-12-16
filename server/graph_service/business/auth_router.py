@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import ipaddress
+from contextlib import suppress
+from datetime import datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from graph_service.business.auth import (
+    BusinessPrincipalDep,
+    BusinessRole,
+    get_business_user_store,
+    require_roles,
+)
+from graph_service.business.identity import BusinessUserStore
+from graph_service.config import get_settings
+
+router = APIRouter(prefix='/api/v1', tags=['authentication'])
+UserStoreDep = Annotated[BusinessUserStore, Depends(get_business_user_store)]
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = 'bearer'
+    expires_at: datetime
+
+
+class UserCreateRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=12, max_length=1024)
+    roles: set[BusinessRole] = Field(min_length=1)
+    corpus_ids: set[str] | None = None
+    graph_scopes: set[str] | None = None
+
+    @field_validator('username')
+    @classmethod
+    def normalize_username(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError('username must be at least 3 characters')
+        return normalized
+
+
+class UserUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    password: str | None = Field(default=None, min_length=12, max_length=1024)
+    roles: set[BusinessRole] | None = Field(default=None, min_length=1)
+    corpus_ids: set[str] | None = None
+    graph_scopes: set[str] | None = None
+    is_active: bool | None = None
+
+
+class UserSummary(BaseModel):
+    user_id: str
+    username: str
+    roles: set[BusinessRole]
+    corpus_ids: set[str] | None
+    graph_scopes: set[str] | None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+@router.post('/auth/login', response_model=LoginResponse)
+async def login(
+    request: LoginRequest, user_store: UserStoreDep, http_request: Request
+) -> LoginResponse:
+    remote_address = http_request.client.host if http_request.client is not None else 'unknown'
+    forwarded_address = http_request.headers.get('x-real-ip')
+    if get_settings().business_trust_proxy_headers and forwarded_address:
+        with suppress(ValueError):
+            remote_address = str(ipaddress.ip_address(forwarded_address.strip()))
+    reservation = await run_in_threadpool(
+        user_store.begin_login_attempt, request.username, remote_address
+    )
+    if reservation is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='username or password is invalid',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+    session = None
+    attempt_succeeded: bool | None = None
+    try:
+        session = await run_in_threadpool(
+            user_store.create_session,
+            request.username,
+            request.password,
+            ttl_seconds=get_settings().business_auth_token_ttl_seconds,
+        )
+        attempt_succeeded = session is not None
+    finally:
+        await run_in_threadpool(
+            user_store.finish_login_attempt,
+            reservation,
+            succeeded=attempt_succeeded,
+        )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='username or password is invalid',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+    token, expires_at = session
+    return LoginResponse(access_token=token, expires_at=expires_at)
+
+
+@router.post('/auth/logout', status_code=status.HTTP_204_NO_CONTENT)
+async def logout(request: Request, principal: BusinessPrincipalDep, user_store: UserStoreDep):
+    token = getattr(request.state, 'business_session_token', None)
+    if token is not None:
+        user_store.revoke_session(token)
+
+
+@router.get(
+    '/users',
+    response_model=list[UserSummary],
+    dependencies=[Depends(require_roles('system_admin'))],
+)
+async def list_users(user_store: UserStoreDep) -> list[UserSummary]:
+    return [UserSummary.model_validate(user) for user in user_store.list_users()]
+
+
+@router.post(
+    '/users',
+    response_model=UserSummary,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles('system_admin'))],
+)
+async def create_user(
+    request: UserCreateRequest,
+    user_store: UserStoreDep,
+    principal: BusinessPrincipalDep,
+) -> UserSummary:
+    def record_creation_audit(user: dict[str, object]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_user_created',
+            object_ref=f'business-user:{user["user_id"]}',
+            method='POST',
+            status_code=201,
+            details={
+                'username': user['username'],
+                'roles': user['roles'],
+                'corpus_ids': user['corpus_ids'],
+                'graph_scopes': user['graph_scopes'],
+            },
+        )
+
+    try:
+        user = await run_in_threadpool(
+            user_store.create_user,
+            username=request.username,
+            password=request.password,
+            roles=sorted(role.value for role in request.roles),
+            corpus_ids=request.corpus_ids,
+            graph_scopes=request.graph_scopes,
+            audit_callback=record_creation_audit,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return UserSummary.model_validate(user)
+
+
+@router.patch(
+    '/users/{user_id}',
+    response_model=UserSummary,
+    dependencies=[Depends(require_roles('system_admin'))],
+)
+async def update_user(
+    user_id: str,
+    request: UserUpdateRequest,
+    user_store: UserStoreDep,
+    principal: BusinessPrincipalDep,
+) -> UserSummary:
+    updates = request.model_dump(exclude_unset=True)
+    if any(key in updates and updates[key] is None for key in ('password', 'roles', 'is_active')):
+        raise HTTPException(status_code=422, detail='password, roles, and is_active cannot be null')
+    if 'roles' in updates and updates['roles'] is not None:
+        updates['roles'] = sorted(role.value for role in updates['roles'])
+
+    def record_update_audit(user: dict[str, object]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_user_updated',
+            object_ref=f'business-user:{user_id}',
+            method='PATCH',
+            status_code=200,
+            details={
+                'username': user['username'],
+                'updated_fields': sorted(
+                    ('password_reset' if key == 'password' else key) for key in updates
+                ),
+                'roles': user['roles'],
+                'corpus_ids': user['corpus_ids'],
+                'graph_scopes': user['graph_scopes'],
+                'is_active': user['is_active'],
+            },
+        )
+
+    try:
+        user = await run_in_threadpool(
+            user_store.update_user,
+            user_id,
+            updates,
+            audit_callback=record_update_audit,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if user is None:
+        raise HTTPException(status_code=404, detail='user not found')
+    return UserSummary.model_validate(user)

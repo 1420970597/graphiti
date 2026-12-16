@@ -49,6 +49,70 @@ Use Graphiti to:
 - Represent rich, structured context instead of flat document chunks or raw event streams.
 - Query across time, meaning, and relationships with hybrid retrieval (semantic + keyword + graph traversal).
 
+## Business Data Preparation Application
+
+This repository also includes a separate, open-source B/S application for preparing traceable LLM training data from
+PDF documents and configured scenarios. The repository is licensed under [Apache License 2.0](LICENSE). The business
+application is separate from the Graphiti reference REST API and MCP server described below.
+
+The current application supports PDF registration and parsing, page-level OCR or image enrichment, graph ingestion and
+scoped retrieval with source provenance, versioned scenario templates and snapshots, and single-turn question, `think`,
+and answer generation. It also includes teacher scoring, human review, user and role management, background jobs, and
+export workflows for Alpaca, ShareGPT, GRPO Parquet, and DPO. Scenario snapshots used for generation must be marked as
+simulated. The application does not connect to real-time operational systems or execute generated instructions.
+
+### Run the development application
+
+Application services and checks run in Docker containers. Copy the sample LLM configuration, then edit it with your
+provider credentials and model identifiers:
+
+```sh
+cp .llm_config.example .llm_config
+```
+
+Set `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` in an untracked root `.env` file or in
+the environment before starting a new development database. Use a unique password with at least 12 characters. The
+bootstrap values are used only while the user database is empty. After the first administrator exists, user accounts
+are managed in the application.
+
+```sh
+docker compose -f docker-compose.dev.yml --profile integration up --build -d \
+  neo4j business-api business-worker web-dev
+```
+
+Open the application at `http://localhost:5173/`. The development API is bound to `127.0.0.1:8010`. The worker
+concurrency defaults to four jobs and can be configured with `BUSINESS_WORKER_CONCURRENCY`. Each batch page
+enrichment job processes two pages concurrently by default. Set `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` to a value
+from 1 to 4 to adjust its per-job page limit.
+
+### Deploy the business application
+
+Create a deployment env file outside the repository from `.env.business.example`, then configure LLM credentials,
+Neo4j credentials, and the initial administrator account. Keep the file secret and do not commit it.
+
+```sh
+mkdir -p "$HOME/.config/graphiti"
+cp .env.business.example "$HOME/.config/graphiti/.env.business"
+chmod 600 "$HOME/.config/graphiti/.env.business"
+# Edit the file with deployment values before starting the services.
+docker compose --env-file "$HOME/.config/graphiti/.env.business" \
+  -f docker-compose.business.yml up --build -d
+```
+
+The web container listens on `0.0.0.0:8080` by default and can be changed with `BUSINESS_WEB_PORT`. The web, API,
+worker, and Neo4j run in separate containers. The SQLite user/job database and uploaded files are stored on persistent
+volumes. Put the web service behind a TLS-terminating proxy and restrict network access at the host firewall. See
+[the business deployment notes](spec/business_deployment.md) for configuration and data-handling details.
+
+The business application is in active development. Its user and job metadata currently use SQLite and the deployment
+configuration is intended for single-node evaluation, without high availability. Multi-turn generation and
+dataset-wide quality evaluation are future work. Retrieval reports evidence returned for a query and does not claim
+complete graph coverage. Real-book testing includes cross-document retrieval from selected excerpts and completed
+text extraction and graph ingestion for a 170-page book across 27 of 27 chunks, with 25 verified relation evidence
+items returned by a graph query. This does not establish full-corpus image or OCR coverage. The
+`docker-compose.yml` at the repository root starts the reference Graphiti services, not this authenticated business
+application.
+
 &nbsp;
 
 <p align="center">

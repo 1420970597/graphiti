@@ -69,11 +69,30 @@ export const scenariosApi = {
       body: JSON.stringify(values),
     })
   },
+  submitForReview(templateId, version) {
+    return request(`/scenarios/templates/${templateId}/versions/${version}/submit`, { method: 'POST' })
+  },
+  review(templateId, version, decision) {
+    return request(`/scenarios/templates/${templateId}/versions/${version}/review`, {
+      method: 'POST',
+      body: JSON.stringify(decision),
+    })
+  },
+  diff(templateId, fromVersion, toVersion) {
+    const parameters = new URLSearchParams({
+      from_version: String(fromVersion),
+      to_version: String(toVersion),
+    })
+    return request(`/scenarios/templates/${templateId}/versions/diff?${parameters}`)
+  },
   publish(templateId, version) {
     return request(`/scenarios/templates/${templateId}/versions/${version}/publish`, { method: 'POST' })
   },
   deactivate(templateId, version) {
     return request(`/scenarios/templates/${templateId}/versions/${version}/deactivate`, { method: 'POST' })
+  },
+  getSnapshot(scenarioId, version) {
+    return request(`/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${version}`)
   },
 }
 
@@ -189,17 +208,47 @@ export const datasetsApi = {
 }
 
 export const authApi = {
-  async login(token) {
-    sessionStorage.setItem('graphitiBusinessToken', token)
+  async login(username, password) {
+    sessionStorage.removeItem('graphitiBusinessToken')
     try {
+      const result = await request('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      })
+      if (typeof result.access_token !== 'string' || !result.access_token) {
+        throw new Error('登录响应缺少访问凭据')
+      }
+      sessionStorage.setItem('graphitiBusinessToken', result.access_token)
       return await request('/me')
     } catch (error) {
       sessionStorage.removeItem('graphitiBusinessToken')
       throw error
     }
   },
-  logout() {
-    sessionStorage.removeItem('graphitiBusinessToken')
+  me() {
+    return request('/me')
+  },
+  async logout() {
+    try {
+      await request('/auth/logout', { method: 'POST' })
+    } finally {
+      sessionStorage.removeItem('graphitiBusinessToken')
+    }
+  },
+}
+
+export const usersApi = {
+  list() {
+    return request('/users')
+  },
+  create(values) {
+    return request('/users', { method: 'POST', body: JSON.stringify(values) })
+  },
+  update(userId, values) {
+    return request(`/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(values),
+    })
   },
 }
 

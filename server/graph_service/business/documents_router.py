@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Callable
@@ -68,6 +69,7 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 MAX_PDF_BYTES = 512 * 1024 * 1024
+MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 
 
 class DocumentSummary(BaseModel):
@@ -430,9 +432,18 @@ async def enrich_document_pages_work(
     base_url: str | None,
     job_id: str,
     lease_token: str,
+    page_concurrency: int = 2,
     check_cancelled: Callable[[], None],
     on_progress: Callable[[str, int, dict[str, Any] | None], None],
 ) -> dict[str, list[int]]:
+    if (
+        isinstance(page_concurrency, bool)
+        or not isinstance(page_concurrency, int)
+        or not 1 <= page_concurrency <= MAX_PAGE_ENRICHMENT_CONCURRENCY
+    ):
+        raise ValueError(
+            f'page_concurrency must be between 1 and {MAX_PAGE_ENRICHMENT_CONCURRENCY}'
+        )
     document = repository.get(document_id)
     if document is None:
         raise ValueError('document not found')
@@ -453,35 +464,22 @@ async def enrich_document_pages_work(
         base_url=base_url,
         model_id=model_id,
     )
-    processed: list[int] = []
-    skipped: list[int] = []
-    failed: list[int] = []
     total = len(selected_pages)
 
-    for index, page_number in enumerate(selected_pages, start=1):
+    async def process_page(page_number: int) -> tuple[int, str]:
         check_cancelled()
         current_document = repository.get(document_id)
         if current_document is None or current_document.ingest_status != 'not_started':
             raise ValueError('document is unavailable for page enrichment')
         previous_page = current_document.pages[page_number - 1]
         if not page_needs_enrichment(previous_page):
-            skipped.append(page_number)
-            on_progress(
-                'page_enrichment',
-                max(1, index * 99 // max(total, 1)),
-                {
-                    'page_number': page_number,
-                    'page_index': index,
-                    'page_count': total,
-                    'page_status': 'skipped',
-                },
-            )
-            continue
+            return page_number, 'skipped'
 
         try:
             extracted_text, page_png, has_embedded_images = await run_in_threadpool(
                 parser.render_page, pdf_bytes, page_number
             )
+            check_cancelled()
             result = await run_in_threadpool(
                 enricher.enrich,
                 document_id=document_id,
@@ -494,9 +492,11 @@ async def enrich_document_pages_work(
                 raise ValueError('vision result does not match the requested document page')
             if result.enrichment_model_id != model_id:
                 raise ValueError('vision result is missing configured model provenance')
+            check_cancelled()
         except (JobCancelledError, LeaseLostError):
             raise
         except Exception:
+            check_cancelled()
             failed_page = previous_page.model_copy(
                 update={
                     'ocr_status': (
@@ -509,15 +509,14 @@ async def enrich_document_pages_work(
                     ),
                 }
             )
-            repository.update_page_for_job(
+            _, persisted = repository.update_page_for_job(
                 document_id=document_id,
                 expected_page=previous_page,
                 page=failed_page,
                 job_id=job_id,
                 lease_token=lease_token,
             )
-            failed.append(page_number)
-            page_status = 'failed'
+            return page_number, 'failed' if persisted else 'skipped'
         else:
             _, persisted = repository.update_page_for_job(
                 document_id=document_id,
@@ -526,19 +525,44 @@ async def enrich_document_pages_work(
                 job_id=job_id,
                 lease_token=lease_token,
             )
-            (processed if persisted else skipped).append(page_number)
-            page_status = 'completed' if persisted else 'skipped'
+            return page_number, 'completed' if persisted else 'skipped'
 
-        on_progress(
-            'page_enrichment',
-            max(1, index * 99 // max(total, 1)),
-            {
-                'page_number': page_number,
-                'page_index': index,
-                'page_count': total,
-                'page_status': page_status,
-            },
-        )
+    results: list[tuple[int, str]] = []
+    completed_count = 0
+    next_page_index = 0
+
+    async def process_pages() -> None:
+        nonlocal completed_count, next_page_index
+        while next_page_index < total:
+            page_number = selected_pages[next_page_index]
+            next_page_index += 1
+            result = await process_page(page_number)
+            results.append(result)
+            completed_count += 1
+            on_progress(
+                'page_enrichment',
+                max(1, completed_count * 99 // max(total, 1)),
+                {
+                    'page_number': page_number,
+                    'page_index': completed_count,
+                    'page_count': total,
+                    'page_status': result[1],
+                },
+            )
+
+    tasks = [asyncio.create_task(process_pages()) for _ in range(min(page_concurrency, total))]
+    try:
+        if tasks:
+            await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    processed = sorted(page for page, state in results if state == 'completed')
+    skipped = sorted(page for page, state in results if state == 'skipped')
+    failed = sorted(page for page, state in results if state == 'failed')
 
     if failed:
         failed_text = ','.join(str(page_number) for page_number in failed)
