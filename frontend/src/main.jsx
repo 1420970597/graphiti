@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
   Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
-  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon, Network,
+  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
 } from 'lucide-react'
@@ -26,6 +26,10 @@ import {
   authApi, datasetsApi, documentsApi, generationApi, graphApi, jobsApi, samplesApi, scenariosApi,
   usersApi,
 } from './api.js'
+import {
+  isCurrentChunkProfileRequest,
+  preserveChunkProfileWrite,
+} from './chunkProfileState.js'
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -836,6 +840,7 @@ function App() {
     try {
       const result = await graphApi.search(scope, query)
       setGraphResults(result)
+      setSelectedGraphRelationId(result.relations[0]?.uuid ?? '')
       setGraphState({ loading: false, error: '' })
     } catch (error) {
       setGraphState({ loading: false, error: error.message })
@@ -1593,6 +1598,9 @@ function App() {
     return [item.title, item.file_name, item.corpus_id, item.group_id]
       .some((value) => String(value ?? '').toLocaleLowerCase().includes(query))
   }), [documents, documentSearch])
+  const selectedGraphRelation = graphResults?.relations.find(
+    (relation) => relation.uuid === selectedGraphRelationId,
+  ) ?? graphResults?.relations[0]
 
   function renderOverview() {
     return (
@@ -1816,23 +1824,41 @@ function App() {
               {graphResults && <>
                 <div className="graph-result-summary"><strong>{graphResults.entities.length}</strong> 个实体 <strong>{graphResults.relations.length}</strong> 条关系 <strong>{graphResults.evidence_count}</strong> 条通过来源一致性校验的引用 {graphResults.unverified_source_count > 0 && <><strong>{graphResults.unverified_source_count}</strong> 条来源未通过范围校验</>}<span>{graphResults.graph_scope}</span></div>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边定位对应证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
-                {graphResults.entities.length > 0 && <section className="graph-section"><h2>实体</h2><div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div></section>}
-                <section className="graph-section"><h2>关系与来源</h2>
-                  {graphResults.relations.map((relation) => <article id={`graph-relation-${relation.uuid}`} className={`graph-relation${selectedGraphRelationId === relation.uuid ? ' is-selected' : ''}`} key={relation.uuid}>
-                    <div className="graph-relation-heading"><span>{relation.source_name || relation.source_node_uuid}</span><ArrowRight size={15} /><strong>{relation.name}</strong><ArrowRight size={15} /><span>{relation.target_name || relation.target_node_uuid}</span></div>
-                    <p>{relation.fact}</p>
-                    {relation.fact_truncated && <Callout variant="warning" title="关系事实已截断" description="完整事实未载入，不能对其作出完整性复核。" />}
-                    <div className="graph-review-row">
-                      <Button variant="tertiary" size="small" iconLeft={<Network size={14} />} aria-pressed={selectedGraphRelationId === relation.uuid} onClick={() => setSelectedGraphRelationId(relation.uuid)}>在图中定位</Button>
-                      {relation.evidence_review && <div className="graph-review-status"><StatusTag status={relation.evidence_review.status} />{relation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{relation.evidence_review.reviewer} · {new Date(relation.evidence_review.updated_at).toLocaleString('zh-CN')}</span></div>}
-                      {canReviewGraph && relation.evidence.length > 0 && !relation.fact_truncated && <Button variant="secondary" size="small" onClick={() => openGraphReview(relation)}>{relation.evidence_review ? '更新复核' : '复核证据'}</Button>}
+                {graphResults.entities.length > 0 && <details className="graph-entity-details">
+                  <summary>命中实体 · {graphResults.entities.length}</summary>
+                  <div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
+                </details>}
+                <section className="graph-section graph-relations-section">
+                  <div className="graph-section-heading"><h2>关系证据</h2><span>{graphResults.relations.length} 条关系 · 选择一条查看来源</span></div>
+                  {graphResults.relations.length > 0 ? <div className="graph-relation-workspace">
+                    <div className="graph-relation-list" role="group" aria-label="检索关系">
+                      {graphResults.relations.map((relation) => <button
+                        type="button"
+                        className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
+                        aria-pressed={selectedGraphRelation?.uuid === relation.uuid}
+                        key={relation.uuid}
+                        onClick={() => setSelectedGraphRelationId(relation.uuid)}
+                      >
+                        <strong>{relation.name}</strong>
+                        <span>{relation.source_name || relation.source_node_uuid} → {relation.target_name || relation.target_node_uuid}</span>
+                        <small>{relation.evidence.length} 条来源证据</small>
+                        {relation.evidence_review && <StatusTag status={relation.evidence_review.status} />}
+                      </button>)}
                     </div>
-                    {relation.evidence_review?.note && <p className="graph-review-note">复核意见：{relation.evidence_review.note}</p>}
-                    {relation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {relation.evidence_review.history.length} 条复核记录</summary>{relation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
-                    {relation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
-                    {relation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
-                  </article>)}
-                  {graphResults.relations.length === 0 && <div className="empty-state">当前检索没有返回关系。</div>}
+                    {selectedGraphRelation && <article id={`graph-relation-${selectedGraphRelation.uuid}`} className="graph-relation-detail">
+                      <div className="graph-relation-heading"><span>{selectedGraphRelation.source_name || selectedGraphRelation.source_node_uuid}</span><ArrowRight size={15} /><strong>{selectedGraphRelation.name}</strong><ArrowRight size={15} /><span>{selectedGraphRelation.target_name || selectedGraphRelation.target_node_uuid}</span></div>
+                      <p>{selectedGraphRelation.fact}</p>
+                      {selectedGraphRelation.fact_truncated && <Callout variant="warning" title="关系事实已截断" description="完整事实未载入，不能对其作出完整性复核。" />}
+                      <div className="graph-review-row">
+                        {selectedGraphRelation.evidence_review && <div className="graph-review-status"><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {new Date(selectedGraphRelation.evidence_review.updated_at).toLocaleString('zh-CN')}</span></div>}
+                        {canReviewGraph && selectedGraphRelation.evidence.length > 0 && !selectedGraphRelation.fact_truncated && <Button variant="secondary" size="small" onClick={() => openGraphReview(selectedGraphRelation)}>{selectedGraphRelation.evidence_review ? '更新复核' : '复核证据'}</Button>}
+                      </div>
+                      {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
+                      {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
+                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span></div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                      {selectedGraphRelation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
+                    </article>}
+                  </div> : <div className="empty-state">当前检索没有返回关系。</div>}
                 </section>
                 <div className="graph-note">{graphResults.note}</div>
               </>}
@@ -1857,7 +1883,6 @@ function App() {
         </Tabs>
         {documentDetailOpen && <Modal
           title={documentDetail?.title || documentDetail?.file_name || '文档详情'}
-          description={documentDetail?.source_format === 'pdf' ? '解析状态、页面证据与原始页面预览。' : '解析状态、章节结构与来源定位。'}
           className="document-detail-modal"
           onClose={closeDocumentDetails}
         >
@@ -1890,7 +1915,6 @@ function App() {
               <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
               <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
             </div></details>
-            <Callout variant="warning" title="来源记录" description="文件来源和授权依据会与图谱证据一同保存。扫描 PDF 的视觉识别可在文档详情中按页提交。" />
             {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
           </form>
@@ -2357,16 +2381,48 @@ function DocumentDetailView({
   const [enrichmentError, setEnrichmentError] = useState('')
   const [pageImageUrl, setPageImageUrl] = useState('')
   const [pageImageState, setPageImageState] = useState({ loading: false, error: '' })
+  const [chunkProfile, setChunkProfile] = useState({
+    chunk_min_characters: String(document.chunk_min_characters),
+    chunk_max_characters: String(document.chunk_max_characters),
+    chunk_overlap_characters: String(document.chunk_overlap_characters),
+  })
+  const [chunkPreview, setChunkPreview] = useState(null)
+  const [chunkProfileState, setChunkProfileState] = useState({ loading: false, operation: '', error: '' })
+  const chunkPreviewRequest = useRef(0)
+  const documentSourceSnapshot = useMemo(
+    () => JSON.stringify([document.document_id, document.source_blocks ?? []]),
+    [document.document_id, document.source_blocks],
+  )
+  const currentDocumentSourceSnapshot = useRef(documentSourceSnapshot)
+  currentDocumentSourceSnapshot.current = documentSourceSnapshot
   useEffect(() => {
     setSelectedPageNumbers([])
     setSourceBlockPage(0)
     setChunkPage(0)
     setEnrichmentError('')
   }, [document.document_id])
+  useEffect(() => {
+    setChunkProfile({
+      chunk_min_characters: String(document.chunk_min_characters),
+      chunk_max_characters: String(document.chunk_max_characters),
+      chunk_overlap_characters: String(document.chunk_overlap_characters),
+    })
+    chunkPreviewRequest.current += 1
+    setChunkPreview(null)
+    setChunkProfileState(preserveChunkProfileWrite)
+    setChunkPage(0)
+  }, [document.document_id, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
+  useEffect(() => {
+    chunkPreviewRequest.current += 1
+    setChunkPreview(null)
+    setChunkProfileState(preserveChunkProfileWrite)
+    setChunkPage(0)
+  }, [document.document_id, documentSourceSnapshot])
 
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
   const sourceBlocks = [...(document.source_blocks ?? [])].sort((left, right) => left.sequence - right.sequence)
   const chunks = [...(document.chunks ?? [])].sort((left, right) => left.sequence - right.sequence)
+  const displayedChunks = chunkPreview?.chunks ?? chunks
   const chunkStats = chunks.reduce((stats, chunk) => ({
     minLength: Math.min(stats.minLength, chunk.text.length),
     maxLength: Math.max(stats.maxLength, chunk.text.length),
@@ -2396,7 +2452,7 @@ function DocumentDetailView({
   const visibleSourceBlocks = sourceBlocks.slice(sourcePageStart, sourcePageStart + sourcePageSize)
   const chunksPerView = 20
   const chunkPageStart = chunkPage * chunksPerView
-  const visibleChunks = chunks.slice(chunkPageStart, chunkPageStart + chunksPerView)
+  const visibleChunks = displayedChunks.slice(chunkPageStart, chunkPageStart + chunksPerView)
 
   useEffect(() => {
     let active = true
@@ -2427,6 +2483,17 @@ function DocumentDetailView({
     }
   }, [document.document_id, onLoadPageImage, selectedPage?.page_number])
   const ingestionLocked = document.ingest_status !== 'not_started'
+  const numericChunkProfile = Object.fromEntries(Object.entries(chunkProfile).map(([key, value]) => [key, Number(value)]))
+  const chunkProfileValid = Object.values(chunkProfile).every((value) => value.trim() !== '')
+    && Number.isInteger(numericChunkProfile.chunk_min_characters)
+    && numericChunkProfile.chunk_min_characters >= 0
+    && Number.isInteger(numericChunkProfile.chunk_max_characters)
+    && numericChunkProfile.chunk_max_characters >= 256
+    && numericChunkProfile.chunk_max_characters <= 32_000
+    && Number.isInteger(numericChunkProfile.chunk_overlap_characters)
+    && numericChunkProfile.chunk_overlap_characters >= 0
+    && numericChunkProfile.chunk_overlap_characters <= 16_000
+    && numericChunkProfile.chunk_min_characters + numericChunkProfile.chunk_overlap_characters < numericChunkProfile.chunk_max_characters
   const canEnrich = !ingestionLocked && !loading
   const activeJobs = enrichmentJobs.filter(isActiveJob)
   const completedPageNumbers = new Set(enrichmentJobs
@@ -2446,6 +2513,85 @@ function DocumentDetailView({
   )
   const eligiblePages = pages.filter((page) => pageNeedsEnrichment(page) && !activePageNumbers.has(page.page_number))
   const eligiblePageKey = eligiblePages.map((page) => page.page_number).join(',')
+
+  function updateChunkProfile(key, value) {
+    chunkPreviewRequest.current += 1
+    setChunkProfile((current) => ({ ...current, [key]: value }))
+    setChunkPreview(null)
+    setChunkProfileState({ loading: false, operation: '', error: '' })
+    setChunkPage(0)
+  }
+
+  async function previewChunkProfile() {
+    if (!chunkProfileValid || ingestionLocked || chunkProfileState.loading) return
+    const requestId = chunkPreviewRequest.current + 1
+    const sourceSnapshot = documentSourceSnapshot
+    chunkPreviewRequest.current = requestId
+    setChunkProfileState({ loading: true, operation: 'preview', error: '' })
+    try {
+      const preview = await documentsApi.previewChunkProfile(document.document_id, numericChunkProfile)
+      if (!isCurrentChunkProfileRequest({
+        requestId,
+        latestRequestId: chunkPreviewRequest.current,
+        sourceSnapshot,
+        latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+      })) return
+      setChunkPreview(preview)
+      setChunkPage(0)
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } catch (error) {
+      if (!isCurrentChunkProfileRequest({
+        requestId,
+        latestRequestId: chunkPreviewRequest.current,
+        sourceSnapshot,
+        latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+      })) return
+      setChunkProfileState({ loading: false, operation: '', error: error.message })
+    }
+  }
+
+  async function applyChunkProfile() {
+    if (!chunkPreview || !chunkProfileValid || ingestionLocked || chunkProfileState.loading) return
+    const requestId = chunkPreviewRequest.current + 1
+    const sourceSnapshot = documentSourceSnapshot
+    chunkPreviewRequest.current = requestId
+    setChunkProfileState({ loading: true, operation: 'apply', error: '' })
+    try {
+      await documentsApi.applyChunkProfile(document.document_id, {
+        ...numericChunkProfile,
+        source_blocks_sha256: chunkPreview.source_blocks_sha256,
+        preview_sha256: chunkPreview.preview_sha256,
+      })
+      if (isCurrentChunkProfileRequest({
+        requestId,
+        latestRequestId: chunkPreviewRequest.current,
+        sourceSnapshot,
+        latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+      })) {
+        setChunkPreview(null)
+        setChunkPage(0)
+      }
+      await onRefresh()
+      setChunkProfileState((current) => current.operation === 'apply'
+        ? { loading: false, operation: '', error: '' }
+        : current)
+    } catch (error) {
+      if (isCurrentChunkProfileRequest({
+        requestId,
+        latestRequestId: chunkPreviewRequest.current,
+        sourceSnapshot,
+        latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+      })) {
+        setChunkPreview(null)
+        setChunkPage(0)
+        setChunkProfileState({ loading: false, operation: '', error: error.message })
+      } else {
+        setChunkProfileState((current) => current.operation === 'apply'
+          ? { loading: false, operation: '', error: error.message }
+          : current)
+      }
+    }
+  }
 
   useEffect(() => {
     const available = new Set(eligiblePages.map((page) => page.page_number))
@@ -2521,6 +2667,14 @@ function DocumentDetailView({
       <div><strong>授权说明</strong><span>{document.authorization_note || '未登记'}</span></div>
       <div><strong>SHA-256</strong><span>{document.file_sha256}</span></div>
     </div>
+    <Tabs className="document-detail-tabs" defaultValue={isPdf ? 'pages' : 'sources'}>
+      <TabsList aria-label="文档详情视图">
+        {isPdf
+          ? <TabsTrigger value="pages">页面与识别</TabsTrigger>
+          : <TabsTrigger value="sources">结构与来源</TabsTrigger>}
+        <TabsTrigger value="chunks">分块预览</TabsTrigger>
+      </TabsList>
+      <TabsContent value={isPdf ? 'pages' : 'sources'} className="document-detail-tab-content">
     {isPdf && integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
       <div className="document-integrity-heading">
         <div><h3>解析完整性</h3><span>{declaredPagesLabel} {integrity.declared_page_count} 页 · 实际解析 {integrity.parsed_page_count} 页</span></div>
@@ -2619,26 +2773,44 @@ function DocumentDetailView({
         </div>
       </div>}
     </section>}
+      </TabsContent>
+      <TabsContent value="chunks" className="document-detail-tab-content">
     <section className="document-chunks-section">
-      <div className="panel-heading"><div><h3>分块预览</h3></div><span className="toolbar-count">{chunks.length} 个片段</span></div>
+      <div className="panel-heading"><div><h3>分块预览</h3></div><span className="toolbar-count">{displayedChunks.length} 个片段{chunkPreview ? ' · 临时预览' : ''}</span></div>
+      <div className="chunk-profile-toolbar">
+        <div className="chunk-profile-fields">
+          <Field label="最小字符数"><Input type="number" min="0" max="32000" value={chunkProfile.chunk_min_characters} disabled={ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_min_characters', event.target.value)} /></Field>
+          <Field label="最大字符数"><Input type="number" min="256" max="32000" value={chunkProfile.chunk_max_characters} disabled={ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_max_characters', event.target.value)} /></Field>
+          <Field label="重叠字符数"><Input type="number" min="0" max="16000" value={chunkProfile.chunk_overlap_characters} disabled={ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_overlap_characters', event.target.value)} /></Field>
+        </div>
+        <div className="chunk-profile-actions">
+          <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} disabled={ingestionLocked || loading || chunkProfileState.loading || !chunkProfileValid} onClick={previewChunkProfile}>{chunkProfileState.operation === 'preview' ? '生成预览…' : '预览分块'}</Button>
+          <Button variant="primary" size="small" iconLeft={<Check size={14} />} disabled={!chunkPreview || ingestionLocked || loading || chunkProfileState.loading} onClick={applyChunkProfile}>{chunkProfileState.operation === 'apply' ? '应用中…' : '应用配置'}</Button>
+        </div>
+      </div>
+      {ingestionLocked && <p className="chunk-profile-state">图谱摄取已开始，分块配置已锁定。</p>}
+      {!chunkProfileValid && <p className="chunk-profile-error">请检查字符数范围，并确保最小长度加重叠长度小于最大长度。</p>}
+      {chunkProfileState.error && <Callout variant="danger" title="分块配置未完成" description={chunkProfileState.error} />}
       <DataTable headers={['序号', '字符数', '重叠', '来源位置', '内容']}>
-        {visibleChunks.map((chunk) => <TableRow key={chunk.chunk_id}>
+        {visibleChunks.map((chunk) => <TableRow key={chunk.chunk_id ?? chunk.sequence}>
           <TableCell>{chunk.sequence + 1}</TableCell>
           <TableCell>{chunk.text.length}</TableCell>
           <TableCell>{chunk.overlap_characters ?? 0}</TableCell>
           <TableCell>{sourceLocatorLabel(chunk.source_locators) || '来源定位不可用'}</TableCell>
           <TableCell className="source-block-text"><details><summary>{chunk.text.length > 260 ? `${chunk.text.slice(0, 260)}…` : chunk.text}</summary><pre>{chunk.text}</pre></details></TableCell>
         </TableRow>)}
-        {!chunks.length && <EmptyRow colSpan={5}>当前文档没有生成分块。</EmptyRow>}
+        {!displayedChunks.length && <EmptyRow colSpan={5}>当前文档没有生成分块。</EmptyRow>}
       </DataTable>
-      {chunks.length > chunksPerView && <div className="page-batch-controls">
-        <span>显示第 {chunkPageStart + 1}–{Math.min(chunkPageStart + chunksPerView, chunks.length)} 项，共 {chunks.length} 项</span>
+      {displayedChunks.length > chunksPerView && <div className="page-batch-controls">
+        <span>显示第 {chunkPageStart + 1}–{Math.min(chunkPageStart + chunksPerView, displayedChunks.length)} 项，共 {displayedChunks.length} 项</span>
         <div>
           <IconButton icon={<ChevronLeft size={15} />} aria-label="上一组分块" title="上一组分块" variant="secondary" disabled={chunkPage === 0} onClick={() => setChunkPage((value) => value - 1)} />
-          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组分块" title="下一组分块" variant="secondary" disabled={chunkPageStart + chunksPerView >= chunks.length} onClick={() => setChunkPage((value) => value + 1)} />
+          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组分块" title="下一组分块" variant="secondary" disabled={chunkPageStart + chunksPerView >= displayedChunks.length} onClick={() => setChunkPage((value) => value + 1)} />
         </div>
       </div>}
     </section>
+      </TabsContent>
+    </Tabs>
   </div>
 }
 

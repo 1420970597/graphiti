@@ -270,6 +270,18 @@ export const documentsApi = {
   get(documentId) {
     return request(`/documents/${encodeURIComponent(documentId)}`)
   },
+  previewChunkProfile(documentId, profile) {
+    return request(`/documents/${encodeURIComponent(documentId)}/chunk-preview`, {
+      method: 'POST',
+      body: JSON.stringify(profile),
+    })
+  },
+  applyChunkProfile(documentId, values) {
+    return request(`/documents/${encodeURIComponent(documentId)}/chunk-profile`, {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    })
+  },
   pageImage(documentId, pageNumber) {
     return requestBlob(`/documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`)
   },
