@@ -1,20 +1,24 @@
 from __future__ import annotations
 
-from typing import Annotated
+import hashlib
+import json
+from typing import Annotated, Literal
 
 from business_core.documents import SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Query
-from graphiti_core.errors import NodeNotFoundError
+from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
     require_graph_scope,
+    require_roles,
 )
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
 router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_business_principal)])
@@ -43,6 +47,40 @@ class GraphEvidence(BaseModel):
     excerpt: str
 
 
+class GraphEvidenceReviewHistory(BaseModel):
+    status: Literal['supported', 'partially_supported', 'unsupported']
+    reviewer: str
+    note: str
+    evidence_sha256: str
+    updated_at: str
+    stale: bool = False
+
+
+class GraphEvidenceReview(BaseModel):
+    status: Literal['supported', 'partially_supported', 'unsupported']
+    reviewer: str
+    note: str
+    evidence_sha256: str
+    updated_at: str
+    stale: bool = False
+    history: list[GraphEvidenceReviewHistory] = Field(default_factory=list)
+
+
+class GraphEvidenceReviewRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    status: Literal['supported', 'partially_supported', 'unsupported']
+    note: str = Field(default='', max_length=2_000)
+
+    @model_validator(mode='after')
+    def require_explanation_for_negative_assessments(self) -> GraphEvidenceReviewRequest:
+        if self.status != 'supported' and not self.note.strip():
+            raise ValueError(
+                'a review note is required unless the evidence fully supports the fact'
+            )
+        return self
+
+
 class GraphRelation(BaseModel):
     uuid: str
     name: str
@@ -51,7 +89,9 @@ class GraphRelation(BaseModel):
     source_name: str | None = None
     target_node_uuid: str
     target_name: str | None = None
+    fact_truncated: bool = False
     evidence: list[GraphEvidence]
+    evidence_review: GraphEvidenceReview | None = None
 
 
 class GraphSearchResult(BaseModel):
@@ -77,6 +117,7 @@ async def search_graph(
     graph_scope: Annotated[str, Depends(authorize_graph_scope)],
     graphiti: ZepGraphitiDep,
     document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     query: Annotated[str, Query(min_length=2, max_length=2_000)],
     limit: Annotated[int, Query(ge=1, le=25)] = 10,
@@ -91,6 +132,7 @@ async def search_graph(
         entity_names = {node.uuid: node.name for node in result.nodes}
         visible_entity_ids: set[str] = set()
         relations: list[GraphRelation] = []
+        relation_fingerprints: dict[str, str] = {}
         episode_cache: dict[str, GraphEvidence | None] = {}
         unverified_source_count = 0
         for edge in result.edges[:limit]:
@@ -156,14 +198,16 @@ async def search_graph(
                 GraphRelation(
                     uuid=edge.uuid,
                     name=edge.name,
-                    fact=edge.fact[:2_000],
+                    fact=edge.fact[:20_000],
                     source_node_uuid=edge.source_node_uuid,
                     source_name=source_name,
                     target_node_uuid=edge.target_node_uuid,
                     target_name=target_name,
                     evidence=evidence,
+                    fact_truncated=len(edge.fact) > 20_000,
                 )
             )
+            relation_fingerprints[edge.uuid] = _relation_evidence_hash(edge.fact, evidence)
         entities = [
             GraphEntity(
                 uuid=node.uuid,
@@ -174,6 +218,30 @@ async def search_graph(
             for node in result.nodes
             if node.uuid in visible_entity_ids
         ]
+        saved_reviews = repository.get_graph_relation_reviews(
+            graph_scope, [relation.uuid for relation in relations]
+        )
+        review_history = repository.get_graph_relation_review_history(
+            graph_scope, [relation.uuid for relation in relations]
+        )
+        for relation in relations:
+            review = saved_reviews.get(relation.uuid)
+            if review is None:
+                continue
+            current_fingerprint = relation_fingerprints[relation.uuid]
+            relation.evidence_review = GraphEvidenceReview.model_validate(
+                {
+                    **review,
+                    'stale': review['evidence_sha256'] != current_fingerprint,
+                    'history': [
+                        {
+                            **item,
+                            'stale': item['evidence_sha256'] != current_fingerprint,
+                        }
+                        for item in review_history.get(relation.uuid, [])
+                    ],
+                }
+            )
     except Exception as error:
         raise HTTPException(status_code=502, detail='graph search failed') from error
 
@@ -189,6 +257,123 @@ async def search_graph(
             'independently verified. Results show retrieved objects only, not full graph coverage.'
         ),
     )
+
+
+@router.put(
+    '/graph/relations/{edge_uuid}/review',
+    response_model=GraphEvidenceReview,
+    dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))],
+)
+async def review_graph_relation(
+    edge_uuid: str,
+    request: GraphEvidenceReviewRequest,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GraphEvidenceReview:
+    require_graph_scope(principal, graph_scope)
+    try:
+        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid, graph_scope)
+    except EdgeNotFoundError as error:
+        raise HTTPException(status_code=404, detail='graph relation not found') from error
+    if edge.group_id != graph_scope:
+        raise HTTPException(status_code=404, detail='graph relation not found')
+
+    episode_ids = edge.episodes or []
+    evidence: list[GraphEvidence] = []
+    for episode_id in episode_ids:
+        try:
+            episode = await graphiti.nodes.episode.get_by_uuid(episode_id, graph_scope)
+        except NodeNotFoundError as error:
+            raise HTTPException(
+                status_code=409, detail='relation evidence changed and must be re-ingested'
+            ) from error
+        reference = verified_episode_reference(
+            episode,
+            document_store=document_store,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=(
+                None if principal.can_access_all_scopes else principal.corpus_ids or set()
+            ),
+        )
+        if reference is None or reference.file_sha256 is None or reference.chunk_sha256 is None:
+            raise HTTPException(
+                status_code=409, detail='relation evidence is unavailable or outside your scope'
+            )
+        metadata = episode.episode_metadata or {}
+        ingest_job_id = metadata.get('ingest_job_id')
+        evidence.append(
+            GraphEvidence(
+                episode_id=episode.uuid,
+                document_id=reference.document_id,
+                chunk_id=reference.chunk_id,
+                file_sha256=reference.file_sha256,
+                chunk_sha256=reference.chunk_sha256,
+                source_title=reference.source_title,
+                page_start=reference.page_start,
+                page_end=reference.page_end,
+                source_locators=list(reference.source_locators),
+                parser_version=reference.parser_version,
+                enrichment_model_ids=list(reference.enrichment_model_ids),
+                ingest_job_id=ingest_job_id if isinstance(ingest_job_id, str) else None,
+                excerpt=reference.excerpt[:1_000],
+            )
+        )
+    if not evidence or len(evidence) != len(episode_ids):
+        raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
+
+    evidence_sha256 = _relation_evidence_hash(edge.fact, evidence)
+    try:
+        saved = repository.save_graph_relation_review(
+            graph_scope=graph_scope,
+            edge_uuid=edge_uuid,
+            status=request.status,
+            reviewer=principal.subject,
+            note=request.note.strip(),
+            evidence_sha256=evidence_sha256,
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='relation review could not be persisted'
+        ) from error
+    history = repository.get_graph_relation_review_history(graph_scope, [edge_uuid])
+    return GraphEvidenceReview.model_validate(
+        {
+            **saved,
+            'history': history.get(edge_uuid, []),
+        }
+    )
+
+
+def _relation_evidence_hash(fact: str, evidence: list[GraphEvidence]) -> str:
+    payload = {
+        'fact_sha256': hashlib.sha256(fact.encode('utf-8')).hexdigest(),
+        'sources': sorted(
+            (
+                {
+                    'episode_id': item.episode_id,
+                    'document_id': item.document_id,
+                    'file_sha256': item.file_sha256,
+                    'chunk_id': item.chunk_id,
+                    'chunk_sha256': item.chunk_sha256,
+                    'page_start': item.page_start,
+                    'page_end': item.page_end,
+                    'source_locators': [
+                        locator.model_dump(mode='json') for locator in item.source_locators
+                    ],
+                    'parser_version': item.parser_version,
+                    'enrichment_model_ids': item.enrichment_model_ids,
+                }
+                for item in evidence
+            ),
+            key=lambda source: json.dumps(source, sort_keys=True, separators=(',', ':')),
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
 
 
 async def _entity_name(

@@ -570,7 +570,6 @@ class GenerationService:
                             'coverage_goals': request.coverage_goals,
                             'graph_scope': scope,
                             'generated_at': utc_now().isoformat(),
-                            'simulated': True,
                             'scenario_evidence_version': 'snapshot-fields.v1',
                             'think_template_snapshot': request.think_template,
                             'answer_template_snapshot': request.answer_template,
@@ -758,8 +757,8 @@ class GenerationService:
         snapshot = self.business_repository.get_snapshot(
             task.scenario_id, task.scenario_snapshot_version
         )
-        if snapshot is None or not snapshot.simulated:
-            raise ValueError('task must reference an existing simulated scenario snapshot')
+        if snapshot is None:
+            raise ValueError('task must reference an existing scenario snapshot')
         return snapshot, task.graph_scope
 
 
@@ -773,9 +772,6 @@ async def score_candidates(
     """Score candidates with the selected rubric and retain model/version provenance."""
     if sample.status in {DatasetStatus.APPROVED, DatasetStatus.REJECTED}:
         raise ValueError('approved or rejected samples cannot be rescored')
-    if sample.metadata.get('simulated') is not True:
-        raise ValueError('teacher scoring requires a simulated scenario sample')
-
     dimension_names = set(request.rubric.dimensions)
     weights = request.rubric.weights or {
         name: 1.0 / len(dimension_names) for name in dimension_names
@@ -841,12 +837,12 @@ def scenario_field_evidence(snapshot: ScenarioSnapshot) -> list[EvidenceRef]:
 
 def _scoring_prompt(sample: DatasetSample, rubric: Rubric, candidate: ScoringCandidateInput) -> str:
     return (
-        '你是离线训练数据的教师评分模型。只根据给定 rubric、问题、模拟态势和证据评价候选答案。'
+        '你是离线训练数据的教师评分模型。只根据给定 rubric、问题、场景信息和证据评价候选答案。'
         '每项维度输出 0 到 1 的数值，1 表示完全符合 rubric。不得补写答案或给出操作建议。'
         '仅返回 JSON 对象，包含 dimensions 对象和简短 rationale 字符串。\n'
         f'Rubric: {rubric.model_dump_json()}\n'
         f'Question: {sample.question}\n'
-        f'Simulated scenario: {sample.scenario_context}\n'
+        f'Scenario: {sample.scenario_context}\n'
         f'Evidence: {_evidence_context(sample.evidence)}\n'
         f'Candidate answer: {candidate.answer}\n'
         f'Candidate think: {candidate.think or "(omitted)"}'
@@ -876,8 +872,6 @@ def _parse_score(response: str, dimensions: set[str]) -> dict[str, Any]:
 
 
 def _scenario_context(snapshot: ScenarioSnapshot) -> str:
-    if not snapshot.simulated:
-        raise ValueError('generation requires a simulated scenario snapshot')
     return json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True)
 
 
@@ -885,11 +879,11 @@ def _question_prompt(
     scenario: str, coverage_goals: list[str], question_count: int, evidence: list[EvidenceRef]
 ) -> str:
     return (
-        '仅依据提供的模拟场景和图谱证据，为当前覆盖目标生成训练样本问题。不要给出计划答案。'
+        '仅依据提供的场景信息和图谱证据，为当前覆盖目标生成训练样本问题。不要给出计划答案。'
         '将结果输出为 JSON 数组，每项为一个 question 字符串。问题必须可由证据解释。'
         '用户要求的是覆盖目标，不代表图谱覆盖已经穷尽。\n'
         f'目标数量：{question_count}\n覆盖目标：{json.dumps(coverage_goals, ensure_ascii=False)}\n'
-        f'模拟场景：{scenario}\n证据：{_evidence_context(evidence)}'
+        f'场景信息：{scenario}\n证据：{_evidence_context(evidence)}'
     )
 
 
@@ -937,10 +931,10 @@ def _template_prompt(
     think: str | None = None,
 ) -> str:
     return (
-        '仅处理公开资料和明确标记的模拟场景。输出内容用于离线训练数据制备。'
-        '只能使用提供的证据与模拟场景，不得补造事实。\n'
+        '输出内容用于离线训练数据制备。'
+        '只能使用提供的证据与场景信息，不得补造事实。\n'
         f'模板版本内容：\n{template}\n问题：\n{question}\n'
-        f'模拟场景：\n{scenario}\n图谱证据：\n{evidence}\n'
+        f'场景信息：\n{scenario}\n图谱证据：\n{evidence}\n'
         f'思维过程字段：\n{think or "(disabled for this prompt)"}'
     )
 

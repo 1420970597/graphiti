@@ -18,9 +18,9 @@ from business_core.documents import (
     chunk_source_blocks,
     source_blocks_from_pages,
 )
+from pydantic import Field
 
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
-from pydantic import Field
 
 
 class StoredDocument(DocumentManifest):
@@ -257,6 +257,7 @@ class DocumentStore:
                             parser_version=document.parser_version,
                             max_characters=document.chunk_max_characters,
                             overlap_characters=document.chunk_overlap_characters,
+                            min_characters=document.chunk_min_characters,
                         ),
                     }
                 )

@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient, Response
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.models import (
     ScenarioInstanceCreate,
+    ScenarioSnapshot,
     ScenarioTemplate,
     ScenarioTemplateCreate,
     TaskCreate,
@@ -71,18 +72,25 @@ async def client(repository):
     app.dependency_overrides.pop(get_business_principal, None)
 
 
-def test_scenario_requires_explicit_simulated_marker():
-    with pytest.raises(ValueError):
-        ScenarioTemplateCreate(name='Real data', simulated=False)
-    with pytest.raises(ValueError):
-        ScenarioTemplateCreate.model_validate({'name': 'Unmarked data'})
+def test_legacy_scenario_marker_is_discarded_and_not_in_public_schema():
+    unmarked = ScenarioTemplateCreate.model_validate({'name': 'Unmarked data'})
+    legacy_marked = ScenarioTemplateCreate.model_validate(
+        {'name': 'Legacy data', 'simulated': True}
+    )
+    legacy_unmarked = ScenarioTemplateCreate.model_validate(
+        {'name': 'Legacy data', 'simulated': False}
+    )
+
+    assert 'simulated' not in unmarked.model_dump()
+    assert 'simulated' not in legacy_marked.model_dump()
+    assert 'simulated' not in legacy_unmarked.model_dump()
+    assert 'simulated' not in ScenarioTemplateCreate.model_json_schema()['properties']
+    assert 'simulated' not in ScenarioSnapshot.model_json_schema()['properties']
 
 
 def test_template_versions_and_snapshots_are_immutable(repository):
     template = repository.create_template(
-        ScenarioTemplateCreate(
-            name='Training scenario', initial_situation={'area': 'north'}, simulated=True
-        )
+        ScenarioTemplateCreate(name='Training scenario', initial_situation={'area': 'north'})
     )
     with pytest.raises(ValueError, match='published'):
         repository.create_snapshot(
@@ -102,15 +110,14 @@ def test_template_versions_and_snapshots_are_immutable(repository):
             overrides={'initial_situation': {'area': 'west'}},
         )
     )
-    assert snapshot.simulated is True
+    assert 'simulated' not in snapshot.model_dump()
+    assert 'simulated' not in snapshot.data
     persisted_snapshot = repository.get_snapshot(snapshot.scenario_id, snapshot.snapshot_version)
     assert persisted_snapshot is not None
-    assert persisted_snapshot.simulated is True
+    assert 'simulated' not in persisted_snapshot.model_dump()
     next_version = repository.create_template_version(
         template.template_id,
-        ScenarioTemplateCreate(
-            name='Updated scenario', initial_situation={'area': 'south'}, simulated=True
-        ),
+        ScenarioTemplateCreate(name='Updated scenario', initial_situation={'area': 'south'}),
     )
 
     assert next_version.version == 2
@@ -121,9 +128,7 @@ def test_template_versions_and_snapshots_are_immutable(repository):
 
 
 def test_legacy_invalid_scenario_data_is_readable_but_cannot_be_snapshotted(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Legacy scenario', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Legacy scenario'))
     publish_template(repository, template)
     persisted_payload = repository._connection.execute(
         'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = 1',
@@ -153,10 +158,8 @@ def test_legacy_invalid_scenario_data_is_readable_but_cannot_be_snapshotted(repo
         )
 
 
-def test_legacy_unmarked_template_is_readable_but_cannot_be_snapshotted(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Legacy unmarked scenario', simulated=True)
-    )
+def test_legacy_false_marker_does_not_block_snapshot_creation(repository):
+    template = repository.create_template(ScenarioTemplateCreate(name='Legacy unmarked scenario'))
     publish_template(repository, template)
     persisted_payload = repository._connection.execute(
         'SELECT payload FROM scenario_templates WHERE template_id = ? AND version = 1',
@@ -173,21 +176,19 @@ def test_legacy_unmarked_template_is_readable_but_cannot_be_snapshotted(reposito
     persisted = repository.get_template(template.template_id, 1)
 
     assert persisted is not None
-    assert persisted.simulated is False
-    with pytest.raises(ValueError, match='explicitly marked as simulated'):
-        repository.create_snapshot(
-            ScenarioInstanceCreate(
-                template_id=template.template_id,
-                template_version=1,
-                graph_scope='public-books',
-            )
+    assert 'simulated' not in persisted.model_dump()
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
         )
+    )
+    assert 'simulated' not in snapshot.data
 
 
 def test_template_status_change_rolls_back_when_audit_write_fails(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Atomic review', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Atomic review'))
     repository._connection.execute(
         """CREATE TRIGGER fail_template_status_audit
            BEFORE INSERT ON audit_events
@@ -206,9 +207,7 @@ def test_template_status_change_rolls_back_when_audit_write_fails(repository):
 
 
 def test_inactive_template_stops_new_instances_but_preserves_existing_snapshot(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Replayable scenario', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Replayable scenario'))
     publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -248,15 +247,13 @@ def test_inactive_template_stops_new_instances_but_preserves_existing_snapshot(r
 def test_concurrent_template_edits_with_stale_version_conflict(tmp_path):
     database_path = str(tmp_path / 'scenario.db')
     first_repository = BusinessRepository(database_path)
-    template = first_repository.create_template(
-        ScenarioTemplateCreate(name='Concurrent scenario', simulated=True)
-    )
+    template = first_repository.create_template(ScenarioTemplateCreate(name='Concurrent scenario'))
     second_repository = BusinessRepository(database_path)
 
     def create_version(repository, name):
         return repository.create_template_version(
             template.template_id,
-            ScenarioTemplateCreate(name=name, simulated=True),
+            ScenarioTemplateCreate(name=name),
             expected_version=1,
         )
 
@@ -286,10 +283,8 @@ def test_concurrent_template_edits_with_stale_version_conflict(tmp_path):
         first_repository.close()
 
 
-def test_snapshot_rejects_overriding_simulation_metadata(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Training scenario', simulated=True)
-    )
+def test_snapshot_rejects_overriding_legacy_marker(repository):
+    template = repository.create_template(ScenarioTemplateCreate(name='Training scenario'))
     publish_template(repository, template)
     with pytest.raises(ValueError, match='non-editable'):
         repository.create_snapshot(
@@ -303,9 +298,7 @@ def test_snapshot_rejects_overriding_simulation_metadata(repository):
 
 
 def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Training scenario', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Training scenario'))
     publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -390,9 +383,7 @@ def test_audit_details_migration_preserves_legacy_events(tmp_path):
 def test_scenario_template_and_snapshot_survive_repository_restart(tmp_path):
     database_path = tmp_path / 'business.db'
     repository = BusinessRepository(str(database_path))
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Persistent scenario', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Persistent scenario'))
     publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -477,9 +468,7 @@ def test_template_review_columns_migrate_from_existing_database(tmp_path):
 def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_path):
     database_path = tmp_path / 'legacy-business.db'
     repository = BusinessRepository(str(database_path))
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Legacy migration', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Legacy migration'))
     publish_template(repository, template)
     uniquely_scoped = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -572,7 +561,7 @@ def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_scenario_api_rejects_unmarked_and_unpublished_data(client):
+async def test_scenario_api_accepts_unmarked_template_and_rejects_unpublished_instance(client):
     unmarked = await client.post(
         '/api/v1/scenarios/templates',
         json={'name': 'Unmarked'},
@@ -587,7 +576,8 @@ async def test_scenario_api_rejects_unmarked_and_unpublished_data(client):
         json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'public-books'},
     )
 
-    assert unmarked.status_code == 422
+    assert unmarked.status_code == 201
+    assert 'simulated' not in unmarked.json()
     assert created.status_code == 201
     assert unpublished.status_code == 422
 
@@ -838,10 +828,8 @@ async def test_preparer_cannot_create_or_publish_scenario_templates(client):
 async def test_scoped_preparer_scenario_access_is_limited_to_published_templates_and_tasks(
     client, repository
 ):
-    draft = repository.create_template(ScenarioTemplateCreate(name='Private draft', simulated=True))
-    published = repository.create_template(
-        ScenarioTemplateCreate(name='Shared published', simulated=True)
-    )
+    draft = repository.create_template(ScenarioTemplateCreate(name='Private draft'))
+    published = repository.create_template(ScenarioTemplateCreate(name='Shared published'))
     publish_template(repository, published)
     visible_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -924,9 +912,7 @@ async def test_scoped_preparer_scenario_access_is_limited_to_published_templates
 async def test_scenario_instance_requires_explicit_scope_for_multi_scope_preparer(
     client, repository
 ):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Published template', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Published template'))
     publish_template(repository, template)
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='multi-scope-preparer',
@@ -950,24 +936,19 @@ async def test_scenario_instance_requires_explicit_scope_for_multi_scope_prepare
 
 @pytest.mark.asyncio
 async def test_reviewer_can_read_only_pending_templates_and_cannot_instantiate(client, repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Published template', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Published template'))
     publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='books-a'
         )
     )
-    pending = repository.create_template(
-        ScenarioTemplateCreate(name='Pending template', simulated=True)
-    )
+    pending = repository.create_template(ScenarioTemplateCreate(name='Pending template'))
     repository.create_template_version(
         pending.template_id,
         ScenarioTemplateCreate(
             name='Pending template v2',
             initial_situation={'phase': 'awaiting-review'},
-            simulated=True,
         ),
         expected_version=1,
     )
@@ -1049,9 +1030,7 @@ async def test_task_api_freezes_scenario_reference(client):
 
 @pytest.mark.asyncio
 async def test_legacy_unscoped_snapshot_is_hidden_and_cannot_create_tasks(client, repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Legacy unscoped snapshot', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Legacy unscoped snapshot'))
     publish_template(repository, template)
     snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
@@ -1090,9 +1069,7 @@ async def test_legacy_unscoped_snapshot_is_hidden_and_cannot_create_tasks(client
 
 @pytest.mark.asyncio
 async def test_task_api_enforces_assigned_graph_scopes(client, repository):
-    template = repository.create_template(
-        ScenarioTemplateCreate(name='Scoped scenario', simulated=True)
-    )
+    template = repository.create_template(ScenarioTemplateCreate(name='Scoped scenario'))
     publish_template(repository, template)
     assigned_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(

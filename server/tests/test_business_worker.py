@@ -127,7 +127,6 @@ def setup_job(
             name='Synthetic scenario',
             initial_situation={'area': 'simulated-area'},
             forces=[{'unit': 'simulated-unit'}],
-            simulated=True,
         )
     )
     repository.submit_template_for_review(template.template_id, 1, actor='test-admin')

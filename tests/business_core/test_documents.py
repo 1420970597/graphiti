@@ -54,6 +54,147 @@ def test_chunk_pages_splits_long_pages_with_bounded_chunks() -> None:
     assert all(chunk.page_start == chunk.page_end == 1 for chunk in chunks)
 
 
+def test_chunk_source_blocks_uses_exact_overlap_and_balances_short_tail() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = 'x' * 496
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=text,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=100,
+                char_end=100 + len(text),
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=32,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 3
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(len(chunk.text) >= 100 for chunk in chunks)
+    assert chunks[0].text[-32:] == chunks[1].text[:32]
+    assert chunks[1].text[-32:] == chunks[2].text[:32]
+    assert chunks[1].source_locators[0].char_start == 100 + len(chunks[0].text) - 32
+
+
+def test_chunk_source_blocks_never_merges_short_chunks_across_sections() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    blocks = [
+        DocumentSourceBlock(
+            block_id=f'book:md:{index}',
+            document_id='book',
+            block_type='paragraph',
+            text=f'content for section {index}',
+            sequence=index,
+            section_path=(f'Section {index}',),
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=index,
+                block_end=index,
+                section_path=(f'Section {index}',),
+            ),
+        )
+        for index in range(2)
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 2
+    assert [chunk.section_path for chunk in chunks] == [('Section 0',), ('Section 1',)]
+
+
+def test_chunk_source_blocks_rebalances_short_middle_window_with_source_offsets() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    texts = ['a' * 250, 'b' * 30, 'c' * 250]
+    blocks = []
+    offset = 0
+    for index, text in enumerate(texts):
+        blocks.append(
+            DocumentSourceBlock(
+                block_id=f'book:txt:{index}',
+                document_id='book',
+                block_type='paragraph',
+                text=text,
+                sequence=index,
+                locator=SourceLocator(
+                    kind='paragraph',
+                    block_start=index,
+                    block_end=index,
+                    char_start=offset,
+                    char_end=offset + len(text),
+                ),
+            )
+        )
+        offset += len(text)
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert [len(chunk.text) for chunk in chunks] == [250, 100, 181]
+    assert chunks[1].source_locators[-1].char_end == 250 + 30 + 69
+    assert chunks[2].source_locators[0].char_start == 250 + 30 + 69
+
+
+def test_chunk_source_blocks_preserves_interior_whitespace_for_offsets() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = 'Alpha   supports\tBeta and Gamma.'
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=text,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=40,
+                char_end=40 + len(text),
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert chunks[0].text == text
+    assert chunks[0].source_locators[0].char_start == 40
+    assert chunks[0].source_locators[0].char_end == 40 + len(text)
+
+
 def test_chunk_pages_rejects_invalid_limits() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     with pytest.raises(ValueError, match='at least 256'):

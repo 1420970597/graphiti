@@ -20,12 +20,12 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef, SourceLocator
-from graph_service.business.document_store import DocumentStore
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
@@ -222,10 +222,9 @@ def app_state():
     repository = BusinessRepository(':memory:')
     template = repository.create_template(
         ScenarioTemplateCreate(
-            name='Simulated sample',
-            initial_situation={'area': 'simulated-area'},
-            forces=[{'unit': 'simulated-unit'}],
-            simulated=True,
+            name='Scenario sample',
+            initial_situation={'area': 'training-area'},
+            forces=[{'unit': 'training-unit'}],
         )
     )
     publish_template_for_test(repository, template)
@@ -285,7 +284,7 @@ def generation_request(snapshot) -> GenerationRequest:
         think_template='按步骤整理证据依据。',
         answer_template_version='answer-v1',
         answer_template='按训练公文结构生成答案。',
-        instruction='仅使用给定图谱与模拟场景。',
+        instruction='仅使用给定图谱与场景信息。',
     )
 
 
@@ -307,7 +306,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
 
     async def llm_call(prompt: str) -> str:
         if '生成训练样本问题' in prompt:
-            assert 'simulated-area' in prompt
+            assert 'training-area' in prompt
         return next(outputs)
 
     service = GenerationService(
@@ -331,6 +330,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert graphiti.group_ids == [['books-graph'], ['books-graph']]
     assert sample is not None
     assert sample.status is DatasetStatus.NEEDS_REVIEW
+    assert 'simulated' not in sample.metadata
     assert sample.provenance.model_id == 'test-model'
     assert sample.provenance.prompt_version.startswith('question.v1;think.think-v1.')
     assert set(sample.provenance.generation_stages) == {'question', 'think', 'answer'}
@@ -840,7 +840,7 @@ async def test_generation_and_sample_access_require_an_assigned_graph_scope(
     sample = approved_sample(str(task.task_id)).model_copy(
         update={
             'status': DatasetStatus.NEEDS_REVIEW,
-            'metadata': {'simulated': True, 'graph_scope': 'books-graph'},
+            'metadata': {'graph_scope': 'books-graph'},
         }
     )
     samples.create_many([sample])
@@ -1225,7 +1225,7 @@ def approved_sample(
     ]
     if snapshot:
         evidence.extend(scenario_field_evidence(snapshot))
-    metadata = {'simulated': True, 'graph_scope': 'books-graph'}
+    metadata = {'graph_scope': 'books-graph'}
     if snapshot:
         metadata['scenario_evidence_version'] = 'snapshot-fields.v1'
     return DatasetSample(
@@ -1616,6 +1616,140 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('format_name', 'with_grpo', 'with_dpo', 'schema_version'),
+    [
+        ('alpaca', False, False, 'alpaca.single-turn.v3'),
+        ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
+        ('grpo', True, False, 'grpo.parquet.v5'),
+        ('dpo', False, True, 'dpo.preference.v3'),
+    ],
+)
+async def test_export_preview_validates_all_formats_without_creating_exports(
+    client, app_state, format_name, with_grpo, with_dpo, schema_version
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(
+        str(task.task_id),
+        with_grpo=with_grpo,
+        with_dpo=with_dpo,
+        snapshot=snapshot,
+    )
+    samples.create_many([sample])
+    export_repository = DatasetExportRepository(repository)
+
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': format_name, 'task_id': str(task.task_id)},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['format'] == format_name
+    assert payload['schema_version'] == schema_version
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 1
+    assert payload['invalid_sample_count'] == 0
+    assert payload['sample_issues'] == []
+    assert export_repository.list() == []
+
+
+@pytest.mark.asyncio
+async def test_export_preview_reports_format_failures_for_visible_samples(client, app_state):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'dpo', 'task_id': str(task.task_id)},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 0
+    assert payload['invalid_sample_count'] == 1
+    assert payload['sample_issues'][0]['sample_id'] == sample.sample_id
+    assert 'chosen and rejected are required' in payload['sample_issues'][0]['errors'][0]
+
+
+@pytest.mark.asyncio
+async def test_export_preview_reports_missing_parquet_dependency_as_service_unavailable(
+    client, app_state, monkeypatch
+):
+    _, samples, snapshot, task = app_state
+    samples.create_many([approved_sample(str(task.task_id), with_grpo=True, snapshot=snapshot)])
+
+    def unavailable(*_args):
+        raise generation_router.ExportPreflightUnavailable(
+            'Parquet validation dependency is unavailable'
+        )
+
+    monkeypatch.setattr(generation_router, '_validate_export_sample_for_preview', unavailable)
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'grpo', 'task_id': str(task.task_id)},
+    )
+
+    assert response.status_code == 501
+    assert response.json()['detail'] == 'Parquet validation dependency is unavailable'
+
+
+@pytest.mark.asyncio
+async def test_export_preview_reports_think_omission_and_bounds_issue_details(client, app_state):
+    _, samples, snapshot, task = app_state
+    visible_samples = [approved_sample(str(task.task_id), snapshot=snapshot) for _ in range(101)]
+    samples.create_many(visible_samples)
+
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={
+            'format': 'alpaca',
+            'task_id': str(task.task_id),
+            'include_think': False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['matching_approved_sample_count'] == 101
+    assert payload['eligible_sample_count'] == 101
+    assert len(payload['sample_issues']) == 100
+    assert payload['sample_issues_truncated'] is True
+    assert payload['sample_issues'][0]['warnings'] == [
+        'Configured output omits this sample’s think field.'
+    ]
+
+
+@pytest.mark.asyncio
+async def test_export_preview_does_not_disclose_samples_outside_accessible_scopes(
+    client, api_app, app_state
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    class RestrictedDocumentStore(FakeDocumentStore):
+        def get(self, document_id):
+            document = super().get(document_id)
+            if document is not None:
+                document.corpus_id = 'restricted-books'
+            return document
+
+    api_app.dependency_overrides[get_document_store] = RestrictedDocumentStore
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'sample_ids': [sample.sample_id]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()['matching_approved_sample_count'] == 0
+    assert response.json()['sample_issues'] == []
+    assert sample.sample_id not in response.text
+
+
+@pytest.mark.asyncio
 async def test_export_supports_sample_scenario_coverage_and_corpus_filters(client, app_state):
     _, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
@@ -1698,7 +1832,6 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
     assert manifest['validation'] == {
         'passed': True,
         'approved_only': True,
-        'simulated_only': True,
         'source_provenance_verified': True,
         'schema_validated': True,
     }

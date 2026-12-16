@@ -58,8 +58,9 @@ application is separate from the Graphiti reference REST API and MCP server desc
 The current application supports multi-format document registration and structure-aware parsing, page-level OCR or image
 enrichment for PDF, graph ingestion and scoped retrieval with page or section-level source provenance, versioned scenario templates and snapshots, and single-turn question, `think`,
 and answer generation. It also includes teacher scoring, human review, user and role management, background jobs, and
-export workflows for Alpaca, ShareGPT, GRPO Parquet, and DPO. Scenario snapshots used for generation must be marked as
-simulated. The application does not connect to real-time operational systems or execute generated instructions.
+export workflows for Alpaca, ShareGPT, GRPO Parquet, and DPO. User-provided source and scenario data are accepted without
+source-type restrictions and retain their provenance and version metadata. The application does not connect to external
+operational systems or execute generated instructions.
 
 ### Run the development application
 
@@ -104,13 +105,17 @@ worker, and Neo4j run in separate containers. The SQLite user/job database and u
 volumes. Put the web service behind a TLS-terminating proxy and restrict network access at the host firewall. See
 [the business deployment notes](spec/business_deployment.md) for configuration and data-handling details.
 
-The document chunker groups source structure and paragraphs, splits oversized text on sentence boundaries, and carries
-page or block locators into graph evidence. Per-document maximum length and overlap are configurable during upload and
-stored with the source snapshot, so later OCR updates reuse the same settings. Its strategy follows the structure-recursive approach described in
+The document chunker groups source structure and paragraphs, splits oversized text on sentence and clause boundaries,
+and carries page or block locators into graph evidence. Per-document minimum and maximum lengths and overlap are
+configurable during upload and stored with the source snapshot, so later OCR updates reuse the same settings. Overlap
+is trimmed to the configured character budget, short tails are rebalanced where possible, and document details expose
+each chunk with its source locator, actual length, and actual overlap. Its strategy follows the structure-recursive approach described in
 [EasyDataset document processing](https://docs.easy-dataset.com/ed/en/basic/publish-your-docs/document-processing)
 and [EasyDataset text splitting](https://docs.easy-dataset.com/ed/en/advanced/editor), with parameters and validation
-chosen for Graphiti episode extraction and provenance. Multi-format ingestion and chunk quality still need wider real-file
-verification. The business application is in active development. Its user and job metadata currently use SQLite and the deployment
+chosen for Graphiti episode extraction and provenance. PDF, DOC, DOCX, TXT, and Markdown parser paths are implemented.
+DOCX currently extracts document body text, headings, lists, and table rows but omits images, headers, footers, and
+footnotes. Legacy DOC uses antiword text conversion and cannot guarantee page or table layout. Real-file verification
+for DOC and DOCX, complex PDF layouts, and chunk boundary quality remains incomplete. The business application is in active development. Its user and job metadata currently use SQLite and the deployment
 configuration is intended for single-node evaluation, without high availability. Multi-turn generation and
 dataset-wide quality evaluation are future work. Retrieval reports evidence returned for a query and does not claim
 complete graph coverage. Real-book testing includes cross-document retrieval from selected excerpts and completed

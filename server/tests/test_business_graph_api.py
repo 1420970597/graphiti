@@ -5,8 +5,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 from business_core.documents import SourceLocator
+from httpx import ASGITransport, AsyncClient
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
@@ -56,9 +56,26 @@ async def client(repository, document_store) -> AsyncIterator[AsyncClient]:
 class FakeGraphiti:
     def __init__(self):
         self.search_args = None
+        self.edge_fact = 'Alpha connects to Beta'
+        self.parser_version = 'test-parser-v1'
+        self.page_start = 7
         self.nodes = SimpleNamespace(
             episode=SimpleNamespace(get_by_uuid=self.get_episode),
             entity=SimpleNamespace(get_by_uuid=self.get_entity),
+        )
+        self.edges = SimpleNamespace(entity=SimpleNamespace(get_by_uuid=self.get_edge))
+
+    async def get_edge(self, edge_id, graph_scope):
+        assert edge_id == 'edge-1'
+        assert graph_scope == 'public-books-graph'
+        return SimpleNamespace(
+            uuid=edge_id,
+            group_id=graph_scope,
+            name='connected_to',
+            fact=self.edge_fact,
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-2',
+            episodes=[EPISODE_ID],
         )
 
     async def search(self, **kwargs):
@@ -69,7 +86,7 @@ class FakeGraphiti:
                 SimpleNamespace(
                     uuid='edge-1',
                     name='connected_to',
-                    fact='Alpha connects to Beta',
+                    fact=self.edge_fact,
                     source_node_uuid='entity-1',
                     target_node_uuid='entity-2',
                     episodes=[EPISODE_ID],
@@ -97,9 +114,9 @@ class FakeGraphiti:
                 'document_id': 'document-1',
                 'file_sha256': FILE_HASH,
                 'chunk_id': CHUNK_ID,
-                'page_start': 7,
-                'page_end': 8,
-                'parser_version': 'test-parser-v1',
+                'page_start': self.page_start,
+                'page_end': self.page_start + 1,
+                'parser_version': self.parser_version,
                 'enrichment_model_ids': [],
                 'business_ingestion_status': 'completed',
                 'ingest_job_id': 'ingest-job-1',
@@ -118,6 +135,8 @@ class FakeDocumentStore:
 
     def __init__(self):
         self.corpus_id = 'public-books'
+        self.parser_version = 'test-parser-v1'
+        self.page_start = 7
 
     def get(self, document_id):
         if document_id == 'document-1':
@@ -128,18 +147,18 @@ class FakeDocumentStore:
                 group_id=self.graph_scope,
                 text=CHUNK_TEXT,
                 text_sha256=CHUNK_HASH,
-                page_start=7,
-                page_end=8,
+                page_start=self.page_start,
+                page_end=self.page_start + 1,
                 source_locators=(
                     SourceLocator(
                         kind='pdf_page',
                         block_start=0,
                         block_end=1,
-                        page_start=7,
-                        page_end=8,
+                        page_start=self.page_start,
+                        page_end=self.page_start + 1,
                     ),
                 ),
-                parser_version='test-parser-v1',
+                parser_version=self.parser_version,
                 enrichment_model_ids=(),
             )
             return SimpleNamespace(
@@ -183,6 +202,7 @@ async def test_graph_search_returns_relation_provenance(client):
     assert payload['entities'][0]['name'] == 'Alpha'
     assert payload['entities'][0]['summary'] == ''
     assert payload['relations'][0]['fact'] == 'Alpha connects to Beta'
+    assert payload['relations'][0]['fact_truncated'] is False
     assert payload['relations'][0]['source_name'] == 'Alpha'
     assert payload['relations'][0]['target_name'] == 'Beta'
     assert payload['relations'][0]['evidence'][0] == {
@@ -216,6 +236,119 @@ async def test_graph_search_returns_relation_provenance(client):
     }
     assert fake_graphiti.search_args is not None
     assert fake_graphiti.search_args['group_ids'] == ['public-books-graph']
+
+
+@pytest.mark.asyncio
+async def test_graph_search_marks_long_relation_facts_as_truncated(client):
+    fake_graphiti = FakeGraphiti()
+    fake_graphiti.edge_fact = 'A' * 20_001
+    app.dependency_overrides[get_graphiti] = lambda: fake_graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+
+    assert response.status_code == 200
+    relation = response.json()['relations'][0]
+    assert len(relation['fact']) == 20_000
+    assert relation['fact_truncated'] is True
+
+
+@pytest.mark.asyncio
+async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
+    client, repository, document_store
+):
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-reviewer',
+        roles={BusinessRole.REVIEWER},
+        corpus_ids={'public-books'},
+        graph_scopes={'public-books-graph'},
+    )
+    fake_graphiti = FakeGraphiti()
+    fake_graphiti.edge_fact = 'Alpha connects to Beta ' + ('extended fact ' * 180)
+    app.dependency_overrides[get_graphiti] = lambda: fake_graphiti
+
+    response = await client.put(
+        '/api/v1/graph/relations/edge-1/review',
+        params={'graph_scope': 'public-books-graph'},
+        json={'status': 'partially_supported', 'note': 'The citation omits the stated intent.'},
+    )
+
+    assert response.status_code == 200
+    saved = response.json()
+    assert saved['status'] == 'partially_supported'
+    assert saved['reviewer'] == 'test-reviewer'
+    assert saved['stale'] is False
+    audit_count = repository._connection.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
+    ).fetchone()[0]
+    assert audit_count == 1
+
+    search = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+
+    assert search.status_code == 200
+    review = search.json()['relations'][0]['evidence_review']
+    assert review['status'] == 'partially_supported'
+    assert review['note'] == 'The citation omits the stated intent.'
+    assert review['stale'] is False
+    assert review['history'][0]['note'] == 'The citation omits the stated intent.'
+
+    document_store.page_start = 9
+    fake_graphiti.page_start = 9
+    document_store.parser_version = 'test-parser-v2'
+    fake_graphiti.parser_version = 'test-parser-v2'
+    moved = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+    assert moved.status_code == 200
+    assert moved.json()['relations'][0]['evidence_review']['stale'] is True
+
+    second_review = await client.put(
+        '/api/v1/graph/relations/edge-1/review',
+        params={'graph_scope': 'public-books-graph'},
+        json={'status': 'supported', 'note': 'The updated source excerpt supports the relation.'},
+    )
+    assert second_review.status_code == 200
+    assert [item['note'] for item in second_review.json()['history']] == [
+        'The updated source excerpt supports the relation.',
+        'The citation omits the stated intent.',
+    ]
+    assert repository._connection.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
+    ).fetchone()[0] == 2
+
+    fake_graphiti.edge_fact = 'Gamma connects to Beta'
+    changed = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation'},
+    )
+
+    assert changed.status_code == 200
+    assert changed.json()['relations'][0]['evidence_review']['stale'] is True
+
+
+@pytest.mark.asyncio
+async def test_graph_relation_review_requires_note_when_evidence_is_not_full(client):
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-reviewer',
+        roles={BusinessRole.REVIEWER},
+        corpus_ids={'public-books'},
+        graph_scopes={'public-books-graph'},
+    )
+    app.dependency_overrides[get_graphiti] = lambda: FakeGraphiti()
+
+    response = await client.put(
+        '/api/v1/graph/relations/edge-1/review',
+        params={'graph_scope': 'public-books-graph'},
+        json={'status': 'unsupported'},
+    )
+
+    assert response.status_code == 422
 
 
 @pytest.mark.asyncio

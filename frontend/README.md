@@ -12,10 +12,10 @@ The OpenUI integration is pinned to `@openuidev/react-ui@0.20.6` and `@openuidev
 - Graph ingestion with unresolved pages requires a separate explicit confirmation. The request sets `allow_unresolved_pages=true` and the UI explains that unrecognized page content is omitted.
 - Generation creates a scenario snapshot from a published template, creates a server task, invokes the task generation API, and reads authorized tasks from the server task list.
 - Review reads persisted samples and evidence, submits at least two candidates with a versioned rubric to the configured teacher model, and records explicit human approval or rejection. Optional DPO chosen/rejected selections refer to scored candidate answers.
-- Dataset export downloads the binary or text response from the server. The UI shows the actual approved sample count for the selected task scope, while the service rechecks simulation provenance, evidence, approval status, and schema. The service does not expose export history or generate a persistent manifest.
+- Dataset export downloads the binary or text response from the server. The UI shows the approved sample count and export history. The service rechecks source provenance, approval status, and schema, then records a manifest for each export.
 - Multi-turn generation and dataset quality evaluation remain future work. The current generation workflow produces single-turn samples.
 
-The browser stores the business access token in `sessionStorage` only. It does not contain model credentials. The workflow is limited to licensed public-source material and explicitly simulated scenario data. Generation, teacher scoring, and export requests show a confirmation before content is submitted.
+The browser stores the business access token in `sessionStorage` only. It does not contain model credentials. The workflow records source provenance and binds generation tasks to versioned scenario snapshots. Generation, teacher scoring, and export requests show a confirmation before content is submitted.
 
 ## Container development
 

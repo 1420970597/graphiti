@@ -34,11 +34,11 @@ class BusinessUserStore:
     _SCRYPT_P = 1
     _SCRYPT_LENGTH = 64
     _LOGIN_WINDOW = timedelta(minutes=15)
-    _LOGIN_USER_IP_LIMIT = 10
-    _LOGIN_IP_LIMIT = 30
-    _LOGIN_ACCOUNT_LIMIT = 30
-    _LOGIN_BUCKET_CLEANUP_INTERVAL = 64
-    _LOGIN_BUCKET_MAX_ROWS = 10_000
+    _LOGIN_USER_IP_LIMIT: int = 10
+    _LOGIN_IP_LIMIT: int = 30
+    _LOGIN_ACCOUNT_LIMIT: int = 30
+    _LOGIN_BUCKET_CLEANUP_INTERVAL: int = 64
+    _LOGIN_BUCKET_MAX_ROWS: int = 10_000
 
     def __init__(
         self,

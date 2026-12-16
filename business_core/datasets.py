@@ -314,7 +314,7 @@ def validate_sample(
             )
             if not (has_document_page or has_scenario_field):
                 failures.append(
-                    'every evidence reference must identify a document page or simulated field'
+                    'every evidence reference must identify a document page or scenario field'
                 )
                 break
     if require_answer and not sample.answer.strip():
@@ -400,7 +400,7 @@ class SftAlpacaExporter:
         records = _checked_samples(samples, require_approved=require_approved)
         return [
             {
-                'instruction': sample.instruction or '请依据给定证据和模拟场景生成规范回答。',
+                'instruction': sample.instruction or '请依据给定证据和场景信息生成规范回答。',
                 'input': _join_input(sample),
                 'output': _render_output(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version),

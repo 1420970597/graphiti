@@ -6,7 +6,7 @@ from math import isfinite
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -193,18 +193,17 @@ class ScenarioTemplateFields(BusinessModel):
     constraints: list[str] = Field(default_factory=list)
     parameters: dict[str, Any] = Field(default_factory=dict)
     source_reference: str = Field(default='', max_length=500)
-    simulated: bool
+
+    @model_validator(mode='before')
+    @classmethod
+    def discard_legacy_marker(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            value = value.copy()
+            value.pop('simulated', None)
+        return value
 
 
 class ScenarioTemplateInput(ScenarioTemplateFields):
-
-    @field_validator('simulated')
-    @classmethod
-    def require_simulated_data(cls, value: bool) -> bool:
-        if not value:
-            raise ValueError('scenario data must be explicitly marked as simulated')
-        return value
-
     @model_validator(mode='after')
     def validate_structured_data(self) -> ScenarioTemplateInput:
         validate_scenario_payload(
@@ -280,7 +279,6 @@ class ScenarioSnapshot(BusinessModel):
     snapshot_version: int
     graph_scope: str | None = Field(default=None, min_length=1, max_length=200)
     data: dict[str, Any]
-    simulated: bool
     created_at: datetime
 
 

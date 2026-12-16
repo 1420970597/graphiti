@@ -76,3 +76,7 @@ def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
     assert all(chunk.group_id == scope.group_id for chunk in chunks)
     assert all(chunk.page_start <= chunk.page_end for chunk in chunks)
     assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert all(0 < len(chunk.text) <= 4_000 for chunk in chunks)
+    assert all(chunk.source_locators for chunk in chunks)
+    assert all(0 <= chunk.overlap_characters <= 400 for chunk in chunks)
+    assert {chunk.document_id for chunk in chunks}.issubset(parsed_document_ids)

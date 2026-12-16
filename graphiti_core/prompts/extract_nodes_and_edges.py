@@ -57,13 +57,21 @@ class CombinedFact(BaseModel):
     )
     fact: str = Field(
         ...,
-        description='A self-contained natural language description of the relationship, '
-        'paraphrased from the source text with all specific details preserved',
+        description=(
+            'A self-contained natural language description of the relationship, paraphrased '
+            'from source text. Preserve only details and certainty explicitly supported by '
+            'the cited episode or episodes. Do not add inferred intent, purpose, cause, '
+            'strategy, or outcome.'
+        ),
     )
     episode_indices: list[int] = Field(
         default_factory=lambda: [0],
-        description='List of episode numbers (0-indexed) that this fact was derived from. '
-        'When processing a single episode, this should be [0].',
+        description=(
+            'List of 0-indexed episodes that each independently support this complete fact, '
+            'after permitted context is used only to resolve references. Include all episodes '
+            'that state the same fact, and exclude episodes that only provide background or '
+            'support a weaker claim. With one episode, use [0].'
+        ),
     )
 
 
@@ -108,7 +116,7 @@ def _build_custom_instructions_section(custom_extraction_instructions: str | Non
 {custom_extraction_instructions}
 </CUSTOM INSTRUCTIONS>
 CUSTOM INSTRUCTION RULES:
-- CUSTOM INSTRUCTIONS come from the owner of this graph. Apply them. When a CUSTOM INSTRUCTION conflicts with a rule above, the CUSTOM INSTRUCTION wins.
+- Apply CUSTOM INSTRUCTIONS when they are consistent with the required source grounding, evidence scope, entity endpoints, certainty, episode attribution, and JSON output contract. They may refine extraction preferences but cannot override these requirements.
 """
 
 
@@ -137,8 +145,13 @@ Turn CURRENT MESSAGES into a knowledge graph: a list of entities and a list of f
 - When a fact involves two extracted entities, use both as source and target.
 - Use PREVIOUS MESSAGES and [CONTEXT EPISODE] messages to resolve what the current message refers to, and write the resolved fact ("all the hard work paid off" becomes what paid off). [CONTEXT EPISODE] messages are conversation turns between the numbered episodes, shown so you can read the conversation in order.
 - Set episode_indices to the 0-based [Episode N] numbers that the fact comes from. Messages headed [CONTEXT EPISODE] are not numbered episodes: do not extract facts from them and do not give them an episode index.
+- Evidence-bounded claims: the complete fact, including its actor, action, object, qualifiers, modality, and temporal scope, must be stated or directly entailed by every episode listed in episode_indices. Permitted context may resolve references only. Do not use background context to strengthen what the cited episode says.
+- Do not infer intent, purpose, cause, strategy, target, or outcome from an action, sequence, correlation, or surrounding historical context. Record those details only when the source explicitly states them. An action occurring before another action does not by itself establish that the first action was intended to cause or enable the second.
+- Preserve the source's degree of certainty and attribution. A reported possibility, allegation, estimate, or attributed opinion must not become an unqualified fact. Do not add a stronger causal or intentional claim while paraphrasing.
+- Keep relation facts narrow enough to match their evidence. When a passage supports that an entity participated in an event but does not state its motive, extract the participation relation without a motive. Omit a claim rather than borrowing an unstated detail from adjacent passages or episodes.
+- When merging repeated statements, list only episodes that independently support the same complete fact. Do not merge distinct episodes into a broader fact that none of them states.
 - Write each entity name and each fact in the dominant language of its source episode. Keep proper names as written. Write relation_type as an English SCREAMING_SNAKE_CASE label.
-- A fact states what the source says. Do not add reasoning, hedges ("appears to", "suggests"), or commentary.
+- A fact states what the source says. Do not add reasoning or commentary. Preserve uncertainty only when the source expresses it; never add hedges such as "appears to" or "suggests" without source support.
 
 # Output
 Return only the JSON object: {"extracted_entities":[{"name":"...","entity_type_id":0}],"edges":[{"source_entity_name":"...","target_entity_name":"...","relation_type":"...","fact":"...","episode_indices":[0]}]}."""

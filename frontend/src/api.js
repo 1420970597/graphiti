@@ -167,6 +167,12 @@ export const samplesApi = {
 }
 
 export const datasetsApi = {
+  preview(values) {
+    return request('/datasets/export/preview', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+  },
   async export(values) {
     const token = sessionStorage.getItem('graphitiBusinessToken')
     const response = await fetch(`${API_ROOT}/datasets/export`, {
@@ -307,5 +313,12 @@ export const graphApi = {
   search(graphScope, query, limit = 10) {
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
     return request(`/graph/search?${parameters}`)
+  },
+  reviewRelation(edgeUuid, graphScope, values) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope })
+    return request(`/graph/relations/${encodeURIComponent(edgeUuid)}/review?${parameters}`, {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    })
   },
 }

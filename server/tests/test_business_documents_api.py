@@ -279,6 +279,7 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
             'corpus_id': 'public-books',
             'group_id': 'public-books-graph',
             'authorization_note': 'Publicly available publication',
+            'chunk_min_characters': 120,
             'chunk_max_characters': 512,
             'chunk_overlap_characters': 64,
         },
@@ -297,21 +298,23 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
     assert summary['page_count'] == 0
     assert summary['source_block_count'] == 2
     assert summary['chunk_count'] == 1
+    assert summary['chunk_min_characters'] == 120
     assert summary['chunk_max_characters'] == 512
     assert summary['chunk_overlap_characters'] == 64
     assert summary['integrity_report']['structure_complete'] is True
 
-    detail = await client.get(f"/api/v1/documents/{summary['document_id']}")
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
     assert detail.status_code == 200
     chunk = detail.json()['chunks'][0]
     assert chunk['page_start'] is None
     assert chunk['source_locators'][0]['section_path'] == ['Fleet doctrine']
     assert chunk['source_locators'][0]['block_start'] == 0
     assert detail.json()['chunk_max_characters'] == 512
+    assert detail.json()['chunk_min_characters'] == 120
     assert detail.json()['chunk_overlap_characters'] == 64
 
     page_enrichment = await client.post(
-        f"/api/v1/documents/{summary['document_id']}/page-enrichment-jobs", json={}
+        f'/api/v1/documents/{summary["document_id"]}/page-enrichment-jobs', json={}
     )
     assert page_enrichment.status_code == 422
 
@@ -331,7 +334,8 @@ async def test_document_upload_rejects_overlap_not_smaller_than_chunk_length(cli
     )
 
     assert response.status_code == 422
-    assert 'smaller than chunk_max_characters' in response.json()['detail']
+    assert 'chunk_min_characters plus chunk_overlap_characters' in response.json()['detail']
+
 
 @pytest.mark.asyncio
 async def test_ingestion_is_blocked_when_integrity_report_has_missing_pages(

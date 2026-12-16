@@ -106,6 +106,18 @@ class BusinessRepository:
                 payload TEXT NOT NULL,
                 content BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS graph_relation_reviews (
+                graph_scope TEXT NOT NULL,
+                edge_uuid TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN (
+                    'supported', 'partially_supported', 'unsupported'
+                )),
+                reviewer TEXT NOT NULL,
+                note TEXT NOT NULL,
+                evidence_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (graph_scope, edge_uuid)
+            );
             CREATE INDEX IF NOT EXISTS dataset_exports_created_at
                 ON dataset_exports(created_at DESC);
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -184,6 +196,10 @@ class BusinessRepository:
             'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)',
             (utc_now().isoformat(),),
         )
+        self._connection.execute(
+            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?)',
+            (utc_now().isoformat(),),
+        )
         self._connection.commit()
 
     def close(self) -> None:
@@ -236,6 +252,125 @@ class BusinessRepository:
         )
         if commit:
             self._connection.commit()
+
+    def get_graph_relation_reviews(
+        self, graph_scope: str, edge_uuids: list[str]
+    ) -> dict[str, dict[str, str]]:
+        if not edge_uuids:
+            return {}
+        placeholders = ', '.join('?' for _ in edge_uuids)
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT edge_uuid, status, reviewer, note, evidence_sha256, updated_at '
+                'FROM graph_relation_reviews '
+                f'WHERE graph_scope = ? AND edge_uuid IN ({placeholders})',
+                (graph_scope, *edge_uuids),
+            ).fetchall()
+        return {
+            row['edge_uuid']: {
+                'status': row['status'],
+                'reviewer': row['reviewer'],
+                'note': row['note'],
+                'evidence_sha256': row['evidence_sha256'],
+                'updated_at': row['updated_at'],
+            }
+            for row in rows
+        }
+
+    def get_graph_relation_review_history(
+        self, graph_scope: str, edge_uuids: list[str], per_edge_limit: int = 20
+    ) -> dict[str, list[dict[str, str]]]:
+        if not edge_uuids:
+            return {}
+        object_refs = [f'{graph_scope}:{edge_uuid}' for edge_uuid in edge_uuids]
+        placeholders = ', '.join('?' for _ in object_refs)
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT object_ref, actor, details_json, created_at FROM ('
+                'SELECT object_ref, actor, details_json, created_at, '
+                'ROW_NUMBER() OVER (PARTITION BY object_ref ORDER BY event_id DESC) AS row_number '
+                f'FROM audit_events WHERE action = ? AND object_ref IN ({placeholders})'
+                ') WHERE row_number <= ? ORDER BY object_ref, row_number',
+                (
+                    'graph_relation_reviewed',
+                    *object_refs,
+                    max(1, min(per_edge_limit, 100)),
+                ),
+            ).fetchall()
+        result: dict[str, list[dict[str, str]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
+        for row in rows:
+            edge_uuid = row['object_ref'][len(graph_scope) + 1 :]
+            details = json.loads(row['details_json'])
+            result[edge_uuid].append(
+                {
+                    'status': str(details.get('status', 'unsupported')),
+                    'reviewer': row['actor'],
+                    'note': str(details.get('note', '')),
+                    'evidence_sha256': str(details.get('evidence_sha256', '')),
+                    'updated_at': row['created_at'],
+                }
+            )
+        return result
+
+    def save_graph_relation_review(
+        self,
+        *,
+        graph_scope: str,
+        edge_uuid: str,
+        status: str,
+        reviewer: str,
+        note: str,
+        evidence_sha256: str,
+    ) -> dict[str, str]:
+        if status not in {'supported', 'partially_supported', 'unsupported'}:
+            raise ValueError('invalid graph relation review status')
+        now = utc_now().isoformat()
+        record = {
+            'status': status,
+            'reviewer': reviewer,
+            'note': note,
+            'evidence_sha256': evidence_sha256,
+            'updated_at': now,
+        }
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN IMMEDIATE')
+                self._connection.execute(
+                    'INSERT INTO graph_relation_reviews '
+                    '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(graph_scope, edge_uuid) DO UPDATE SET '
+                    'status = excluded.status, reviewer = excluded.reviewer, '
+                    'note = excluded.note, evidence_sha256 = excluded.evidence_sha256, '
+                    'updated_at = excluded.updated_at',
+                    (
+                        graph_scope,
+                        edge_uuid,
+                        status,
+                        reviewer,
+                        note,
+                        evidence_sha256,
+                        now,
+                    ),
+                )
+                self.record_audit(
+                    actor=reviewer,
+                    action='graph_relation_reviewed',
+                    object_ref=f'{graph_scope}:{edge_uuid}',
+                    method='PUT',
+                    status_code=200,
+                    commit=False,
+                    details={
+                        'status': status,
+                        'note': note,
+                        'evidence_sha256': evidence_sha256,
+                    },
+                )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+        return record
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()
@@ -522,8 +657,6 @@ class BusinessRepository:
         template = self.get_template(request.template_id, request.template_version)
         if template is None or template.status is not TemplateStatus.PUBLISHED:
             raise ValueError('scenario instances require a published template version')
-        if template.simulated is not True:
-            raise ValueError('scenario data must be explicitly marked as simulated')
         scenario_id = request.scenario_id or uuid4()
         existing = self._connection.execute(
             'SELECT MAX(snapshot_version) AS version FROM scenario_snapshots WHERE scenario_id = ?',
@@ -572,7 +705,6 @@ class BusinessRepository:
             snapshot_version=snapshot_version,
             graph_scope=request.graph_scope,
             data=data,
-            simulated=data.get('simulated') is True,
             created_at=now,
         )
 
@@ -584,6 +716,7 @@ class BusinessRepository:
         if not row:
             return None
         data = json.loads(row['payload'])
+        data.pop('simulated', None)
         return ScenarioSnapshot(
             scenario_id=UUID(row['scenario_id']),
             template_id=UUID(row['template_id']),
@@ -591,7 +724,6 @@ class BusinessRepository:
             snapshot_version=row['snapshot_version'],
             graph_scope=row['graph_scope'],
             data=data,
-            simulated=data.get('simulated') is True,
             created_at=datetime.fromisoformat(row['created_at']),
         )
 

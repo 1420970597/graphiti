@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
+from business_core.document_formats import DocumentParseError, parse_text_document
 from business_core.documents import (
     CorpusScope,
     DocumentChunk,
@@ -19,12 +20,10 @@ from business_core.documents import (
     DocumentSourceBlock,
     PageContent,
     build_document_integrity_report,
-    chunk_pages,
     chunk_source_blocks,
     sha256_bytes,
     source_blocks_from_pages,
 )
-from business_core.document_formats import DocumentParseError, parse_text_document
 from business_core.parsers import PyMuPdfPageParser
 from fastapi import (
     APIRouter,
@@ -90,6 +89,7 @@ class DocumentSummary(BaseModel):
     title: str
     page_count: int
     chunk_count: int
+    chunk_min_characters: int
     chunk_max_characters: int
     chunk_overlap_characters: int
     source_block_count: int = 0
@@ -150,6 +150,7 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         title=document.title,
         page_count=document.page_count,
         chunk_count=len(document.chunks),
+        chunk_min_characters=document.chunk_min_characters,
         chunk_max_characters=document.chunk_max_characters,
         chunk_overlap_characters=document.chunk_overlap_characters,
         source_block_count=len(document.source_blocks),
@@ -184,6 +185,7 @@ async def register_document(
     title: Annotated[str, Query(max_length=500)] = '',
     author: Annotated[str, Query(max_length=500)] = '',
     source_url: Annotated[str, Query(max_length=2_000)] = '',
+    chunk_min_characters: Annotated[int, Query(ge=0, le=32_000)] = 0,
     chunk_max_characters: Annotated[int, Query(ge=256, le=32_000)] = 4_000,
     chunk_overlap_characters: Annotated[int, Query(ge=0, le=16_000)] = 400,
 ) -> DocumentSummary:
@@ -191,10 +193,10 @@ async def register_document(
     require_graph_scope(principal, group_id)
     if not authorization_note.strip():
         raise HTTPException(status_code=422, detail='authorization_note must not be blank')
-    if chunk_overlap_characters >= chunk_max_characters:
+    if chunk_min_characters + chunk_overlap_characters >= chunk_max_characters:
         raise HTTPException(
             status_code=422,
-            detail='chunk_overlap_characters must be smaller than chunk_max_characters',
+            detail='chunk_min_characters plus chunk_overlap_characters must be smaller than chunk_max_characters',
         )
     content = await file.read(MAX_DOCUMENT_BYTES + 1)
     if len(content) > MAX_DOCUMENT_BYTES:
@@ -218,7 +220,9 @@ async def register_document(
     declared_page_count = 0
     if extension == '.pdf':
         if not content.startswith(b'%PDF-'):
-            raise HTTPException(status_code=415, detail='file extension and PDF content do not match')
+            raise HTTPException(
+                status_code=415, detail='file extension and PDF content do not match'
+            )
         parser_version = 'pymupdf-structure-v2'
         try:
             parser = PyMuPdfPageParser()
@@ -251,6 +255,7 @@ async def register_document(
         parser_version=parser_version,
         max_characters=chunk_max_characters,
         overlap_characters=chunk_overlap_characters,
+        min_characters=chunk_min_characters,
     )
     if not chunks and extension != '.pdf':
         raise HTTPException(status_code=422, detail='document contains no extractable text')
@@ -271,6 +276,7 @@ async def register_document(
         text_encoding=text_encoding,
         parser_version=parser_version,
         page_count=declared_page_count,
+        chunk_min_characters=chunk_min_characters,
         chunk_max_characters=chunk_max_characters,
         chunk_overlap_characters=chunk_overlap_characters,
         status='parsed',
@@ -383,7 +389,9 @@ async def enrich_document_page(
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
     if document.source_format != 'pdf':
-        raise HTTPException(status_code=422, detail='page enrichment is only available for PDF files')
+        raise HTTPException(
+            status_code=422, detail='page enrichment is only available for PDF files'
+        )
     if document.ingest_status != 'not_started':
         raise HTTPException(
             status_code=409,
@@ -471,7 +479,9 @@ async def create_page_enrichment_job(
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
     if document.source_format != 'pdf':
-        raise HTTPException(status_code=422, detail='page enrichment is only available for PDF files')
+        raise HTTPException(
+            status_code=422, detail='page enrichment is only available for PDF files'
+        )
     if document.ingest_status != 'not_started':
         raise HTTPException(
             status_code=409,
@@ -955,15 +965,21 @@ async def ingest_document_work(
             failed_chunk.chunk_id if failed_chunk else 'unknown',
             failed_chunk.page_start if failed_chunk else 'unknown',
             failed_chunk.page_end if failed_chunk else 'unknown',
-            '/'.join(failed_chunk.section_path) if failed_chunk and failed_chunk.section_path else '',
+            '/'.join(failed_chunk.section_path)
+            if failed_chunk and failed_chunk.section_path
+            else '',
             getattr(error, 'status_code', None),
             issue_codes,
         )
         failed_range = ''
-        if failed_chunk and failed_chunk.page_start is not None and failed_chunk.page_end is not None:
+        if (
+            failed_chunk
+            and failed_chunk.page_start is not None
+            and failed_chunk.page_end is not None
+        ):
             failed_range = f' for pages {failed_chunk.page_start}-{failed_chunk.page_end}'
         elif failed_chunk and failed_chunk.section_path:
-            failed_range = f" in section {' / '.join(failed_chunk.section_path)}"
+            failed_range = f' in section {" / ".join(failed_chunk.section_path)}'
         if isinstance(error, RefusalError):
             detail = f'configured LLM refused to process a document chunk{failed_range}'
             failure_status = status.HTTP_422_UNPROCESSABLE_ENTITY

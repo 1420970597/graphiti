@@ -85,6 +85,175 @@ DatasetExportRepositoryDep = Annotated[
 ]
 
 SAMPLE_READ_ROLES = ('reviewer', 'data_preparer', 'data_admin', 'system_admin', 'read_only')
+MAX_EXPORT_PREVIEW_ISSUES = 100
+
+
+class DatasetExportSampleIssue(BaseModel):
+    sample_id: str
+    errors: list[str] = Field(default_factory=list, max_length=20)
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+
+
+class DatasetExportPreview(BaseModel):
+    format: str
+    schema_version: str
+    matching_approved_sample_count: int
+    eligible_sample_count: int
+    invalid_sample_count: int
+    sample_issues: list[DatasetExportSampleIssue] = Field(default_factory=list, max_length=100)
+    sample_issues_truncated: bool = False
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+
+
+class ExportPreflightUnavailable(RuntimeError):
+    pass
+
+
+def _dataset_schema_version(format_name: str) -> str:
+    return {
+        'alpaca': SftAlpacaExporter.schema_version,
+        'sharegpt': SftShareGptExporter.schema_version,
+        'grpo': GrpoExporter.schema_version,
+        'dpo': DpoExporter.schema_version,
+    }[format_name]
+
+
+async def _matching_export_samples(
+    request: ExportRequest,
+    *,
+    repository: DatasetSampleRepository,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStore,
+    principal: BusinessPrincipal,
+    graphiti: ZepGraphitiDep,
+) -> list[DatasetSample]:
+    samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
+    sample_ids = set(request.sample_ids)
+    requested_corpora = set(request.corpus_ids)
+    for corpus_id in requested_corpora:
+        require_corpus_scope(principal, corpus_id)
+    if sample_ids:
+        samples = [sample for sample in samples if sample.sample_id in sample_ids]
+    if request.scenario_id is not None:
+        samples = [sample for sample in samples if sample.scenario_id == str(request.scenario_id)]
+    if request.scenario_snapshot_version is not None:
+        samples = [
+            sample
+            for sample in samples
+            if sample.scenario_version == str(request.scenario_snapshot_version)
+        ]
+    if request.coverage_units:
+        requested_units = set(request.coverage_units)
+        samples = [
+            sample for sample in samples if requested_units.intersection(sample.coverage_units)
+        ]
+    visible: list[DatasetSample] = []
+    for sample in samples:
+        if not await _sample_visible(
+            sample, principal, document_store, business_repository, graphiti
+        ):
+            continue
+        if requested_corpora:
+            sample_corpora = {
+                document.corpus_id
+                for evidence in sample.evidence
+                if evidence.document_id is not None
+                and (document := document_store.get(evidence.document_id)) is not None
+            }
+            if not requested_corpora.intersection(sample_corpora):
+                continue
+        visible.append(sample)
+    return visible
+
+
+def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRequest) -> list[str]:
+    try:
+        validate_sample(sample)
+        if request.format == 'alpaca':
+            records = SftAlpacaExporter.to_records([sample], include_think=request.include_think)
+            record = records[0]
+            if not {'instruction', 'input', 'output', 'metadata'} <= record.keys():
+                raise DatasetValidationError('Alpaca output fields are incomplete')
+        elif request.format == 'sharegpt':
+            records = SftShareGptExporter.to_records([sample], include_think=request.include_think)
+            record = records[0]
+            if not isinstance(record.get('conversations'), list):
+                raise DatasetValidationError('ShareGPT conversation schema is invalid')
+        elif request.format == 'grpo':
+            rows = GrpoExporter.to_rows([sample])
+            import pyarrow as pa
+
+            pa.Table.from_pylist(rows, schema=GrpoExporter.arrow_schema(pa))
+        else:
+            records = DpoExporter.to_records([sample])
+            record = records[0]
+            if not {'prompt', 'chosen', 'rejected', 'metadata'} <= record.keys():
+                raise DatasetValidationError('DPO preference fields are incomplete')
+    except DatasetValidationError as error:
+        return [str(error)[:500]]
+    except ImportError as error:
+        raise ExportPreflightUnavailable('Parquet validation dependency is unavailable') from error
+    return []
+
+
+@router.post(
+    '/datasets/export/preview',
+    response_model=DatasetExportPreview,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def preview_dataset_export(
+    request: ExportRequest,
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+) -> DatasetExportPreview:
+    samples = await _matching_export_samples(
+        request,
+        repository=repository,
+        business_repository=business_repository,
+        document_store=document_store,
+        principal=principal,
+        graphiti=graphiti,
+    )
+    issues: list[DatasetExportSampleIssue] = []
+    eligible_count = 0
+    invalid_count = 0
+    issues_truncated = False
+    for sample in samples:
+        try:
+            errors = _validate_export_sample_for_preview(sample, request)
+        except ExportPreflightUnavailable as error:
+            raise HTTPException(status_code=501, detail=str(error)) from error
+        sample_warnings = []
+        if request.format in {'alpaca', 'sharegpt'} and not request.include_think and sample.think:
+            sample_warnings.append('Configured output omits this sample’s think field.')
+        if errors:
+            invalid_count += 1
+        else:
+            eligible_count += 1
+        if errors or sample_warnings:
+            if len(issues) < MAX_EXPORT_PREVIEW_ISSUES:
+                issues.append(
+                    DatasetExportSampleIssue(
+                        sample_id=sample.sample_id,
+                        errors=errors,
+                        warnings=sample_warnings,
+                    )
+                )
+            else:
+                issues_truncated = True
+    return DatasetExportPreview(
+        format=request.format,
+        schema_version=_dataset_schema_version(request.format),
+        matching_approved_sample_count=len(samples),
+        eligible_sample_count=eligible_count,
+        invalid_sample_count=invalid_count,
+        sample_issues=issues[:MAX_EXPORT_PREVIEW_ISSUES],
+        sample_issues_truncated=issues_truncated,
+        warnings=['Only approved samples within the caller’s accessible scopes are considered.'],
+    )
 
 
 @router.post(
@@ -109,8 +278,8 @@ async def generate_task_samples(
         raise HTTPException(status_code=404, detail='dataset task not found')
     require_graph_scope(principal, task.graph_scope)
     snapshot = business_repository.get_snapshot(task.scenario_id, task.scenario_snapshot_version)
-    if snapshot is None or not snapshot.simulated:
-        raise HTTPException(status_code=422, detail='task must reference a simulated scenario')
+    if snapshot is None:
+        raise HTTPException(status_code=422, detail='task must reference an existing scenario snapshot')
     payload = {
         'task_id': str(task_id),
         'request': request.model_dump(mode='json'),
@@ -319,8 +488,6 @@ async def review_sample(
         )
         updated = DatasetSample.model_validate(values)
         if updated.status is DatasetStatus.APPROVED:
-            if updated.metadata.get('simulated') is not True:
-                raise DatasetValidationError('approved samples must reference simulated data')
             validate_sample(updated)
         if updated.chosen is not None:
             _set_preference_provenance(updated)
@@ -371,51 +538,32 @@ async def export_dataset(
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> Response:
-    samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
-    sample_ids = set(request.sample_ids)
-    requested_corpora = set(request.corpus_ids)
-    for corpus_id in requested_corpora:
-        require_corpus_scope(principal, corpus_id)
-    if sample_ids:
-        samples = [sample for sample in samples if sample.sample_id in sample_ids]
-    if request.scenario_id is not None:
-        samples = [sample for sample in samples if sample.scenario_id == str(request.scenario_id)]
-    if request.scenario_snapshot_version is not None:
-        samples = [
-            sample
-            for sample in samples
-            if sample.scenario_version == str(request.scenario_snapshot_version)
-        ]
-    if request.coverage_units:
-        requested_units = set(request.coverage_units)
-        samples = [
-            sample for sample in samples if requested_units.intersection(sample.coverage_units)
-        ]
-    visible: list[DatasetSample] = []
-    for sample in samples:
-        if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
-            if requested_corpora:
-                sample_corpora = {
-                    document.corpus_id
-                    for evidence in sample.evidence
-                    if evidence.document_id is not None
-                    and (document := document_store.get(evidence.document_id)) is not None
-                }
-                if not requested_corpora.intersection(sample_corpora):
-                    continue
-            visible.append(sample)
-    samples = visible
+    samples = await _matching_export_samples(
+        request,
+        repository=repository,
+        business_repository=business_repository,
+        document_store=document_store,
+        principal=principal,
+        graphiti=graphiti,
+    )
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
-    if any(sample.metadata.get('simulated') is not True for sample in samples):
-        raise HTTPException(
-            status_code=422, detail='export contains a sample without simulated-data provenance'
-        )
     try:
-        for sample in samples:
-            validate_sample(sample)
-    except DatasetValidationError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+        sample_failures = [
+            (sample.sample_id, failures)
+            for sample in samples
+            if (failures := _validate_export_sample_for_preview(sample, request))
+        ]
+    except ExportPreflightUnavailable as error:
+        raise HTTPException(status_code=501, detail=str(error)) from error
+    if sample_failures:
+        raise HTTPException(
+            status_code=422,
+            detail='export sample validation failed: '
+            + '; '.join(
+                f'{sample_id}: {failures[0]}' for sample_id, failures in sample_failures[:10]
+            ),
+        )
     try:
         if request.format == 'alpaca':
             content = SftAlpacaExporter.to_jsonl(samples, include_think=request.include_think)
@@ -535,7 +683,6 @@ async def export_dataset(
         validation={
             'passed': True,
             'approved_only': True,
-            'simulated_only': True,
             'source_provenance_verified': True,
             'schema_validated': True,
         },
@@ -732,7 +879,6 @@ def _require_sample_scope(
         snapshot = business_repository.get_snapshot(scenario_id, scenario_version)
         if (
             snapshot is None
-            or not snapshot.simulated
             or sample.provenance.scenario_snapshot_id
             != f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
         ):

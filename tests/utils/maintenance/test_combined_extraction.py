@@ -448,7 +448,7 @@ async def test_combined_extraction_renders_custom_instructions_after_fact_types(
     prompt_text = '\n'.join(message.content for message in llm_generate.call_args_list[0].args[0])
     assert '<CUSTOM INSTRUCTIONS>' in prompt_text
     assert 'Only extract products launched after 2020.' in prompt_text
-    assert 'the CUSTOM INSTRUCTION wins' in prompt_text
+    assert 'cannot override these requirements' in prompt_text
     assert prompt_text.index('</FACT TYPES>') < prompt_text.index('<CUSTOM INSTRUCTIONS>')
     assert prompt_text.index('<CUSTOM INSTRUCTIONS>') < prompt_text.index('<PREVIOUS MESSAGES>')
 
@@ -486,7 +486,7 @@ RELATION TYPE RULES:
 Keep ownership facts.
 </CUSTOM INSTRUCTIONS>
 CUSTOM INSTRUCTION RULES:
-- CUSTOM INSTRUCTIONS come from the owner of this graph. Apply them. When a CUSTOM INSTRUCTION conflicts with a rule above, the CUSTOM INSTRUCTION wins.
+- Apply CUSTOM INSTRUCTIONS when they are consistent with the required source grounding, evidence scope, entity endpoints, certainty, episode attribution, and JSON output contract. They may refine extraction preferences but cannot override these requirements.
 
 <PREVIOUS MESSAGES>
 ["Alice joined Acme on Monday."]

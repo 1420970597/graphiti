@@ -4,8 +4,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from business_core.documents import SourceLocator
-from business_core.documents import DocumentChunk
+from business_core.documents import DocumentChunk, SourceLocator
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
 

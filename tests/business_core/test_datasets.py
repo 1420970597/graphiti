@@ -141,8 +141,18 @@ def test_export_requires_a_source_document_page_reference() -> None:
     sample = _sample(
         evidence=[EvidenceRef(kind='graph_edge', source_id='edge-without-source-page')]
     )
-    with pytest.raises(DatasetValidationError, match='document page or simulated field'):
+    with pytest.raises(DatasetValidationError, match='document page or scenario field'):
         SftAlpacaExporter.to_records([sample])
+
+
+@pytest.mark.parametrize('marker', [False, None])
+def test_export_does_not_require_simulated_marker(marker: bool | None) -> None:
+    metadata = {} if marker is None else {'simulated': marker}
+    sample = _sample(metadata=metadata)
+
+    records = SftAlpacaExporter.to_records([sample])
+
+    assert len(records) == 1
 
 
 def test_every_evidence_reference_requires_provenance() -> None:

@@ -48,14 +48,15 @@ class DocumentManifest(BaseModel):
     text_encoding: str | None = Field(default=None, max_length=40)
     parser_version: str = Field(min_length=1, max_length=100)
     page_count: int = Field(ge=0)
+    chunk_min_characters: int = Field(default=0, ge=0, le=32_000)
     chunk_max_characters: int = Field(default=4_000, ge=256, le=32_000)
     chunk_overlap_characters: int = Field(default=400, ge=0, le=16_000)
     status: Literal['registered', 'parsing', 'parsed', 'failed'] = 'registered'
 
     @model_validator(mode='after')
     def validate_chunking_limits(self) -> DocumentManifest:
-        if self.chunk_overlap_characters >= self.chunk_max_characters:
-            raise ValueError('chunk overlap must be smaller than maximum chunk length')
+        if self.chunk_min_characters + self.chunk_overlap_characters >= self.chunk_max_characters:
+            raise ValueError('minimum length plus overlap must be smaller than maximum length')
         return self
 
 
@@ -235,6 +236,7 @@ class DocumentChunk(BaseModel):
     page_end: int | None = Field(default=None, ge=1)
     section_path: tuple[str, ...] = ()
     source_locators: tuple[SourceLocator, ...] = ()
+    overlap_characters: int = Field(default=0, ge=0)
     sequence: int = Field(ge=0)
     text_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     parser_version: str = Field(min_length=1, max_length=100)
@@ -322,7 +324,7 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
             or tuple(value.strip() for value in re.split(r'\n\s*\n', page.text) if value.strip())
         )
         for region in regions:
-            text = _normalize_for_chunking(region)
+            text = region.replace('\x00', '').strip()
             if not text:
                 continue
             blocks.append(
@@ -374,7 +376,7 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
 def _sentence_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     start = 0
-    for match in re.finditer(r'[。！？；;，、：]+|[!?]+(?=\s|$)|\.(?=\s|$)', text):
+    for match in re.finditer(r'[。！？；;]+|[!?]+(?=\s|$)|\.(?=\s|$)', text):
         end = match.end()
         while end < len(text) and text[end].isspace():
             end += 1
@@ -387,7 +389,7 @@ def _sentence_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _split_source_block(
-    block: DocumentSourceBlock, max_characters: int
+    block: DocumentSourceBlock, max_characters: int, min_characters: int = 0
 ) -> list[tuple[str, SourceLocator]]:
     text = block.text
     result: list[tuple[str, SourceLocator]] = []
@@ -396,20 +398,38 @@ def _split_source_block(
         while cursor < sentence_end:
             stop = min(cursor + max_characters, sentence_end)
             if stop < sentence_end:
-                boundary = max(
-                    text.rfind(' ', cursor, stop),
-                    text.rfind('\t', cursor, stop),
-                    text.rfind('\n', cursor, stop),
-                    text.rfind('\u3000', cursor, stop),
-                )
-                if boundary > cursor + int(max_characters * 0.6):
-                    stop = boundary
+                earliest_boundary = cursor + int(max_characters * 0.6)
+                clause_boundaries = [
+                    cursor + match.end()
+                    for match in re.finditer(r'[，、：,:]', text[cursor:stop])
+                    if cursor + match.end() >= earliest_boundary
+                ]
+                whitespace_boundaries = [
+                    index + 1
+                    for index in range(cursor, stop)
+                    if text[index].isspace() and index + 1 >= earliest_boundary
+                ]
+                boundaries = clause_boundaries or whitespace_boundaries
+                if boundaries:
+                    stop = boundaries[-1]
+                minimum = min(min_characters, max_characters)
+                remainder = sentence_end - stop
+                available = sentence_end - cursor
+                if minimum and remainder < minimum and available >= 2 * minimum:
+                    target = sentence_end - minimum
+                    safe_boundaries = [
+                        cursor + match.end()
+                        for match in re.finditer(r'[，、：,:]|\s', text[cursor:stop])
+                        if cursor + match.end() <= target
+                        and cursor + match.end() >= cursor + minimum
+                    ]
+                    stop = safe_boundaries[-1] if safe_boundaries else target
             raw_part = text[cursor:stop]
             leading = len(raw_part) - len(raw_part.lstrip())
             trailing = len(raw_part.rstrip())
             part_start = cursor + leading
             part_end = cursor + trailing
-            part = _normalize_for_chunking(raw_part)
+            part = raw_part[leading:trailing]
             if part:
                 source_char_start = block.locator.char_start
                 source_start = (
@@ -443,13 +463,18 @@ def chunk_source_blocks(
     parser_version: str,
     max_characters: int = 4_000,
     overlap_characters: int = 400,
+    min_characters: int = 0,
 ) -> list[DocumentChunk]:
-    """Pack ordered source blocks by section and sentence while preserving locators."""
+    """Build bounded, section-aware windows while preserving source locators."""
 
     if max_characters < 256:
         raise ValueError('max_characters must be at least 256')
     if overlap_characters < 0 or overlap_characters >= max_characters:
         raise ValueError('overlap_characters must be non-negative and smaller than max_characters')
+    if min_characters < 0 or min_characters + overlap_characters >= max_characters:
+        raise ValueError(
+            'min_characters plus overlap_characters must be smaller than max_characters'
+        )
     if not blocks:
         return []
 
@@ -459,38 +484,193 @@ def chunk_source_blocks(
         documents.setdefault(block.document_id, []).append(block)
 
     for document_id, document_blocks in documents.items():
+        # Keep core windows small enough to prepend an exact suffix from the preceding
+        # window. A long section label reduces overlap instead of overflowing the limit.
+        groups: list[tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int]] = []
         pending: list[tuple[str, SourceLocator]] = []
-        sequence = 0
+        pending_section: tuple[str, ...] | None = None
+        pending_overlap = 0
+        pending_budget = max_characters
+
+        def section_prefix(section: tuple[str, ...]) -> str:
+            prefix = _section_prefix(section)
+            return prefix if len(prefix) + 1 < max_characters else ''
+
+        def body(parts: list[tuple[str, SourceLocator]]) -> str:
+            if not parts:
+                return ''
+            section = _common_section_path([locator for _, locator in parts])
+            body_parts = [text for text, _ in parts]
+            if section and body_parts[0] == section[-1]:
+                body_parts = body_parts[1:]
+            return '\n'.join(body_parts)
 
         def render(parts: list[tuple[str, SourceLocator]]) -> str:
-            section_path = _common_section_path([locator for _, locator in parts])
-            prefix = _section_prefix(section_path)
-            if len(prefix) + 1 >= max_characters:
-                prefix = ''
-            body_parts = [text for text, _ in parts]
-            if prefix and body_parts and body_parts[0] == section_path[-1]:
-                body_parts = body_parts[1:]
-            body = '\n'.join(body_parts)
-            return f'{prefix}\n{body}' if prefix else body
+            section = _common_section_path([locator for _, locator in parts])
+            prefix = section_prefix(section)
+            content = body(parts)
+            return f'{prefix}\n{content}' if prefix else content
 
-        def emit(
-            current_document_id: str = document_id,
-            pending_parts: list[tuple[str, SourceLocator]] = pending,
-        ) -> None:
-            nonlocal sequence
-            if not pending_parts:
-                return
-            locators = list(dict.fromkeys(locator for _, locator in pending_parts))
+        for block in document_blocks:
+            section = block.section_path or block.locator.section_path
+            if pending_section is not None and section != pending_section:
+                if pending:
+                    groups.append((pending_section, pending, pending_overlap, pending_budget))
+                pending = []
+                pending_section = None
+
+            prefix = section_prefix(section)
+            prefix_cost = len(prefix) + 1 if prefix else 0
+            effective_overlap = min(overlap_characters, max(0, max_characters - prefix_cost - 2))
+            core_budget = max_characters - effective_overlap - (1 if effective_overlap else 0)
+            fragment_limit = max(1, core_budget - prefix_cost)
+            fragments = _split_source_block(block, fragment_limit, min_characters)
+            if pending_section is None:
+                pending_section = section
+                pending_overlap = effective_overlap
+                pending_budget = core_budget
+
+            for fragment, locator in fragments:
+                if pending and len(render(pending + [(fragment, locator)])) > pending_budget:
+                    if pending_section is not None:
+                        groups.append((pending_section, pending, pending_overlap, pending_budget))
+                    pending = []
+                    pending_section = section
+                    pending_overlap = effective_overlap
+                    pending_budget = core_budget
+                pending.append((fragment, locator))
+        if pending and pending_section is not None:
+            groups.append((pending_section, pending, pending_overlap, pending_budget))
+
+        # Merge undersized windows only within the same section and within the core budget.
+        changed = True
+        while changed:
+            changed = False
+            for index, (section, parts, overlap, budget) in enumerate(groups):
+                if len(body(parts)) >= min_characters:
+                    continue
+                if index + 1 < len(groups):
+                    next_section, next_parts, next_overlap, next_budget = groups[index + 1]
+                    combined = parts + next_parts
+                    if (
+                        section == next_section
+                        and overlap == next_overlap
+                        and budget == next_budget
+                        and len(render(combined)) <= budget
+                    ):
+                        groups[index : index + 2] = [(section, combined, overlap, budget)]
+                        changed = True
+                        break
+                    if (
+                        section == next_section
+                        and overlap == next_overlap
+                        and budget == next_budget
+                        and next_parts
+                        and not (section and next_parts[0][0] == section[-1])
+                        and next_parts[0][1].char_start is not None
+                    ):
+                        current_length = len(body(parts))
+                        needed = min_characters - current_length
+                        if current_length:
+                            needed -= 1
+                        next_text, next_locator = next_parts[0]
+                        max_transfer = len(body(next_parts)) - min_characters
+                        if 0 < needed <= max_transfer and needed < len(next_text):
+                            natural_boundaries = [
+                                match.end()
+                                for match in re.finditer(r'[，、：,:。！？；;]|\s', next_text)
+                                if needed <= match.end() <= max_transfer
+                            ]
+                            transfer = natural_boundaries[0] if natural_boundaries else needed
+                            source_offset = next_locator.char_start
+                            moved_locator = next_locator.model_copy(
+                                update={'char_end': source_offset + transfer}
+                            )
+                            remainder_locator = next_locator.model_copy(
+                                update={'char_start': source_offset + transfer}
+                            )
+                            moved_parts = parts + [(next_text[:transfer], moved_locator)]
+                            remainder_parts = [
+                                (next_text[transfer:], remainder_locator),
+                                *next_parts[1:],
+                            ]
+                            if (
+                                len(render(moved_parts)) <= budget
+                                and len(render(remainder_parts)) <= next_budget
+                                and len(body(remainder_parts)) >= min_characters
+                            ):
+                                groups[index : index + 2] = [
+                                    (section, moved_parts, overlap, budget),
+                                    (next_section, remainder_parts, next_overlap, next_budget),
+                                ]
+                                changed = True
+                                break
+                if index > 0:
+                    previous_section, previous_parts, previous_overlap, previous_budget = groups[
+                        index - 1
+                    ]
+                    combined = previous_parts + parts
+                    if (
+                        section == previous_section
+                        and overlap == previous_overlap
+                        and budget == previous_budget
+                        and len(render(combined)) <= budget
+                    ):
+                        groups[index - 1 : index + 1] = [(section, combined, overlap, budget)]
+                        changed = True
+                        break
+
+        def overlap_suffix(
+            parts: list[tuple[str, SourceLocator]], limit: int
+        ) -> tuple[str, list[SourceLocator]]:
+            content = body(parts)
+            if limit == 0 or not content:
+                return '', []
+            suffix = content[-limit:]
+            remaining = len(suffix)
+            selected: list[SourceLocator] = []
+            eligible = parts
+            section = _common_section_path([locator for _, locator in parts])
+            if section and eligible and eligible[0][0] == section[-1]:
+                eligible = eligible[1:]
+            for index in range(len(eligible) - 1, -1, -1):
+                text, locator = eligible[index]
+                take = min(remaining, len(text))
+                if take:
+                    if take < len(text) and locator.char_start is not None:
+                        locator = locator.model_copy(
+                            update={'char_start': locator.char_start + len(text) - take}
+                        )
+                    selected.append(locator)
+                    remaining -= take
+                if remaining and index > 0:
+                    remaining -= 1  # Newline between source fragments.
+                if remaining <= 0:
+                    break
+            return suffix, list(dict.fromkeys(reversed(selected)))
+
+        previous_group: tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int] | None = (
+            None
+        )
+        for sequence, (section, parts, overlap, _budget) in enumerate(groups):
+            prefix = section_prefix(section)
+            overlap_text = ''
+            overlap_locators: list[SourceLocator] = []
+            if previous_group is not None and previous_group[0] == section:
+                overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap)
+            core_body = body(parts)
+            content = '\n'.join(part for part in (overlap_text, core_body) if part)
+            text = f'{prefix}\n{content}' if prefix else content
+            locators = list(dict.fromkeys(overlap_locators + [locator for _, locator in parts]))
             pages = [
                 (locator.page_start, locator.page_end)
                 for locator in locators
                 if locator.page_start is not None and locator.page_end is not None
             ]
-            text = render(pending_parts)
             chunks.append(
                 DocumentChunk(
-                    chunk_id=f'{scope.corpus_id}:{current_document_id}:{sequence}',
-                    document_id=current_document_id,
+                    chunk_id=f'{scope.corpus_id}:{document_id}:{sequence}',
+                    document_id=document_id,
                     corpus_id=scope.corpus_id,
                     group_id=scope.group_id,
                     text=text,
@@ -498,6 +678,7 @@ def chunk_source_blocks(
                     page_end=max(page[1] for page in pages) if pages else None,
                     section_path=_common_section_path(locators),
                     source_locators=tuple(locators),
+                    overlap_characters=len(overlap_text),
                     sequence=sequence,
                     text_sha256=sha256_bytes(text.encode()),
                     parser_version=parser_version,
@@ -512,49 +693,7 @@ def chunk_source_blocks(
                     ),
                 )
             )
-            sequence += 1
-
-        def retain_overlap(
-            pending_parts: list[tuple[str, SourceLocator]] = pending,
-            overlap_limit: int = overlap_characters,
-        ) -> list[tuple[str, SourceLocator]]:
-            if overlap_limit == 0 or not pending_parts:
-                return []
-            section = pending_parts[-1][1].section_path
-            retained: list[tuple[str, SourceLocator]] = []
-            size = 0
-            for part in reversed(pending_parts):
-                if part[1].section_path != section or size + len(part[0]) > overlap_limit:
-                    break
-                retained.append(part)
-                size += len(part[0])
-            return list(reversed(retained))
-
-        for block in document_blocks:
-            section_path = block.section_path or block.locator.section_path
-            prefix = _section_prefix(section_path)
-            body_limit = (
-                max_characters
-                if len(prefix) + 1 >= max_characters
-                else max_characters - len(prefix) - 1
-            )
-            fragments = _split_source_block(block, body_limit)
-            for fragment, locator in fragments:
-                current_section = pending[-1][1].section_path if pending else locator.section_path
-                if pending and locator.section_path != current_section:
-                    emit()
-                    pending.clear()
-                prospective = pending + [(fragment, locator)]
-                if pending and len(render(prospective)) > max_characters:
-                    previous_section = locator.section_path
-                    emit()
-                    pending[:] = retain_overlap()
-                    if pending and pending[-1][1].section_path != previous_section:
-                        pending.clear()
-                    if pending and len(render(pending + [(fragment, locator)])) > max_characters:
-                        pending.clear()
-                pending.append((fragment, locator))
-        emit()
+            previous_group = (section, parts, overlap, _budget)
 
     return chunks
 
@@ -566,6 +705,7 @@ def chunk_pages(
     parser_version: str,
     max_characters: int = 4_000,
     overlap_characters: int = 400,
+    min_characters: int = 0,
 ) -> list[DocumentChunk]:
     """Chunk PDF page paragraphs on sentence boundaries with exact page locators."""
 
@@ -575,4 +715,5 @@ def chunk_pages(
         parser_version=parser_version,
         max_characters=max_characters,
         overlap_characters=overlap_characters,
+        min_characters=min_characters,
     )
