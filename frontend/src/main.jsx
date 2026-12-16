@@ -1757,7 +1757,7 @@ function App() {
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
               {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。结果仅来自当前授权范围。</div>}
               {graphResults && <>
-                <div className="graph-result-summary"><strong>{graphResults.entities.length}</strong> 个实体 <strong>{graphResults.relations.length}</strong> 条关系 <strong>{graphResults.evidence_count}</strong> 条可验证来源记录 {graphResults.unverified_source_count > 0 && <><strong>{graphResults.unverified_source_count}</strong> 条来源未通过范围校验</>}<span>{graphResults.graph_scope}</span></div>
+                <div className="graph-result-summary"><strong>{graphResults.entities.length}</strong> 个实体 <strong>{graphResults.relations.length}</strong> 条关系 <strong>{graphResults.evidence_count}</strong> 条通过来源一致性校验的引用 {graphResults.unverified_source_count > 0 && <><strong>{graphResults.unverified_source_count}</strong> 条来源未通过范围校验</>}<span>{graphResults.graph_scope}</span></div>
                 {graphResults.entities.length > 0 && <section className="graph-section"><h2>实体</h2><div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div></section>}
                 <section className="graph-section"><h2>关系与来源</h2>
                   {graphResults.relations.map((relation) => <article className="graph-relation" key={relation.uuid}>

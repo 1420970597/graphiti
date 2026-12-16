@@ -179,11 +179,23 @@ class SourceLocator(BaseModel):
             raise ValueError('page_start and page_end must be provided together')
         if self.block_start is None and self.page_start is None:
             raise ValueError('a source locator must include a block or page position')
-        if self.block_end is not None and self.block_end < self.block_start:
+        if (
+            self.block_start is not None
+            and self.block_end is not None
+            and self.block_end < self.block_start
+        ):
             raise ValueError('block_end must be greater than or equal to block_start')
-        if self.char_end is not None and self.char_end < self.char_start:
+        if (
+            self.char_start is not None
+            and self.char_end is not None
+            and self.char_end < self.char_start
+        ):
             raise ValueError('char_end must be greater than or equal to char_start')
-        if self.page_end is not None and self.page_end < self.page_start:
+        if (
+            self.page_start is not None
+            and self.page_end is not None
+            and self.page_end < self.page_start
+        ):
             raise ValueError('page_end must be greater than or equal to page_start')
         return self
 
@@ -362,7 +374,7 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
 def _sentence_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     start = 0
-    for match in re.finditer(r'[。！？；;]+|[!?]+(?=\s|$)|\.(?=\s|$)', text):
+    for match in re.finditer(r'[。！？；;，、：]+|[!?]+(?=\s|$)|\.(?=\s|$)', text):
         end = match.end()
         while end < len(text) and text[end].isspace():
             end += 1
@@ -453,6 +465,8 @@ def chunk_source_blocks(
         def render(parts: list[tuple[str, SourceLocator]]) -> str:
             section_path = _common_section_path([locator for _, locator in parts])
             prefix = _section_prefix(section_path)
+            if len(prefix) + 1 >= max_characters:
+                prefix = ''
             body_parts = [text for text, _ in parts]
             if prefix and body_parts and body_parts[0] == section_path[-1]:
                 body_parts = body_parts[1:]
@@ -517,7 +531,14 @@ def chunk_source_blocks(
             return list(reversed(retained))
 
         for block in document_blocks:
-            fragments = _split_source_block(block, max_characters)
+            section_path = block.section_path or block.locator.section_path
+            prefix = _section_prefix(section_path)
+            body_limit = (
+                max_characters
+                if len(prefix) + 1 >= max_characters
+                else max_characters - len(prefix) - 1
+            )
+            fragments = _split_source_block(block, body_limit)
             for fragment, locator in fragments:
                 current_section = pending[-1][1].section_path if pending else locator.section_path
                 if pending and locator.section_path != current_section:

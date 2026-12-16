@@ -103,6 +103,90 @@ def test_chunk_source_blocks_keeps_heading_context_without_repeating_heading_tex
     assert chunks[0].text == 'Fleet doctrine\nAlpha supports Beta.'
 
 
+def test_chunk_source_blocks_counts_long_section_prefix_toward_limit() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('第一章' * 35, '第二章' * 35)
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text='舰' * 600,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=600,
+                section_path=section_path,
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.section_path == section_path for chunk in chunks)
+
+
+def test_chunk_source_blocks_splits_chinese_at_clause_punctuation() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    first_clause = '前' * 180
+    second_clause = '后' * 180
+    text = f'{first_clause}，{second_clause}。'
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=text,
+            sequence=0,
+            locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks) == 2
+    assert chunks[0].text.endswith('，')
+    assert chunks[1].text.endswith('。')
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+
+
+def test_chunk_pages_keeps_short_ocr_watermark_with_page_locator() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    pages = [
+        PageContent(
+            document_id='book',
+            page_number=9,
+            text='USN',
+            ocr_status='completed',
+        )
+    ]
+
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'USN'
+    assert chunks[0].page_start == chunks[0].page_end == 9
+    assert chunks[0].source_locators[0].page_start == 9
+
+
 def test_chunk_source_block_offsets_remain_document_relative() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     block_text = 'Alpha supports Beta. Gamma supports Delta.'

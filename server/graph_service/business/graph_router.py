@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
+from business_core.documents import SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Query
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
-from business_core.documents import SourceLocator
 from pydantic import BaseModel, Field
 
 from graph_service.business.auth import (
@@ -185,8 +185,8 @@ async def search_graph(
         evidence_count=sum(len(relation.evidence) for relation in relations),
         unverified_source_count=unverified_source_count,
         note=(
-            'Results show only retrieved graph objects and their available source episodes. '
-            'They do not measure total or exhaustive graph coverage.'
+            'Source identity, scope, and chunk provenance are checked. Relation meaning is not '
+            'independently verified. Results show retrieved objects only, not full graph coverage.'
         ),
     )
 

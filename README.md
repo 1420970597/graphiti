@@ -115,7 +115,17 @@ configuration is intended for single-node evaluation, without high availability.
 dataset-wide quality evaluation are future work. Retrieval reports evidence returned for a query and does not claim
 complete graph coverage. Real-book testing includes cross-document retrieval from selected excerpts and completed
 text extraction and graph ingestion for a 170-page book across 27 of 27 chunks, with 25 verified relation evidence
-items returned by a graph query. This does not establish full-corpus image or OCR coverage. The
+items returned by a graph query. A separate 437-page scanned PDF completed visual recognition for all pages and graph
+ingestion for all 140 chunks. A graph search returned 10 relations with 11 source references and no unverifiable
+sources. Relation wording has not received fact-by-fact human review, so these results validate pipeline completion
+and provenance checks rather than extraction precision or recall. The integrity report for this legacy document marks
+its page count unverified because it was rebuilt during migration. Direct inspection with two PDF readers confirmed
+437 pages. Four nearly blank pages repeat only the short OCR watermark `USN`, which triggered the duplicate-text
+warning. OCR-level review found one overbroad claim that a ship acted as a decoy. Its cited chunk covers later battle
+events, while the stated intent appears on an earlier page outside that citation. A few other returned relations
+summarize broad naval study of three conflicts without identifying specific tactics learned. The source-page images
+for relation claims have not been reviewed one by one. These checks do not establish accuracy across the full corpus
+or other formats. The
 `docker-compose.yml` at the repository root starts the reference Graphiti services, not this authenticated business
 application.
 
