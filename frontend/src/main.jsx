@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
   Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
-  ClipboardCheck, Database, FileText, HardDrive, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
+  ClipboardCheck, Eye, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
 } from 'lucide-react'
@@ -390,6 +390,7 @@ function App() {
   const [templateState, setTemplateState] = useState({ loading: false, error: '' })
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
+  const [generationTaskDetail, setGenerationTaskDetail] = useState({ open: false, loading: false, error: '', taskId: '', task: null, samples: [] })
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
@@ -1412,6 +1413,23 @@ function App() {
     }
   }
 
+  async function openGenerationTaskDetails(taskId) {
+    setGenerationTaskDetail({ open: true, loading: true, error: '', taskId, task: null, samples: [] })
+    try {
+      const [task, taskSamples] = await Promise.all([
+        generationApi.getTask(taskId),
+        samplesApi.list({ taskId }),
+      ])
+      setGenerationTaskDetail((current) => current.taskId === taskId
+        ? { open: true, loading: false, error: '', taskId, task, samples: taskSamples }
+        : current)
+    } catch (error) {
+      setGenerationTaskDetail((current) => current.taskId === taskId
+        ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
+        : current)
+    }
+  }
+
   async function createGenerationTask(event) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -2036,7 +2054,7 @@ function App() {
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
-            <TabsTrigger value="coverage" text="检索概况" />
+            <TabsTrigger value="coverage" text="检索结果" />
             <TabsTrigger value="profile" text="抽取配置" />
           </TabsList>
           <TabsContent value="documents">
@@ -2081,7 +2099,7 @@ function App() {
               </form>
               {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
-              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。结果仅来自当前授权范围。</div>}
+              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。</div>}
               {graphResults && <>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边定位对应证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
@@ -2120,13 +2138,12 @@ function App() {
                     </article>}
                   </div> : <div className="empty-state">当前检索没有返回关系。</div>}
                 </section>
-                <div className="graph-note">{graphResults.note}</div>
               </>}
             </section>
           </TabsContent>
           <TabsContent value="coverage">
             <section className="panel">
-              <div className="panel-heading"><div><h2>检索命中概况</h2></div></div>
+              <div className="panel-heading"><div><h2>检索结果</h2></div></div>
               {!graphResults && <div className="empty-state">暂无检索结果。请先在“实体与关系”页运行检索。</div>}
               {graphResults && <>
                 <div className="metric-grid compact-metrics">
@@ -2135,7 +2152,8 @@ function App() {
                   <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
                   <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
                 </div>
-              <Callout variant={graphResults.unverified_source_count > 0 || graphResults.candidate_limit_reached ? 'warning' : 'info'} title={graphResults.candidate_limit_reached ? '检索候选达到上限' : graphResults.unverified_source_count > 0 ? '部分来源未通过校验' : '覆盖范围限制'} description={graphResults.candidate_limit_reached ? `已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。` : graphResults.unverified_source_count > 0 ? `有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。` : '该视图只统计当前检索词返回的内容，不能推断全图谱覆盖率。数据生成任务会按配置目标另行报告证据与问题覆盖。'} />
+              {graphResults.candidate_limit_reached && <Callout variant="warning" title="检索候选达到上限" description={`已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。`} />}
+              {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
                 <div className="graph-query-caption">检索主题：{graphResults.query}</div>
               </>}
             </section>
@@ -2253,7 +2271,7 @@ function App() {
               </div></details>
               <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
               {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
-              <div className="form-submit-row"><span>服务端记录模型、提示模板版本、图谱证据与 schema provenance。</span><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
+              <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
             </form>}
           </section>
         </TabsContent>
@@ -2261,44 +2279,66 @@ function App() {
         {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
         <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{generationResult.snapshot ? `v${generationResult.snapshot.snapshot_version}` : '读取中'}</strong><small>{generationResult.snapshot?.scenario_id ?? generationResult.task_id}</small></div></div>
-        <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
-        <div className="provenance-line">停止原因：{generationResult.stop_reason || '服务端未返回'} · 未覆盖配置目标：{generationResult.uncovered_goals?.length ? generationResult.uncovered_goals.join('、') : '无'}</div>
-        <div className="provenance-line">关系覆盖：{generationResult.covered_coverage_unit_ids?.length ?? 0} / {generationResult.candidate_coverage_units?.length ?? 0} · 未覆盖 {generationResult.uncovered_coverage_unit_ids?.length ?? 0} · 范围仅限本次目标检索返回的关系</div>
-        {!!generationResult.uncovered_coverage_unit_ids?.length && <details className="coverage-uncovered">
-          <summary>查看未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</summary>
-          <ul>{generationResult.uncovered_coverage_unit_ids.map((unitId) => {
-            const unit = generationResult.candidate_coverage_units?.find((candidate) => candidate.unit_id === unitId)
-            return <li key={unitId}><span>{unit?.label || unitId}</span><code>{unitId}</code></li>
-          })}</ul>
-        </details>}
-        <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
-          {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
-            <TableCell><strong>{item.goal}</strong></TableCell>
-            <TableCell>{item.matched ? '是' : '否'}</TableCell>
-            <TableCell>{item.evidence_count}</TableCell>
-            <TableCell>{item.generated_question_count}</TableCell>
-            <TableCell>{item.duplicate_question_count ?? 0}</TableCell>
-            <TableCell>{item.unsupported_question_count ?? 0}</TableCell>
-            <TableCell>{item.supported_sample_count}</TableCell>
-            <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
-          </TableRow>)}
-          {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
-        </DataTable>
-        {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
+        <details className="generation-coverage-details">
+          <summary>覆盖详情 · {generationResult.covered_coverage_unit_ids?.length ?? 0} / {generationResult.candidate_coverage_units?.length ?? 0} 个关系单元，{generationResult.uncovered_coverage_unit_ids?.length ?? 0} 个未覆盖</summary>
+          <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
+          <div className="provenance-line">停止原因：{generationResult.stop_reason || '服务端未返回'} · 未覆盖配置目标：{generationResult.uncovered_goals?.length ? generationResult.uncovered_goals.join('、') : '无'}</div>
+          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
+          {!!generationResult.uncovered_coverage_unit_ids?.length && <div className="coverage-uncovered">
+            <h3>未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</h3>
+            <ul>{generationResult.uncovered_coverage_unit_ids.map((unitId) => {
+              const unit = generationResult.candidate_coverage_units?.find((candidate) => candidate.unit_id === unitId)
+              return <li key={unitId}><span>{unit?.label || unitId}</span><code>{unitId}</code></li>
+            })}</ul>
+          </div>}
+          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
+            {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
+              <TableCell><strong>{item.goal}</strong></TableCell>
+              <TableCell>{item.matched ? '是' : '否'}</TableCell>
+              <TableCell>{item.evidence_count}</TableCell>
+              <TableCell>{item.generated_question_count}</TableCell>
+              <TableCell>{item.duplicate_question_count ?? 0}</TableCell>
+              <TableCell>{item.unsupported_question_count ?? 0}</TableCell>
+              <TableCell>{item.supported_sample_count}</TableCell>
+              <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
+            </TableRow>)}
+            {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
+          </DataTable>
+          {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
+        </details>
       </section> : <div className="empty-state">生成任务完成后，覆盖报告和来源信息会显示在这里。</div>}
         </TabsContent>
         <TabsContent value="tasks" forceMount>
           <section className="panel page-panel">
-            <div className="panel-heading"><div><h2>生成任务</h2><p>任务列表遵循当前账户的图谱范围权限</p></div></div>
+            <div className="panel-heading"><div><h2>生成任务</h2></div></div>
             {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
-            <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态']}>
-              {generationTaskState.loading && <EmptyRow colSpan={7}>正在读取任务状态…</EmptyRow>}
-              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell></TableRow>)}
-              {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={7}>当前授权范围内没有生成任务。</EmptyRow>}
+            <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态', '详情']}>
+              {generationTaskState.loading && <EmptyRow colSpan={8}>正在读取任务状态…</EmptyRow>}
+              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell><TableCell><IconButton icon={<Eye size={15} />} aria-label={`查看任务 ${task.task_id} 详情`} title="查看任务详情" variant="tertiary" onClick={() => openGenerationTaskDetails(task.task_id)} /></TableCell></TableRow>)}
+              {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={8}>当前授权范围内没有生成任务。</EmptyRow>}
             </DataTable>
           </section>
         </TabsContent>
       </Tabs>
+      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={() => setGenerationTaskDetail({ open: false, loading: false, error: '', taskId: '', task: null, samples: [] })}>
+        {generationTaskDetail.loading && <div className="loading-state">正在读取任务详情…</div>}
+        {generationTaskDetail.error && <Callout variant="danger" title="任务详情不可用" description={generationTaskDetail.error} />}
+        {generationTaskDetail.task && <div className="generation-task-detail">
+          <div className="generation-task-facts">
+            <div><span>状态</span><StatusTag status={generationTaskDetail.task.status} /></div>
+            <div><span>任务类型</span><strong>{generationTaskDetail.task.task_type}</strong></div>
+            <div><span>图谱范围</span><strong>{generationTaskDetail.task.graph_scope}</strong></div>
+            <div><span>场景快照</span><strong>{generationTaskDetail.task.scenario_id} · v{generationTaskDetail.task.scenario_snapshot_version}</strong></div>
+            <div><span>进度</span><strong>{generationTaskDetail.task.progress}%</strong></div>
+            <div><span>样本数</span><strong>{generationTaskDetail.samples.length}</strong></div>
+          </div>
+          {generationTaskDetail.task.error && <Callout variant="danger" title="任务错误" description={generationTaskDetail.task.error} />}
+          <DataTable headers={['样本 ID', '问题', '状态']}>
+            {generationTaskDetail.samples.map((sample) => <TableRow key={sample.sample_id}><TableCell>{sample.sample_id}</TableCell><TableCell><span className="task-sample-question">{sample.question}</span></TableCell><TableCell><StatusTag status={sample.status} /></TableCell></TableRow>)}
+            {!generationTaskDetail.samples.length && <EmptyRow colSpan={3}>该任务尚未生成样本。</EmptyRow>}
+          </DataTable>
+        </div>}
+      </Modal>}
     </>
   }
 
@@ -2450,12 +2490,7 @@ function App() {
     const isSystemAdmin = identity?.roles?.includes('system_admin')
     return <>
       <PageHeader eyebrow="工作区管理" title="系统设置" />
-      <section className="panel settings-panel"><div className="panel-heading"><div><h2>连接状态</h2></div></div>
-        <div className="setting-row"><KeyRound size={17} /><div><strong>业务账户</strong><small>{identity?.subject ?? '尚未验证身份'}</small></div><StatusTag status={tokenPresent ? 'completed' : 'not_started'} label={tokenPresent ? '已验证' : '未连接'} /></div>
-        <div className="setting-row"><Database size={17} /><div><strong>Graphiti 图谱</strong><small>文档摄取和授权范围内的主题检索已接入</small></div><StatusTag status="completed" label="已接入" /></div>
-        <div className="setting-row"><HardDrive size={17} /><div><strong>文档存储</strong><small>开发环境使用持久化容器卷</small></div><StatusTag status="not_started" label="本地卷" /></div>
-        <div className="setting-row"><ShieldCheck size={17} /><div><strong>数据范围</strong><small>来源与场景版本记录已接入</small></div><StatusTag status="completed" label="已启用" /></div>
-      </section>
+      {!isSystemAdmin && <Callout variant="warning" title="无系统设置权限" description="当前账号不能管理用户与角色。" />}
       {isSystemAdmin && <section className="panel page-panel">
         <div className="panel-heading"><div><h2>用户与角色</h2></div><div className="page-actions"><IconButton icon={<RefreshCw size={15} />} aria-label="刷新用户" title="刷新用户" variant="secondary" onClick={reloadUsers} /><Button variant="primary" size="small" iconLeft={<Plus size={15} />} onClick={() => openUserForm()}>创建用户</Button></div></div>
         {usersState.error && <div className="graph-feedback"><Callout variant="danger" title="用户读取失败" description={usersState.error} /></div>}
@@ -3261,7 +3296,7 @@ function DocumentDetailView({
         {canEnrich && pageNeedsEnrichment(selectedPage) && <Button variant="secondary" size="small" onClick={selectCurrentPage}>选择本页</Button>}
       </div>
       <div className="page-content-columns">
-        <article className="page-content-block"><h4>页面文本</h4><pre>{selectedPage.text || '本页未提取到可显示文本。'}</pre></article>
+        <article className="page-content-block"><h4>页面文本</h4><pre>{selectedPage.layout_items?.length ? selectedPage.layout_items.map((item) => item.text).join('\n\n') : selectedPage.text || '本页未提取到可显示文本。'}</pre></article>
         <article className="page-content-block"><h4>图像描述</h4><pre>{selectedPage.image_description || '本页尚无图像描述。'}</pre></article>
       </div>
       <div className="page-image-preview-block">

@@ -249,7 +249,7 @@ def test_chunk_source_blocks_uses_exact_overlap_and_balances_short_tail() -> Non
     assert chunks[1].source_locators[0].char_start == 100 + len(chunks[0].text) - 32
 
 
-def test_chunk_source_blocks_reduces_overlap_for_short_structure_tail() -> None:
+def test_chunk_source_blocks_does_not_overlap_across_structures() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     section_path = ('Chapter One',)
     blocks = [
@@ -299,14 +299,9 @@ def test_chunk_source_blocks_reduces_overlap_for_short_structure_tail() -> None:
 
     assert len(chunks) == 2
     assert all(len(chunk.text) <= 256 for chunk in chunks)
-    assert chunks[1].overlap_characters == 25
+    assert chunks[1].overlap_characters == 0
     assert chunks[1].text.endswith('B' * 50)
-    overlap_locator = next(
-        locator
-        for locator in chunks[1].source_locators
-        if locator.block_start == 0 and locator.char_start is not None
-    )
-    assert (overlap_locator.char_start, overlap_locator.char_end) == (186, 211)
+    assert not any(locator.block_start == 0 for locator in chunks[1].source_locators)
     assert any(
         locator.table_index == 0 and locator.char_start == 211 and locator.char_end == 261
         for locator in chunks[1].source_locators

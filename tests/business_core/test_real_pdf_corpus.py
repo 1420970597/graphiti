@@ -259,13 +259,13 @@ def test_recursive_chunking_preserves_real_sheffield_evidence_and_physical_page_
             group_id='sheffield-chunking-real-data',
             display_name='Real PDF chunking validation',
         ),
-        parser_version='pymupdf-structure-v2',
+        parser_version='pymupdf-structure-v3',
         max_characters=4_000,
         overlap_characters=400,
     )
 
     assert len(pages) == 170
-    assert len(chunks) == 48
+    assert len(chunks) == 42
     assert {chunk.chunking_strategy_version for chunk in chunks} == {CHUNKING_STRATEGY_VERSION}
     assert '谢菲尔德' not in page_text[67]
     assert '空中目标是友军直升机' in page_text[72]
@@ -294,3 +294,52 @@ def test_recursive_chunking_preserves_real_sheffield_evidence_and_physical_page_
             chunk.page_end - chunk.page_start <= 5 and len(chunk.text) <= 4_000
             for chunk in supporting_chunks
         )
+
+
+@pytest.mark.real_data
+def test_real_pdf_table_rows_keep_cells_together_with_table_provenance() -> None:
+    pdf_path = CORPUS_ROOT / '《水面舰艇编队作战运筹分析》.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    assert (
+        sha256_bytes(pdf_bytes)
+        == 'b2cef01f96403defed82ec4e861b3f86687f448d6ad08f22bbdb1dd08dc04bbf'
+    )
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+    page = pages[162]
+    table_items = [item for item in page.layout_items if item.kind == 'table_row']
+    target_row = next(item for item in table_items if 'P_{s}' in item.text)
+
+    assert len(table_items) == 6
+    assert (
+        '含义说明: 对潜搜索概率，即水面舰艇编队通过声呐、声呐浮标等手段发现潜艇的概率'
+        in target_row.text
+    )
+    assert '对应章节参考: 第八章 8.2 对潜搜索方法（如被动声呐搜索概率模型）' in target_row.text
+    assert not any('P_{s}' in text for text in page.text_blocks)
+
+    blocks = source_blocks_from_pages(pages)
+    source_row = next(
+        block for block in blocks if block.locator.page_start == 163 and 'P_{s}' in block.text
+    )
+    assert source_row.block_type == 'table_row'
+    assert source_row.locator.kind == 'table_row'
+    assert source_row.locator.table_index is not None
+    assert source_row.locator.row_index == 0
+
+    chunks = chunk_pages(
+        pages,
+        scope=CorpusScope(
+            corpus_id='fleet-table-real-data',
+            group_id='fleet-table-real-data',
+            display_name='Real PDF table validation',
+        ),
+        parser_version='pymupdf-structure-v3',
+    )
+    table_chunk = next(chunk for chunk in chunks if 'P_{s}' in chunk.text)
+    assert source_row.text in table_chunk.text
+    assert source_row.locator in table_chunk.source_locators
+    assert all(
+        locator.page_start == 163
+        for locator in table_chunk.source_locators
+        if locator.kind == 'table_row'
+    )

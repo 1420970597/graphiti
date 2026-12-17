@@ -373,8 +373,16 @@ class DocumentStore:
                         return document, False
                     raise RuntimeError('page changed while enrichment was running; retry available')
 
-                if page.text != current_page.text and page.text_blocks == current_page.text_blocks:
-                    page = page.model_copy(update={'text_blocks': ()})
+                if page.text != current_page.text:
+                    layout_updates = {}
+                    if page.text_blocks == current_page.text_blocks:
+                        layout_updates['text_blocks'] = ()
+                    if page.layout_regions == current_page.layout_regions:
+                        layout_updates['layout_regions'] = ()
+                    if page.layout_items == current_page.layout_items or not page.layout_items:
+                        layout_updates['layout_items'] = ()
+                    if layout_updates:
+                        page = page.model_copy(update=layout_updates)
 
                 pages = list(document.pages)
                 pages[page_index] = page

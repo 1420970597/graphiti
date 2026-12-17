@@ -294,7 +294,7 @@ async def register_document(
             raise HTTPException(
                 status_code=415, detail='file extension and PDF content do not match'
             )
-        parser_version = 'pymupdf-structure-v2'
+        parser_version = 'pymupdf-structure-v3'
         try:
             parser = PyMuPdfPageParser()
             pages = await run_in_threadpool(parser.parse, content, document_id=document_id)

@@ -86,10 +86,11 @@
     "source_verified_on_physical_page": 72
   },
   "recursive_boundaries_v2_reparse": {
-    "parser_version": "pymupdf-structure-v2",
+    "parser_version": "pymupdf-structure-v3",
+    "pymupdf_version": "2.2",
     "chunking_strategy_version": "recursive-boundaries-v2",
     "physical_page_count": 170,
-    "chunk_count": 48,
+    "chunk_count": 42,
     "chunk_max_characters": 4000,
     "chunk_overlap_characters": 400,
     "fact_chunks": [

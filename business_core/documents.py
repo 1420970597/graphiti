@@ -125,6 +125,25 @@ class DocumentManifest(BaseModel):
         return self
 
 
+class PdfLayoutItem(BaseModel):
+    """A reading-order item extracted from a PDF page."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal['text', 'table_row']
+    text: str = Field(min_length=1)
+    table_index: int | None = Field(default=None, ge=0)
+    row_index: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode='after')
+    def validate_table_identity(self) -> PdfLayoutItem:
+        if self.kind == 'table_row' and (self.table_index is None or self.row_index is None):
+            raise ValueError('table rows require table and row indexes')
+        if self.kind == 'text' and (self.table_index is not None or self.row_index is not None):
+            raise ValueError('text layout items cannot include table indexes')
+        return self
+
+
 class PageContent(BaseModel):
     """Page-level parser output, including OCR and image interpretation state."""
 
@@ -140,6 +159,7 @@ class PageContent(BaseModel):
     enrichment_model_id: str | None = Field(default=None, max_length=200)
     layout_regions: tuple[str, ...] = ()
     text_blocks: tuple[str, ...] = ()
+    layout_items: tuple[PdfLayoutItem, ...] = ()
 
     @field_validator('text', 'image_description')
     @classmethod
@@ -436,15 +456,23 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
         )
         section_stack: list[str] = []
         sequence = 0
+        document_table_indexes: dict[tuple[int, int], int] = {}
+        next_table_index = 0
         for page in ordered_pages:
-            regions = (
-                page.text_blocks
-                or page.layout_regions
-                or tuple(
-                    value.strip() for value in re.split(r'\n\s*\n', page.text) if value.strip()
+            layout_items = page.layout_items or tuple(
+                PdfLayoutItem(kind='text', text=region)
+                for region in (
+                    page.text_blocks
+                    or page.layout_regions
+                    or tuple(
+                        value.strip() for value in re.split(r'\n\s*\n', page.text) if value.strip()
+                    )
                 )
+                if region.strip()
             )
+            regions = tuple(item.text for item in layout_items)
             for region_index, region in enumerate(regions):
+                item = layout_items[region_index]
                 text = region.replace('\x00', '').strip()
                 if not text:
                     continue
@@ -456,10 +484,13 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                     or (region_index < 2 or region_index >= len(regions) - 2)
                     and _is_pdf_page_number(normalized)
                 )
-                segments: list[tuple[str, int, int, Literal['paragraph', 'heading']]] = [
-                    (text, 0, len(text), 'paragraph')
-                ]
-                if not is_boilerplate:
+                default_block_type: Literal['paragraph', 'heading', 'table_row'] = (
+                    'table_row' if item.kind == 'table_row' else 'paragraph'
+                )
+                segments: list[
+                    tuple[str, int, int, Literal['paragraph', 'heading', 'table_row']]
+                ] = [(text, 0, len(text), default_block_type)]
+                if not is_boilerplate and item.kind == 'text':
                     heading_split = _split_pdf_heading(text)
                     if heading_split is not None:
                         heading_text, heading_end, body_text = heading_split
@@ -487,6 +518,13 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                         'text_block',
                         'boilerplate',
                     ] = 'boilerplate' if is_boilerplate else source_block_type
+                    table_index = None
+                    if item.kind == 'table_row':
+                        table_key = (page.page_number, item.table_index or 0)
+                        if table_key not in document_table_indexes:
+                            document_table_indexes[table_key] = next_table_index
+                            next_table_index += 1
+                        table_index = document_table_indexes[table_key]
                     blocks.append(
                         DocumentSourceBlock(
                             block_id=f'{document_id}:pdf:{page.page_number}:{sequence}',
@@ -496,7 +534,7 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                             sequence=sequence,
                             section_path=tuple(section_stack),
                             locator=SourceLocator(
-                                kind='pdf_page',
+                                kind='table_row' if item.kind == 'table_row' else 'pdf_page',
                                 block_start=sequence,
                                 block_end=sequence,
                                 page_start=page.page_number,
@@ -504,6 +542,8 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                                 char_start=char_start,
                                 char_end=char_end,
                                 section_path=tuple(section_stack),
+                                table_index=table_index,
+                                row_index=item.row_index,
                                 enrichment_model_ids=(page.enrichment_model_id,)
                                 if page.enrichment_model_id
                                 else (),
@@ -1047,7 +1087,14 @@ def chunk_source_blocks(
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
             core_body = body(parts)
-            if previous_group is not None and _same_chunk_section(previous_group[0], section):
+            if (
+                previous_group is not None
+                and _same_chunk_section(previous_group[0], section)
+                and previous_group[1]
+                and parts
+                and _structure_boundary_key(previous_group[1][-1][1])
+                == _structure_boundary_key(parts[0][1])
+            ):
                 overlap_limit = min(overlap, len(core_body) // 2)
                 overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap_limit)
             content = '\n'.join(part for part in (overlap_text, core_body) if part)

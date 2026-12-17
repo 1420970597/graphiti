@@ -7,7 +7,7 @@ from collections.abc import Callable
 from io import BytesIO
 from typing import Protocol
 
-from business_core.documents import PageContent
+from business_core.documents import PageContent, PdfLayoutItem
 
 
 class PageEnricher(Protocol):
@@ -151,9 +151,13 @@ class PyMuPdfPageParser:
                     page_png=page_png,
                     has_embedded_images=has_embedded_images,
                 )
+                text_blocks, layout_items = _extract_pdf_layout(page, extracted_text)
                 pages.append(
                     page_content.model_copy(
-                        update={'text_blocks': _extract_text_blocks(page, extracted_text)}
+                        update={
+                            'text_blocks': text_blocks,
+                            'layout_items': layout_items,
+                        }
                     )
                 )
             return pages
@@ -263,12 +267,91 @@ def _has_visual_content(page: object) -> bool:
     )
 
 
-def _extract_text_blocks(page: object, fallback_text: str) -> tuple[str, ...]:
-    blocks = [
-        (float(block[1]), float(block[0]), block[4].strip())
+def _extract_pdf_layout(
+    page: object, fallback_text: str
+) -> tuple[tuple[str, ...], tuple[PdfLayoutItem, ...]]:
+    tables: list[tuple[object, list[list[str]], tuple[str, ...]]] = []
+    page_blocks = [
+        block
         for block in page.get_text('blocks')  # type: ignore[union-attr]
         if len(block) > 6 and isinstance(block[4], str) and block[4].strip() and block[6] == 0
     ]
-    if blocks:
-        return tuple(text for _, _, text in sorted(blocks))
-    return tuple(value.strip() for value in re.split(r'\n\s*\n', fallback_text) if value.strip())
+    # Table recognition is costly. Most prose pages have neither drawing rules nor enough
+    # independent blocks to contain a structured table.
+    if len(page_blocks) >= 12 and len(page.get_drawings()) >= 4:  # type: ignore[union-attr]
+        try:
+            table_finder = page.find_tables()  # type: ignore[union-attr]
+            for table in table_finder.tables:
+                headers = tuple(_normalize_cell(value) for value in table.header.names)
+                raw_rows = [[_normalize_cell(value) for value in row] for row in table.extract()]
+                if headers and raw_rows and tuple(raw_rows[0]) == headers:
+                    raw_rows = raw_rows[1:]
+                    source_rows = table.rows[1:]
+                else:
+                    source_rows = table.rows
+                rows = [
+                    (source_row, cells)
+                    for source_row, cells in zip(source_rows, raw_rows, strict=False)
+                    if any(cells)
+                ]
+                if rows:
+                    tables.append((table, rows, headers))
+        except (AttributeError, RuntimeError, ValueError):
+            tables = []
+
+    table_bounds = [
+        tuple(float(value) for value in table.bbox)
+        for table, _, _ in tables
+        if table.bbox is not None
+    ]
+    layout: list[tuple[float, float, PdfLayoutItem]] = []
+    text_blocks: list[tuple[float, float, str]] = []
+    for block in page_blocks:
+        x0, y0, x1, y1 = (float(value) for value in block[:4])
+        center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
+        if any(
+            left <= center_x <= right and top <= center_y <= bottom
+            for left, top, right, bottom in table_bounds
+        ):
+            continue
+        text = block[4].strip()
+        text_blocks.append((y0, x0, text))
+        layout.append((y0, x0, PdfLayoutItem(kind='text', text=text)))
+
+    for table_index, (_, rows, headers) in enumerate(tables):
+        for row_index, (source_row, cells) in enumerate(rows):
+            if headers and len(headers) == len(cells):
+                text = ' | '.join(
+                    f'{header}: {value}' for header, value in zip(headers, cells, strict=True)
+                )
+            else:
+                text = ' | '.join(cells)
+            row_bbox = source_row.bbox
+            layout.append(
+                (
+                    float(row_bbox[1]),
+                    float(row_bbox[0]),
+                    PdfLayoutItem(
+                        kind='table_row',
+                        text=text,
+                        table_index=table_index,
+                        row_index=row_index,
+                    ),
+                )
+            )
+
+    if not layout:
+        fallback_blocks = tuple(
+            value.strip() for value in re.split(r'\n\s*\n', fallback_text) if value.strip()
+        )
+        return fallback_blocks, tuple(
+            PdfLayoutItem(kind='text', text=value) for value in fallback_blocks
+        )
+    ordered_layout = tuple(item for _, _, item in sorted(layout, key=lambda entry: entry[:2]))
+    ordered_text = tuple(text for _, _, text in sorted(text_blocks))
+    return ordered_text, ordered_layout
+
+
+def _normalize_cell(value: object) -> str:
+    text = re.sub(r'\s+', ' ', str(value or '')).strip()
+    return re.sub(r'(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])', '', text)
