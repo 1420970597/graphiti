@@ -246,6 +246,10 @@ def test_real_pdf_toc_entries_with_chinese_page_numbers_are_excluded_from_chunks
 def test_recursive_chunking_preserves_real_sheffield_evidence_and_physical_page_numbers() -> None:
     pdf_path = CORPUS_ROOT / '《水面舰艇编队作战运筹分析》.pdf'
     pdf_bytes = pdf_path.read_bytes()
+    assert (
+        sha256_bytes(pdf_bytes)
+        == 'b2cef01f96403defed82ec4e861b3f86687f448d6ad08f22bbdb1dd08dc04bbf'
+    )
     pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
     page_text = {page.page_number: ''.join(page.text.split()) for page in pages}
     chunks = chunk_pages(
