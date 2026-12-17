@@ -1,0 +1,82 @@
+{
+  "evaluation_type": "single_query_full_book_retrieval_and_locator_baseline",
+  "graph_scope": "real-book-embedding-validation",
+  "query": "马岛战争中谢菲尔德号被飞鱼导弹击中并沉没的事件",
+  "document": {
+    "title": "《水面舰艇编队作战运筹分析》",
+    "file_name": "spec/舰队战术合集/《水面舰艇编队作战运筹分析》.pdf",
+    "file_sha256": "b2cef01f96403defed82ec4e861b3f86687f448d6ad08f22bbdb1dd08dc04bbf",
+    "page_count": 170,
+    "ingest_status": "completed"
+  },
+  "relevant_edges": [
+    {
+      "uuid": "e2cdc630-ef44-42de-9746-88c20402845f",
+      "rank": 1,
+      "predicate": "SANK",
+      "subject_name": "飞鱼导弹",
+      "object_name": "谢菲尔德号驱逐舰",
+      "fact": "原文第 67 页称，谢菲尔德号因误判目标而未及时启动防空系统，被飞鱼导弹击中沉没。",
+      "episode_uuid": "16743968-b3ab-5302-a4bd-3ee613912021",
+      "chunk_page_range": [66, 74],
+      "gold_locator_pages": [67, 67]
+    },
+    {
+      "uuid": "4e94da8c-dff3-442a-8a77-0a3f63660333",
+      "rank": 3,
+      "predicate": "SUNK_IN",
+      "subject_name": "谢菲尔德号驱逐舰",
+      "object_name": "马岛战争",
+      "fact": "原文第 93 页记载，谢菲尔德号遭飞鱼导弹命中并在约 10 小时后沉没。",
+      "episode_uuid": "0c0298f8-9721-5268-8610-06c0e9b1cf4f",
+      "chunk_page_range": [92, 98],
+      "gold_locator_pages": [93, 93]
+    },
+    {
+      "uuid": "d9d13675-09b7-4af2-9b4a-3f0d5ec47238",
+      "rank": 8,
+      "predicate": "HIT",
+      "subject_name": "飞鱼导弹",
+      "object_name": "谢菲尔德号驱逐舰",
+      "fact": "原文第 80 页记载，谢菲尔德号被飞鱼导弹击中。",
+      "episode_uuid": "93fb1bac-1adb-59c8-ae3a-c6c87a0f3c18",
+      "chunk_page_range": [79, 86],
+      "gold_locator_pages": [80, 80]
+    }
+  ],
+  "ranked_edge_uuids": [
+    "e2cdc630-ef44-42de-9746-88c20402845f",
+    "172e7a51-b951-45bf-a919-a48d42d3849c",
+    "4e94da8c-dff3-442a-8a77-0a3f63660333",
+    "84c0e5a8-edd2-4623-9ef3-77af5bb1e271",
+    "fa03d99a-d137-43c2-87e2-c31ffb1f0164",
+    "c6cc0081-0788-41da-a8df-94c6d109b1d7",
+    "e3150489-74a0-4d45-8147-e31e97b6627d",
+    "d9d13675-09b7-4af2-9b4a-3f0d5ec47238",
+    "17229bda-5ba5-4862-8a01-5c88d776afef",
+    "1b756a12-0788-4db9-a58b-bb3a0966456f"
+  ],
+  "search_trace": {
+    "path": "graph_service.business.graph_router.search_graph",
+    "result_count": 10,
+    "unverified_source_count": 0,
+    "evidence_source_count_by_relevant_edge": [1, 1, 1]
+  },
+  "preliminary_metrics": {
+    "query_count": 1,
+    "recall_at_1": 0.3333333333333333,
+    "recall_at_3": 0.6666666666666666,
+    "recall_at_5": 0.6666666666666666,
+    "recall_at_10": 1.0,
+    "mrr": 1.0,
+    "evidence_locator_hits": 3,
+    "evidence_locator_evaluated": 3,
+    "evidence_locator_hit_rate": 1.0
+  },
+  "limitations": [
+    "This is one query and three manually reviewed relevant edges from one real book; it does not establish corpus-wide retrieval or extraction accuracy.",
+    "The graph was ingested before recursive-boundaries-v2. Its source chunks span 7 to 9 physical pages while the cited facts occur on individual pages.",
+    "Locator hits measure page-range coverage only. They do not measure exact chunk boundaries or relation entailment.",
+    "A newly chunked and re-ingested copy must be evaluated separately before drawing conclusions about the current chunking strategy."
+  ]
+}

@@ -412,3 +412,76 @@ def test_real_cross_book_trace_retrieves_two_sources_through_one_shared_entity()
     assert report.evidence_locators.hits == baseline['evidence_locator_hits']
     assert report.evidence_locators.evaluated_relations == baseline['evidence_locator_evaluated']
     assert report.evidence_locators.hit_rate == baseline['evidence_locator_hit_rate']
+
+
+def test_real_full_book_trace_retrieval_metrics_expose_wide_legacy_locators() -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / 'spec' / 'graph_retrieval_full_book_trace.json'
+    )
+    fixture = json.loads(fixture_path.read_text(encoding='utf-8'))
+    document = fixture['document']
+    relevant_edges = fixture['relevant_edges']
+
+    def source_locator(pages: list[int]) -> EvidenceLocator:
+        return EvidenceLocator(
+            file_sha256=document['file_sha256'],
+            locator=SourceLocator(
+                kind='pdf_page',
+                page_start=pages[0],
+                page_end=pages[1],
+            ),
+        )
+
+    gold_relations = []
+    predicted_relations = []
+    for edge in relevant_edges:
+        gold_relations.append(
+            RelationTriple(
+                subject=edge['subject_name'],
+                predicate=edge['predicate'],
+                object=edge['object_name'],
+                evidence=(source_locator(edge['gold_locator_pages']),),
+            )
+        )
+        predicted_relations.append(
+            RelationTriple(
+                subject=edge['subject_name'],
+                predicate=edge['predicate'],
+                object=edge['object_name'],
+                evidence=(source_locator(edge['chunk_page_range']),),
+            )
+        )
+
+    retrieval = RetrievalCase(
+        query_id=fixture['query'],
+        relevant_source_ids=frozenset(edge['uuid'] for edge in relevant_edges),
+        ranked_source_ids=tuple(fixture['ranked_edge_uuids']),
+    )
+    assert document['page_count'] == 170
+    assert document['ingest_status'] == 'completed'
+    assert len(fixture['ranked_edge_uuids']) == fixture['search_trace']['result_count']
+    for edge in relevant_edges:
+        assert fixture['ranked_edge_uuids'][edge['rank'] - 1] == edge['uuid']
+
+    report = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=gold_relations,
+        predicted_relations=predicted_relations,
+        retrieval_cases=[retrieval],
+        recall_at=(1, 3, 5, 10),
+    )
+
+    baseline = fixture['preliminary_metrics']
+    assert report.retrieval.recall_at_k[1] == pytest.approx(baseline['recall_at_1'])
+    assert report.retrieval.recall_at_k[3] == pytest.approx(baseline['recall_at_3'])
+    assert report.retrieval.recall_at_k[5] == pytest.approx(baseline['recall_at_5'])
+    assert report.retrieval.recall_at_k[10] == pytest.approx(baseline['recall_at_10'])
+    assert report.retrieval.mean_reciprocal_rank == baseline['mrr']
+    assert report.evidence_locators.hits == baseline['evidence_locator_hits']
+    assert report.evidence_locators.evaluated_relations == baseline['evidence_locator_evaluated']
+    assert report.evidence_locators.hit_rate == baseline['evidence_locator_hit_rate']
+    assert all(
+        edge['chunk_page_range'][1] - edge['chunk_page_range'][0] + 1 >= 7
+        for edge in relevant_edges
+    )
