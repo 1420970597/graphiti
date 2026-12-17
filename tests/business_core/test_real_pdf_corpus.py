@@ -240,3 +240,53 @@ def test_real_pdf_toc_entries_with_chinese_page_numbers_are_excluded_from_chunks
     assert len(toc_blocks) >= 20
     assert all(block.block_type == 'boilerplate' for block in toc_blocks)
     assert all(not any(block.text in chunk.text for block in toc_blocks) for chunk in chunks)
+
+
+@pytest.mark.real_data
+def test_recursive_chunking_preserves_real_sheffield_evidence_and_physical_page_numbers() -> None:
+    pdf_path = CORPUS_ROOT / '《水面舰艇编队作战运筹分析》.pdf'
+    pdf_bytes = pdf_path.read_bytes()
+    pages = PyMuPdfPageParser().parse(pdf_bytes, document_id=sha256_bytes(pdf_bytes))
+    page_text = {page.page_number: ''.join(page.text.split()) for page in pages}
+    chunks = chunk_pages(
+        pages,
+        scope=CorpusScope(
+            corpus_id='sheffield-chunking-real-data',
+            group_id='sheffield-chunking-real-data',
+            display_name='Real PDF chunking validation',
+        ),
+        parser_version='pymupdf-structure-v2',
+        max_characters=4_000,
+        overlap_characters=400,
+    )
+
+    assert len(pages) == 170
+    assert len(chunks) == 48
+    assert {chunk.chunking_strategy_version for chunk in chunks} == {CHUNKING_STRATEGY_VERSION}
+    assert '谢菲尔德' not in page_text[67]
+    assert '空中目标是友军直升机' in page_text[72]
+    assert '未及时启动防空系统' in page_text[72]
+    assert '飞鱼' in page_text[72]
+    assert '10小时后沉没' in page_text[93]
+
+    for physical_page, evidence_text in {
+        72: '空中目标是友军直升机',
+        93: '10小时后沉没',
+    }.items():
+        supporting_chunks = [
+            chunk
+            for chunk in chunks
+            if evidence_text in ''.join(chunk.text.split())
+            and any(
+                locator.kind == 'pdf_page'
+                and locator.page_start is not None
+                and locator.page_end is not None
+                and locator.page_start <= physical_page <= locator.page_end
+                for locator in chunk.source_locators
+            )
+        ]
+        assert supporting_chunks
+        assert any(
+            chunk.page_end - chunk.page_start <= 5 and len(chunk.text) <= 4_000
+            for chunk in supporting_chunks
+        )

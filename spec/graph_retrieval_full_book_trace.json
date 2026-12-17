@@ -16,10 +16,10 @@
       "predicate": "SANK",
       "subject_name": "飞鱼导弹",
       "object_name": "谢菲尔德号驱逐舰",
-      "fact": "原文第 67 页称，谢菲尔德号因误判目标而未及时启动防空系统，被飞鱼导弹击中沉没。",
+      "fact": "PDF 物理页 72（书内印刷页码 68）记载，谢菲尔德号误将空中目标判断为友军直升机，未及时启动防空系统，被飞鱼导弹击中沉没。",
       "episode_uuid": "16743968-b3ab-5302-a4bd-3ee613912021",
       "chunk_page_range": [66, 74],
-      "gold_locator_pages": [67, 67]
+      "gold_locator_pages": [72, 72]
     },
     {
       "uuid": "4e94da8c-dff3-442a-8a77-0a3f63660333",
@@ -78,5 +78,34 @@
     "The graph was ingested before recursive-boundaries-v2. Its source chunks span 7 to 9 physical pages while the cited facts occur on individual pages.",
     "Locator hits measure page-range coverage only. They do not measure exact chunk boundaries or relation entailment.",
     "A newly chunked and re-ingested copy must be evaluated separately before drawing conclusions about the current chunking strategy."
-  ]
+  ],
+  "page_numbering_audit": {
+    "locator_scheme": "1-based physical PDF page index",
+    "manual_label_correction": "The first fact was previously labeled page 67 using the book's printed page number. The PDF physical page is 72; its printed page number is 68 on that page. The printed-page label 67 belongs to physical page 71, which starts the paragraph continued on physical page 72.",
+    "rendered_source_pages": [71, 72],
+    "source_verified_on_physical_page": 72
+  },
+  "recursive_boundaries_v2_reparse": {
+    "parser_version": "pymupdf-structure-v2",
+    "chunking_strategy_version": "recursive-boundaries-v2",
+    "physical_page_count": 170,
+    "chunk_count": 48,
+    "chunk_max_characters": 4000,
+    "chunk_overlap_characters": 400,
+    "fact_chunks": [
+      {
+        "physical_page": 72,
+        "supporting_text": "误将空中目标判断为友军直升机，未及时启动防空系统，被飞鱼导弹击中沉没。",
+        "chunk_page_range": [71, 76],
+        "chunk_characters": 3580
+      },
+      {
+        "physical_page": 93,
+        "supporting_text": "飞鱼反舰导弹命中谢菲尔德号，驱逐舰在10小时后沉没。",
+        "chunk_page_range": [88, 93],
+        "chunk_characters": 3592
+      }
+    ],
+    "scope": "isolated in-memory parse and chunking only; no graph or business database writes"
+  }
 }
