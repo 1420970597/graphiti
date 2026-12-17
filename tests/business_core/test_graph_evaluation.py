@@ -337,3 +337,78 @@ def test_real_single_query_retrieval_and_evidence_locator_baseline() -> None:
     assert report.evidence_locators.hits == baseline['evidence_locator_hits']
     assert report.evidence_locators.evaluated_relations == baseline['evidence_locator_evaluated']
     assert report.evidence_locators.hit_rate == baseline['evidence_locator_hit_rate']
+
+
+def test_real_cross_book_trace_retrieves_two_sources_through_one_shared_entity() -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / 'spec' / 'graph_retrieval_cross_book_trace.json'
+    )
+    fixture = json.loads(fixture_path.read_text(encoding='utf-8'))
+    relevant_edges = fixture['relevant_edges']
+    shared_entity = fixture['shared_entity']
+
+    assert len(relevant_edges) == 2
+    assert relevant_edges[0]['subject_uuid'] == shared_entity['uuid']
+    assert relevant_edges[1]['object_uuid'] == shared_entity['uuid']
+    assert relevant_edges[0]['subject_name'] == shared_entity['name']
+    assert relevant_edges[1]['object_name'] == shared_entity['name']
+
+    def source_locator(evidence: dict[str, object], key: str) -> EvidenceLocator:
+        pages = evidence[key]
+        assert isinstance(pages, list) and len(pages) == 2
+        return EvidenceLocator(
+            file_sha256=str(evidence['excerpt_sha256']),
+            locator=SourceLocator(
+                kind='pdf_page',
+                page_start=int(pages[0]),
+                page_end=int(pages[1]),
+            ),
+        )
+
+    gold_relations = []
+    predicted_relations = []
+    for edge in relevant_edges:
+        evidence = edge['evidence']
+        gold_relations.append(
+            RelationTriple(
+                subject=edge['subject_name'],
+                predicate=edge['predicate'],
+                object=edge['object_name'],
+                evidence=(source_locator(evidence, 'gold_locator_pages'),),
+            )
+        )
+        predicted_relations.append(
+            RelationTriple(
+                subject=edge['subject_name'],
+                predicate=edge['predicate'],
+                object=edge['object_name'],
+                evidence=(source_locator(evidence, 'predicted_locator_pages'),),
+            )
+        )
+
+    retrieval = RetrievalCase(
+        query_id=fixture['query'],
+        relevant_source_ids=frozenset(edge['uuid'] for edge in relevant_edges),
+        ranked_source_ids=tuple(fixture['ranked_edge_uuids']),
+    )
+    assert len(fixture['ranked_edge_uuids']) == fixture['search_trace']['result_count']
+    for edge in relevant_edges:
+        assert fixture['ranked_edge_uuids'][edge['rank'] - 1] == edge['uuid']
+
+    report = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=gold_relations,
+        predicted_relations=predicted_relations,
+        retrieval_cases=[retrieval],
+        recall_at=(1, 3, 5),
+    )
+
+    baseline = fixture['preliminary_metrics']
+    assert report.retrieval.recall_at_k[1] == baseline['recall_at_1']
+    assert report.retrieval.recall_at_k[3] == baseline['recall_at_3']
+    assert report.retrieval.recall_at_k[5] == baseline['recall_at_5']
+    assert report.retrieval.mean_reciprocal_rank == baseline['mrr']
+    assert report.evidence_locators.hits == baseline['evidence_locator_hits']
+    assert report.evidence_locators.evaluated_relations == baseline['evidence_locator_evaluated']
+    assert report.evidence_locators.hit_rate == baseline['evidence_locator_hit_rate']

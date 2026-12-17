@@ -1,0 +1,89 @@
+{
+  "evaluation_type": "single_query_cross_book_retrieval_and_evidence_baseline",
+  "graph_scope": "cross-book-real-data-e2e",
+  "query": "比较《舰队与近岸战斗》和《海军作战指南》中关于谢菲尔德号驱逐舰在马岛战争中被击沉的记载，返回两份书的相关关系与来源。",
+  "relevant_edges": [
+    {
+      "uuid": "5d0408c0-ac19-4169-a313-d435b67dcfe3",
+      "rank": 1,
+      "predicate": "WAS_SUNK_WHILE_SERVING_AS_AIR_PICKET_DURING",
+      "fact": "谢菲尔德号驱逐舰在马岛战争期间担任防空哨舰而被击沉。",
+      "subject_uuid": "5a567c03-9141-4b0c-b7fa-3355b870f6e3",
+      "subject_name": "谢菲尔德号驱逐舰",
+      "object_uuid": "e6433d34-b564-451d-83f7-aff766467154",
+      "object_name": "马岛战争",
+      "evidence": {
+        "source_title": "海军作战指南（原书第39至40页）",
+        "original_filename": "spec/舰队战术合集/海军作战指南.pdf",
+        "original_sha256": "82e05ac0b98a425893662440dfb3b95391019e89ab4004439a7e900c4bc96231",
+        "original_physical_pages": [39, 40],
+        "excerpt_filename": "real-source-guide.pdf",
+        "excerpt_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+        "episode_uuid": "43aa56d2-87a1-555c-9973-76bc74220baf",
+        "episode_pages": [1, 2],
+        "gold_locator_pages": [1, 1],
+        "predicted_locator_pages": [1, 2]
+      }
+    },
+    {
+      "uuid": "6f9c41e2-aad2-474d-a913-b7827333bba0",
+      "rank": 3,
+      "predicate": "SANK",
+      "fact": "阿根廷空军的“超级军旗”攻击机搭载“飞鱼”反舰导弹，成功击沉英军的“谢菲尔德”号驱逐舰。",
+      "subject_uuid": "acb4ee20-3ee2-4445-aa5f-3b6177ef6316",
+      "subject_name": "阿根廷空军",
+      "object_uuid": "5a567c03-9141-4b0c-b7fa-3355b870f6e3",
+      "object_name": "谢菲尔德号驱逐舰",
+      "evidence": {
+        "source_title": "舰队与近岸战斗（原书第11至12页）",
+        "original_filename": "spec/舰队战术合集/《舰队与近岸战斗：从理论到实践》.pdf",
+        "original_sha256": "ba5e605cc8c6431507de3823943286bc14df2321f59e36c44694a66afb837ca2",
+        "original_physical_pages": [11, 12],
+        "excerpt_filename": "real-source-fleet.pdf",
+        "excerpt_sha256": "a46b6c62df6b283fffb23e35c38feec37587ddb3810dab643fec3d15e7c7d6f4",
+        "episode_uuid": "ebeaa1eb-f0e5-53d6-bfa0-49c82c0e684d",
+        "episode_pages": [1, 2],
+        "gold_locator_pages": [1, 1],
+        "predicted_locator_pages": [1, 2]
+      }
+    }
+  ],
+  "shared_entity": {
+    "uuid": "5a567c03-9141-4b0c-b7fa-3355b870f6e3",
+    "name": "谢菲尔德号驱逐舰"
+  },
+  "ranked_edge_uuids": [
+    "5d0408c0-ac19-4169-a313-d435b67dcfe3",
+    "9a06e7b6-8c30-45bb-98bd-e01fcc73d7d6",
+    "6f9c41e2-aad2-474d-a913-b7827333bba0",
+    "78016eeb-55bd-40dc-9be1-8f0d5750ada6",
+    "c6c8ef79-7b78-4500-ad06-e2ddb4772d48",
+    "be90aa65-f702-41fe-a2eb-cb3000c4d898",
+    "adf25fe5-904a-478f-a510-4263547a3e37",
+    "260ee32a-74c3-43c5-9341-b2b0b80518f8",
+    "3caead69-8905-4a00-8a30-0c14b9cdaa33",
+    "03bf402d-e913-4563-9c1d-d460bc124554"
+  ],
+  "search_trace": {
+    "path": "graph_service.business.graph_router.search_graph",
+    "result_count": 10,
+    "unverified_source_count": 0,
+    "evidence_source_count_by_relevant_edge": [1, 1]
+  },
+  "preliminary_metrics": {
+    "query_count": 1,
+    "recall_at_1": 0.5,
+    "recall_at_3": 1.0,
+    "recall_at_5": 1.0,
+    "mrr": 1.0,
+    "evidence_locator_hits": 2,
+    "evidence_locator_evaluated": 2,
+    "evidence_locator_hit_rate": 1.0
+  },
+  "limitations": [
+    "This trace uses two hand-verified relevant edges from two books for one query and does not establish general retrieval or extraction accuracy.",
+    "The shared Sheffield entity UUID joins separate relations. Each relation still has one source episode, so this does not demonstrate multi-source evidence aggregation onto one edge.",
+    "Locator hits mean the retrieved two-page excerpt range covers the annotated source page; they do not measure relation entailment or exact chunk boundaries.",
+    "The three excerpt chunks in this graph scope are too small to represent a full-book or large-corpus evaluation."
+  ]
+}
