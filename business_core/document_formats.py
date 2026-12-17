@@ -17,11 +17,9 @@ from pathlib import Path
 from typing import BinaryIO, Literal, cast
 from xml.etree import ElementTree
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from business_core.documents import DocumentSourceBlock, SourceLocator
-
-SourceFormat = Literal['doc', 'docx', 'txt', 'md', 'html']
+from business_core.documents import DocumentSourceBlock, SourceFormat, SourceLocator
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
 _DOCX_MAX_MEMBERS = 2_000
@@ -35,6 +33,8 @@ _NS = {'w': _W_NS}
 
 
 class ParsedTextDocument(BaseModel):
+    """Parsed non-PDF content with block-based provenance locations."""
+
     model_config = ConfigDict(frozen=True)
 
     source_format: SourceFormat
@@ -42,6 +42,17 @@ class ParsedTextDocument(BaseModel):
     text_encoding: str | None = None
     parser_version: str = Field(min_length=1, max_length=100)
     source_blocks: tuple[DocumentSourceBlock, ...] = ()
+
+    @model_validator(mode='after')
+    def validate_non_pdf_locations(self) -> ParsedTextDocument:
+        if self.source_format == 'pdf' or any(
+            block.locator.kind == 'pdf_page'
+            or block.locator.page_start is not None
+            or block.locator.page_end is not None
+            for block in self.source_blocks
+        ):
+            raise ValueError('non-PDF adapters must use structural block locators')
+        return self
 
 
 class DocumentParseError(ValueError):
@@ -58,7 +69,7 @@ def register_document_format_adapter(
     *,
     replace: bool = False,
 ) -> None:
-    """Register a non-PDF parser for one filename extension."""
+    """Register a non-PDF parser that returns structural, non-page locators."""
 
     normalized = extension.strip().lower()
     if not re.fullmatch(r'\.[a-z0-9]+', normalized) or normalized == '.pdf':
@@ -86,7 +97,12 @@ def parse_text_document(
     adapter = DOCUMENT_FORMAT_ADAPTERS.get(extension)
     if adapter is None:
         raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
-    return adapter(content, document_id)
+    try:
+        return adapter(content, document_id)
+    except ValidationError as error:
+        raise DocumentParseError(
+            'document parser returned an invalid format or source locator'
+        ) from error
 
 
 class _StructuredHtmlParser(HTMLParser):

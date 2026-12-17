@@ -10,14 +10,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 DOCUMENT_INTEGRITY_REPORT_VERSION = '2'
 MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
 LEGACY_CHUNKING_STRATEGY_VERSION = 'unversioned-legacy'
 CHUNKING_STRATEGY_VERSION = 'recursive-boundaries-v2'
+SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
 
 
 def sha256_bytes(content: bytes) -> str:
@@ -97,7 +105,7 @@ class DocumentManifest(BaseModel):
     source_url: str = Field(default='', max_length=2_000)
     authorization_note: str = Field(default='', max_length=2_000)
     language: str = Field(default='und', max_length=32)
-    source_format: Literal['pdf', 'doc', 'docx', 'txt', 'md', 'html'] = 'pdf'
+    source_format: SourceFormat = 'pdf'
     content_type: str = Field(default='application/pdf', max_length=200)
     text_encoding: str | None = Field(default=None, max_length=40)
     parser_version: str = Field(min_length=1, max_length=100)

@@ -9,12 +9,16 @@ from typing import cast
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
+from business_core import document_formats
+from business_core.document_formats import ParsedTextDocument
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
+    LEGACY_CHUNKING_STRATEGY_VERSION,
     CorpusScope,
     DocumentManifest,
-    LEGACY_CHUNKING_STRATEGY_VERSION,
+    DocumentSourceBlock,
     PageContent,
+    SourceLocator,
     chunk_pages,
     sha256_bytes,
 )
@@ -87,6 +91,70 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_job_queue, None)
     app.dependency_overrides.pop(_get_document_store, None)
     app.dependency_overrides.pop(get_business_principal, None)
+
+
+@pytest.mark.asyncio
+async def test_document_format_list_reflects_registered_extensions(client, monkeypatch):
+    monkeypatch.setattr(
+        documents_router_module,
+        'supported_document_extensions',
+        lambda: frozenset({'.pdf', '.custom'}),
+    )
+
+    response = await client.get('/api/v1/documents/formats')
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {'extensions': ['.custom', '.pdf']}
+
+
+@pytest.mark.asyncio
+async def test_custom_paged_adapter_is_rejected_before_document_registration(client, monkeypatch):
+    def parse_paged(content: bytes, document_id: str) -> ParsedTextDocument:
+        return ParsedTextDocument(
+            source_format='custom',
+            content_type='application/x-custom',
+            parser_version='custom-format-v1',
+            source_blocks=(
+                DocumentSourceBlock(
+                    block_id=f'{document_id}:block:0',
+                    document_id=document_id,
+                    block_type='paragraph',
+                    text='A source paragraph.',
+                    sequence=0,
+                    locator=SourceLocator(
+                        kind='paragraph',
+                        block_start=0,
+                        block_end=0,
+                        page_start=1,
+                        page_end=1,
+                    ),
+                ),
+            ),
+        )
+
+    monkeypatch.setitem(document_formats.DOCUMENT_FORMAT_ADAPTERS, '.paged', parse_paged)
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('source.paged', b'paged content', 'application/x-custom')},
+    )
+    registered = await client.get('/api/v1/documents?corpus_id=public-books')
+
+    assert response.status_code == 422, response.text
+    assert (
+        response.json()['detail'] == 'document parser returned an invalid format or source locator'
+    )
+    assert registered.status_code == 200
+    assert registered.json() == []
+
+
+@pytest.mark.asyncio
+async def test_document_format_list_requires_an_authenticated_principal(client):
+    app.dependency_overrides.pop(get_business_principal, None)
+
+    response = await client.get('/api/v1/documents/formats')
+
+    assert response.status_code == 401
 
 
 def _text_pdf() -> bytes:

@@ -24,6 +24,7 @@ from business_core.documents import (
     DocumentManifest,
     DocumentSourceBlock,
     PageContent,
+    SourceFormat,
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
@@ -285,7 +286,7 @@ async def register_document(
     scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
     pages: list[PageContent] = []
     source_blocks: list[DocumentSourceBlock]
-    source_format: Literal['pdf', 'doc', 'docx', 'txt', 'md', 'html'] = 'pdf'
+    source_format: SourceFormat = 'pdf'
     text_encoding: str | None = None
     declared_page_count = 0
     if extension == '.pdf':
@@ -376,6 +377,11 @@ async def register_document(
         storage_path.unlink(missing_ok=True)
         raise HTTPException(status_code=409, detail=f'duplicate document: {saved.document_id}')
     return _summary(saved)
+
+
+@router.get('/documents/formats', response_model=dict[str, list[str]])
+async def list_document_formats() -> dict[str, list[str]]:
+    return {'extensions': sorted(supported_document_extensions())}
 
 
 @router.get('/documents', response_model=list[DocumentSummary])

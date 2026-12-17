@@ -37,6 +37,10 @@ import {
   isCurrentChunkProfileRequest,
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
+import {
+  isSupportedDocumentFileName,
+  normalizeSupportedExtensions,
+} from './document-formats.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
 import {
   isJsonObject,
@@ -369,6 +373,9 @@ function App() {
   const graphReviewRequest = useRef(0)
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentSaving, setDocumentSaving] = useState(false)
+  const [documentFormats, setDocumentFormats] = useState([])
+  const [documentFormatsLoading, setDocumentFormatsLoading] = useState(false)
+  const [documentFormatsError, setDocumentFormatsError] = useState('')
   const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
   const [documentError, setDocumentError] = useState('')
   const [loginSaving, setLoginSaving] = useState(false)
@@ -1260,14 +1267,32 @@ function App() {
     }
   }
 
+  async function openDocumentDialog() {
+    setDocumentError('')
+    setDocumentFormatsError('')
+    setDocumentFormatsLoading(true)
+    setDocumentDialogOpen(true)
+    try {
+      const response = await documentsApi.formats()
+      const extensions = normalizeSupportedExtensions(response?.extensions)
+      if (!extensions.length) throw new Error('服务端未提供可用文档格式')
+      setDocumentFormats(extensions)
+    } catch (error) {
+      setDocumentFormats([])
+      setDocumentFormatsError(error.message)
+    } finally {
+      setDocumentFormatsLoading(false)
+    }
+  }
+
   async function uploadDocument(event) {
     event.preventDefault()
     const formData = new FormData(event.currentTarget)
     const file = formData.get('file')
     const supportedExtension = file instanceof File
-      && /\.(pdf|doc|docx|txt|md|html|htm)$/i.test(file.name)
+      && isSupportedDocumentFileName(file.name, documentFormats)
     if (!(file instanceof File) || !file.size || !supportedExtension) {
-      setDocumentError('请选择 PDF、DOC、DOCX、TXT、Markdown 或 HTML 文件。')
+      setDocumentError('请选择服务端支持的文档格式。')
       return
     }
     const chunkMinimum = Number(formData.get('chunk_min_characters'))
@@ -1995,7 +2020,7 @@ function App() {
     const graphProfileLocked = Boolean(extractionProfileMeta?.locked)
     return (
       <>
-        <PageHeader eyebrow="资料与知识" title="文档与图谱" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={() => { setDocumentError(''); setDocumentDialogOpen(true) }}>登记文档</Button>} />
+        <PageHeader eyebrow="资料与知识" title="文档与图谱" action={<Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
         <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
@@ -2159,7 +2184,7 @@ function App() {
         </Modal>}
         {documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)}>
           <form className="form-grid" onSubmit={uploadDocument}>
-            <Field label="文档文件"><Input name="file" type="file" accept=".pdf,.doc,.docx,.txt,.md,.html,.htm,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/html" required /></Field>
+            <Field label="文档文件"><Input name="file" type="file" accept={documentFormats.join(',')} disabled={documentFormatsLoading || !documentFormats.length} required /></Field>
             <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
             <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://" /></Field>
@@ -2170,8 +2195,9 @@ function App() {
               <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
               <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
             </div></details>
+            {documentFormatsError && <Callout variant="danger" title="文档格式列表不可用" description={documentFormatsError} />}
             {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
-            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
+            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving || documentFormatsLoading || !documentFormats.length}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
           </form>
         </Modal>}
       </>

@@ -13,6 +13,7 @@ from business_core.document_formats import (
     register_document_format_adapter,
     supported_document_extensions,
 )
+from business_core.documents import DocumentManifest, DocumentSourceBlock, SourceLocator
 
 
 def _docx_document() -> bytes:
@@ -234,8 +235,8 @@ def test_document_format_registry_drives_dynamic_dispatch_and_upload_allowlist(m
         assert content == b'custom content'
         assert document_id == 'book'
         return ParsedTextDocument(
-            source_format='txt',
-            content_type='text/plain',
+            source_format='custom',
+            content_type='application/x-custom',
             parser_version='custom-format-v1',
         )
 
@@ -243,12 +244,82 @@ def test_document_format_registry_drives_dynamic_dispatch_and_upload_allowlist(m
 
     assert '.custom' in supported_document_extensions()
     assert '.pdf' in supported_document_extensions()
-    assert parse_text_document('source.CUSTOM', b'custom content', document_id='book') == (
-        parse_custom(b'custom content', 'book')
+    parsed = parse_text_document('source.CUSTOM', b'custom content', document_id='book')
+    assert parsed == parse_custom(b'custom content', 'book')
+    manifest = DocumentManifest(
+        document_id='book',
+        file_name='source.custom',
+        file_sha256='c' * 64,
+        source_format=parsed.source_format,
+        content_type=parsed.content_type,
+        parser_version=parsed.parser_version,
+        page_count=0,
     )
+    assert manifest.model_dump(mode='json')['source_format'] == 'custom'
     with pytest.raises(ValueError, match='already registered'):
         register_document_format_adapter('.custom', parse_custom)
     with pytest.raises(ValueError, match='non-PDF'):
         register_document_format_adapter('.pdf', parse_custom)
     with pytest.raises(ValueError, match='dotted suffix'):
         register_document_format_adapter('custom', parse_custom)
+
+
+@pytest.mark.parametrize(
+    ('source_format', 'locator'),
+    [
+        (
+            'custom',
+            SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                page_start=1,
+                page_end=1,
+            ),
+        ),
+        (
+            'custom',
+            SourceLocator(kind='pdf_page', block_start=0, block_end=0),
+        ),
+        (
+            'pdf',
+            SourceLocator(kind='paragraph', block_start=0, block_end=0),
+        ),
+    ],
+)
+def test_non_pdf_adapters_must_return_structural_locators(
+    monkeypatch, source_format: str, locator: SourceLocator
+) -> None:
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {})
+
+    def parse_custom(content: bytes, document_id: str) -> ParsedTextDocument:
+        return ParsedTextDocument(
+            source_format=source_format,
+            content_type='application/x-custom',
+            parser_version='custom-format-v1',
+            source_blocks=(
+                DocumentSourceBlock(
+                    block_id='book:block:0',
+                    document_id='book',
+                    block_type='paragraph',
+                    text='A source paragraph.',
+                    sequence=0,
+                    locator=locator,
+                ),
+            ),
+        )
+
+    register_document_format_adapter('.custom', parse_custom)
+
+    with pytest.raises(DocumentParseError, match='invalid format or source locator'):
+        parse_text_document('source.custom', b'custom content', document_id='book')
+
+
+@pytest.mark.parametrize('source_format', ['Custom', 'bad format', 'x' * 33])
+def test_custom_source_format_must_be_a_bounded_lowercase_token(source_format: str) -> None:
+    with pytest.raises(ValueError):
+        ParsedTextDocument(
+            source_format=source_format,
+            content_type='application/x-custom',
+            parser_version='custom-format-v1',
+        )

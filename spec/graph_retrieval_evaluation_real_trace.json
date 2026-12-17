@@ -1,0 +1,70 @@
+{
+  "evaluation_type": "single_query_retrieval_and_evidence_locator_baseline",
+  "graph_scope": "cross-book-real-data-e2e",
+  "query": "马岛战争期间谢菲尔德号驱逐舰被击沉的事件",
+  "relevant_edge": {
+    "uuid": "5d0408c0-ac19-4169-a313-d435b67dcfe3",
+    "predicate": "WAS_SUNK_WHILE_SERVING_AS_AIR_PICKET_DURING",
+    "fact": "谢菲尔德号驱逐舰在马岛战争期间担任防空哨舰而被击沉。",
+    "subject_uuid": "5a567c03-9141-4b0c-b7fa-3355b870f6e3",
+    "subject_name": "Sheffield",
+    "object_uuid": "e6433d34-b564-451d-83f7-aff766467154",
+    "object_name": "Falklands War",
+    "rank": 2
+  },
+  "ranked_edge_uuids": [
+    "6f9c41e2-aad2-474d-a913-b7827333bba0",
+    "5d0408c0-ac19-4169-a313-d435b67dcfe3",
+    "839605de-1928-4c7b-b0ea-b9ef771fd782",
+    "53406c38-6bab-4f4f-b6f0-c678161cc36f",
+    "78b72f93-6367-40f6-8942-bd172d363065",
+    "176bf727-8901-4d8c-b897-0c07a49094d1",
+    "7d91afc0-0b6b-4cfc-bd39-4ecb5a11f0b2",
+    "84d0e49b-ef9d-463a-a808-2db5276d7a40"
+  ],
+  "search_trace": {
+    "path": "graph_service.business.graph_router.search_graph",
+    "result_count": 8,
+    "unverified_source_count": 0
+  },
+  "evidence": {
+    "original_filename": "spec/舰队战术合集/海军作战指南.pdf",
+    "original_sha256": "82e05ac0b98a425893662440dfb3b95391019e89ab4004439a7e900c4bc96231",
+    "original_physical_pdf_page": 39,
+    "printed_page": 38,
+    "verified_caption": "图 三十七：谢菲尔德号驱逐舰在马岛战争期间担任防空哨舰而被击沉",
+    "excerpt_filename": "real-source-guide.pdf",
+    "excerpt_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+    "excerpt_physical_pdf_page": 1,
+    "excerpt_maps_to_original_physical_page": 39,
+    "episode_uuid": "43aa56d2-87a1-555c-9973-76bc74220baf",
+    "episode_page_start": 1,
+    "episode_page_end": 2
+  },
+  "gold_evidence_locator": {
+    "file_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+    "page_start": 1,
+    "page_end": 1
+  },
+  "predicted_evidence_locator": {
+    "file_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+    "page_start": 1,
+    "page_end": 2
+  },
+  "preliminary_metrics": {
+    "query_count": 1,
+    "recall_at_1": 0.0,
+    "recall_at_3": 1.0,
+    "recall_at_5": 1.0,
+    "mrr": 0.5,
+    "evidence_locator_hits": 1,
+    "evidence_locator_evaluated": 1,
+    "evidence_locator_hit_rate": 1.0
+  },
+  "limitations": [
+    "This is one real query with one annotated relevant edge and cannot establish general retrieval quality.",
+    "The locator hit checks that the retrieved excerpt page range covers the verified caption page; it does not measure relation entailment or exact chunk boundaries.",
+    "No aggregate entity or relation precision, recall, or F1 claim is made from this trace.",
+    "A broader representative gold set requires domain review and multiple books, queries, entity cases, relation cases, and evidence annotations."
+  ]
+}

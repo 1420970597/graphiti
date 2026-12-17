@@ -263,6 +263,9 @@ export const usersApi = {
 }
 
 export const documentsApi = {
+  formats() {
+    return request('/documents/formats')
+  },
   list(corpusId = '') {
     const query = corpusId ? `?corpus_id=${encodeURIComponent(corpusId)}` : ''
     return request(`/documents${query}`)
