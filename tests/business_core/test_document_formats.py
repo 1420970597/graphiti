@@ -161,6 +161,29 @@ def test_html_preserves_sections_lists_tables_and_ignores_executable_content(
     assert all(block.locator.char_end >= block.locator.char_start for block in parsed.source_blocks)
 
 
+def test_html_preserves_image_alt_text_in_paragraph_and_table_cells() -> None:
+    source = (
+        '<h1>Fleet</h1><p>Chart <img src="chart.png" alt="Alpha supports Beta"> shown.</p>'
+        '<table><tr><td>Unit</td><td><img src="unit.png" alt="Screening vessel"></td></tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Fleet',
+        'Chart Alpha supports Beta shown.',
+        'Unit | Screening vessel',
+    ]
+    paragraph = parsed.source_blocks[1]
+    image_start = source.index('<img')
+    image_end = source.index('>', image_start) + 1
+    assert paragraph.locator.char_start <= image_start
+    assert paragraph.locator.char_end >= image_end
+    table_row = parsed.source_blocks[2]
+    assert table_row.locator.table_index == 0
+    assert table_row.locator.row_index == 0
+
+
 def test_markdown_recognizes_tables_without_outer_pipes() -> None:
     parsed = parse_text_document(
         'source.md',

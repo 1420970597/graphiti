@@ -229,13 +229,29 @@ class _StructuredHtmlParser(HTMLParser):
         self.row_index += 1
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
         if tag in self._IGNORED_TAGS:
             self.ignored_depth += 1
             return
         if self.ignored_depth:
             return
         offset = self._offset()
+        if tag == 'img':
+            alt_text = next((value for name, value in attrs if name.lower() == 'alt' and value), '')
+            normalized_alt_text = ' '.join(alt_text.split())
+            if normalized_alt_text:
+                tag_end = offset + len(self.get_starttag_text() or '')
+                if self.cell_parts is not None:
+                    self.cell_parts.append(normalized_alt_text)
+                    self.row_end = tag_end
+                else:
+                    if self.active_type is None:
+                        self.active_tag = None
+                        self.active_type = 'text_block'
+                        self.active_parts = []
+                        self.active_start = offset
+                    self.active_parts.append(normalized_alt_text)
+                    self.active_end = tag_end
+            return
         if tag == 'table':
             self._flush_block(end_offset=offset)
             self.table_index += 1

@@ -180,6 +180,7 @@ def profile_to_graphiti_arguments(
         'entity_types': entity_types or None,
         'edge_types': edge_types or None,
         'edge_type_map': edge_type_map or None,
+        'strict_edge_types': bool(edge_types),
         'custom_extraction_instructions': profile.custom_extraction_instructions or None,
         'identity_properties': identity_properties or None,
     }

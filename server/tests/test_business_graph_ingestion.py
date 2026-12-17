@@ -179,6 +179,7 @@ async def test_ingestion_passes_pinned_profile_to_graphiti() -> None:
         'A direct acquaintance relation.'
     )
     assert graphiti.add_episode_arguments['edge_type_map'] == {('Person', 'Person'): ['KNOWS']}
+    assert graphiti.add_episode_arguments['strict_edge_types'] is True
     assert graphiti.add_episode_arguments['custom_extraction_instructions'] == (
         'Extract explicitly stated relationships.'
     )

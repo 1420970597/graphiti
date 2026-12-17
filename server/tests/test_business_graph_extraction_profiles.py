@@ -91,16 +91,32 @@ def test_profile_compiles_to_graphiti_ontology_arguments() -> None:
         'entity_types',
         'edge_types',
         'edge_type_map',
+        'strict_edge_types',
         'custom_extraction_instructions',
         'identity_properties',
     }
     assert arguments['edge_type_map'] == {('Person', 'Organization'): ['AFFILIATED_WITH']}
+    assert arguments['strict_edge_types'] is True
     assert arguments['identity_properties'] == {'Person': ['canonical_id']}
     entity_type = arguments['entity_types']['Person']
     assert entity_type.model_fields['canonical_id'].annotation == (str | None)
     assert entity_type.__doc__ == 'A named person.'
     edge_type = arguments['edge_types']['AFFILIATED_WITH']
     assert edge_type.model_fields['role'].annotation == (str | None)
+
+
+def test_profile_without_edge_types_disables_strict_edge_filtering() -> None:
+    profile = GraphExtractionProfile.model_validate(
+        {
+            'entities': [{'name': 'Unit', 'properties': []}],
+            'custom_extraction_instructions': 'Extract units.',
+        }
+    )
+
+    arguments = profile_to_graphiti_arguments(profile)
+
+    assert arguments['edge_types'] is None
+    assert arguments['strict_edge_types'] is False
 
 
 def test_profile_hash_is_stable_and_sensitive_to_configuration() -> None:
