@@ -41,7 +41,7 @@ import {
   isSupportedDocumentFileName,
   normalizeSupportedExtensions,
 } from './document-formats.js'
-import { preserveReviewSampleSelection } from './review-sample-selection.js'
+import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
 import {
   isJsonObject,
   jsonValueType,
@@ -398,6 +398,7 @@ function App() {
   const jobsRef = React.useRef(jobs)
   const handledJobsRef = React.useRef(new Set())
   const [sampleFilter, setSampleFilter] = useState('')
+  const [sampleSearch, setSampleSearch] = useState('')
   const [samples, setSamples] = useState([])
   const [sampleState, setSampleState] = useState({ loading: false, error: '' })
   const [selectedSampleId, setSelectedSampleId] = useState('')
@@ -623,6 +624,16 @@ function App() {
     })
     return () => { active = false }
   }, [page, sampleFilter, tokenPresent])
+
+  const visibleReviewSamples = useMemo(
+    () => filterReviewSamples(samples, sampleSearch),
+    [samples, sampleSearch],
+  )
+
+  useEffect(() => {
+    if (page !== 'review' || sampleState.loading) return
+    setSelectedSampleId((current) => preserveReviewSampleSelection(visibleReviewSamples, current))
+  }, [page, sampleState.loading, visibleReviewSamples])
 
   useEffect(() => {
     if (page !== 'review' || !tokenPresent || !selectedSampleId) {
@@ -2124,7 +2135,7 @@ function App() {
                   <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
                   <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
                 </div>
-                <Callout variant={graphResults.unverified_source_count > 0 ? 'warning' : 'info'} title={graphResults.unverified_source_count > 0 ? '部分来源未通过校验' : '覆盖范围限制'} description={graphResults.unverified_source_count > 0 ? `有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。` : '该视图只统计当前检索词返回的内容，不能推断全图谱覆盖率。数据生成任务会按配置目标另行报告证据与问题覆盖。'} />
+              <Callout variant={graphResults.unverified_source_count > 0 || graphResults.candidate_limit_reached ? 'warning' : 'info'} title={graphResults.candidate_limit_reached ? '检索候选达到上限' : graphResults.unverified_source_count > 0 ? '部分来源未通过校验' : '覆盖范围限制'} description={graphResults.candidate_limit_reached ? `已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。` : graphResults.unverified_source_count > 0 ? `有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。` : '该视图只统计当前检索词返回的内容，不能推断全图谱覆盖率。数据生成任务会按配置目标另行报告证据与问题覆盖。'} />
                 <div className="graph-query-caption">检索主题：{graphResults.query}</div>
               </>}
             </section>
@@ -2298,18 +2309,18 @@ function App() {
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
       <div className="review-workspace">
       <section className="panel page-panel review-queue">
-        <div className="toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${samples.length} 条样本`}</span></div>
+        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${visibleReviewSamples.length} / ${samples.length} 条`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
-          {!sampleState.loading && !sampleState.error && samples.map((sample) => {
+          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample) => {
             const bestScore = sample.completions?.length ? Math.max(...sample.completions.map((item) => item.reward.total)) : null
             return <button type="button" aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
               <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
               <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScore === null ? '未评分' : `最高分 ${bestScore.toFixed(3)}`}</span>
             </button>
           })}
-          {!sampleState.loading && !sampleState.error && !samples.length && <div className="empty-state">当前没有匹配的样本。</div>}
+          {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
         </div>
       </section>
       {selectedSampleId && <section className="panel review-detail-panel">

@@ -342,6 +342,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .review-workspace { display: grid; grid-template-columns: minmax(270px, .34fr) minmax(0, .66fr); align-items: start; gap: 14px; }
 .review-queue, .review-detail-panel { min-width: 0; margin-bottom: 0; }
 .review-queue .toolbar { align-items: center; flex-wrap: wrap; }
+.review-queue-toolbar .field-control { flex: 0 1 170px; }
+.review-queue-toolbar .search-control { flex: 1 1 180px; }
+.review-queue-toolbar .toolbar-count { flex: 0 0 auto; }
 .review-queue-list { display: grid; max-height: min(68vh, 820px); overflow: auto; overscroll-behavior: contain; }
 .review-queue-item { display: grid; min-width: 0; gap: 7px; padding: 12px 14px; border: 0; border-bottom: 1px solid #e9eeeb; background: #fff; color: var(--ink); text-align: left; }
 .review-queue-item:hover { background: #f7faf8; }

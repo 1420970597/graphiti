@@ -517,6 +517,76 @@ async def test_graph_search_recovers_authorized_result_after_restricted_top_cand
 
 
 @pytest.mark.asyncio
+async def test_graph_search_expands_saturated_candidates_until_authorized_result(client):
+    class SaturatedGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, **kwargs):
+            candidate_limit = kwargs['limit']
+            self.search_limits.append(candidate_limit)
+            restricted_edges = [
+                SimpleNamespace(
+                    uuid=f'restricted-edge-{index}',
+                    group_id='public-books-graph',
+                    name='restricted_relation',
+                    fact=f'Restricted fact {index}',
+                    source_node_uuid=f'restricted-entity-{index}',
+                    target_node_uuid='entity-2',
+                    episodes=[f'private-episode-{index}'],
+                )
+                for index in range(100)
+            ]
+            authorized_edge = SimpleNamespace(
+                uuid='authorized-edge',
+                group_id='public-books-graph',
+                name=self.edge_name,
+                fact='Alpha connects to Beta',
+                source_node_uuid='entity-1',
+                target_node_uuid='entity-2',
+                episodes=[EPISODE_ID],
+            )
+            edges = (restricted_edges + [authorized_edge])[:candidate_limit]
+            return SimpleNamespace(
+                nodes=[
+                    SimpleNamespace(uuid='entity-1', name='Alpha', summary='', labels=[]),
+                    SimpleNamespace(uuid='entity-2', name='Beta', summary='', labels=[]),
+                ],
+                edges=edges,
+            )
+
+        async def get_episode(self, episode_id, graph_scope):
+            if episode_id.startswith('private-episode-'):
+                return SimpleNamespace(
+                    uuid=episode_id,
+                    group_id=graph_scope,
+                    episode_metadata={
+                        'document_id': 'private-document',
+                        'page_start': 2,
+                        'page_end': 2,
+                    },
+                    content='Restricted source excerpt',
+                )
+            return await super().get_episode(episode_id, graph_scope)
+
+    graphiti = SaturatedGraph()
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'Alpha relation', 'limit': 1},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [relation['uuid'] for relation in payload['relations']] == ['authorized-edge']
+    assert graphiti.search_limits == [4, 8, 16, 32, 64, 128]
+    assert payload['candidate_limit_reached'] is False
+    assert 'Restricted fact' not in response.text
+
+
+@pytest.mark.asyncio
 async def test_graph_search_omits_relation_with_any_unauthorized_source(client):
     class MixedSourceGraph(FakeGraphiti):
         async def search(self, **kwargs):

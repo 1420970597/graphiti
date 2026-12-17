@@ -27,7 +27,7 @@ from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.retrieval import authorization_search_candidate_limit
+from graph_service.business.retrieval import authorization_search_candidate_limits
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -686,12 +686,32 @@ class GenerationService:
             raise
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
+        evidence: list[EvidenceRef] = []
+        for candidate_limit in authorization_search_candidate_limits(limit):
+            evidence, saturated = await self._retrieve_candidates(
+                group_id,
+                query,
+                limit=limit,
+                candidate_limit=candidate_limit,
+            )
+            if not saturated:
+                break
+        return evidence
+
+    async def _retrieve_candidates(
+        self,
+        group_id: str,
+        query: str,
+        *,
+        limit: int,
+        candidate_limit: int,
+    ) -> tuple[list[EvidenceRef], bool]:
         self._check_cancelled()
         result = await self.graphiti.search(
             group_ids=[group_id],
             query=query,
             scope=[SearchScope.edges, SearchScope.episodes],
-            limit=authorization_search_candidate_limit(limit),
+            limit=candidate_limit,
         )
         self._check_cancelled()
         scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
@@ -777,7 +797,8 @@ class GenerationService:
         unique: dict[tuple[str, str], EvidenceRef] = {}
         for ref in evidence:
             unique[(ref.kind, ref.source_id)] = ref
-        return list(unique.values())
+        saturated = len(scoped_edges) >= candidate_limit and len(accepted_edge_ids) < limit
+        return list(unique.values()), saturated
 
     def _verified_episode_reference(self, episode: Any, group_id: str) -> EvidenceRef | None:
         return verified_episode_reference(

@@ -6,6 +6,7 @@ from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Query
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
+from graphiti_core.search.search_config import SearchResults
 from pydantic import BaseModel, Field, model_validator
 
 from graph_service.business.auth import (
@@ -19,7 +20,7 @@ from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.provenance import verified_episode_reference
-from graph_service.business.retrieval import authorization_search_candidate_limit
+from graph_service.business.retrieval import authorization_search_candidate_limits
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
@@ -106,6 +107,8 @@ class GraphSearchResult(BaseModel):
     relations: list[GraphRelation] = Field(default_factory=list)
     evidence_count: int
     unverified_source_count: int
+    candidate_limit_reached: bool = False
+    candidate_limit: int
     note: str
 
 
@@ -136,84 +139,45 @@ def _review_source_references(evidence: list[GraphEvidence]) -> list[EvidenceRef
     ]
 
 
-def authorize_graph_scope(
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
-    principal: BusinessPrincipalDep,
-) -> str:
-    require_graph_scope(principal, graph_scope)
-    return graph_scope
-
-
-@router.get('/graph/extraction-profile')
-async def get_graph_extraction_profile(
-    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
-    document_store: DocumentStoreDep,
-) -> dict[str, object]:
-    return _extraction_profile_response(document_store.get_graph_extraction_profile(graph_scope))
-
-
-@router.post(
-    '/graph/extraction-profile',
-    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
-)
-async def create_graph_extraction_profile(
-    request: GraphExtractionProfileRequest,
+async def _search_verified_relations(
+    *,
+    graphiti: ZepGraphiti,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-) -> dict[str, object]:
-    require_graph_scope(principal, request.graph_scope)
-    try:
-        result = document_store.create_graph_extraction_profile(
-            request.graph_scope, request.profile
-        )
-        return _extraction_profile_response(result)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    graph_scope: str,
+    query: str,
+    limit: int,
+) -> tuple[
+    SearchResults,
+    list[GraphEntity],
+    list[GraphRelation],
+    dict[str, str],
+    int,
+    bool,
+    int,
+]:
+    episode_cache: dict[str, GraphEvidence | None] = {}
+    result: SearchResults | None = None
+    relations: list[GraphRelation] = []
+    relation_fingerprints: dict[str, str] = {}
+    unverified_source_count = 0
+    visible_entity_ids: set[str] = set()
+    candidate_limit_reached = False
+    search_candidate_limit = 0
+    candidate_limits = authorization_search_candidate_limits(limit)
 
-
-def _extraction_profile_response(value: GraphExtractionProfileState) -> dict[str, object]:
-    history = value.get('history', [])
-    history_items = history if isinstance(history, list) else []
-    return {
-        'profile': value.get('profile'),
-        'version': value.get('profile_version'),
-        'sha256': value.get('profile_hash'),
-        'pinned': value.get('pinned', False),
-        'locked': value.get('locked', False),
-        'history': [
-            {
-                'version': item.get('version'),
-                'sha256': item.get('profile_hash'),
-                'created_at': item.get('created_at'),
-            }
-            for item in history_items
-            if isinstance(item, dict)
-        ],
-    }
-
-
-@router.get('/graph/search', response_model=GraphSearchResult)
-async def search_graph(
-    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
-    graphiti: ZepGraphitiDep,
-    document_store: DocumentStoreDep,
-    repository: BusinessRepositoryDep,
-    principal: BusinessPrincipalDep,
-    query: Annotated[str, Query(min_length=2, max_length=2_000)],
-    limit: Annotated[int, Query(ge=1, le=25)] = 10,
-) -> GraphSearchResult:
-    try:
+    for candidate_limit in candidate_limits:
+        search_candidate_limit = candidate_limit
         result = await graphiti.search(
             query=query,
             group_ids=[graph_scope],
             scope=[SearchScope.edges, SearchScope.nodes],
-            limit=authorization_search_candidate_limit(limit),
+            limit=candidate_limit,
         )
         entity_names = {node.uuid: node.name for node in result.nodes}
-        visible_entity_ids: set[str] = set()
-        relations: list[GraphRelation] = []
-        relation_fingerprints: dict[str, str] = {}
-        episode_cache: dict[str, GraphEvidence | None] = {}
+        relations = []
+        relation_fingerprints = {}
+        visible_entity_ids = set()
         unverified_source_count = 0
         scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
         for edge in scoped_edges:
@@ -301,16 +265,124 @@ async def search_graph(
                 )
             )
             relation_fingerprints[edge.uuid] = evidence_sha256
-        entities = [
-            GraphEntity(
-                uuid=node.uuid,
-                name=node.name,
-                summary='',
-                labels=node.labels,
-            )
-            for node in result.nodes
-            if node.uuid in visible_entity_ids
-        ]
+        candidate_limit_reached = (
+            len(relations) < limit
+            and len(scoped_edges) >= candidate_limit
+            and candidate_limit == candidate_limits[-1]
+        )
+        if (
+            len(relations) >= limit
+            or len(scoped_edges) < candidate_limit
+            or candidate_limit == candidate_limits[-1]
+        ):
+            break
+
+    if result is None:
+        raise RuntimeError('graph search returned no result')
+    entities = [
+        GraphEntity(
+            uuid=node.uuid,
+            name=node.name,
+            summary='',
+            labels=node.labels,
+        )
+        for node in result.nodes
+        if node.uuid in visible_entity_ids
+    ]
+    return (
+        result,
+        entities,
+        relations,
+        relation_fingerprints,
+        unverified_source_count,
+        candidate_limit_reached,
+        search_candidate_limit,
+    )
+
+
+def authorize_graph_scope(
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    principal: BusinessPrincipalDep,
+) -> str:
+    require_graph_scope(principal, graph_scope)
+    return graph_scope
+
+
+@router.get('/graph/extraction-profile')
+async def get_graph_extraction_profile(
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    document_store: DocumentStoreDep,
+) -> dict[str, object]:
+    return _extraction_profile_response(document_store.get_graph_extraction_profile(graph_scope))
+
+
+@router.post(
+    '/graph/extraction-profile',
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def create_graph_extraction_profile(
+    request: GraphExtractionProfileRequest,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> dict[str, object]:
+    require_graph_scope(principal, request.graph_scope)
+    try:
+        result = document_store.create_graph_extraction_profile(
+            request.graph_scope, request.profile
+        )
+        return _extraction_profile_response(result)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _extraction_profile_response(value: GraphExtractionProfileState) -> dict[str, object]:
+    history = value.get('history', [])
+    history_items = history if isinstance(history, list) else []
+    return {
+        'profile': value.get('profile'),
+        'version': value.get('profile_version'),
+        'sha256': value.get('profile_hash'),
+        'pinned': value.get('pinned', False),
+        'locked': value.get('locked', False),
+        'history': [
+            {
+                'version': item.get('version'),
+                'sha256': item.get('profile_hash'),
+                'created_at': item.get('created_at'),
+            }
+            for item in history_items
+            if isinstance(item, dict)
+        ],
+    }
+
+
+@router.get('/graph/search', response_model=GraphSearchResult)
+async def search_graph(
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    query: Annotated[str, Query(min_length=2, max_length=2_000)],
+    limit: Annotated[int, Query(ge=1, le=25)] = 10,
+) -> GraphSearchResult:
+    try:
+        (
+            _,
+            entities,
+            relations,
+            relation_fingerprints,
+            unverified_source_count,
+            candidate_limit_reached,
+            search_candidate_limit,
+        ) = await _search_verified_relations(
+            graphiti=graphiti,
+            document_store=document_store,
+            principal=principal,
+            graph_scope=graph_scope,
+            query=query,
+            limit=limit,
+        )
         saved_reviews = repository.get_graph_relation_reviews(
             graph_scope, [relation.uuid for relation in relations]
         )
@@ -345,6 +417,8 @@ async def search_graph(
         relations=relations,
         evidence_count=sum(len(relation.evidence) for relation in relations),
         unverified_source_count=unverified_source_count,
+        candidate_limit_reached=candidate_limit_reached,
+        candidate_limit=search_candidate_limit,
         note=(
             'Source identity, scope, and chunk provenance are checked. Relation meaning is not '
             'independently verified. Results show retrieved objects only, not full graph coverage.'
