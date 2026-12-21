@@ -116,10 +116,27 @@ services:
     volumes:
       - neo4j_dev_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "cypher-shell -u neo4j -p testpass 'RETURN 1' >/dev/null 2>&1"]
-      interval: 5s
+      test:
+        - CMD-SHELL
+        - >-
+          set -eu;
+          umask 077;
+          cfg=$$(mktemp /tmp/neo4j-health.XXXXXX);
+          trap 'rm -f "$$cfg"' EXIT INT TERM HUP;
+          auth="$${NEO4J_AUTH:?}";
+          case "$$auth" in */*) ;; *) exit 1 ;; esac;
+          user="$${auth%%/*}";
+          pass="$${auth#*/}";
+          [ -n "$$user" ] || exit 1;
+          [ -n "$$pass" ] || exit 1;
+          token=$$(printf '%s' "$$user:$$pass" | base64 | tr -d '\r\n');
+          printf 'header = Authorization: Basic %s\n' "$$token" > "$$cfg";
+          body=$$(wget --config="$$cfg" -q --no-proxy --tries=1 --timeout=4 -O - --header='Content-Type: application/json' --post-data='{"statements":[{"statement":"RETURN 1 AS ok","resultDataContents":["row"]}]}' http://localhost:7474/db/neo4j/tx/commit 2>/dev/null);
+          printf '%s' "$$body" | jq -e '(.errors == []) and (.results | type == "array") and (.results | length == 1) and (.results[0].columns == ["ok"]) and (.results[0].data | type == "array") and (.results[0].data | length == 1) and (.results[0].data[0].row == [1])' >/dev/null 2>&1
+      interval: 10s
       timeout: 5s
-      retries: 20
+      retries: 12
+      start_period: 30s
 
   falkordb:
     image: falkordb/falkordb:latest

@@ -34,6 +34,8 @@ docker compose --env-file .env.business -f docker-compose.business.yml up --buil
 
 worker 在 `depends_on` 中同时要求 Neo4j 和 business-api 达到 `service_healthy`，因此受支持的 `docker compose up` 冷启动顺序为 Neo4j 健康、API 完成 lifespan 启动与迁移并通过健康检查后，worker 才启动，避免支持的单节点首次启动路径同时执行首次迁移。该顺序约束仅是 Compose 启动编排，不是代码级迁移锁，也不能替代后续对重复或并发迁移安全的处理。
 
+开发与业务 Compose 的 Neo4j 健康检查都使用镜像内已有的 `wget` 和 `jq`，在容器内解析 `NEO4J_AUTH` 认证后向 `http://localhost:7474/db/neo4j/tx/commit` 提交只读 `RETURN 1 AS ok` 查询，并同时校验 HTTP 请求成功、响应 `errors` 为空、列名和结果行符合预期；不启动 `cypher-shell` JVM，也不把端口连通或首页 200 当作健康。认证信息写入权限受限的临时 `wget` 配置并在退出时清理，不进入命令行参数或健康日志；容器变量在 Compose 中转义，避免被宿主环境插值误读。两项检查均设置 `interval: 10s`、`timeout: 5s`、`retries: 12`、`start_period: 30s`，不安装依赖，也不改变现有端口绑定、网络隔离或对外暴露。
+
 业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个来源地址最多 30 次、每个地址与账号组合最多 10 次、每个账号最多 30 次；限速记录持久化在 SQLite，成功登录会重置账号和账号/地址组合的失败计数。生产 Compose 仅信任前端容器转发的 `X-Real-IP`。如果外层还有 TLS 代理，应仅信任已配置的代理网段并由前端代理正确解析客户端地址，否则所有外层客户端会共用同一限速地址。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。API 容器以非 root 用户运行，文件系统只读，只有 `/data` 持久卷可写。生产环境镜像、Compose 配置与开发热重载配置分离。
 
 ## 尚未完成的运行与发布工作
