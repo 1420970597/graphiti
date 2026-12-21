@@ -1,3 +1,4 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -5,6 +6,7 @@ from threading import Barrier
 import pytest
 
 from graph_service.business.jobs import (
+    ActiveResourceConflictError,
     IdempotencyConflictError,
     Job,
     JobCancelledError,
@@ -73,11 +75,11 @@ def test_list_events_returns_latest_bounded_window_in_ascending_order(tmp_path):
 
     events = queue.list_events(job.job_id, limit=3)
 
-    assert [
-        event.detail['completed_chunks']
-        for event in events
-        if event.detail is not None
-    ] == [10, 11, 12]
+    assert [event.detail['completed_chunks'] for event in events if event.detail is not None] == [
+        10,
+        11,
+        12,
+    ]
     assert [event.event_id for event in events] == sorted(event.event_id for event in events)
     with pytest.raises(ValueError, match='limit must be between 1 and 1000'):
         queue.list_events(job.job_id, limit=0)
@@ -98,6 +100,169 @@ def test_list_jobs_returns_recent_jobs_with_status_and_type_filters(tmp_path):
     assert queue.list_jobs(statuses={JobStatus.RUNNING}, job_type='page_enrichment') == []
     assert queue.list_jobs(limit=1) == [claimed]
     assert queue.list_jobs(limit=1, offset=1)[0].job_id == queued.job_id
+
+
+def test_resource_key_migration_handles_existing_unique_index_and_runs_once(tmp_path):
+    database_path = str(tmp_path / 'jobs.db')
+    queue = SQLiteJobQueue(database_path)
+    existing = queue.enqueue(
+        'dataset_generation',
+        {'task_id': 'same-task', 'variant': 'existing'},
+        now=datetime(2100, 1, 1, tzinfo=UTC),
+    )
+    queue.close()
+    legacy_job_id = '33333333-3333-3333-3333-333333333333'
+    legacy_timestamp = '2099-01-01T00:00:00.000000+00:00'
+    with sqlite3.connect(database_path) as legacy_database:
+        legacy_database.execute(
+            "DELETE FROM business_job_queue_migrations WHERE migration = 'resource_key_backfill_v1'"
+        )
+        legacy_database.execute(
+            'INSERT INTO business_jobs '
+            '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+            'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+            'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+            'created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                legacy_job_id,
+                'dataset_generation',
+                '{"task_id":"same-task","variant":"legacy"}',
+                'legacy-hash',
+                'queued',
+                0,
+                3,
+                0,
+                None,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                legacy_timestamp,
+                legacy_timestamp,
+                legacy_timestamp,
+            ),
+        )
+        legacy_database.commit()
+
+    migrated = SQLiteJobQueue(database_path)
+    try:
+        canonical = migrated.get(legacy_job_id)
+        retired = migrated.get(existing.job_id)
+        assert canonical.status is JobStatus.QUEUED
+        assert canonical.resource_key == 'dataset-generation:same-task'
+        assert retired.status is JobStatus.FAILED
+        assert retired.domain_reconciled is True
+        assert migrated.list_events(existing.job_id)[-1].event_type == ('legacy_duplicate_retired')
+        assert (
+            migrated._connection.execute(
+                'SELECT migration FROM business_job_queue_migrations'
+            ).fetchall()[0]['migration']
+            == 'resource_key_backfill_v1'
+        )
+        event_count = len(migrated.list_events(existing.job_id))
+    finally:
+        migrated.close()
+
+    reopened = SQLiteJobQueue(database_path)
+    try:
+        assert reopened.get(legacy_job_id).resource_key == 'dataset-generation:same-task'
+        assert len(reopened.list_events(existing.job_id)) == event_count
+    finally:
+        reopened.close()
+
+
+def test_concurrent_queue_initialization_serializes_schema_migrations(tmp_path):
+    database_path = str(tmp_path / 'legacy-jobs.db')
+    timestamp = '2100-01-01T00:00:00.000000+00:00'
+    with sqlite3.connect(database_path) as legacy_database:
+        legacy_database.executescript(
+            f"""
+            CREATE TABLE business_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                progress INTEGER NOT NULL,
+                stage TEXT,
+                error TEXT,
+                idempotency_key TEXT UNIQUE,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                cancellation_requested INTEGER NOT NULL,
+                available_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO business_jobs VALUES
+                ('11111111-1111-1111-1111-111111111111', 'dataset_generation',
+                 '{{"task_id":"legacy-task"}}', 'hash-1', 'queued', 0, 3, 0, NULL, NULL,
+                 NULL, NULL, NULL, NULL, 0, '{timestamp}', '{timestamp}', '{timestamp}'),
+                ('22222222-2222-2222-2222-222222222222', 'dataset_generation',
+                 '{{"task_id":"legacy-task","variant":2}}', 'hash-2', 'running', 1, 3, 0,
+                 NULL, NULL, NULL, 'worker', 'token', '{timestamp}', 0, '{timestamp}',
+                 '{timestamp}', '{timestamp}');
+            """
+        )
+    barrier = Barrier(2)
+
+    def open_queue():
+        barrier.wait()
+        return SQLiteJobQueue(database_path)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(open_queue) for _ in range(2)]
+        queues = [future.result(timeout=10) for future in futures]
+    try:
+        columns = [
+            row['name'] for row in queues[0]._connection.execute('PRAGMA table_info(business_jobs)')
+        ]
+        assert len(columns) == len(set(columns))
+        assert {'result', 'domain_reconciled', 'resource_key'} <= set(columns)
+        jobs = {str(job.job_id): job for job in queues[1].list_jobs()}
+        canonical = jobs['11111111-1111-1111-1111-111111111111']
+        duplicate = jobs['22222222-2222-2222-2222-222222222222']
+        assert canonical.status is JobStatus.QUEUED
+        assert canonical.resource_key == 'dataset-generation:legacy-task'
+        assert duplicate.status is JobStatus.FAILED
+        assert duplicate.domain_reconciled is True
+        assert duplicate.resource_key == 'dataset-generation:legacy-task'
+        assert duplicate.error is not None
+        assert 'canonical job' in duplicate.error
+        duplicate_events = queues[0].list_events(duplicate.job_id)
+        assert duplicate_events[-1].event_type == 'legacy_duplicate_retired'
+        assert duplicate_events[-1].status is JobStatus.FAILED
+        assert duplicate_events[-1].detail == {
+            'canonical_job_id': str(canonical.job_id),
+            'resource_key': 'dataset-generation:legacy-task',
+        }
+        claimed = queues[1].claim_next(
+            'migration-worker', now=datetime(2100, 1, 1, 0, 0, 1, tzinfo=UTC)
+        )
+        assert claimed is not None
+        assert claimed.job_id == canonical.job_id
+        assert (
+            queues[1].claim_next(
+                'migration-worker-2', now=datetime(2100, 1, 1, 0, 0, 2, tzinfo=UTC)
+            )
+            is None
+        )
+        indexes = {
+            row['name'] for row in queues[0]._connection.execute('PRAGMA index_list(business_jobs)')
+        }
+        assert 'business_jobs_active_resource' in indexes
+    finally:
+        for queue in queues:
+            queue.close()
 
 
 def test_concurrent_connections_atomically_claim_a_job_once(tmp_path):
@@ -183,6 +348,30 @@ def test_idempotency_key_reuses_same_request_and_rejects_different_payload(tmp_p
         )
     with pytest.raises(IdempotencyConflictError):
         queue.enqueue('scoring', first.payload, idempotency_key='key-1')
+
+
+def test_dataset_generation_defaults_resource_key_to_task_and_conflicts(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    first = queue.enqueue(
+        'dataset_generation',
+        {'task_id': 'task-1', 'options': {'count': 2}},
+        now=datetime(2100, 1, 1, tzinfo=UTC),
+    )
+    assert first.resource_key == 'dataset-generation:task-1'
+    replay = queue.enqueue(
+        'dataset_generation',
+        {'options': {'count': 2}, 'task_id': 'task-1'},
+        now=datetime(2100, 1, 1, tzinfo=UTC),
+    )
+    assert replay.job_id == first.job_id
+    with pytest.raises(ActiveResourceConflictError) as caught:
+        queue.enqueue(
+            'dataset_generation',
+            {'task_id': 'task-1', 'options': {'count': 3}},
+            now=datetime(2100, 1, 1, tzinfo=UTC),
+        )
+    assert caught.value.job_id == first.job_id
+    queue.close()
 
 
 def test_cancel_request_is_applied_at_worker_boundary(tmp_path):

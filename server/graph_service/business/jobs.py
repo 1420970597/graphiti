@@ -41,6 +41,7 @@ class Job(BaseModel):
     result: dict[str, Any] | None = None
     domain_reconciled: bool = False
     idempotency_key: str | None = None
+    resource_key: str | None = None
     lease_owner: str | None = None
     lease_token: str | None = None
     lease_expires_at: datetime | None = None
@@ -66,6 +67,12 @@ class JobEvent(BaseModel):
 
 class JobQueueError(Exception):
     """Base error raised by the persistent job queue."""
+
+
+class ActiveResourceConflictError(JobQueueError):
+    def __init__(self, job: Job):
+        super().__init__('an active job already owns this resource')
+        self.job_id = job.job_id
 
 
 class JobNotFoundError(JobQueueError):
@@ -109,59 +116,218 @@ class SQLiteJobQueue:
 
     def _initialize(self) -> None:
         with self._lock:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS business_jobs (
-                    job_id TEXT PRIMARY KEY,
-                    job_type TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    request_hash TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    attempt INTEGER NOT NULL,
-                    max_attempts INTEGER NOT NULL,
-                    progress INTEGER NOT NULL,
-                    stage TEXT,
-                    error TEXT,
-                    result TEXT,
-                    domain_reconciled INTEGER NOT NULL DEFAULT 0,
-                    idempotency_key TEXT UNIQUE,
-                    lease_owner TEXT,
-                    lease_token TEXT,
-                    lease_expires_at TEXT,
-                    cancellation_requested INTEGER NOT NULL,
-                    available_at TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS business_jobs_ready
-                ON business_jobs(status, available_at, created_at);
-                CREATE INDEX IF NOT EXISTS business_jobs_expired_lease
-                ON business_jobs(status, lease_expires_at);
-                CREATE TABLE IF NOT EXISTS business_job_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
-                    event_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    stage TEXT,
-                    progress INTEGER NOT NULL,
-                    attempt INTEGER NOT NULL,
-                    detail TEXT,
-                    occurred_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS business_job_events_job
-                ON business_job_events(job_id, event_id);
-                """
-            )
-            columns = {
-                row['name'] for row in self._connection.execute('PRAGMA table_info(business_jobs)')
-            }
-            if 'result' not in columns:
-                self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
-            if 'domain_reconciled' not in columns:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                for statement in (
+                    """
+                    CREATE TABLE IF NOT EXISTS business_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        job_type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        request_hash TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        attempt INTEGER NOT NULL,
+                        max_attempts INTEGER NOT NULL,
+                        progress INTEGER NOT NULL,
+                        stage TEXT,
+                        error TEXT,
+                        result TEXT,
+                        domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                        idempotency_key TEXT UNIQUE,
+                        resource_key TEXT,
+                        lease_owner TEXT,
+                        lease_token TEXT,
+                        lease_expires_at TEXT,
+                        cancellation_requested INTEGER NOT NULL,
+                        available_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_jobs_ready
+                    ON business_jobs(status, available_at, created_at)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_jobs_expired_lease
+                    ON business_jobs(status, lease_expires_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_job_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                        event_type TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        stage TEXT,
+                        progress INTEGER NOT NULL,
+                        attempt INTEGER NOT NULL,
+                        detail TEXT,
+                        occurred_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_job_events_job
+                    ON business_job_events(job_id, event_id)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
+                        migration TEXT PRIMARY KEY,
+                        applied_at TEXT NOT NULL
+                    )
+                    """,
+                ):
+                    self._connection.execute(statement)
+                columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+                }
+                if 'result' not in columns:
+                    self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
+                if 'domain_reconciled' not in columns:
+                    self._connection.execute(
+                        'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
+                        'INTEGER NOT NULL DEFAULT 0'
+                    )
+                if 'resource_key' not in columns:
+                    self._connection.execute(
+                        'ALTER TABLE business_jobs ADD COLUMN resource_key TEXT'
+                    )
+
+                self._migrate_resource_keys()
                 self._connection.execute(
-                    'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
-                    'INTEGER NOT NULL DEFAULT 0'
+                    'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_active_resource '
+                    'ON business_jobs(resource_key) WHERE resource_key IS NOT NULL '
+                    "AND status IN ('queued', 'running', 'retry_wait')"
                 )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def _migrate_resource_keys(self) -> None:
+        migration = 'resource_key_backfill_v1'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        self._backfill_resource_keys()
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
+
+    def _backfill_resource_keys(self) -> None:
+        active_statuses = (
+            JobStatus.QUEUED.value,
+            JobStatus.RUNNING.value,
+            JobStatus.RETRY_WAIT.value,
+        )
+        legacy_rows = self._connection.execute(
+            'SELECT job_id, payload, status, resource_key, created_at '
+            'FROM business_jobs WHERE resource_key IS NULL AND job_type = ? '
+            'ORDER BY created_at, job_id',
+            ('dataset_generation',),
+        ).fetchall()
+
+        active_legacy_keys: dict[str, str] = {}
+        for row in legacy_rows:
+            resource_key = self._generation_resource_key(row['payload'])
+            if resource_key is None:
+                continue
+            if row['status'] in active_statuses:
+                active_legacy_keys[row['job_id']] = resource_key
+            else:
+                self._connection.execute(
+                    'UPDATE business_jobs SET resource_key = ? WHERE job_id = ?',
+                    (resource_key, row['job_id']),
+                )
+
+        active_rows = self._connection.execute(
+            'SELECT job_id, status, resource_key, created_at FROM business_jobs '
+            'WHERE job_type = ? AND status IN (?, ?, ?) '
+            'ORDER BY created_at, job_id',
+            ('dataset_generation', *active_statuses),
+        ).fetchall()
+        active_keys: dict[str, str] = {}
+        canonical_by_key: dict[str, str] = {}
+        for row in active_rows:
+            resource_key = row['resource_key'] or active_legacy_keys.get(row['job_id'])
+            if resource_key is None:
+                continue
+            active_keys[row['job_id']] = resource_key
+            canonical_by_key.setdefault(resource_key, row['job_id'])
+
+        now = _iso(_utc_now())
+        for row in active_rows:
+            resource_key = active_keys.get(row['job_id'])
+            if resource_key is None:
+                continue
+            canonical_job_id = canonical_by_key[resource_key]
+            if row['job_id'] != canonical_job_id:
+                self._retire_legacy_duplicate(
+                    row['job_id'],
+                    resource_key=resource_key,
+                    canonical_job_id=canonical_job_id,
+                    now=now,
+                )
+
+        for row in active_rows:
+            resource_key = active_keys.get(row['job_id'])
+            if resource_key is None or row['job_id'] != canonical_by_key[resource_key]:
+                continue
+            if row['resource_key'] != resource_key:
+                self._connection.execute(
+                    'UPDATE business_jobs SET resource_key = ? WHERE job_id = ?',
+                    (resource_key, row['job_id']),
+                )
+
+    @staticmethod
+    def _generation_resource_key(payload_text: str) -> str | None:
+        try:
+            payload = json.loads(payload_text)
+        except (TypeError, ValueError):
+            return None
+        task_id = payload.get('task_id') if isinstance(payload, dict) else None
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        return f'dataset-generation:{task_id}'
+
+    def _retire_legacy_duplicate(
+        self,
+        job_id: str,
+        *,
+        resource_key: str,
+        canonical_job_id: str,
+        now: str,
+    ) -> None:
+        error = (
+            'legacy duplicate job retired during resource migration; '
+            f'canonical job {canonical_job_id} owns this resource'
+        )
+        self._connection.execute(
+            'UPDATE business_jobs SET status = ?, error = ?, resource_key = ?, '
+            'domain_reconciled = 1, lease_owner = NULL, lease_token = NULL, '
+            'lease_expires_at = NULL, cancellation_requested = 0, updated_at = ? '
+            'WHERE job_id = ?',
+            (JobStatus.FAILED.value, error, resource_key, now, job_id),
+        )
+        retired = self._connection.execute(
+            'SELECT * FROM business_jobs WHERE job_id = ?', (job_id,)
+        ).fetchone()
+        self._append_event(
+            self._connection,
+            retired,
+            'legacy_duplicate_retired',
+            detail_json=_canonical_json(
+                {
+                    'canonical_job_id': canonical_job_id,
+                    'resource_key': resource_key,
+                }
+            ),
+            now=now,
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -179,6 +345,7 @@ class SQLiteJobQueue:
         payload: dict[str, Any],
         *,
         idempotency_key: str | None = None,
+        resource_key: str | None = None,
         max_attempts: int = 3,
         now: datetime | None = None,
     ) -> Job:
@@ -190,6 +357,17 @@ class SQLiteJobQueue:
             raise ValueError('max_attempts must be at least 1')
         if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 200):
             raise ValueError('idempotency_key must contain 1 to 200 characters')
+        effective_resource_key = resource_key
+        if effective_resource_key is None and job_type == 'dataset_generation':
+            task_id = payload.get('task_id')
+            if isinstance(task_id, str) and task_id:
+                effective_resource_key = f'dataset-generation:{task_id}'
+        if effective_resource_key is not None and (
+            not isinstance(effective_resource_key, str)
+            or not effective_resource_key
+            or len(effective_resource_key) > 200
+        ):
+            raise ValueError('resource_key must contain 1 to 200 characters')
 
         payload_json = _canonical_json(payload)
         request_hash = hashlib.sha256(f'{job_type}\n{payload_json}'.encode()).hexdigest()
@@ -209,12 +387,29 @@ class SQLiteJobQueue:
                         )
                     return self._job_from_row(existing)
 
+            if effective_resource_key is not None:
+                active = connection.execute(
+                    'SELECT * FROM business_jobs WHERE resource_key = ? '
+                    'AND status IN (?, ?, ?) ORDER BY created_at, job_id LIMIT 1',
+                    (
+                        effective_resource_key,
+                        JobStatus.QUEUED.value,
+                        JobStatus.RUNNING.value,
+                        JobStatus.RETRY_WAIT.value,
+                    ),
+                ).fetchone()
+                if active is not None:
+                    if active['request_hash'] == request_hash:
+                        return self._job_from_row(active)
+                    raise ActiveResourceConflictError(self._job_from_row(active))
+
             connection.execute(
                 'INSERT INTO business_jobs '
                 '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
-                'progress, stage, error, result, domain_reconciled, idempotency_key, lease_owner, lease_token, '
-                'lease_expires_at, cancellation_requested, available_at, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+                'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+                'created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     str(job_id),
                     job_type,
@@ -229,6 +424,7 @@ class SQLiteJobQueue:
                     None,
                     0,
                     idempotency_key,
+                    effective_resource_key,
                     None,
                     None,
                     None,
@@ -480,17 +676,20 @@ class SQLiteJobQueue:
         result_json = _canonical_json(result) if result is not None else None
         with self._transaction() as connection:
             row = self._require_lease(connection, job_id, lease_token, current)
-            connection.execute(
-                'UPDATE business_jobs SET status = ?, progress = 100, error = NULL, '
-                'result = ?, domain_reconciled = 0, cancellation_requested = 0, '
-                'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
-                'updated_at = ? WHERE job_id = ?',
-                (JobStatus.SUCCEEDED.value, result_json, current, row['job_id']),
-            )
-            completed = connection.execute(
-                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
-            ).fetchone()
-            self._append_event(connection, completed, 'succeeded', now=current)
+            if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
+                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+            else:
+                connection.execute(
+                    'UPDATE business_jobs SET status = ?, progress = 100, error = NULL, '
+                    'result = ?, domain_reconciled = 0, cancellation_requested = 0, '
+                    'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
+                    'updated_at = ? WHERE job_id = ?',
+                    (JobStatus.SUCCEEDED.value, result_json, current, row['job_id']),
+                )
+                completed = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(connection, completed, 'succeeded', now=current)
         return self.get(job_id)
 
     def fail(
@@ -631,14 +830,18 @@ class SQLiteJobQueue:
         error: str | None = None,
         now: str,
     ) -> None:
+        cancelled = status is JobStatus.CANCELLED
         connection.execute(
-            'UPDATE business_jobs SET status = ?, error = ?, domain_reconciled = 0, lease_owner = NULL, '
-            'lease_token = NULL, lease_expires_at = NULL, cancellation_requested = ?, '
-            'updated_at = ? WHERE job_id = ?',
+            'UPDATE business_jobs SET status = ?, error = ?, domain_reconciled = 0, '
+            'lease_owner = ?, lease_token = ?, lease_expires_at = ?, '
+            'cancellation_requested = ?, updated_at = ? WHERE job_id = ?',
             (
                 status.value,
                 error[:4000] if error else None,
-                int(status is JobStatus.CANCELLED),
+                row['lease_owner'] if cancelled else None,
+                row['lease_token'] if cancelled else None,
+                row['lease_expires_at'] if cancelled else None,
+                int(cancelled),
                 now,
                 row['job_id'],
             ),
@@ -688,6 +891,7 @@ class SQLiteJobQueue:
             result=json.loads(row['result']) if row['result'] else None,
             domain_reconciled=bool(row['domain_reconciled']),
             idempotency_key=row['idempotency_key'],
+            resource_key=row['resource_key'],
             lease_owner=row['lease_owner'],
             lease_token=row['lease_token'],
             lease_expires_at=_parse_datetime(row['lease_expires_at']),
