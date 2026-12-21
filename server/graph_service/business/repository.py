@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from graph_service.business.models import (
@@ -159,6 +160,59 @@ class BusinessRepository:
                         updated_at TEXT NOT NULL,
                         PRIMARY KEY (graph_scope, edge_uuid)
                     )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS graph_relation_endpoint_corrections (
+                        graph_scope TEXT NOT NULL,
+                        edge_uuid TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision >= 1),
+                        action TEXT NOT NULL CHECK (action IN ('merge', 'split', 'restore')),
+                        endpoint TEXT NOT NULL CHECK (endpoint IN ('source', 'target')),
+                        original_source_node_uuid TEXT NOT NULL,
+                        original_target_node_uuid TEXT NOT NULL,
+                        source_node_uuid TEXT NOT NULL,
+                        target_node_uuid TEXT NOT NULL,
+                        raw_evidence_sha256 TEXT NOT NULL,
+                        actor TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (graph_scope, edge_uuid, revision)
+                    )
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_relation_endpoint_corrections_update
+                    BEFORE UPDATE ON graph_relation_endpoint_corrections BEGIN
+                        SELECT RAISE(ABORT, 'graph relation endpoint corrections are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_relation_endpoint_corrections_delete
+                    BEFORE DELETE ON graph_relation_endpoint_corrections BEGIN
+                        SELECT RAISE(ABORT, 'graph relation endpoint corrections are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS graph_relation_endpoint_provenance (
+                        graph_scope TEXT NOT NULL,
+                        edge_uuid TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision >= 1),
+                        side TEXT NOT NULL CHECK (side IN ('source', 'target')),
+                        document_ids_json TEXT NOT NULL,
+                        alias_uuid TEXT,
+                        PRIMARY KEY (graph_scope, edge_uuid, revision, side)
+                    )
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_relation_endpoint_provenance_update
+                    BEFORE UPDATE ON graph_relation_endpoint_provenance BEGIN
+                        SELECT RAISE(ABORT, 'graph relation endpoint provenance is append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_relation_endpoint_provenance_delete
+                    BEFORE DELETE ON graph_relation_endpoint_provenance BEGIN
+                        SELECT RAISE(ABORT, 'graph relation endpoint provenance is append-only');
+                    END
                     """,
                     """
                     CREATE INDEX IF NOT EXISTS dataset_exports_created_at
@@ -395,7 +449,13 @@ class BusinessRepository:
         }
 
     def get_graph_relation_review_history(
-        self, graph_scope: str, edge_uuids: list[str], per_edge_limit: int = 20
+        self,
+        graph_scope: str,
+        edge_uuids: list[str],
+        per_edge_limit: int = 20,
+        *,
+        document_store: Any | None = None,
+        allowed_corpus_ids: set[str] | None = None,
     ) -> dict[str, list[dict[str, str]]]:
         if not edge_uuids:
             return {}
@@ -403,21 +463,69 @@ class BusinessRepository:
         placeholders = ', '.join('?' for _ in object_refs)
         with self._lock:
             rows = self._connection.execute(
-                'SELECT object_ref, actor, details_json, created_at FROM ('
-                'SELECT object_ref, actor, details_json, created_at, '
-                'ROW_NUMBER() OVER (PARTITION BY object_ref ORDER BY event_id DESC) AS row_number '
-                f'FROM audit_events WHERE action = ? AND object_ref IN ({placeholders})'
-                ') WHERE row_number <= ? ORDER BY object_ref, row_number',
-                (
-                    'graph_relation_reviewed',
-                    *object_refs,
-                    max(1, min(per_edge_limit, 100)),
-                ),
+                'SELECT object_ref, actor, details_json, created_at '
+                f'FROM audit_events WHERE action = ? AND object_ref IN ({placeholders}) '
+                'ORDER BY object_ref, event_id DESC',
+                ('graph_relation_reviewed', *object_refs),
             ).fetchall()
         result: dict[str, list[dict[str, str]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
+        limit = max(1, min(per_edge_limit, 100))
+        document_cache: dict[str, Any | None] = {}
+
+        def dependencies_visible(details: dict[str, Any]) -> bool:
+            if allowed_corpus_ids is None or 'correction_document_ids' not in details:
+                return True
+            raw_dependencies = details['correction_document_ids']
+            if not isinstance(raw_dependencies, list):
+                return False
+            seen: set[str] = set()
+            for document_id in raw_dependencies:
+                if (
+                    not isinstance(document_id, str)
+                    or not document_id
+                    or document_id != document_id.strip()
+                    or any(
+                        character.isspace() or ord(character) < 32 or ord(character) == 127
+                        for character in document_id
+                    )
+                    or document_id in seen
+                ):
+                    return False
+                seen.add(document_id)
+                if document_store is None:
+                    return False
+                if document_id not in document_cache:
+                    try:
+                        document_cache[document_id] = document_store.get(document_id)
+                    except Exception:
+                        document_cache[document_id] = None
+                document = document_cache[document_id]
+                if (
+                    document is None
+                    or getattr(document, 'group_id', None) != graph_scope
+                    or getattr(document, 'ingest_status', None) != 'completed'
+                    or not getattr(document, 'corpus_id', None)
+                    or document.corpus_id not in allowed_corpus_ids
+                ):
+                    return False
+            return True
+
         for row in rows:
             edge_uuid = row['object_ref'][len(graph_scope) + 1 :]
-            details = json.loads(row['details_json'])
+            if edge_uuid not in result or len(result[edge_uuid]) >= limit:
+                continue
+            try:
+                details = json.loads(row['details_json'])
+            except (TypeError, ValueError):
+                if allowed_corpus_ids is not None:
+                    continue
+                raise
+            if not isinstance(details, dict):
+                if allowed_corpus_ids is not None:
+                    continue
+                details = {}
+            if not dependencies_visible(details):
+                continue
             result[edge_uuid].append(
                 {
                     'status': str(details.get('status', 'unsupported')),
@@ -438,9 +546,37 @@ class BusinessRepository:
         reviewer: str,
         note: str,
         evidence_sha256: str,
+        expected_correction_revision: int | None = None,
+        correction_document_ids: tuple[str, ...] | list[str] | None = None,
     ) -> dict[str, str]:
         if status not in {'supported', 'partially_supported', 'unsupported'}:
             raise ValueError('invalid graph relation review status')
+        if expected_correction_revision is not None and (
+            isinstance(expected_correction_revision, bool)
+            or not isinstance(expected_correction_revision, int)
+            or expected_correction_revision < 0
+        ):
+            raise ValueError('expected_correction_revision must be a non-negative integer')
+        normalized_document_ids: list[str] | None = None
+        if correction_document_ids is not None:
+            if not isinstance(correction_document_ids, list | tuple):
+                raise ValueError('correction_document_ids must be a list or tuple')
+            normalized_document_ids = []
+            seen_document_ids: set[str] = set()
+            for document_id in correction_document_ids:
+                if (
+                    not isinstance(document_id, str)
+                    or not document_id
+                    or document_id != document_id.strip()
+                    or any(
+                        character.isspace() or ord(character) < 32 or ord(character) == 127
+                        for character in document_id
+                    )
+                ):
+                    raise ValueError('correction_document_ids must contain document identifiers')
+                if document_id not in seen_document_ids:
+                    seen_document_ids.add(document_id)
+                    normalized_document_ids.append(document_id)
         now = utc_now().isoformat()
         record = {
             'status': status,
@@ -452,6 +588,21 @@ class BusinessRepository:
         with self._lock:
             try:
                 self._connection.execute('BEGIN IMMEDIATE')
+                if expected_correction_revision is not None:
+                    row = self._connection.execute(
+                        'SELECT COALESCE(MAX(revision), 0) AS revision '
+                        'FROM graph_relation_endpoint_corrections '
+                        'WHERE graph_scope = ? AND edge_uuid = ?',
+                        (graph_scope, edge_uuid),
+                    ).fetchone()
+                    current_revision = int(row['revision']) if row is not None else 0
+                    if current_revision != expected_correction_revision:
+                        from graph_service.business.graph_corrections import CorrectionConflict
+
+                        raise CorrectionConflict(
+                            'graph relation endpoint correction changed from revision '
+                            f'{expected_correction_revision} to {current_revision}'
+                        )
                 self._connection.execute(
                     'INSERT INTO graph_relation_reviews '
                     '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, updated_at) '
@@ -470,6 +621,13 @@ class BusinessRepository:
                         now,
                     ),
                 )
+                audit_details: dict[str, object] = {
+                    'status': status,
+                    'note': note,
+                    'evidence_sha256': evidence_sha256,
+                }
+                if normalized_document_ids is not None:
+                    audit_details['correction_document_ids'] = normalized_document_ids
                 self.record_audit(
                     actor=reviewer,
                     action='graph_relation_reviewed',
@@ -477,11 +635,7 @@ class BusinessRepository:
                     method='PUT',
                     status_code=200,
                     commit=False,
-                    details={
-                        'status': status,
-                        'note': note,
-                        'evidence_sha256': evidence_sha256,
-                    },
+                    details=audit_details,
                 )
                 self._connection.commit()
             except BaseException:
