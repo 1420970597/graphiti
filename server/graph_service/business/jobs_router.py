@@ -25,7 +25,36 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.config import get_settings
 
-router = APIRouter(prefix='/api/v1', tags=['jobs'], dependencies=[Depends(get_business_principal)])
+
+class ErrorResponse(BaseModel):
+    detail: str
+
+
+NOT_FOUND_RESPONSE = {
+    'model': ErrorResponse,
+    'description': 'Job not found or not visible to the current principal',
+}
+FORBIDDEN_RESPONSE = {
+    'model': ErrorResponse,
+    'description': 'Insufficient business role',
+}
+router = APIRouter(
+    prefix='/api/v1',
+    tags=['jobs'],
+    dependencies=[Depends(get_business_principal)],
+    responses={
+        401: {
+            'model': ErrorResponse,
+            'description': 'Authentication required or bearer session invalid',
+            'headers': {
+                'WWW-Authenticate': {
+                    'description': 'Bearer authentication challenge',
+                    'schema': {'type': 'string'},
+                }
+            },
+        }
+    },
+)
 
 
 class JobResponse(BaseModel):
@@ -91,14 +120,18 @@ async def list_jobs(
     return visible
 
 
-@router.get('/jobs/{job_id}', response_model=JobResponse)
+@router.get('/jobs/{job_id}', response_model=JobResponse, responses={404: NOT_FOUND_RESPONSE})
 async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
     return _response(job)
 
 
-@router.get('/jobs/{job_id}/events', response_model=list[JobEvent])
+@router.get(
+    '/jobs/{job_id}/events',
+    response_model=list[JobEvent],
+    responses={404: NOT_FOUND_RESPONSE},
+)
 async def list_job_events(
     job_id: UUID,
     queue: JobQueueDep,
@@ -114,6 +147,7 @@ async def list_job_events(
     '/jobs/{job_id}/cancel',
     response_model=JobResponse,
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+    responses={403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE},
 )
 async def cancel_job(
     job_id: UUID,

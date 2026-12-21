@@ -1,0 +1,908 @@
+from __future__ import annotations
+
+import ast
+from collections.abc import AsyncIterator, Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+
+from graph_service.business.auth import get_business_user_store
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.identity import BusinessUserStore
+from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+ROOT = Path(__file__).resolve().parents[2]
+SERVER_ROOT = ROOT / 'server'
+BUSINESS_DIR = SERVER_ROOT / 'graph_service' / 'business'
+
+PURE_BUSINESS_MODULES = (
+    'jobs',
+    'document_store',
+    'document_integrity',
+    'repository',
+    'models',
+    'identity',
+    'exports',
+    'generation',
+    'graph_corrections',
+    'graph_extraction_profiles',
+    'graph_ingestion',
+    'graph_resolution',
+    'graph_review',
+    'provenance',
+    'retrieval',
+    'embedding',
+    'page_enrichment',
+)
+HTTP_ROUTER_MODULES = (
+    'graph_service.business.auth_router',
+    'graph_service.business.documents_router',
+    'graph_service.business.generation_router',
+    'graph_service.business.graph_router',
+    'graph_service.business.jobs_router',
+    'graph_service.business.router',
+    'graph_service.business.source_policy',
+)
+
+JOB_RESPONSE_FIELDS = {
+    'job_id',
+    'job_type',
+    'task_id',
+    'document_id',
+    'status',
+    'progress',
+    'stage',
+    'error',
+    'result',
+    'cancellation_requested',
+    'page_numbers',
+}
+JOB_EVENT_FIELDS = {
+    'event_id',
+    'job_id',
+    'event_type',
+    'status',
+    'stage',
+    'progress',
+    'attempt',
+    'detail',
+    'occurred_at',
+}
+INTERNAL_JOB_RESPONSE_FIELDS = {
+    'payload',
+    'request_hash',
+    'attempt',
+    'max_attempts',
+    'domain_reconciled',
+    'idempotency_key',
+    'resource_key',
+    'lease_owner',
+    'lease_token',
+    'lease_expires_at',
+    'available_at',
+    'created_at',
+    'updated_at',
+}
+INTERNAL_JOB_EVENT_FIELDS = INTERNAL_JOB_RESPONSE_FIELDS - {'attempt'}
+USER_PASSWORD = 'contract-test-password-123'
+PRIVATE_PAYLOAD = 'PRIVATE-JOB-PAYLOAD-MARKER'
+PRIVATE_ACTOR = 'PRIVATE-JOB-ACTOR-MARKER'
+PRIVATE_IDEMPOTENCY = 'PRIVATE-IDEMPOTENCY-MARKER'
+PRIVATE_RESOURCE = 'PRIVATE-RESOURCE-MARKER'
+PRIVATE_LEASE_OWNER = 'PRIVATE-LEASE-OWNER-MARKER'
+
+
+@dataclass(frozen=True)
+class ImportReference:
+    module: str
+    line: int
+    source: Path
+
+
+def _module_name_parts(path: Path, module_root: Path) -> tuple[list[str], bool]:
+    relative = path.resolve().relative_to(module_root.resolve()).with_suffix('')
+    parts = list(relative.parts)
+    is_package = parts[-1] == '__init__'
+    if is_package:
+        parts = parts[:-1]
+    return parts, is_package
+
+
+def _resolve_relative_import(
+    module_name: str,
+    is_package: bool,
+    level: int,
+    target: str | None,
+) -> str:
+    package = module_name.split('.') if is_package else module_name.split('.')[:-1]
+    ascend = level - 1
+    if ascend > len(package):
+        return f'<invalid-relative-import:{level}:{target or ""}>'
+    base = package[: len(package) - ascend]
+    if target:
+        base.extend(part for part in target.split('.') if part)
+    return '.'.join(base)
+
+
+def _iter_imports(path: Path, module_root: Path) -> Iterator[ImportReference]:
+    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    parts, is_package = _module_name_parts(path, module_root)
+    module_name = '.'.join(parts)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield ImportReference(module=alias.name, line=node.lineno, source=path)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                base = node.module or ''
+            else:
+                base = _resolve_relative_import(module_name, is_package, node.level, node.module)
+            if not base:
+                continue
+            yield ImportReference(module=base, line=node.lineno, source=path)
+            for alias in node.names:
+                if alias.name != '*':
+                    yield ImportReference(
+                        module=f'{base}.{alias.name}', line=node.lineno, source=path
+                    )
+
+
+def _canonical_module_name(module: str) -> str:
+    return module.removeprefix('server.')
+
+
+def _find_forbidden_imports(
+    paths: Iterable[Path],
+    module_root: Path,
+    *,
+    forbidden_roots: Iterable[str] = (),
+    forbidden_modules: Iterable[str] = (),
+) -> list[ImportReference]:
+    roots = set(forbidden_roots)
+    modules = tuple(_canonical_module_name(module) for module in forbidden_modules)
+    violations: list[ImportReference] = []
+    for path in sorted(paths):
+        for reference in _iter_imports(path, module_root):
+            canonical = _canonical_module_name(reference.module)
+            if (
+                reference.module.split('.', 1)[0] in roots
+                or canonical.split('.', 1)[0] in roots
+                or any(
+                    canonical == module or canonical.startswith(f'{module}.') for module in modules
+                )
+            ):
+                violations.append(reference)
+    return violations
+
+
+def _module_python_files(root: Path) -> list[Path]:
+    assert root.is_dir(), f'missing module directory: {root}'
+    files = sorted(root.rglob('*.py'))
+    assert files, f'no Python files under: {root}'
+    return files
+
+
+def _format_violations(violations: list[ImportReference]) -> str:
+    lines = []
+    for reference in violations:
+        try:
+            display = reference.source.resolve().relative_to(ROOT)
+        except ValueError:
+            display = reference.source
+        lines.append(f'{display}:{reference.line}: forbidden import {reference.module}')
+    return '\n'.join(lines)
+
+
+def test_dependency_scans_require_existing_nonempty_module_trees(tmp_path: Path) -> None:
+    missing = tmp_path / 'missing'
+    with pytest.raises(AssertionError, match='missing module directory'):
+        _module_python_files(missing)
+
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    with pytest.raises(AssertionError, match='no Python files'):
+        _module_python_files(empty)
+
+
+def test_business_core_does_not_depend_on_server_http_or_graphiti() -> None:
+    violations = _find_forbidden_imports(
+        _module_python_files(ROOT / 'business_core'),
+        ROOT,
+        forbidden_roots={'server', 'graph_service', 'graphiti_core', 'fastapi'},
+    )
+
+    assert not violations, _format_violations(violations)
+
+
+def test_graphiti_core_does_not_reference_business_or_server_modules() -> None:
+    violations = _find_forbidden_imports(
+        _module_python_files(ROOT / 'graphiti_core'),
+        ROOT,
+        forbidden_roots={'business_core', 'graph_service', 'server'},
+    )
+
+    assert not violations, _format_violations(violations)
+
+
+def test_domain_storage_and_queue_modules_do_not_import_http_router_layer() -> None:
+    paths = [BUSINESS_DIR / f'{name}.py' for name in PURE_BUSINESS_MODULES]
+    missing = [str(path.relative_to(ROOT)) for path in paths if not path.is_file()]
+    assert not missing, f'missing business modules: {missing}'
+
+    violations = _find_forbidden_imports(
+        paths,
+        SERVER_ROOT,
+        forbidden_roots={'fastapi', 'starlette'},
+        forbidden_modules=set(HTTP_ROUTER_MODULES),
+    )
+
+    assert not violations, _format_violations(violations)
+
+
+def test_import_scanner_catches_relative_and_function_local_violations(tmp_path: Path) -> None:
+    package = tmp_path / 'pkg'
+    package.mkdir()
+    (package / '__init__.py').write_text('', encoding='utf-8')
+    (package / 'router.py').write_text('', encoding='utf-8')
+    (package / 'domain.py').write_text(
+        'def load():\n    from . import router\n    return router\n\nfrom fastapi import Depends\n',
+        encoding='utf-8',
+    )
+
+    violations = _find_forbidden_imports(
+        [package / 'domain.py'],
+        tmp_path,
+        forbidden_roots={'fastapi'},
+        forbidden_modules={'pkg.router'},
+    )
+    located = {(reference.line, reference.module) for reference in violations}
+
+    assert (2, 'pkg.router') in located
+    assert (5, 'fastapi') in located
+    assert any(reference.source == package / 'domain.py' for reference in violations)
+
+
+def test_import_scanner_catches_fully_qualified_server_router_imports(tmp_path: Path) -> None:
+    source = tmp_path / 'domain.py'
+    source.write_text(
+        'from server.graph_service.business import jobs_router\n'
+        'from server.graph_service.business.jobs_router import JobQueueDep\n',
+        encoding='utf-8',
+    )
+
+    violations = _find_forbidden_imports(
+        [source],
+        tmp_path,
+        forbidden_modules={'graph_service.business.jobs_router'},
+    )
+    located = {(reference.line, reference.module) for reference in violations}
+
+    assert (1, 'server.graph_service.business.jobs_router') in located
+    assert (2, 'server.graph_service.business.jobs_router') in located
+
+
+@dataclass
+class JobsApiHarness:
+    client: AsyncClient
+    queue: SQLiteJobQueue
+    auth: dict[str, dict[str, str]]
+
+
+@pytest_asyncio.fixture
+async def jobs_api(tmp_path: Path) -> AsyncIterator[JobsApiHarness]:
+    database_path = str(tmp_path / 'business-module-contracts.db')
+    repository = BusinessRepository(database_path)
+    users = BusinessUserStore(database_path, audit_repository=repository)
+    documents = DocumentStore(database_path, str(tmp_path / 'documents'))
+    queue = SQLiteJobQueue(database_path)
+    accounts = {
+        'admin': (['data_admin'], None, None),
+        'preparer': (['data_preparer'], {'corpus-a'}, {'graph-a'}),
+        'reader': (['read_only'], {'corpus-a'}, {'graph-a'}),
+    }
+    auth: dict[str, dict[str, str]] = {}
+    try:
+        for username, (roles, corpus_ids, graph_scopes) in accounts.items():
+            users.create_user(
+                username=username,
+                password=USER_PASSWORD,
+                roles=roles,
+                corpus_ids=corpus_ids,
+                graph_scopes=graph_scopes,
+            )
+            session = users.create_session(username, USER_PASSWORD)
+            assert session is not None
+            auth[username] = {'Authorization': f'Bearer {session[0]}'}
+    except BaseException:
+        queue.close()
+        documents.close()
+        users.close()
+        repository.close()
+        raise
+
+    overrides = {
+        get_business_user_store: lambda: users,
+        get_business_repository: lambda: repository,
+        get_document_store: lambda: documents,
+        _get_document_store: lambda: documents,
+        get_job_queue: lambda: queue,
+    }
+    previous = {
+        key: app.dependency_overrides[key] for key in overrides if key in app.dependency_overrides
+    }
+    app.dependency_overrides.update(overrides)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url='http://module-contracts.test'
+        ) as client:
+            yield JobsApiHarness(client, queue, auth)
+    finally:
+        for key in overrides:
+            app.dependency_overrides.pop(key, None)
+        app.dependency_overrides.update(previous)
+        queue.close()
+        documents.close()
+        users.close()
+        repository.close()
+
+
+def _token(job: Job) -> str:
+    assert job.lease_token is not None
+    return job.lease_token
+
+
+def _job_payload(
+    *,
+    graph_scope: str = 'graph-a',
+    corpus_id: str = 'corpus-a',
+    document_id: str | None = None,
+    task_id: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        'graph_scope': graph_scope,
+        'corpus_id': corpus_id,
+        'private_payload_marker': PRIVATE_PAYLOAD,
+    }
+    if document_id is not None:
+        payload['document_id'] = document_id
+    if task_id is not None:
+        payload['task_id'] = task_id
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _parameter(operation: dict[str, Any], name: str, location: str) -> dict[str, Any]:
+    for parameter in operation['parameters']:
+        if parameter['name'] == name and parameter['in'] == location:
+            return parameter
+    raise AssertionError(f'missing {location} parameter {name}')
+
+
+def _assert_absent(text: str, markers: Iterable[str]) -> None:
+    for marker in markers:
+        assert marker not in text
+
+
+def _nullable(property_schema: dict[str, Any], branch: dict[str, Any]) -> bool:
+    options = property_schema.get('anyOf', [])
+    return branch in options and {'type': 'null'} in options
+
+
+def _assert_json_error_response(
+    operation: dict[str, Any],
+    status_code: int,
+    schemas: dict[str, Any],
+) -> None:
+    response = operation['responses'][str(status_code)]
+    assert response.get('description')
+    content_schema = response['content']['application/json']['schema']
+    assert set(content_schema) == {'$ref'}
+    model = schemas[content_schema['$ref'].rsplit('/', 1)[-1]]
+    assert model['type'] == 'object'
+    assert set(model['properties']) == {'detail'}
+    assert model['properties']['detail']['type'] == 'string'
+    assert set(model.get('required', [])) == {'detail'}
+    if status_code == 401:
+        header = response['headers']['WWW-Authenticate']
+        assert header['schema']['type'] == 'string'
+
+
+def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
+    assert (app.docs_url, app.redoc_url, app.openapi_url) == (None, None, None)
+    schema = app.openapi()
+    paths = schema['paths']
+    assert {
+        '/api/v1/jobs',
+        '/api/v1/jobs/{job_id}',
+        '/api/v1/jobs/{job_id}/events',
+        '/api/v1/jobs/{job_id}/cancel',
+    } <= set(paths)
+    list_operation = paths['/api/v1/jobs']['get']
+    get_operation = paths['/api/v1/jobs/{job_id}']['get']
+    events_operation = paths['/api/v1/jobs/{job_id}/events']['get']
+    cancel_operation = paths['/api/v1/jobs/{job_id}/cancel']['post']
+
+    schemas = schema['components']['schemas']
+    error_expectations = (
+        (list_operation, {401}),
+        (get_operation, {401, 404}),
+        (events_operation, {401, 404}),
+        (cancel_operation, {401, 403, 404}),
+    )
+    for operation, expected_errors in error_expectations:
+        assert {'HTTPBearer': []} in operation['security']
+        assert {'200', '422'} <= set(operation['responses'])
+        declared_errors = set(operation['responses']) & {'401', '403', '404'}
+        assert declared_errors == {str(status) for status in expected_errors}
+        for status_code in expected_errors:
+            _assert_json_error_response(operation, status_code, schemas)
+
+    job_response = schemas['JobResponse']
+    job_event = schemas['JobEvent']
+    job_status = schemas['JobStatus']
+    assert set(job_response['properties']) == JOB_RESPONSE_FIELDS
+    assert set(job_response['required']) == {'job_id', 'job_type', 'status', 'progress'}
+    assert set(job_event['properties']) == JOB_EVENT_FIELDS
+    assert set(job_event['required']) == {
+        'event_id',
+        'job_id',
+        'event_type',
+        'status',
+        'progress',
+        'attempt',
+        'occurred_at',
+    }
+    assert job_event['additionalProperties'] is False
+    assert job_status['type'] == 'string'
+    assert len(job_status['enum']) == len(set(job_status['enum']))
+    assert set(job_status['enum']) == {
+        'queued',
+        'running',
+        'retry_wait',
+        'succeeded',
+        'failed',
+        'cancelled',
+    }
+    assert JOB_RESPONSE_FIELDS.isdisjoint(INTERNAL_JOB_RESPONSE_FIELDS)
+    assert JOB_EVENT_FIELDS.isdisjoint(INTERNAL_JOB_EVENT_FIELDS)
+
+    response_properties = job_response['properties']
+    assert response_properties['job_id']['format'] == 'uuid'
+    assert response_properties['progress']['type'] == 'integer'
+    assert response_properties['cancellation_requested']['type'] == 'boolean'
+    assert response_properties['cancellation_requested']['default'] is False
+    for field in ('task_id', 'document_id', 'stage', 'error'):
+        assert _nullable(response_properties[field], {'type': 'string'})
+    assert _nullable(
+        response_properties['result'], {'type': 'object', 'additionalProperties': True}
+    )
+    assert _nullable(
+        response_properties['page_numbers'],
+        {'type': 'array', 'items': {'type': 'integer'}},
+    )
+
+    event_properties = job_event['properties']
+    assert event_properties['event_id']['type'] == 'integer'
+    assert event_properties['job_id']['format'] == 'uuid'
+    assert event_properties['status'] == {'$ref': '#/components/schemas/JobStatus'}
+    assert event_properties['progress']['minimum'] == 0
+    assert event_properties['progress']['maximum'] == 100
+    assert event_properties['attempt']['minimum'] == 0
+    assert event_properties['occurred_at']['format'] == 'date-time'
+    assert _nullable(event_properties['detail'], {'type': 'object', 'additionalProperties': True})
+
+    list_status = _parameter(list_operation, 'status', 'query')['schema']
+    status_array = next(option for option in list_status['anyOf'] if option.get('type') == 'array')
+    assert status_array['items'] == {'$ref': '#/components/schemas/JobStatus'}
+    assert {'type': 'null'} in list_status['anyOf']
+    job_type_schema = next(
+        option
+        for option in _parameter(list_operation, 'job_type', 'query')['schema']['anyOf']
+        if option.get('type') == 'string'
+    )
+    assert (job_type_schema['minLength'], job_type_schema['maxLength']) == (1, 100)
+    for operation, name in (
+        (list_operation, 'limit'),
+        (events_operation, 'limit'),
+    ):
+        limit_schema = _parameter(operation, name, 'query')['schema']
+        assert limit_schema['type'] == 'integer'
+        assert (limit_schema['minimum'], limit_schema['maximum']) == (1, 1000)
+        assert limit_schema['default'] == 100
+    for operation in (get_operation, events_operation, cancel_operation):
+        job_id_parameter = _parameter(operation, 'job_id', 'path')
+        assert job_id_parameter['required'] is True
+        assert job_id_parameter['schema']['format'] == 'uuid'
+    list_schema = list_operation['responses']['200']['content']['application/json']['schema']
+    assert (list_schema['type'], list_schema['items']) == (
+        'array',
+        {'$ref': '#/components/schemas/JobResponse'},
+    )
+    events_schema = events_operation['responses']['200']['content']['application/json']['schema']
+    assert (events_schema['type'], events_schema['items']) == (
+        'array',
+        {'$ref': '#/components/schemas/JobEvent'},
+    )
+
+
+@pytest.mark.asyncio
+async def test_jobs_events_progress_terminal_and_response_boundary(
+    jobs_api: JobsApiHarness,
+) -> None:
+    queue = jobs_api.queue
+    payload = _job_payload(
+        task_id='task-contract',
+        extra={
+            'corpus_ids': ['corpus-a'],
+            'all_scopes': False,
+            'actor': PRIVATE_ACTOR,
+            'request': {'secret': 'PRIVATE-REQUEST-MARKER'},
+        },
+    )
+    job = queue.enqueue(
+        'dataset_generation',
+        payload,
+        idempotency_key=PRIVATE_IDEMPOTENCY,
+        resource_key=PRIVATE_RESOURCE,
+    )
+    claimed = queue.claim_next(PRIVATE_LEASE_OWNER)
+    assert claimed is not None and claimed.job_id == job.job_id
+    queue.update_progress(
+        claimed.job_id,
+        _token(claimed),
+        stage='generating_questions',
+        progress=40,
+        detail={'completed_goals': 1},
+    )
+    queue.fail(
+        claimed.job_id,
+        _token(claimed),
+        'temporary provider failure',
+        retryable=True,
+        retry_delay_seconds=0,
+    )
+    retried = queue.claim_next(f'{PRIVATE_LEASE_OWNER}-2')
+    assert retried is not None
+    queue.update_progress(
+        retried.job_id,
+        _token(retried),
+        stage='review',
+        progress=95,
+        detail={'completed_samples': 1},
+    )
+    queue.complete(
+        retried.job_id,
+        _token(retried),
+        result={'task_id': 'task-contract', 'sample_ids': ['sample-1']},
+    )
+
+    headers = jobs_api.auth['preparer']
+    response = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}', headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body == {
+        'job_id': str(job.job_id),
+        'job_type': 'dataset_generation',
+        'task_id': 'task-contract',
+        'document_id': None,
+        'status': 'succeeded',
+        'progress': 100,
+        'stage': 'review',
+        'error': None,
+        'result': {'task_id': 'task-contract', 'sample_ids': ['sample-1']},
+        'cancellation_requested': False,
+        'page_numbers': None,
+    }
+    markers = (
+        PRIVATE_PAYLOAD,
+        PRIVATE_ACTOR,
+        PRIVATE_IDEMPOTENCY,
+        PRIVATE_RESOURCE,
+        PRIVATE_LEASE_OWNER,
+        _token(retried),
+        'PRIVATE-REQUEST-MARKER',
+    )
+    _assert_absent(response.text, markers)
+
+    events_response = await jobs_api.client.get(
+        f'/api/v1/jobs/{job.job_id}/events', headers=headers
+    )
+    assert events_response.status_code == 200, events_response.text
+    events = events_response.json()
+    assert [
+        (event['event_type'], event['status'], event['attempt'], event['progress'], event['stage'])
+        for event in events
+    ] == [
+        ('enqueued', 'queued', 0, 0, None),
+        ('claimed', 'running', 1, 0, None),
+        ('progress', 'running', 1, 40, 'generating_questions'),
+        ('retry_scheduled', 'retry_wait', 1, 40, 'generating_questions'),
+        ('claimed', 'running', 2, 40, 'generating_questions'),
+        ('progress', 'running', 2, 95, 'review'),
+        ('succeeded', 'succeeded', 2, 100, 'review'),
+    ]
+    assert events[2]['detail'] == {'completed_goals': 1}
+    assert events[5]['detail'] == {'completed_samples': 1}
+    assert [event['event_id'] for event in events] == sorted(event['event_id'] for event in events)
+    for event in events:
+        assert set(event) == JOB_EVENT_FIELDS
+    _assert_absent(events_response.text, markers)
+
+    bounded = await jobs_api.client.get(
+        f'/api/v1/jobs/{job.job_id}/events?limit=2', headers=headers
+    )
+    assert bounded.status_code == 200
+    assert [event['event_type'] for event in bounded.json()] == ['progress', 'succeeded']
+    invalid_events_limit = await jobs_api.client.get(
+        f'/api/v1/jobs/{job.job_id}/events?limit=0', headers=headers
+    )
+    assert invalid_events_limit.status_code == 422
+
+    listed = await jobs_api.client.get(
+        '/api/v1/jobs?status=succeeded&job_type=dataset_generation', headers=headers
+    )
+    assert listed.status_code == 200, listed.text
+    assert [item['job_id'] for item in listed.json()] == [str(job.job_id)]
+    assert set(listed.json()[0]) == JOB_RESPONSE_FIELDS
+    assert PRIVATE_PAYLOAD not in listed.text
+    assert (await jobs_api.client.get('/api/v1/jobs?status=queued', headers=headers)).json() == []
+    for query in ('limit=0', 'limit=1001', 'status=unknown', 'job_type='):
+        assert (
+            await jobs_api.client.get(f'/api/v1/jobs?{query}', headers=headers)
+        ).status_code == 422
+
+    events_before = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
+    terminal_cancel = await jobs_api.client.post(
+        f'/api/v1/jobs/{job.job_id}/cancel', headers=headers
+    )
+    assert terminal_cancel.status_code == 200
+    assert terminal_cancel.json()['status'] == 'succeeded'
+    assert terminal_cancel.json()['cancellation_requested'] is False
+    events_after = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
+    assert events_after.json() == events_before.json()
+
+
+@pytest.mark.asyncio
+async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHarness) -> None:
+    queue = jobs_api.queue
+    headers = jobs_api.auth['preparer']
+    queued = queue.enqueue(
+        'page_enrichment',
+        _job_payload(document_id='doc-queued', extra={'page_numbers': [2, 3]}),
+    )
+    visible = await jobs_api.client.get(f'/api/v1/jobs/{queued.job_id}', headers=headers)
+    assert visible.status_code == 200
+    assert visible.json()['page_numbers'] == [2, 3]
+    assert visible.json()['status'] == 'queued'
+    cancelled = await jobs_api.client.post(f'/api/v1/jobs/{queued.job_id}/cancel', headers=headers)
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert cancelled.json()['cancellation_requested'] is True
+    queued_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{queued.job_id}/events', headers=headers
+    )
+    assert [event['event_type'] for event in queued_events.json()] == ['enqueued', 'cancelled']
+    repeated = await jobs_api.client.post(f'/api/v1/jobs/{queued.job_id}/cancel', headers=headers)
+    assert repeated.status_code == 200
+    assert repeated.json()['status'] == 'cancelled'
+    repeated_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{queued.job_id}/events', headers=headers
+    )
+    assert repeated_events.json() == queued_events.json()
+
+    running = queue.enqueue(
+        'page_enrichment',
+        _job_payload(document_id='doc-running', extra={'page_numbers': [1]}),
+    )
+    claimed = queue.claim_next('worker-running')
+    assert claimed is not None and claimed.job_id == running.job_id
+    queue.update_progress(
+        claimed.job_id,
+        _token(claimed),
+        stage='page_enrichment',
+        progress=25,
+        detail={'page_number': 1},
+    )
+    requested = await jobs_api.client.post(f'/api/v1/jobs/{running.job_id}/cancel', headers=headers)
+    assert requested.status_code == 200
+    assert requested.json()['status'] == 'running'
+    assert requested.json()['cancellation_requested'] is True
+    requested_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{running.job_id}/events', headers=headers
+    )
+    assert requested_events.json()[-1]['event_type'] == 'cancellation_requested'
+    assert requested_events.json()[-1]['status'] == 'running'
+    with pytest.raises(JobCancelledError):
+        queue.check_cancelled(claimed.job_id, _token(claimed))
+    stopped = await jobs_api.client.get(f'/api/v1/jobs/{running.job_id}', headers=headers)
+    assert stopped.json()['status'] == 'cancelled'
+    assert stopped.json()['progress'] == 25
+    assert stopped.json()['cancellation_requested'] is True
+    stopped_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{running.job_id}/events', headers=headers
+    )
+    assert [event['event_type'] for event in stopped_events.json()] == [
+        'enqueued',
+        'claimed',
+        'progress',
+        'cancellation_requested',
+        'cancelled',
+    ]
+
+    finalizing = queue.enqueue('dataset_generation', _job_payload(task_id='task-finalizing'))
+    final_claim = queue.claim_next('worker-finalizing')
+    assert final_claim is not None and final_claim.job_id == finalizing.job_id
+    queue.update_progress(final_claim.job_id, _token(final_claim), stage='review', progress=95)
+    ignored = await jobs_api.client.post(
+        f'/api/v1/jobs/{finalizing.job_id}/cancel', headers=headers
+    )
+    assert ignored.status_code == 200
+    assert ignored.json()['status'] == 'running'
+    assert ignored.json()['cancellation_requested'] is False
+    completed = queue.complete(
+        final_claim.job_id,
+        _token(final_claim),
+        result={'task_id': 'task-finalizing', 'sample_ids': ['sample-1']},
+    )
+    assert completed.status.value == 'succeeded'
+    final_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{finalizing.job_id}/events', headers=headers
+    )
+    event_types = [event['event_type'] for event in final_events.json()]
+    assert event_types[-1] == 'succeeded'
+    assert 'cancellation_requested' not in event_types
+    assert 'cancelled' not in event_types
+
+    failed = queue.enqueue('document_ingest', _job_payload(document_id='doc-failed'))
+    failed_claim = queue.claim_next('worker-failed')
+    assert failed_claim is not None and failed_claim.job_id == failed.job_id
+    queue.fail(failed_claim.job_id, _token(failed_claim), 'invalid source', retryable=False)
+    failed_response = await jobs_api.client.get(f'/api/v1/jobs/{failed.job_id}', headers=headers)
+    assert failed_response.json()['status'] == 'failed'
+    assert failed_response.json()['error'] == 'invalid source'
+    failed_cancel = await jobs_api.client.post(
+        f'/api/v1/jobs/{failed.job_id}/cancel', headers=headers
+    )
+    assert failed_cancel.json()['status'] == 'failed'
+    assert failed_cancel.json()['cancellation_requested'] is False
+
+
+@pytest.mark.asyncio
+async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApiHarness) -> None:
+    queue = jobs_api.queue
+    visible = queue.enqueue(
+        'page_enrichment',
+        _job_payload(document_id='doc-visible', extra={'page_numbers': [1]}),
+    )
+    other_graph = queue.enqueue(
+        'document_ingest',
+        _job_payload(document_id='doc-graph-b', graph_scope='graph-b', corpus_id='corpus-b'),
+    )
+    other_corpus = queue.enqueue(
+        'document_ingest',
+        _job_payload(document_id='doc-corpus-b', graph_scope='graph-a', corpus_id='corpus-b'),
+    )
+    all_scopes = queue.enqueue(
+        'dataset_generation',
+        _job_payload(
+            task_id='task-all',
+            extra={'corpus_ids': ['corpus-a'], 'all_scopes': True},
+        ),
+    )
+    missing_graph = queue.enqueue(
+        'dataset_generation',
+        {
+            'task_id': 'task-no-graph',
+            'corpus_id': 'corpus-a',
+            'private_payload_marker': PRIVATE_PAYLOAD,
+        },
+    )
+    private_markers = (
+        PRIVATE_PAYLOAD,
+        'doc-graph-b',
+        'doc-corpus-b',
+        'task-all',
+        'task-no-graph',
+    )
+
+    missing_auth = await jobs_api.client.get('/api/v1/jobs')
+    assert missing_auth.status_code == 401
+    assert missing_auth.json() == {'detail': 'business login required'}
+    assert missing_auth.headers['www-authenticate'] == 'Bearer'
+    invalid_auth = await jobs_api.client.get(
+        '/api/v1/jobs', headers={'Authorization': 'Bearer invalid-token'}
+    )
+    assert invalid_auth.status_code == 401
+    assert invalid_auth.json() == {'detail': 'business session is invalid or expired'}
+    assert invalid_auth.headers['www-authenticate'] == 'Bearer'
+
+    preparer = jobs_api.auth['preparer']
+    listed = await jobs_api.client.get('/api/v1/jobs', headers=preparer)
+    assert listed.status_code == 200
+    assert [item['job_id'] for item in listed.json()] == [str(visible.job_id)]
+    _assert_absent(listed.text, private_markers)
+
+    visible_response = await jobs_api.client.get(f'/api/v1/jobs/{visible.job_id}', headers=preparer)
+    assert visible_response.status_code == 200
+    assert set(visible_response.json()) == JOB_RESPONSE_FIELDS
+    _assert_absent(visible_response.text, private_markers)
+
+    for hidden_job in (other_graph, other_corpus, all_scopes, missing_graph):
+        detail = await jobs_api.client.get(f'/api/v1/jobs/{hidden_job.job_id}', headers=preparer)
+        assert detail.status_code == 404
+        assert detail.json() == {'detail': 'job not found'}
+        events = await jobs_api.client.get(
+            f'/api/v1/jobs/{hidden_job.job_id}/events', headers=preparer
+        )
+        assert events.status_code == 404
+        _assert_absent(detail.text, private_markers)
+        _assert_absent(events.text, private_markers)
+
+    denied_cancel = await jobs_api.client.post(
+        f'/api/v1/jobs/{other_graph.job_id}/cancel', headers=preparer
+    )
+    assert denied_cancel.status_code == 404
+    assert denied_cancel.json() == {'detail': 'job not found'}
+    assert queue.get(other_graph.job_id).status.value == 'queued'
+    assert queue.list_events(other_graph.job_id)[-1].event_type == 'enqueued'
+    assert queue.get(all_scopes.job_id).status.value == 'queued'
+
+    reader = jobs_api.auth['reader']
+    reader_detail = await jobs_api.client.get(f'/api/v1/jobs/{visible.job_id}', headers=reader)
+    assert reader_detail.status_code == 200
+    role_denied = await jobs_api.client.post(
+        f'/api/v1/jobs/{visible.job_id}/cancel', headers=reader
+    )
+    assert role_denied.status_code == 403
+    assert role_denied.json() == {'detail': 'insufficient business role'}
+    assert queue.get(visible.job_id).status.value == 'queued'
+    role_before_lookup = await jobs_api.client.post(
+        f'/api/v1/jobs/{uuid4()}/cancel', headers=reader
+    )
+    assert role_before_lookup.status_code == 403
+
+    admin = jobs_api.auth['admin']
+    admin_list = await jobs_api.client.get('/api/v1/jobs', headers=admin)
+    assert admin_list.status_code == 200
+    assert {item['job_id'] for item in admin_list.json()} == {
+        str(visible.job_id),
+        str(other_graph.job_id),
+        str(other_corpus.job_id),
+        str(all_scopes.job_id),
+    }
+    assert (
+        await jobs_api.client.get(f'/api/v1/jobs/{all_scopes.job_id}', headers=admin)
+    ).status_code == 200
+    missing_graph_detail = await jobs_api.client.get(
+        f'/api/v1/jobs/{missing_graph.job_id}', headers=admin
+    )
+    assert missing_graph_detail.status_code == 404
+
+    cancelled = await jobs_api.client.post(
+        f'/api/v1/jobs/{visible.job_id}/cancel', headers=preparer
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert cancelled.json()['cancellation_requested'] is True
+    assert queue.get(visible.job_id).status.value == 'cancelled'
+
+    invalid_uuid = await jobs_api.client.get('/api/v1/jobs/not-a-uuid', headers=preparer)
+    assert invalid_uuid.status_code == 422
+    missing_uuid = await jobs_api.client.get(f'/api/v1/jobs/{uuid4()}', headers=preparer)
+    assert missing_uuid.status_code == 404
+    assert missing_uuid.json() == {'detail': 'job not found'}
+    missing_cancel = await jobs_api.client.post(f'/api/v1/jobs/{uuid4()}/cancel', headers=preparer)
+    assert missing_cancel.status_code == 404
+    assert missing_cancel.json() == {'detail': 'job not found'}
