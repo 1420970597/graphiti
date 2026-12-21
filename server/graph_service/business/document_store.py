@@ -337,10 +337,10 @@ class DocumentStore:
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
 
-        current = datetime.now(UTC).isoformat(timespec='microseconds')
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                current = datetime.now(UTC).isoformat(timespec='microseconds')
                 if job_id is not None and lease_token is not None:
                     self._require_active_job_lease(job_id, lease_token, current)
 
@@ -392,10 +392,10 @@ class DocumentStore:
     ) -> tuple[StoredDocument, list[int]]:
         """Apply bounded page updates in one fenced transaction and rebuild once."""
 
-        current = datetime.now(UTC).isoformat(timespec='microseconds')
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                current = datetime.now(UTC).isoformat(timespec='microseconds')
                 self._require_active_job_lease(job_id, lease_token, current)
                 row = self._connection.execute(
                     'SELECT payload FROM business_documents WHERE document_id = ?',

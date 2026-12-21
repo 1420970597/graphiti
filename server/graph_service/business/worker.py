@@ -4,7 +4,11 @@ import asyncio
 import logging
 import os
 import sqlite3
+from collections.abc import Iterable
 from contextlib import suppress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from threading import Event
 from typing import Any
 from uuid import UUID
@@ -12,6 +16,7 @@ from uuid import UUID
 import httpx
 from fastapi import HTTPException
 
+from graph_service.business import jobs as jobs_module
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import (
     enrich_document_pages_work,
@@ -24,6 +29,7 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationService,
     OpenAICompatibleGenerator,
+    validate_stored_generation_result,
 )
 from graph_service.business.jobs import (
     Job,
@@ -44,6 +50,8 @@ DEFAULT_WORKER_CONCURRENCY = 4
 MAX_WORKER_CONCURRENCY = 16
 QUEUE_ERROR_BACKOFF_SECONDS = 0.25
 MAX_QUEUE_ERROR_BACKOFF_SECONDS = 30.0
+BASE_RETRY_DELAY_SECONDS = 5.0
+MAX_RETRY_DELAY_SECONDS = 60.0
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -64,6 +72,106 @@ def _queue_error_backoff(consecutive_errors: int) -> float:
         MAX_QUEUE_ERROR_BACKOFF_SECONDS,
         QUEUE_ERROR_BACKOFF_SECONDS * (2**exponent),
     )
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return str(value)
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for key, candidate in items:
+        if isinstance(key, str) and key.lower() == name.lower():
+            return str(candidate)
+    return None
+
+
+def _retry_delay_seconds(
+    error: Exception,
+    attempt: int,
+    *,
+    now: datetime | None = None,
+) -> float:
+    fallback = min(
+        MAX_RETRY_DELAY_SECONDS,
+        BASE_RETRY_DELAY_SECONDS * max(attempt, 1),
+    )
+    headers: Any = None
+    if isinstance(error, httpx.HTTPStatusError):
+        headers = error.response.headers
+    elif isinstance(error, HTTPException):
+        headers = error.headers
+    retry_after = _header_value(headers, 'Retry-After')
+    if retry_after is None:
+        return fallback
+    retry_after = retry_after.strip()
+    if not retry_after:
+        return fallback
+    try:
+        seconds = float(retry_after)
+    except ValueError:
+        pass
+    else:
+        if not isfinite(seconds) or seconds < 0:
+            return fallback
+        return min(MAX_RETRY_DELAY_SECONDS, seconds)
+    try:
+        retry_at = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    if retry_at is None:
+        return fallback
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    current = now or jobs_module._utc_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    delay = (retry_at - current).total_seconds()
+    if not isfinite(delay):
+        return fallback
+    return max(0.0, min(MAX_RETRY_DELAY_SECONDS, delay))
+
+
+def _add_credential(values: set[str], value: Any) -> None:
+    if value is None:
+        return
+    get_secret_value = getattr(value, 'get_secret_value', None)
+    if callable(get_secret_value):
+        value = get_secret_value()
+    if isinstance(value, str) and value:
+        values.add(value)
+
+
+def _configured_model_credentials(settings: Any) -> tuple[str, ...]:
+    values: set[str] = set()
+    for name in (
+        'openai_api_key',
+        'embedding_api_key',
+        'llm_api_key',
+        'model_api_key',
+        'api_key',
+        'neo4j_password',
+        'business_auth_bootstrap_password',
+    ):
+        _add_credential(values, getattr(settings, name, None))
+    settings_dict = getattr(settings, '__dict__', None)
+    if isinstance(settings_dict, dict):
+        for name, value in settings_dict.items():
+            if name.lower().endswith(('api_key', 'password')):
+                _add_credential(values, value)
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _redact_credentials(message: str, credentials: Iterable[str] = ()) -> str:
+    redacted = message
+    for credential in sorted(set(credentials), key=len, reverse=True):
+        if credential:
+            redacted = redacted.replace(credential, '[redacted]')
+    return redacted
 
 
 class BusinessJobWorker:
@@ -169,21 +277,21 @@ class BusinessJobWorker:
             result = await self._dispatch(job, cancelled)
             completed = self.queue.complete(job.job_id, self._token(job), result=result)
             if completed.status is JobStatus.CANCELLED:
-                self._record_cancellation(job)
+                self._record_cancellation(completed)
             self.queue.mark_domain_reconciled(job.job_id)
         except JobCancelledError:
             with suppress(JobCancelledError, LeaseLostError):
                 self.queue.check_cancelled(job.job_id, self._token(job))
             latest = self.queue.get(job.job_id)
             if latest.status is JobStatus.CANCELLED:
-                self._record_cancellation(job)
+                self._record_cancellation(latest)
                 self.queue.mark_domain_reconciled(job.job_id)
             elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
                 self._reconcile_terminal_jobs()
         except LeaseLostError:
             latest = self.queue.get(job.job_id)
             if latest.status is JobStatus.CANCELLED:
-                self._record_cancellation(job)
+                self._record_cancellation(latest)
                 self.queue.mark_domain_reconciled(job.job_id)
             elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
                 self._reconcile_terminal_jobs()
@@ -192,15 +300,21 @@ class BusinessJobWorker:
             if latest.status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED, JobStatus.FAILED}:
                 self._reconcile_terminal_jobs()
             else:
-                public_error = _public_error(error)
+                credentials = _configured_model_credentials(self.settings)
+                public_error = _public_error(error, credentials)
                 retryable = _is_retryable(error)
+                retry_delay_seconds = _retry_delay_seconds(
+                    error,
+                    job.attempt,
+                    now=jobs_module._utc_now(),
+                )
                 try:
                     failed = self.queue.fail(
                         job.job_id,
                         self._token(job),
                         public_error,
                         retryable=retryable,
-                        retry_delay_seconds=min(60, 5 * job.attempt),
+                        retry_delay_seconds=retry_delay_seconds,
                     )
                 except LeaseLostError:
                     self._reconcile_terminal_jobs()
@@ -238,13 +352,64 @@ class BusinessJobWorker:
         task = self.business_repository.get_task(task_id)
         if task is None or task.graph_scope != payload['graph_scope']:
             raise ValueError('job task or graph scope is invalid')
+        request = GenerationRequest.model_validate(payload['request'])
+        samples = DatasetSampleRepository(self.business_repository)
+        existing = samples.list(task_id=str(task_id))
+        if existing:
+            if task.task_type != 'dataset_generation':
+                raise ValueError('job task type is invalid')
+            if (
+                task.scenario_id != request.scenario_id
+                or task.scenario_snapshot_version != request.scenario_snapshot_version
+            ):
+                raise ValueError('job task does not match the generation request')
+            existing_ids = [sample.sample_id for sample in existing]
+            if any(sample.task_id != str(task_id) for sample in existing):
+                raise ValueError('persisted sample task id does not match the job')
+            stored_result = job.result
+            if stored_result is not None:
+                recovered_result = validate_stored_generation_result(
+                    stored_result,
+                    task_id=str(task_id),
+                    sample_ids=existing_ids,
+                )
+            else:
+                recovered_result = {
+                    'task_id': str(task_id),
+                    'sample_ids': existing_ids,
+                    'status': TaskStatus.REVIEW.value,
+                    'question_count': len(existing),
+                    'retrieved_evidence_count': None,
+                    'duplicate_question_count': None,
+                    'unsupported_question_count': None,
+                    'coverage_goals': request.coverage_goals,
+                    'coverage': None,
+                    'uncovered_goals': None,
+                    'stop_reason': 'original_result_unavailable',
+                    'coverage_note': (
+                        'Recovered samples persisted before worker interruption, but the '
+                        'original generation result is unavailable for this legacy job. '
+                        'Coverage counts, stop reason, and uncovered goals could not be '
+                        'restored.'
+                    ),
+                }
+            current_task = self.business_repository.get_task(task_id)
+            if current_task and current_task.status not in {
+                TaskStatus.REVIEW,
+                TaskStatus.COMPLETED,
+                TaskStatus.CANCELLED,
+                TaskStatus.FAILED,
+            }:
+                self.business_repository.update_task(task_id, TaskStatus.REVIEW, 90)
+            return recovered_result
+        if job.result is not None:
+            raise ValueError('stored generation result exists without persisted samples')
         if task.status in {
             TaskStatus.QUESTION_GENERATION,
             TaskStatus.THINK_GENERATION,
             TaskStatus.ANSWER_GENERATION,
         }:
             self.business_repository.update_task(task_id, TaskStatus.QUEUED, 0)
-        request = GenerationRequest.model_validate(payload['request'])
         model_id = payload['model_id']
         generation_parameters = GenerationModelParameters.model_validate(
             payload.get('generation_parameters', {})
@@ -257,37 +422,6 @@ class BusinessJobWorker:
         )
         graphiti = _create_graphiti_client(self.settings)
         try:
-            samples = DatasetSampleRepository(self.business_repository)
-            existing = samples.list(task_id=str(task_id))
-            if existing:
-                current_task = self.business_repository.get_task(task_id)
-                if current_task and current_task.status not in {
-                    TaskStatus.REVIEW,
-                    TaskStatus.COMPLETED,
-                    TaskStatus.CANCELLED,
-                    TaskStatus.FAILED,
-                }:
-                    self.business_repository.update_task(task_id, TaskStatus.REVIEW, 90)
-                result = {
-                    'task_id': str(task_id),
-                    'sample_ids': [sample.sample_id for sample in existing],
-                    'status': TaskStatus.REVIEW.value,
-                    'question_count': len(existing),
-                    'retrieved_evidence_count': sum(
-                        1
-                        for sample in existing
-                        for ref in sample.evidence
-                        if ref.kind != 'scenario_field'
-                    ),
-                    'duplicate_question_count': 0,
-                    'unsupported_question_count': 0,
-                    'coverage_goals': request.coverage_goals,
-                    'coverage': [],
-                    'uncovered_goals': [],
-                    'stop_reason': 'recovered_after_worker_interruption',
-                    'coverage_note': 'Recovered from samples persisted before worker interruption.',
-                }
-                return result
 
             def check_cancelled() -> None:
                 self._check_job(job, cancelled)
@@ -450,10 +584,14 @@ class BusinessJobWorker:
         if job.job_type == 'dataset_generation':
             self._sync_task_failure(job, job)
         elif job.job_type == 'document_ingest':
+            error = _redact_credentials(
+                job.error or 'Document ingestion failed',
+                _configured_model_credentials(self.settings),
+            )
             self.document_store.set_ingest_status(
                 job.payload['document_id'],
                 'failed',
-                job.error or 'Document ingestion failed',
+                error,
                 only_if_unclaimed=True,
             )
 
@@ -495,8 +633,16 @@ class BusinessJobWorker:
             if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
                 self.business_repository.update_task(task.task_id, TaskStatus.QUEUED, 0)
             elif failed.status is JobStatus.FAILED:
+                error = (
+                    _redact_credentials(
+                        failed.error,
+                        _configured_model_credentials(self.settings),
+                    )
+                    if failed.error is not None
+                    else None
+                )
                 self.business_repository.update_task(
-                    task.task_id, TaskStatus.FAILED, task.progress, failed.error
+                    task.task_id, TaskStatus.FAILED, task.progress, error
                 )
         except (KeyError, ValueError):
             logger.warning('could not synchronize failure for job %s', job.job_id)
@@ -506,7 +652,7 @@ def _is_retryable(error: Exception) -> bool:
     if isinstance(error, ValueError):
         return False
     if isinstance(error, HTTPException):
-        return error.status_code >= 500
+        return error.status_code >= 500 or error.status_code == 429
     if isinstance(error, httpx.HTTPStatusError):
         return error.response.status_code >= 500 or error.response.status_code == 429
     if isinstance(error, httpx.HTTPError):
@@ -514,14 +660,16 @@ def _is_retryable(error: Exception) -> bool:
     return not isinstance(error, KeyError | TypeError)
 
 
-def _public_error(error: Exception) -> str:
+def _public_error(error: Exception, credentials: Iterable[str] = ()) -> str:
     if isinstance(error, HTTPException) and isinstance(error.detail, str):
-        return error.detail[:1000]
-    if isinstance(error, ValueError):
-        return str(error)[:1000]
-    if isinstance(error, httpx.HTTPStatusError):
-        return f'external provider returned HTTP {error.response.status_code}'
-    return 'Task failed while calling the configured graph or model service'
+        message = error.detail
+    elif isinstance(error, ValueError):
+        message = str(error)
+    elif isinstance(error, httpx.HTTPStatusError):
+        message = f'external provider returned HTTP {error.response.status_code}'
+    else:
+        message = 'Task failed while calling the configured graph or model service'
+    return _redact_credentials(message, credentials)[:1000]
 
 
 async def main() -> None:

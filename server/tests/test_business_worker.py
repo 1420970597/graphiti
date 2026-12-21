@@ -216,6 +216,7 @@ def setup_job(
             evidence_sha256=relation_evidence_hash(
                 'Entity A relates to Entity B.',
                 [source_reference],
+                graph_scope='books-graph',
                 edge_uuid='edge-1',
                 edge_name='RELATED_TO',
                 source_node_uuid='entity-a',

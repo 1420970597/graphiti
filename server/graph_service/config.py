@@ -13,7 +13,11 @@ load_dotenv()
 
 
 class Settings(BaseSettings):
-    openai_api_key: str = Field(validation_alias=AliasChoices('LLM_API_KEY', 'OPENAI_API_KEY'))
+    openai_api_key: str = Field(
+        validation_alias=AliasChoices('LLM_API_KEY', 'OPENAI_API_KEY'),
+        repr=False,
+        exclude=True,
+    )
     openai_base_url: str | None = Field(
         None, validation_alias=AliasChoices('LLM_BASE_URL', 'OPENAI_BASE_URL')
     )
@@ -21,7 +25,7 @@ class Settings(BaseSettings):
         None, validation_alias=AliasChoices('LLM_MODEL_ID', 'MODEL_NAME')
     )
     embedding_model_id: str | None = Field(None)
-    embedding_api_key: str | None = Field(None)
+    embedding_api_key: str | None = Field(None, repr=False, exclude=True)
     embedding_base_url: str | None = Field(None)
     graphiti_embedding_model: str = Field(
         'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
@@ -29,7 +33,7 @@ class Settings(BaseSettings):
     graphiti_embedding_cache_path: str = Field('/data/models')
     neo4j_uri: str | None = Field(None)
     neo4j_user: str | None = Field(None)
-    neo4j_password: str | None = Field(None)
+    neo4j_password: str | None = Field(None, repr=False, exclude=True)
     falkordb_host: str | None = Field(None)
     falkordb_port: int | None = Field(None)
     falkordb_database: str | None = Field(None)
@@ -39,7 +43,7 @@ class Settings(BaseSettings):
     business_graph_ingestion_window: int = Field(default=4, ge=1, le=64)
     business_storage_path: str = Field('business-data/documents')
     business_auth_bootstrap_username: str | None = Field(None)
-    business_auth_bootstrap_password: SecretStr | None = Field(None)
+    business_auth_bootstrap_password: SecretStr | None = Field(None, repr=False, exclude=True)
     business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
     business_trust_proxy_headers: bool = Field(default=False)
     business_worker_concurrency: int = Field(default=4, ge=1, le=16)

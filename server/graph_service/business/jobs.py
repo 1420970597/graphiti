@@ -400,10 +400,10 @@ class SQLiteJobQueue:
 
         payload_json = _canonical_json(payload)
         request_hash = hashlib.sha256(f'{job_type}\n{payload_json}'.encode()).hexdigest()
-        timestamp = _iso(now or _utc_now())
         job_id = uuid4()
 
         with self._transaction() as connection:
+            timestamp = _iso(now or _utc_now())
             if idempotency_key is not None:
                 existing = connection.execute(
                     'SELECT * FROM business_jobs WHERE idempotency_key = ?',
@@ -514,6 +514,46 @@ class SQLiteJobQueue:
             ).fetchall()
         return [self._job_from_row(row) for row in rows]
 
+    @staticmethod
+    def _stored_result_shape_error(value: Any) -> str | None:
+        try:
+            stored_result = json.loads(value)
+        except (TypeError, ValueError):
+            return 'stored generation result is invalid'
+        if not isinstance(stored_result, dict):
+            return 'stored generation result is invalid'
+        return None
+
+    def _generation_finalization_error(
+        self, connection: sqlite3.Connection, row: sqlite3.Row
+    ) -> str | None:
+        try:
+            payload = json.loads(row['payload'])
+        except (TypeError, ValueError):
+            return 'job payload is invalid'
+        task_id = payload.get('task_id') if isinstance(payload, dict) else None
+        if not isinstance(task_id, str) or not task_id:
+            return 'job payload is missing task_id'
+        shape_error = self._stored_result_shape_error(row['result'])
+        if shape_error is not None:
+            return shape_error
+        stored_result = json.loads(row['result'])
+        if stored_result.get('task_id') != task_id:
+            return 'stored generation result task id does not match the job'
+        result_sample_ids = stored_result.get('sample_ids')
+        if not isinstance(result_sample_ids, list) or any(
+            not isinstance(sample_id, str) for sample_id in result_sample_ids
+        ):
+            return 'stored generation result sample ids do not match persisted samples'
+        sample_rows = connection.execute(
+            'SELECT sample_id FROM dataset_samples WHERE task_id = ?',
+            (task_id,),
+        ).fetchall()
+        persisted_sample_ids = [sample_row['sample_id'] for sample_row in sample_rows]
+        if not persisted_sample_ids or sorted(result_sample_ids) != sorted(persisted_sample_ids):
+            return 'stored generation result sample ids do not match persisted samples'
+        return None
+
     def claim_next(
         self,
         worker_id: str,
@@ -525,10 +565,10 @@ class SQLiteJobQueue:
             raise ValueError('worker_id must contain 1 to 200 characters')
         if lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive')
-        current_time = now or _utc_now()
-        current = _iso(current_time)
-        expiry = _iso(current_time + timedelta(seconds=lease_seconds))
         with self._transaction() as connection:
+            current_time = now or _utc_now()
+            current = _iso(current_time)
+            expiry = _iso(current_time + timedelta(seconds=lease_seconds))
             expired = connection.execute(
                 'SELECT * FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
                 (JobStatus.RUNNING.value, current),
@@ -539,19 +579,39 @@ class SQLiteJobQueue:
                         connection, row, JobStatus.CANCELLED, 'cancelled', now=current
                     )
                 elif row['attempt'] >= row['max_attempts']:
+                    failure_error: str | None = None
+                    if row['job_type'] == 'dataset_generation' and row['result'] is not None:
+                        failure_error = self._generation_finalization_error(connection, row)
+                        if failure_error is None:
+                            continue
+                    if failure_error is None:
+                        failure_error = 'worker lease expired after the final attempt'
                     self._set_terminal(
                         connection,
                         row,
                         JobStatus.FAILED,
                         'failed',
-                        error='worker lease expired after the final attempt',
+                        error=failure_error,
                         now=current,
                     )
+                elif row['job_type'] == 'dataset_generation' and row['result'] is not None:
+                    shape_error = self._stored_result_shape_error(row['result'])
+                    if shape_error is not None:
+                        self._set_terminal(
+                            connection,
+                            row,
+                            JobStatus.FAILED,
+                            'failed',
+                            error=shape_error,
+                            now=current,
+                        )
 
             row = connection.execute(
                 'SELECT * FROM business_jobs WHERE cancellation_requested = 0 AND '
                 '((status IN (?, ?) AND available_at <= ?) OR '
-                '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts)) '
+                '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
+                '(status = ? AND lease_expires_at <= ? AND job_type = ? '
+                'AND attempt >= max_attempts)) '
                 'ORDER BY created_at, job_id LIMIT 1',
                 (
                     JobStatus.QUEUED.value,
@@ -559,14 +619,20 @@ class SQLiteJobQueue:
                     current,
                     JobStatus.RUNNING.value,
                     current,
+                    JobStatus.RUNNING.value,
+                    current,
+                    'dataset_generation',
                 ),
             ).fetchone()
             if row is None:
                 return None
 
             previous_status = JobStatus(row['status'])
+            final_recovery = (
+                previous_status is JobStatus.RUNNING and row['attempt'] >= row['max_attempts']
+            )
             lease_token = str(uuid4())
-            next_attempt = row['attempt'] + 1
+            next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
             connection.execute(
                 'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
                 'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
@@ -597,10 +663,10 @@ class SQLiteJobQueue:
     ) -> Job:
         if lease_seconds <= 0:
             raise ValueError('lease_seconds must be positive')
-        current_time = now or _utc_now()
-        current = _iso(current_time)
-        expiry = _iso(current_time + timedelta(seconds=lease_seconds))
         with self._transaction() as connection:
+            current_time = now or _utc_now()
+            current = _iso(current_time)
+            expiry = _iso(current_time + timedelta(seconds=lease_seconds))
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
@@ -632,8 +698,8 @@ class SQLiteJobQueue:
         if not 0 <= progress <= 100:
             raise ValueError('progress must be between 0 and 100')
         detail_json = _canonical_json(detail) if detail is not None else None
-        current = _iso(now or _utc_now())
         with self._transaction() as connection:
+            current = _iso(now or _utc_now())
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and stage not in _FINAL_STAGES:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
@@ -658,8 +724,8 @@ class SQLiteJobQueue:
         return self.get(job_id)
 
     def check_cancelled(self, job_id: UUID | str, lease_token: str) -> None:
-        current = _iso(_utc_now())
         with self._transaction() as connection:
+            current = _iso(_utc_now())
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
@@ -670,8 +736,8 @@ class SQLiteJobQueue:
             raise JobCancelledError('job cancellation requested')
 
     def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
-        current = _iso(now or _utc_now())
         with self._transaction() as connection:
+            current = _iso(now or _utc_now())
             row = self._get_row(connection, job_id)
             status = JobStatus(row['status'])
             if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
@@ -701,9 +767,9 @@ class SQLiteJobQueue:
         result: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> Job:
-        current = _iso(now or _utc_now())
         result_json = _canonical_json(result) if result is not None else None
         with self._transaction() as connection:
+            current = _iso(now or _utc_now())
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
@@ -733,9 +799,9 @@ class SQLiteJobQueue:
     ) -> Job:
         if retry_delay_seconds < 0:
             raise ValueError('retry_delay_seconds must be non-negative')
-        current_time = now or _utc_now()
-        current = _iso(current_time)
         with self._transaction() as connection:
+            current_time = now or _utc_now()
+            current = _iso(current_time)
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested']:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
@@ -906,6 +972,16 @@ class SQLiteJobQueue:
         )
 
     @staticmethod
+    def _parse_stored_result(value: str | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
     def _job_from_row(row: sqlite3.Row) -> Job:
         return Job(
             job_id=UUID(row['job_id']),
@@ -917,7 +993,7 @@ class SQLiteJobQueue:
             progress=row['progress'],
             stage=row['stage'],
             error=row['error'],
-            result=json.loads(row['result']) if row['result'] else None,
+            result=SQLiteJobQueue._parse_stored_result(row['result']),
             domain_reconciled=bool(row['domain_reconciled']),
             idempotency_key=row['idempotency_key'],
             resource_key=row['resource_key'],
