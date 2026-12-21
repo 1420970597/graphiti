@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Literal
 
 from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchResults, SearchScope
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
@@ -16,6 +17,15 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import GraphExtractionProfileState
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.graph_corrections import (
+    CorrectionConflict,
+    EndpointCorrection,
+    correction_document_ids,
+    effective_endpoints,
+    get_correction_history,
+    get_corrections,
+    save_correction,
+)
 from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
 from graph_service.business.graph_resolution import (
     EpisodeResolutionResponse,
@@ -23,7 +33,10 @@ from graph_service.business.graph_resolution import (
 )
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.provenance import verified_episode_reference
-from graph_service.business.retrieval import authorization_search_candidate_limits
+from graph_service.business.retrieval import (
+    authorization_search_candidate_limits,
+    business_query_vector,
+)
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
@@ -106,9 +119,61 @@ class GraphRelation(BaseModel):
     target_node_uuid: str
     target_name: str | None = None
     evidence_sha256: str
+    raw_evidence_sha256: str | None = None
     fact_truncated: bool = False
     evidence: list[GraphEvidence]
     evidence_review: GraphEvidenceReview | None = None
+    correction_revision: int = 0
+    correction_stale: bool = False
+    retrieval_rank: int | None = None
+    rrf_score: float | None = None
+
+
+class GraphRelationCorrectionRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    expected_revision: int = Field(ge=0, strict=True)
+    expected_raw_evidence_sha256: str = Field(pattern=r'^[0-9a-f]{64}$', strict=True)
+    action: Literal['split', 'merge', 'restore']
+    endpoint: Literal['source', 'target']
+    reason: str = Field(min_length=1, max_length=2_000, strict=True)
+    target_uuid: str | None = Field(default=None, min_length=1, max_length=500, strict=True)
+    target_edge_uuid: str | None = Field(default=None, min_length=1, max_length=500, strict=True)
+
+    @field_validator('reason')
+    @classmethod
+    def require_reason_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('correction reason must not be blank')
+        return value.strip()
+
+    @field_validator('target_uuid', 'target_edge_uuid')
+    @classmethod
+    def require_target_identifier(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value.strip() or value != value.strip() or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError('correction target must be a non-blank identifier')
+        return value
+
+    @model_validator(mode='after')
+    def validate_target_fields(self) -> GraphRelationCorrectionRequest:
+        has_target = self.target_uuid is not None or self.target_edge_uuid is not None
+        if self.action == 'merge':
+            if self.target_uuid is None or self.target_edge_uuid is None:
+                raise ValueError('merge corrections require both target_uuid and target_edge_uuid')
+        elif has_target:
+            raise ValueError(
+                'target_uuid and target_edge_uuid are only allowed for merge corrections'
+            )
+        return self
+
+
+class GraphRelationCorrectionResponse(BaseModel):
+    edge_uuid: str
+    revision: int
+    raw_evidence_sha256: str
+    history: list[EndpointCorrection]
 
 
 class GraphSearchResult(BaseModel):
@@ -201,6 +266,108 @@ def _verified_graph_evidence(
     return _graph_evidence(episode, reference)
 
 
+async def _load_verified_relation(
+    *,
+    graphiti: ZepGraphiti,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: str,
+    edge_uuid: str,
+) -> tuple[Any, list[GraphEvidence], str]:
+    try:
+        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid, graph_scope)
+    except EdgeNotFoundError as error:
+        raise HTTPException(status_code=404, detail='graph relation not found') from error
+    if getattr(edge, 'uuid', None) != edge_uuid or getattr(edge, 'group_id', None) != graph_scope:
+        raise HTTPException(status_code=404, detail='graph relation not found')
+    raw_episode_ids = getattr(edge, 'episodes', None)
+    episode_ids = list(raw_episode_ids or []) if raw_episode_ids is not None else []
+    if not episode_ids:
+        raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
+    allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
+    evidence: list[GraphEvidence] = []
+    for episode_id in episode_ids:
+        try:
+            episode = await graphiti.nodes.episode.get_by_uuid(episode_id, graph_scope)
+        except NodeNotFoundError as error:
+            raise HTTPException(
+                status_code=409, detail='relation evidence changed and must be re-ingested'
+            ) from error
+        if (
+            getattr(episode, 'uuid', None) != episode_id
+            or getattr(episode, 'group_id', None) != graph_scope
+        ):
+            raise HTTPException(
+                status_code=409, detail='relation evidence changed and must be re-ingested'
+            )
+        reference = verified_episode_reference(
+            episode,
+            document_store=document_store,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        )
+        if reference is None or reference.file_sha256 is None or reference.chunk_sha256 is None:
+            raise HTTPException(
+                status_code=409, detail='relation evidence is unavailable or outside your scope'
+            )
+        evidence.append(_graph_evidence(episode, reference))
+    if len(evidence) != len(episode_ids):
+        raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
+    raw_evidence_sha256 = relation_evidence_hash(
+        edge.fact,
+        _review_source_references(evidence),
+        graph_scope=graph_scope,
+        edge_uuid=edge.uuid,
+        edge_name=edge.name,
+        source_node_uuid=edge.source_node_uuid,
+        target_node_uuid=edge.target_node_uuid,
+    )
+    return edge, evidence, raw_evidence_sha256
+
+
+def _correction_dependencies_visible(
+    correction: EndpointCorrection | None,
+    *,
+    document_store: Any,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None,
+    document_cache: dict[str, Any | None],
+) -> bool:
+    if correction is None:
+        return True
+    for document_id in correction_document_ids(correction):
+        if document_id in document_cache:
+            document = document_cache[document_id]
+        else:
+            document = document_store.get(document_id)
+            document_cache[document_id] = document
+        if (
+            document is None
+            or getattr(document, 'group_id', None) != graph_scope
+            or getattr(document, 'ingest_status', None) != 'completed'
+            or not getattr(document, 'corpus_id', None)
+            or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+        ):
+            return False
+    return True
+
+
+def _effective_endpoint_name(
+    entity_names: dict[str, str],
+    *,
+    correction: EndpointCorrection | None,
+    correction_stale: bool,
+    effective_uuid: str,
+    alias_uuid: str | None,
+) -> str | None:
+    name = entity_names.get(effective_uuid)
+    if name is not None:
+        return name
+    if correction is not None and not correction_stale and alias_uuid is not None:
+        return entity_names.get(alias_uuid)
+    return None
+
+
 async def _load_episode_batch(
     graphiti: ZepGraphiti,
     episode_ids: list[str],
@@ -270,10 +437,45 @@ async def _load_entity_names(
                 known_names[entity_id] = name
 
 
+def _valid_rrf_score(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        score = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(score) or score < 0:
+        return None
+    return score
+
+
+def _raw_edge_rrf_scores(result: Any) -> dict[str, float | None]:
+    raw_edges = getattr(result, 'edges', None)
+    raw_scores = getattr(result, 'edge_reranker_scores', None)
+    if not isinstance(raw_edges, list | tuple) or not isinstance(raw_scores, list | tuple):
+        return {}
+    if len(raw_edges) != len(raw_scores):
+        return {}
+    scores: dict[str, float | None] = {}
+    ambiguous: set[str] = set()
+    for edge, raw_score in zip(raw_edges, raw_scores, strict=True):
+        edge_uuid = getattr(edge, 'uuid', None)
+        if not isinstance(edge_uuid, str) or not edge_uuid:
+            continue
+        if edge_uuid in scores:
+            ambiguous.add(edge_uuid)
+            continue
+        scores[edge_uuid] = _valid_rrf_score(raw_score)
+    for edge_uuid in ambiguous:
+        scores[edge_uuid] = None
+    return scores
+
+
 async def _search_verified_relations(
     *,
     graphiti: ZepGraphiti,
     document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     graph_scope: str,
     query: str,
@@ -288,31 +490,45 @@ async def _search_verified_relations(
     int,
 ]:
     episode_cache: dict[str, GraphEvidence | None] = {}
+    document_cache: dict[str, Any | None] = {}
     allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
+    include_raw_digest = principal.can_access_all_scopes
+    include_rrf_scores = principal.can_access_all_scopes
     result: SearchResults | None = None
     relations: list[GraphRelation] = []
     relation_fingerprints: dict[str, str] = {}
+    correction_states: list[tuple[GraphRelation, str, str, EndpointCorrection | None]] = []
+    corrections_cache: dict[str, EndpointCorrection] = {}
     entity_names: dict[str, str] = {}
     unverified_source_count = 0
-    visible_entity_ids: set[str] = set()
     candidate_limit_reached = False
     search_candidate_limit = 0
     candidate_limits = authorization_search_candidate_limits(limit)
+    query_vector = await business_query_vector(
+        graphiti,
+        graph_scope,
+        query,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
 
     for candidate_limit in candidate_limits:
         search_candidate_limit = candidate_limit
-        result = await graphiti.search(
-            query=query,
-            group_ids=[graph_scope],
-            scope=[SearchScope.edges, SearchScope.nodes],
-            limit=candidate_limit,
-        )
+        search_kwargs: dict[str, Any] = {
+            'query': query,
+            'group_ids': [graph_scope],
+            'scope': [SearchScope.edges, SearchScope.nodes],
+            'limit': candidate_limit,
+        }
+        if query_vector is not None:
+            search_kwargs['query_vector'] = query_vector
+        result = await graphiti.search(**search_kwargs)
+        round_rrf_scores = _raw_edge_rrf_scores(result)
         scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
         scoped_nodes = [node for node in result.nodes if _in_graph_scope(node, graph_scope)]
         entity_names = {node.uuid: node.name for node in scoped_nodes}
         relations = []
         relation_fingerprints = {}
-        visible_entity_ids = set()
+        correction_states = []
         encountered_unverified_ids: set[str] = set()
         edge_offset = 0
         window_edges = min(max(limit - len(relations), 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
@@ -341,9 +557,8 @@ async def _search_verified_relations(
                     allowed_corpus_ids=allowed_corpus_ids,
                 )
             relations_before_window = len(relations)
+            candidates: list[tuple[Any, list[GraphEvidence], list[EvidenceRef], str]] = []
             for edge in window:
-                if len(relations) >= limit:
-                    break
                 episode_ids = edge.episodes or []
                 evidence: list[GraphEvidence] = []
                 for episode_id in episode_ids:
@@ -354,29 +569,82 @@ async def _search_verified_relations(
                         evidence.append(source)
                 if not episode_ids or len(evidence) != len(episode_ids):
                     continue
-                visible_entity_ids.update((edge.source_node_uuid, edge.target_node_uuid))
-                evidence_sha256 = relation_evidence_hash(
+                source_references = _review_source_references(evidence)
+                raw_evidence_sha256 = relation_evidence_hash(
                     edge.fact,
-                    _review_source_references(evidence),
+                    source_references,
                     graph_scope=graph_scope,
                     edge_uuid=edge.uuid,
                     edge_name=edge.name,
                     source_node_uuid=edge.source_node_uuid,
                     target_node_uuid=edge.target_node_uuid,
                 )
-                relations.append(
-                    GraphRelation(
-                        uuid=edge.uuid,
-                        name=edge.name,
-                        fact=edge.fact[:20_000],
-                        source_node_uuid=edge.source_node_uuid,
-                        target_node_uuid=edge.target_node_uuid,
-                        evidence_sha256=evidence_sha256,
-                        evidence=evidence,
-                        fact_truncated=len(edge.fact) > 20_000,
-                    )
+                candidates.append((edge, evidence, source_references, raw_evidence_sha256))
+            missing_correction_ids = list(
+                dict.fromkeys(
+                    edge.uuid for edge, _, _, _ in candidates if edge.uuid not in corrections_cache
                 )
-                relation_fingerprints[edge.uuid] = evidence_sha256
+            )
+            if missing_correction_ids:
+                corrections_cache.update(
+                    get_corrections(repository, graph_scope, missing_correction_ids)
+                )
+            for edge, evidence, source_references, raw_evidence_sha256 in candidates:
+                if len(relations) >= limit:
+                    break
+                correction = corrections_cache.get(edge.uuid)
+                if not _correction_dependencies_visible(
+                    correction,
+                    document_store=document_store,
+                    graph_scope=graph_scope,
+                    allowed_corpus_ids=allowed_corpus_ids,
+                    document_cache=document_cache,
+                ):
+                    continue
+                raw_source_uuid = edge.source_node_uuid
+                raw_target_uuid = edge.target_node_uuid
+                effective_source_uuid = raw_source_uuid
+                effective_target_uuid = raw_target_uuid
+                effective_evidence_sha256 = raw_evidence_sha256
+                correction_stale = False
+                if correction is not None:
+                    try:
+                        effective_source_uuid, effective_target_uuid = effective_endpoints(
+                            correction,
+                            raw_evidence_sha256=raw_evidence_sha256,
+                            source_node_uuid=raw_source_uuid,
+                            target_node_uuid=raw_target_uuid,
+                        )
+                    except CorrectionConflict:
+                        correction_stale = True
+                    else:
+                        effective_evidence_sha256 = relation_evidence_hash(
+                            edge.fact,
+                            source_references,
+                            graph_scope=graph_scope,
+                            edge_uuid=edge.uuid,
+                            edge_name=edge.name,
+                            source_node_uuid=effective_source_uuid,
+                            target_node_uuid=effective_target_uuid,
+                        )
+                relation = GraphRelation(
+                    uuid=edge.uuid,
+                    name=edge.name,
+                    fact=edge.fact[:20_000],
+                    source_node_uuid=effective_source_uuid,
+                    target_node_uuid=effective_target_uuid,
+                    evidence_sha256=effective_evidence_sha256,
+                    raw_evidence_sha256=raw_evidence_sha256 if include_raw_digest else None,
+                    evidence=evidence,
+                    fact_truncated=len(edge.fact) > 20_000,
+                    correction_revision=correction.revision if correction is not None else 0,
+                    correction_stale=correction_stale,
+                    retrieval_rank=len(relations) + 1,
+                    rrf_score=(round_rrf_scores.get(edge.uuid) if include_rrf_scores else None),
+                )
+                relations.append(relation)
+                relation_fingerprints[edge.uuid] = effective_evidence_sha256
+                correction_states.append((relation, raw_source_uuid, raw_target_uuid, correction))
             edge_offset += len(window)
             if len(relations) >= limit:
                 break
@@ -399,19 +667,55 @@ async def _search_verified_relations(
 
     if result is None:
         raise RuntimeError('graph search returned no result')
+
+    extra_endpoint_uuids: list[str] = []
+    for relation, raw_source_uuid, raw_target_uuid, correction in correction_states:
+        if correction is None or relation.correction_stale:
+            continue
+        if relation.source_node_uuid != raw_source_uuid:
+            extra_endpoint_uuids.append(raw_source_uuid)
+        if relation.target_node_uuid != raw_target_uuid:
+            extra_endpoint_uuids.append(raw_target_uuid)
+        if correction.source_alias_uuid is not None:
+            extra_endpoint_uuids.append(correction.source_alias_uuid)
+        if correction.target_alias_uuid is not None:
+            extra_endpoint_uuids.append(correction.target_alias_uuid)
     await _load_entity_names(
         graphiti,
         [
-            endpoint_id
-            for relation in relations
-            for endpoint_id in (relation.source_node_uuid, relation.target_node_uuid)
+            *[
+                endpoint_id
+                for relation in relations
+                for endpoint_id in (
+                    relation.source_node_uuid,
+                    relation.target_node_uuid,
+                )
+            ],
+            *extra_endpoint_uuids,
         ],
         graph_scope=graph_scope,
         known_names=entity_names,
     )
-    for relation in relations:
-        relation.source_name = entity_names.get(relation.source_node_uuid)
-        relation.target_name = entity_names.get(relation.target_node_uuid)
+    for relation, _raw_source_uuid, _raw_target_uuid, correction in correction_states:
+        relation.source_name = _effective_endpoint_name(
+            entity_names,
+            correction=correction,
+            correction_stale=relation.correction_stale,
+            effective_uuid=relation.source_node_uuid,
+            alias_uuid=(correction.source_alias_uuid if correction is not None else None),
+        )
+        relation.target_name = _effective_endpoint_name(
+            entity_names,
+            correction=correction,
+            correction_stale=relation.correction_stale,
+            effective_uuid=relation.target_node_uuid,
+            alias_uuid=(correction.target_alias_uuid if correction is not None else None),
+        )
+    visible_entity_ids = {
+        endpoint_id
+        for relation in relations
+        for endpoint_id in (relation.source_node_uuid, relation.target_node_uuid)
+    }
     entities = [
         GraphEntity(
             uuid=node.uuid,
@@ -572,32 +876,51 @@ async def search_graph(
         ) = await _search_verified_relations(
             graphiti=graphiti,
             document_store=document_store,
+            repository=repository,
             principal=principal,
             graph_scope=graph_scope,
             query=query,
             limit=limit,
         )
+        allowed_corpus_ids = (
+            None if principal.can_access_all_scopes else principal.corpus_ids or set()
+        )
         saved_reviews = repository.get_graph_relation_reviews(
             graph_scope, [relation.uuid for relation in relations]
         )
         review_history = repository.get_graph_relation_review_history(
-            graph_scope, [relation.uuid for relation in relations]
+            graph_scope,
+            [relation.uuid for relation in relations],
+            document_store=document_store,
+            allowed_corpus_ids=allowed_corpus_ids,
         )
         for relation in relations:
             review = saved_reviews.get(relation.uuid)
             if review is None:
                 continue
+            relation_history = review_history.get(relation.uuid, [])
+            if not relation_history or any(
+                review.get(field) != relation_history[0].get(field)
+                for field in ('status', 'reviewer', 'note', 'evidence_sha256')
+            ):
+                continue
             current_fingerprint = relation_fingerprints[relation.uuid]
             relation.evidence_review = GraphEvidenceReview.model_validate(
                 {
                     **review,
-                    'stale': review['evidence_sha256'] != current_fingerprint,
+                    'stale': (
+                        review['evidence_sha256'] != current_fingerprint
+                        or relation.correction_stale
+                    ),
                     'history': [
                         {
                             **item,
-                            'stale': item['evidence_sha256'] != current_fingerprint,
+                            'stale': (
+                                item['evidence_sha256'] != current_fingerprint
+                                or relation.correction_stale
+                            ),
                         }
-                        for item in review_history.get(relation.uuid, [])
+                        for item in relation_history
                     ],
                 }
             )
@@ -620,61 +943,296 @@ async def search_graph(
     )
 
 
+def _correction_response(
+    edge_uuid: str,
+    raw_evidence_sha256: str,
+    history: list[EndpointCorrection],
+) -> GraphRelationCorrectionResponse:
+    return GraphRelationCorrectionResponse(
+        edge_uuid=edge_uuid,
+        revision=history[0].revision if history else 0,
+        raw_evidence_sha256=raw_evidence_sha256,
+        history=history,
+    )
+
+
+@router.get(
+    '/graph/relations/{edge_uuid}/corrections',
+    response_model=GraphRelationCorrectionResponse,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def get_graph_relation_corrections(
+    edge_uuid: Annotated[str, Path(min_length=1, max_length=300)],
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GraphRelationCorrectionResponse:
+    require_graph_scope(principal, graph_scope)
+    edge, _, raw_evidence_sha256 = await _load_verified_relation(
+        graphiti=graphiti,
+        document_store=document_store,
+        principal=principal,
+        graph_scope=graph_scope,
+        edge_uuid=edge_uuid,
+    )
+    try:
+        history = get_correction_history(repository, graph_scope, edge.uuid)
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='relation corrections are unavailable'
+        ) from error
+    return _correction_response(edge.uuid, raw_evidence_sha256, history)
+
+
+@router.put(
+    '/graph/relations/{edge_uuid}/corrections',
+    response_model=GraphRelationCorrectionResponse,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def correct_graph_relation_endpoints(
+    edge_uuid: Annotated[str, Path(min_length=1, max_length=300)],
+    request: GraphRelationCorrectionRequest,
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GraphRelationCorrectionResponse:
+    require_graph_scope(principal, graph_scope)
+    edge, _, raw_evidence_sha256 = await _load_verified_relation(
+        graphiti=graphiti,
+        document_store=document_store,
+        principal=principal,
+        graph_scope=graph_scope,
+        edge_uuid=edge_uuid,
+    )
+    if raw_evidence_sha256 != request.expected_raw_evidence_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail='relation evidence changed since it was displayed; reload corrections',
+        )
+    target_uuid: str | None = None
+    target_edge_uuid: str | None = None
+    expected_target_revision: int | None = None
+    merge_document_ids: tuple[str, ...] = ()
+    merge_alias_uuid: str | None = None
+    if request.action == 'merge':
+        assert request.target_uuid is not None
+        assert request.target_edge_uuid is not None
+        if request.target_edge_uuid == edge.uuid:
+            raise HTTPException(
+                status_code=409,
+                detail='merge requires another verified graph relation in the same scope',
+            )
+        try:
+            (
+                target_edge,
+                target_evidence,
+                target_raw_evidence_sha256,
+            ) = await _load_verified_relation(
+                graphiti=graphiti,
+                document_store=document_store,
+                principal=principal,
+                graph_scope=graph_scope,
+                edge_uuid=request.target_edge_uuid,
+            )
+        except HTTPException as error:
+            if error.status_code == 404:
+                raise HTTPException(
+                    status_code=409,
+                    detail='target relation is unavailable or outside this graph scope',
+                ) from error
+            raise
+        try:
+            target_corrections = get_corrections(
+                repository, graph_scope, [request.target_edge_uuid]
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail='relation corrections are unavailable'
+            ) from error
+        target_correction = target_corrections.get(request.target_edge_uuid)
+        try:
+            target_source_uuid, target_target_uuid = effective_endpoints(
+                target_correction,
+                raw_evidence_sha256=target_raw_evidence_sha256,
+                source_node_uuid=target_edge.source_node_uuid,
+                target_node_uuid=target_edge.target_node_uuid,
+            )
+        except CorrectionConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail='target relation endpoint correction is stale and must be restored',
+            ) from error
+        if request.target_uuid not in {target_source_uuid, target_target_uuid}:
+            raise HTTPException(
+                status_code=409,
+                detail='target_uuid must be a current effective endpoint of target_edge_uuid',
+            )
+        if request.target_uuid == target_source_uuid:
+            inherited_document_ids = (
+                target_correction.source_document_ids if target_correction is not None else ()
+            )
+            merge_alias_uuid = (
+                target_correction.source_alias_uuid if target_correction is not None else None
+            )
+        else:
+            inherited_document_ids = (
+                target_correction.target_document_ids if target_correction is not None else ()
+            )
+            merge_alias_uuid = (
+                target_correction.target_alias_uuid if target_correction is not None else None
+            )
+        target_document_ids = tuple(
+            dict.fromkeys(
+                source.document_id for source in target_evidence if source.document_id is not None
+            )
+        )
+        merge_document_ids = tuple(dict.fromkeys((*target_document_ids, *inherited_document_ids)))
+        for document_id in merge_document_ids:
+            try:
+                document = document_store.get(document_id)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail='inherited correction evidence is unavailable'
+                ) from error
+            if (
+                document is None
+                or getattr(document, 'group_id', None) != graph_scope
+                or getattr(document, 'ingest_status', None) != 'completed'
+                or not getattr(document, 'corpus_id', None)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        'inherited relation correction evidence is unavailable or outside '
+                        'this graph scope'
+                    ),
+                )
+        target_uuid = request.target_uuid
+        target_edge_uuid = request.target_edge_uuid
+        expected_target_revision = (
+            target_correction.revision if target_correction is not None else 0
+        )
+    correction_kwargs: dict[str, Any] = {
+        'graph_scope': graph_scope,
+        'edge_uuid': edge.uuid,
+        'expected_revision': request.expected_revision,
+        'raw_evidence_sha256': raw_evidence_sha256,
+        'source_node_uuid': edge.source_node_uuid,
+        'target_node_uuid': edge.target_node_uuid,
+        'action': request.action,
+        'endpoint': request.endpoint,
+        'target_uuid': target_uuid,
+        'target_edge_uuid': target_edge_uuid,
+        'expected_target_revision': expected_target_revision,
+        'actor': principal.subject,
+        'reason': request.reason,
+    }
+    if request.action == 'merge':
+        correction_kwargs['merge_document_ids'] = merge_document_ids
+        correction_kwargs['merge_alias_uuid'] = merge_alias_uuid
+    try:
+        saved = save_correction(repository, **correction_kwargs)
+    except CorrectionConflict as error:
+        raise HTTPException(
+            status_code=409,
+            detail='relation correction changed; reload before saving',
+        ) from error
+    except ValueError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f'relation correction is not allowed: {error}',
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='relation correction could not be persisted'
+        ) from error
+    try:
+        history = get_correction_history(repository, graph_scope, edge.uuid)
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='relation corrections are unavailable'
+        ) from error
+    return GraphRelationCorrectionResponse(
+        edge_uuid=edge.uuid,
+        revision=saved.revision,
+        raw_evidence_sha256=raw_evidence_sha256,
+        history=history,
+    )
+
+
 @router.put(
     '/graph/relations/{edge_uuid}/review',
     response_model=GraphEvidenceReview,
     dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))],
 )
 async def review_graph_relation(
-    edge_uuid: str,
+    edge_uuid: Annotated[str, Path(min_length=1, max_length=300)],
     request: GraphEvidenceReviewRequest,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
     graphiti: ZepGraphitiDep,
     document_store: DocumentStoreDep,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> GraphEvidenceReview:
     require_graph_scope(principal, graph_scope)
+    edge, evidence, raw_evidence_sha256 = await _load_verified_relation(
+        graphiti=graphiti,
+        document_store=document_store,
+        principal=principal,
+        graph_scope=graph_scope,
+        edge_uuid=edge_uuid,
+    )
     try:
-        edge = await graphiti.edges.entity.get_by_uuid(edge_uuid, graph_scope)
-    except EdgeNotFoundError as error:
-        raise HTTPException(status_code=404, detail='graph relation not found') from error
-    if edge.group_id != graph_scope:
-        raise HTTPException(status_code=404, detail='graph relation not found')
-
-    episode_ids = edge.episodes or []
-    evidence: list[GraphEvidence] = []
-    for episode_id in episode_ids:
+        corrections = get_corrections(repository, graph_scope, [edge.uuid])
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='relation corrections are unavailable'
+        ) from error
+    correction = corrections.get(edge.uuid)
+    correction_revision = correction.revision if correction is not None else 0
+    allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
+    if correction is not None:
         try:
-            episode = await graphiti.nodes.episode.get_by_uuid(episode_id, graph_scope)
-        except NodeNotFoundError as error:
-            raise HTTPException(
-                status_code=409, detail='relation evidence changed and must be re-ingested'
-            ) from error
-        reference = verified_episode_reference(
-            episode,
-            document_store=document_store,
-            graph_scope=graph_scope,
-            allowed_corpus_ids=(
-                None if principal.can_access_all_scopes else principal.corpus_ids or set()
-            ),
-        )
-        if reference is None or reference.file_sha256 is None or reference.chunk_sha256 is None:
-            raise HTTPException(
-                status_code=409, detail='relation evidence is unavailable or outside your scope'
+            dependencies_visible = _correction_dependencies_visible(
+                correction,
+                document_store=document_store,
+                graph_scope=graph_scope,
+                allowed_corpus_ids=allowed_corpus_ids,
+                document_cache={},
             )
-        evidence.append(_graph_evidence(episode, reference))
-    if not evidence or len(evidence) != len(episode_ids):
-        raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
-
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail='relation correction evidence is unavailable'
+            ) from error
+        if not dependencies_visible:
+            raise HTTPException(
+                status_code=409,
+                detail='relation correction evidence is unavailable or outside your scope',
+            )
+    try:
+        effective_source_uuid, effective_target_uuid = effective_endpoints(
+            correction,
+            raw_evidence_sha256=raw_evidence_sha256,
+            source_node_uuid=edge.source_node_uuid,
+            target_node_uuid=edge.target_node_uuid,
+        )
+    except CorrectionConflict as error:
+        raise HTTPException(
+            status_code=409,
+            detail='relation correction is stale; restore it before reviewing',
+        ) from error
     evidence_sha256 = relation_evidence_hash(
         edge.fact,
         _review_source_references(evidence),
         graph_scope=graph_scope,
         edge_uuid=edge.uuid,
         edge_name=edge.name,
-        source_node_uuid=edge.source_node_uuid,
-        target_node_uuid=edge.target_node_uuid,
+        source_node_uuid=effective_source_uuid,
+        target_node_uuid=effective_target_uuid,
     )
     if evidence_sha256 != request.expected_evidence_sha256:
         raise HTTPException(
@@ -684,20 +1242,38 @@ async def review_graph_relation(
     try:
         saved = repository.save_graph_relation_review(
             graph_scope=graph_scope,
-            edge_uuid=edge_uuid,
+            edge_uuid=edge.uuid,
             status=request.status,
             reviewer=principal.subject,
             note=request.note.strip(),
             evidence_sha256=evidence_sha256,
+            expected_correction_revision=correction_revision,
+            correction_document_ids=correction_document_ids(correction),
         )
+    except (CorrectionConflict, ValueError) as error:
+        raise HTTPException(
+            status_code=409,
+            detail='relation changed since it was displayed; search again before reviewing',
+        ) from error
     except Exception as error:
         raise HTTPException(
             status_code=503, detail='relation review could not be persisted'
         ) from error
-    history = repository.get_graph_relation_review_history(graph_scope, [edge_uuid])
+    history = repository.get_graph_relation_review_history(
+        graph_scope,
+        [edge.uuid],
+        document_store=document_store,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
     return GraphEvidenceReview.model_validate(
         {
             **saved,
-            'history': history.get(edge_uuid, []),
+            'history': [
+                {
+                    **item,
+                    'stale': item.get('evidence_sha256') != evidence_sha256,
+                }
+                for item in history.get(edge.uuid, [])
+            ],
         }
     )
