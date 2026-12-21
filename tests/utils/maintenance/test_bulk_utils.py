@@ -940,3 +940,278 @@ async def test_extract_nodes_and_edges_bulk_custom_instructions_multiple_episode
 
     for call in extract_combined_calls:
         assert call['custom_extraction_instructions'] == custom_instructions
+
+
+async def _fake_bulk_first_pass(
+    clients_arg,
+    nodes_arg,
+    episode_arg,
+    previous_episodes_arg,
+    entity_types_arg,
+    **kwargs,
+):
+    return nodes_arg, {node.uuid: node.uuid for node in nodes_arg}, []
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_does_not_merge_same_name_across_groups(monkeypatch):
+    clients = _make_clients()
+    episode_one = _make_episode('group-a-episode', group_id='group-a')
+    episode_two = _make_episode('group-b-episode', group_id='group-b')
+    first = EntityNode(name='Alice', group_id='group-a', labels=['Entity'])
+    second = EntityNode(name='Alice', group_id='group-b', labels=['Entity'])
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('use_entity_types', [False, True])
+async def test_dedupe_nodes_bulk_does_not_merge_same_name_across_entity_types(
+    monkeypatch,
+    use_entity_types,
+):
+    clients = _make_clients()
+    episode_one = _make_episode('type-1')
+    episode_two = _make_episode('type-2')
+    person = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Person'])
+    organization = EntityNode(name='Meridian', group_id='group', labels=['Entity', 'Organization'])
+    entity_types = (
+        {
+            'Person': create_model('Person'),
+            'Organization': create_model('Organization'),
+        }
+        if use_entity_types
+        else None
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[person], [organization]],
+        [(episode_one, []), (episode_two, [])],
+        entity_types=entity_types,
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [person]
+    assert nodes_by_episode[episode_two.uuid] == [organization]
+    assert uuid_map[organization.uuid] == organization.uuid
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_blocks_exact_name_identity_conflict(monkeypatch):
+    clients = _make_clients()
+    episode_one = _make_episode('conflict-1')
+    episode_two = _make_episode('conflict-2')
+    first = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'alice@example.com'},
+    )
+    second = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+    assert first.attributes == {'email': 'alice@example.com'}
+    assert second.attributes == {'email': 'other@example.com'}
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_blocks_similar_name_identity_conflict(monkeypatch):
+    clients = _make_clients()
+    episode_one = _make_episode('fuzzy-conflict-1')
+    episode_two = _make_episode('fuzzy-conflict-2')
+    first = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'alice@example.com'},
+    )
+    second = EntityNode(
+        name='Alice-Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+    assert first.attributes == {'email': 'alice@example.com'}
+    assert second.attributes == {'email': 'other@example.com'}
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_does_not_merge_identity_across_groups(monkeypatch):
+    clients = _make_clients()
+    episode_one = _make_episode('identity-group-a', group_id='group-a')
+    episode_two = _make_episode('identity-group-b', group_id='group-b')
+    first = EntityNode(
+        name='Alice',
+        group_id='group-a',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'shared@example.com'},
+    )
+    second = EntityNode(
+        name='Bob',
+        group_id='group-b',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'shared@example.com'},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_blocks_shared_parent_identity_conflict(monkeypatch):
+    clients = _make_clients()
+    person_type = create_model('Person')
+    employee_type = create_model('Employee')
+    setattr(employee_type, entity_type_hierarchy.PARENT_ENTITY_TYPE_ATTR, 'Person')
+    entity_types = {'Person': person_type, 'Employee': employee_type}
+    identity_properties = {'Person': ['email'], 'Employee': ['employee_id']}
+    episode_one = _make_episode('parent-conflict-1')
+    episode_two = _make_episode('parent-conflict-2')
+    first = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person', 'Employee'],
+        attributes={'email': 'alice@example.com', 'employee_id': 'E-1'},
+    )
+    second = EntityNode(
+        name='Alicia Jones',
+        group_id='group',
+        labels=['Entity', 'Person', 'Employee'],
+        attributes={'email': 'other@example.com', 'employee_id': 'E-1'},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+        entity_types=entity_types,
+        identity_properties=identity_properties,
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+    assert first.attributes == {'email': 'alice@example.com', 'employee_id': 'E-1'}
+    assert second.attributes == {'email': 'other@example.com', 'employee_id': 'E-1'}
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_does_not_pick_first_of_multiple_compatible_same_name_nodes(
+    monkeypatch,
+):
+    clients = _make_clients()
+    episodes = [_make_episode(f'ambiguous-{index}') for index in range(3)]
+    first = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'alice@example.com'},
+    )
+    second = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    ambiguous_input = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second], [ambiguous_input]],
+        [(episode, []) for episode in episodes],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert nodes_by_episode[episodes[0].uuid] == [first]
+    assert nodes_by_episode[episodes[1].uuid] == [second]
+    assert nodes_by_episode[episodes[2].uuid] == [ambiguous_input]
+    assert uuid_map[ambiguous_input.uuid] == ambiguous_input.uuid
+    assert first.attributes == {'email': 'alice@example.com'}
+    assert second.attributes == {'email': 'other@example.com'}
+    assert ambiguous_input.attributes == {}
+
+
+@pytest.mark.asyncio
+async def test_dedupe_nodes_bulk_blocks_composite_identity_conflict(monkeypatch):
+    clients = _make_clients()
+    episode_one = _make_episode('composite-conflict-1')
+    episode_two = _make_episode('composite-conflict-2')
+    first = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'country_code': 'US'},
+    )
+    second = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'country_code': 'CA'},
+    )
+    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', _fake_bulk_first_pass)
+
+    nodes_by_episode, uuid_map = await bulk_utils.dedupe_nodes_bulk(
+        clients,
+        [[first], [second]],
+        [(episode_one, []), (episode_two, [])],
+        identity_properties={'Company': ['domain', 'country_code']},
+    )
+
+    assert nodes_by_episode[episode_one.uuid] == [first]
+    assert nodes_by_episode[episode_two.uuid] == [second]
+    assert uuid_map[second.uuid] == second.uuid
+    assert first.attributes == {'domain': 'acme.example', 'country_code': 'US'}
+    assert second.attributes == {'domain': 'acme.example', 'country_code': 'CA'}

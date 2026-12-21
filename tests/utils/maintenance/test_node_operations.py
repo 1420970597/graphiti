@@ -44,6 +44,7 @@ from graphiti_core.utils.maintenance.node_operations import (
     collect_candidate_nodes,
     extract_attributes_from_nodes,
     resolve_extracted_nodes,
+    resolve_nodes_with_candidates,
 )
 from tests.llm_runtime_helpers import make_clients_for, make_llm_runtime
 
@@ -1341,3 +1342,473 @@ async def test_extract_attributes_preserves_prior_attributes_when_label_not_in_e
     )
 
     assert results[0].attributes == {'age': 30, 'city': 'New York'}
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_blocks_exact_match_with_conflicting_identity_value(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='ACME',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'size': 'enterprise'},
+    )
+    extracted = EntityNode(
+        name='ACME',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'other.example', 'size': 'startup'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Company': ['domain']},
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    assert candidate.attributes == {'domain': 'acme.example', 'size': 'enterprise'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_blocks_fuzzy_match_with_conflicting_identity_value(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='Joe-Michaels',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'joe@example.com'},
+    )
+    extracted = EntityNode(
+        name='Joe Michaels',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    assert candidate.attributes == {'email': 'joe@example.com'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_blocks_same_name_cross_group_match(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(name='Alice', group_id='other-group', labels=['Entity'])
+    extracted = EntityNode(name='Alice', group_id='group', labels=['Entity'])
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_missing_identity_property_still_merges(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='ACME',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'size': 'small'},
+    )
+    extracted = EntityNode(
+        name='ACME',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Company': ['domain']},
+    )
+
+    assert resolved[0].uuid == candidate.uuid
+    assert uuid_map[extracted.uuid] == candidate.uuid
+    assert duplicates == [(extracted, candidate)]
+    assert candidate.attributes == {'size': 'small', 'domain': 'acme.example'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_conflict_candidate_filtered_but_missing_property_candidate_merges(
+    monkeypatch,
+):
+    clients, llm_generate = _make_clients()
+    conflicting = EntityNode(
+        name='Alice',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    missing_property = EntityNode(
+        name='Alice',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={},
+    )
+    extracted = EntityNode(
+        name='Alice',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'new@example.com'},
+    )
+    llm_generate.return_value = {
+        'entity_resolutions': [{'id': 0, 'name': 'Alice', 'duplicate_candidate_id': -1}]
+    }
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[conflicting, missing_property]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Person': ['email']},
+    )
+
+    assert resolved[0].uuid == missing_property.uuid
+    assert uuid_map[extracted.uuid] == missing_property.uuid
+    assert duplicates == [(extracted, missing_property)]
+    assert conflicting.attributes == {'email': 'other@example.com'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_blocks_shared_parent_identity_conflict(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person', 'Employee'],
+        attributes={'email': 'alice@example.com', 'employee_id': 'E-1'},
+    )
+    extracted = EntityNode(
+        name='Alice Smith',
+        group_id='group',
+        labels=['Entity', 'Person', 'Employee'],
+        attributes={'email': 'bob@example.com', 'employee_id': 'E-1'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+        identity_properties={'Person': ['email'], 'Employee': ['employee_id']},
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    assert candidate.attributes == {'email': 'alice@example.com', 'employee_id': 'E-1'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_blocks_composite_identity_conflict_on_exact_name(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'country_code': 'US'},
+    )
+    extracted = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'country_code': 'CA'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Company': ['domain', 'country_code']},
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    assert candidate.attributes == {'domain': 'acme.example', 'country_code': 'US'}
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_composite_identity_missing_component_still_merges(monkeypatch):
+    clients, llm_generate = _make_clients()
+    candidate = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example'},
+    )
+    extracted = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example', 'country_code': 'US'},
+    )
+    monkeypatch.setattr(
+        'graphiti_core.utils.maintenance.node_operations._semantic_candidate_search',
+        _semantic_candidates([[candidate]]),
+    )
+
+    resolved, uuid_map, duplicates = await resolve_extracted_nodes(
+        clients,
+        [extracted],
+        episode=_make_episode(),
+        previous_episodes=[],
+        identity_properties={'Company': ['domain', 'country_code']},
+    )
+
+    assert resolved[0].uuid == candidate.uuid
+    assert uuid_map[extracted.uuid] == candidate.uuid
+    assert duplicates == [(extracted, candidate)]
+    llm_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_with_llm_rejects_identity_conflicting_candidate(monkeypatch):
+    extracted = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'other.example'},
+    )
+    candidate = EntityNode(
+        name='Acme',
+        group_id='group',
+        labels=['Entity', 'Company'],
+        attributes={'domain': 'acme.example'},
+    )
+    indexes = build_candidate_indexes([candidate])
+    state = DedupResolutionState(resolved_nodes=[None], uuid_map={}, unresolved_indices=[0])
+    monkeypatch.setattr(
+        default_chat_prompt_library.dedupe_nodes,
+        'nodes',
+        lambda context: ChatPrompt(
+            system=SystemMessage(content='s'), user=UserMessage(content='u')
+        ),
+    )
+    llm_client = MagicMock()
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock(
+        return_value={
+            'entity_resolutions': [{'id': 0, 'name': 'Acme', 'duplicate_candidate_id': 0}]
+        }
+    )
+
+    await _resolve_with_llm(
+        [extracted],
+        indexes,
+        state,
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+        identity_properties={'Company': ['domain']},
+        clients=_clients_for(llm_client),
+    )
+
+    assert state.resolved_nodes == [extracted]
+    assert state.uuid_map == {extracted.uuid: extracted.uuid}
+    assert state.duplicate_pairs == []
+    assert candidate.attributes == {'domain': 'acme.example'}
+
+
+@pytest.mark.asyncio
+async def test_resolve_with_llm_rejects_cross_group_candidate(monkeypatch):
+    extracted = EntityNode(name='Acme', group_id='group', labels=['Entity'])
+    candidate = EntityNode(name='Acme', group_id='other-group', labels=['Entity'])
+    indexes = build_candidate_indexes([candidate])
+    state = DedupResolutionState(resolved_nodes=[None], uuid_map={}, unresolved_indices=[0])
+    monkeypatch.setattr(
+        default_chat_prompt_library.dedupe_nodes,
+        'nodes',
+        lambda context: ChatPrompt(
+            system=SystemMessage(content='s'), user=UserMessage(content='u')
+        ),
+    )
+    llm_client = MagicMock()
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock(
+        return_value={
+            'entity_resolutions': [{'id': 0, 'name': 'Acme', 'duplicate_candidate_id': 0}]
+        }
+    )
+
+    await _resolve_with_llm(
+        [extracted],
+        indexes,
+        state,
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=None,
+        clients=_clients_for(llm_client),
+    )
+
+    assert state.resolved_nodes == [extracted]
+    assert state.uuid_map == {extracted.uuid: extracted.uuid}
+    assert state.duplicate_pairs == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_with_llm_revalidates_candidate_per_extracted_node(monkeypatch):
+    extracted_conflict = EntityNode(
+        name='Joe',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'joe@example.com'},
+    )
+    extracted_valid = EntityNode(
+        name='Joseph',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    candidate = EntityNode(
+        name='Joseph',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    indexes = build_candidate_indexes([candidate])
+    state = DedupResolutionState(
+        resolved_nodes=[None, None], uuid_map={}, unresolved_indices=[0, 1]
+    )
+    monkeypatch.setattr(
+        default_chat_prompt_library.dedupe_nodes,
+        'nodes',
+        lambda context: ChatPrompt(
+            system=SystemMessage(content='s'), user=UserMessage(content='u')
+        ),
+    )
+    llm_client = MagicMock()
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock(
+        return_value={
+            'entity_resolutions': [
+                {'id': 0, 'name': 'Joe', 'duplicate_candidate_id': 0},
+                {'id': 1, 'name': 'Joseph', 'duplicate_candidate_id': 0},
+            ]
+        }
+    )
+
+    await _resolve_with_llm(
+        [extracted_conflict, extracted_valid],
+        indexes,
+        state,
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+        identity_properties={'Person': ['email']},
+        clients=_clients_for(llm_client),
+    )
+
+    assert state.resolved_nodes[0] == extracted_conflict
+    assert state.uuid_map[extracted_conflict.uuid] == extracted_conflict.uuid
+    assert state.resolved_nodes[1].uuid == candidate.uuid
+    assert state.uuid_map[extracted_valid.uuid] == candidate.uuid
+    assert state.duplicate_pairs == [(extracted_valid, candidate)]
+    assert candidate.attributes == {'email': 'other@example.com'}
+
+
+@pytest.mark.asyncio
+async def test_resolve_nodes_llm_pool_excludes_filtered_candidates(monkeypatch):
+    clients, llm_generate = _make_clients()
+    extracted = EntityNode(
+        name='Joe',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'joe@example.com'},
+    )
+    conflicting = EntityNode(
+        name='Jo',
+        group_id='group',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'other@example.com'},
+    )
+    incompatible = EntityNode(name='Joe', group_id='group', labels=['Entity', 'Organization'])
+    compatible = EntityNode(name='Joseph', group_id='group', labels=['Entity', 'Person'])
+    llm_generate.return_value = {
+        'entity_resolutions': [{'id': 0, 'name': 'Joe', 'duplicate_candidate_id': -1}]
+    }
+    captured_context = {}
+
+    def fake_prompt_nodes(context):
+        captured_context.update(context)
+        return ChatPrompt(system=SystemMessage(content='s'), user=UserMessage(content='u'))
+
+    monkeypatch.setattr(default_chat_prompt_library.dedupe_nodes, 'nodes', fake_prompt_nodes)
+
+    resolved, uuid_map, duplicates = await resolve_nodes_with_candidates(
+        clients,
+        [extracted],
+        [[conflicting, incompatible, compatible]],
+        episode=_make_episode(),
+        previous_episodes=[],
+        entity_types=_entity_types(),
+        identity_properties={'Person': ['email']},
+    )
+
+    assert resolved == [extracted]
+    assert uuid_map == {extracted.uuid: extracted.uuid}
+    assert duplicates == []
+    assert [candidate['name'] for candidate in captured_context['existing_nodes']] == ['Joseph']
+    assert captured_context['existing_nodes'][0]['candidate_id'] == 0
+    assert conflicting.attributes == {'email': 'other@example.com'}

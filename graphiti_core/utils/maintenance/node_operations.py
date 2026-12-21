@@ -19,7 +19,7 @@ from time import time
 from types import new_class
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from graphiti_core.edges import EntityEdge
 from graphiti_core.graphiti_types import GraphitiClients, generate_prompt_response
@@ -43,12 +43,13 @@ from graphiti_core.search.search_utils import node_similarity_search
 from graphiti_core.utils.datetime_utils import utc_now
 from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attributes
 from graphiti_core.utils.maintenance.dedup_helpers import (
-    ENTITY_BASE_LABEL,
     DedupCandidateIndexes,
     DedupResolutionState,
     _resolve_with_identity_properties,
     _resolve_with_similarity,
     build_candidate_indexes,
+    can_merge_nodes,
+    entity_types_compatible,
     identity_key_for_node,
     identity_type_for_node,
     normalize_string_exact,
@@ -59,6 +60,9 @@ from graphiti_core.utils.maintenance.entity_type_hierarchy import (
     most_specific_entity_type_name,
     parent_entity_type,
     top_level_entity_types,
+)
+from graphiti_core.utils.maintenance.extraction_attribution import (
+    raw_episode_indices_are_valid,
 )
 from graphiti_core.utils.text_utils import (
     MAX_SUMMARY_CHARS,
@@ -318,19 +322,26 @@ def _entity_types_compatible(
     right: EntityNode,
     entity_types: dict[str, type[BaseModel]] | None,
 ) -> bool:
-    if not entity_types:
-        return True
+    return entity_types_compatible(left, right, entity_types)
 
-    left_type = most_specific_entity_type_name(left.labels, entity_types)
-    right_type = most_specific_entity_type_name(right.labels, entity_types)
-    if left_type is None or right_type is None:
-        left_specific = {label for label in left.labels if label != ENTITY_BASE_LABEL}
-        right_specific = {label for label in right.labels if label != ENTITY_BASE_LABEL}
-        return not left_specific or not right_specific or bool(left_specific & right_specific)
 
-    return _entity_type_is_ancestor(left_type, right_type, entity_types) or (
-        _entity_type_is_ancestor(right_type, left_type, entity_types)
-    )
+class _RawExtractedEntities(BaseModel):
+    """Top-level response container that validates entities one row at a time."""
+
+    extracted_entities: list[Any]
+
+
+def _parse_extracted_entity(raw_entity: Any) -> ExtractedEntity | None:
+    if isinstance(raw_entity, ExtractedEntity):
+        return raw_entity
+    if not isinstance(raw_entity, dict):
+        return None
+    if not raw_episode_indices_are_valid(raw_entity):
+        return None
+    try:
+        return ExtractedEntity.model_validate(raw_entity)
+    except ValidationError:
+        return None
 
 
 async def _extract_nodes_single(
@@ -341,8 +352,21 @@ async def _extract_nodes_single(
 ) -> list[ExtractedEntity]:
     """Extract entities using a single LLM call."""
     llm_response = await _call_extraction_llm(episode, context, clients=clients)
-    response_object = ExtractedEntities(**llm_response)
-    return response_object.extracted_entities
+    raw_response = _RawExtractedEntities.model_validate(llm_response)
+    extracted_entities: list[ExtractedEntity] = []
+    malformed_entity_count = 0
+    for raw_entity in raw_response.extracted_entities:
+        entity = _parse_extracted_entity(raw_entity)
+        if entity is None:
+            malformed_entity_count += 1
+            continue
+        extracted_entities.append(entity)
+    if malformed_entity_count:
+        logger.warning(
+            'Skipping %d malformed entity row(s) from node extraction response',
+            malformed_entity_count,
+        )
+    return extracted_entities
 
 
 async def _call_extraction_llm(
@@ -368,6 +392,44 @@ async def _call_extraction_llm(
         context,
         response_model=ExtractedEntities,
     )
+
+
+def _resolve_entity_episode_indices(
+    extracted_entity: ExtractedEntity,
+    episode_count: int,
+) -> list[int] | None:
+    """Return ordered, de-duplicated episode positions or None for invalid provenance.
+
+    A single-episode response that omits the field keeps the model default ``[0]``.
+    With multiple episodes, omitted, empty, out-of-range, mixed, or non-integer
+    (including raw bool/str/float) references are invalid rather than being
+    attributed to every episode.
+    """
+    fields_set = getattr(extracted_entity, 'model_fields_set', set())
+    has_reference = 'episode_indices' in fields_set
+    raw_indices = getattr(extracted_entity, 'episode_indices', None)
+
+    if not has_reference:
+        return [0] if episode_count == 1 else None
+    if not isinstance(raw_indices, list) or not raw_indices:
+        return None
+
+    resolved_indices: list[int] = []
+    seen: set[int] = set()
+    for raw_index in raw_indices:
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            return None
+        if not 0 <= raw_index < episode_count:
+            return None
+        if raw_index not in seen:
+            seen.add(raw_index)
+            resolved_indices.append(raw_index)
+
+    return resolved_indices or None
+
+
+def _dedupe_episode_indices(indices: list[int]) -> list[int]:
+    return list(dict.fromkeys(indices))
 
 
 def _create_entity_nodes(
@@ -400,6 +462,14 @@ def _create_entity_nodes(
             logger.debug(f'Excluding entity of type "{entity_type_name}"')
             continue
 
+        indices = _resolve_entity_episode_indices(extracted_entity, len(episodes))
+        if indices is None:
+            logger.debug(
+                'Dropping extracted entity %r with missing or invalid episode references',
+                extracted_entity.name,
+            )
+            continue
+
         labels: list[str] = list({'Entity', str(entity_type_name)})
 
         new_node = EntityNode(
@@ -412,10 +482,6 @@ def _create_entity_nodes(
         extracted_nodes.append(new_node)
 
         # Map node to 0-indexed episode positions (LLM returns 0-indexed).
-        # Clamp to valid range; fall back to all episodes if empty.
-        indices = [i for i in extracted_entity.episode_indices if 0 <= i < len(episodes)]
-        if not indices:
-            indices = list(range(len(episodes)))
         node_episode_index_map[new_node.uuid] = indices
 
         logger.debug(f'Created new node: {new_node.uuid}')
@@ -494,13 +560,15 @@ def _collapse_exact_duplicate_extracted_nodes(
             if node_episode_index_map is not None:
                 old_indices = node_episode_index_map.pop(existing.uuid, [])
                 new_indices = node_episode_index_map.get(node.uuid, [])
-                node_episode_index_map[node.uuid] = sorted(set(new_indices + old_indices))
+                node_episode_index_map[node.uuid] = _dedupe_episode_indices(
+                    new_indices + old_indices
+                )
         elif node_episode_index_map is not None:
             # Discard this node; merge its indices into the existing canonical
             discarded_indices = node_episode_index_map.pop(node.uuid, [])
             canonical_indices = node_episode_index_map.get(existing.uuid, [])
-            node_episode_index_map[existing.uuid] = sorted(
-                set(canonical_indices + discarded_indices)
+            node_episode_index_map[existing.uuid] = _dedupe_episode_indices(
+                canonical_indices + discarded_indices
             )
 
     return ordered_nodes
@@ -567,7 +635,7 @@ async def collect_candidate_nodes(
             [
                 candidate
                 for candidate in candidates
-                if _entity_types_compatible(extracted_node, candidate, entity_types)
+                if can_merge_nodes(extracted_node, candidate, entity_types, identity_properties)
             ]
         )
     return candidates_by_node
@@ -753,6 +821,7 @@ async def _resolve_with_llm(
     episode: EpisodicNode | None,
     previous_episodes: list[EpisodicNode] | None,
     entity_types: dict[str, type[BaseModel]] | None,
+    identity_properties: dict[str, list[str]] | None = None,
     *,
     clients: GraphitiClients,
 ) -> None:
@@ -881,12 +950,12 @@ async def _resolve_with_llm(
             resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
             candidate = candidates_by_id[duplicate_candidate_id]
-            if _entity_types_compatible(extracted_node, candidate, entity_types):
+            if can_merge_nodes(extracted_node, candidate, entity_types, identity_properties):
                 resolved_node = promote_resolved_node(extracted_node, candidate, entity_types)
             else:
                 logger.warning(
-                    'LLM selected an entity with an incompatible type for node %s; '
-                    'treating it as no duplicate.',
+                    'LLM selected an entity with an incompatible type, group, or identity '
+                    'values for node %s; treating it as no duplicate.',
                     extracted_node.uuid,
                 )
                 resolved_node = extracted_node
@@ -964,6 +1033,7 @@ async def resolve_nodes_with_candidates(
         unresolved_indices=[],
     )
 
+    eligible_candidates_by_idx: dict[int, list[EntityNode]] = {}
     for idx, (node, candidates) in enumerate(
         zip(extracted_nodes, candidate_nodes_by_extracted, strict=True)
     ):
@@ -973,10 +1043,11 @@ async def resolve_nodes_with_candidates(
         candidates = [
             candidate
             for candidate in candidates
-            if _entity_types_compatible(node, candidate, entity_types)
+            if can_merge_nodes(node, candidate, entity_types, identity_properties)
         ]
         if not candidates:
             continue
+        eligible_candidates_by_idx[idx] = candidates
 
         indexes = build_candidate_indexes(candidates)
         local_state = DedupResolutionState(
@@ -995,7 +1066,7 @@ async def resolve_nodes_with_candidates(
             )
             continue
 
-        _resolve_with_similarity([node], indexes, local_state, entity_types)
+        _resolve_with_similarity([node], indexes, local_state, entity_types, identity_properties)
         if local_state.resolved_nodes[0] is not None:
             _commit_resolution(
                 state,
@@ -1013,7 +1084,7 @@ async def resolve_nodes_with_candidates(
             [
                 candidate
                 for idx in state.unresolved_indices
-                for candidate in candidate_nodes_by_extracted[idx]
+                for candidate in eligible_candidates_by_idx.get(idx, [])
             ]
         )
         if trace is not None:
@@ -1028,6 +1099,7 @@ async def resolve_nodes_with_candidates(
             episode,
             previous_episodes,
             entity_types,
+            identity_properties,
             clients=clients,
         )
 

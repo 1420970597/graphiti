@@ -30,7 +30,11 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from graphiti_core.nodes import EntityNode
 
-from graphiti_core.utils.maintenance.entity_type_hierarchy import entity_type_depth
+from graphiti_core.utils.maintenance.entity_type_hierarchy import (
+    entity_type_depth,
+    most_specific_entity_type_name,
+    parent_entity_type,
+)
 
 _NAME_ENTROPY_THRESHOLD = 1.5
 _MIN_NAME_LENGTH = 6
@@ -287,6 +291,132 @@ def identity_key_for_node(
     return identity_type, tuple(values)
 
 
+def entity_type_is_ancestor(
+    ancestor: str,
+    descendant: str,
+    entity_types: dict[str, type[BaseModel]],
+) -> bool:
+    current = descendant
+    visited: set[str] = set()
+    while current in entity_types and current not in visited:
+        if current == ancestor:
+            return True
+        visited.add(current)
+        parent = parent_entity_type(entity_types[current])
+        if parent is None:
+            break
+        current = parent
+    return False
+
+
+def entity_types_compatible(
+    left: EntityNode,
+    right: EntityNode,
+    entity_types: dict[str, type[BaseModel]] | None,
+) -> bool:
+    left_type = most_specific_entity_type_name(left.labels, entity_types)
+    right_type = most_specific_entity_type_name(right.labels, entity_types)
+    if entity_types and left_type is not None and right_type is not None:
+        return entity_type_is_ancestor(left_type, right_type, entity_types) or (
+            entity_type_is_ancestor(right_type, left_type, entity_types)
+        )
+
+    left_specific = {label for label in left.labels if label != ENTITY_BASE_LABEL}
+    right_specific = {label for label in right.labels if label != ENTITY_BASE_LABEL}
+    return not left_specific or not right_specific or bool(left_specific & right_specific)
+
+
+def _applicable_identity_types(
+    node: EntityNode,
+    identity_properties: dict[str, list[str]] | None,
+    entity_types: dict[str, type[BaseModel]] | None = None,
+) -> list[str]:
+    if not identity_properties:
+        return []
+
+    applicable: list[str] = []
+    seen_types: set[str] = set()
+    for label in node.labels:
+        current = label
+        chain: list[str] = []
+        while current not in seen_types:
+            seen_types.add(current)
+            chain.append(current)
+            if not entity_types or current not in entity_types:
+                break
+            parent = parent_entity_type(entity_types[current])
+            if not parent:
+                break
+            current = parent
+        for type_name in chain:
+            if (
+                type_name != ENTITY_BASE_LABEL
+                and type_name in identity_properties
+                and type_name not in applicable
+            ):
+                applicable.append(type_name)
+    return applicable
+
+
+def identity_property_names_for_node(
+    node: EntityNode,
+    identity_properties: dict[str, list[str]] | None,
+    entity_types: dict[str, type[BaseModel]] | None = None,
+) -> set[str]:
+    if not identity_properties:
+        return set()
+    property_names: set[str] = set()
+    for identity_type in _applicable_identity_types(node, identity_properties, entity_types):
+        property_names.update(identity_properties.get(identity_type) or [])
+    return property_names
+
+
+def has_identity_conflict(
+    left: EntityNode,
+    right: EntityNode,
+    identity_properties: dict[str, list[str]] | None,
+    entity_types: dict[str, type[BaseModel]] | None = None,
+) -> bool:
+    """Return True only when both nodes have known, different values for a shared identity field.
+
+    A missing or empty identity value is not a conflict: it carries no known identity to
+    contradict. Composite identity keys compare every configured field that both nodes know.
+    """
+    if not identity_properties:
+        return False
+
+    shared_property_names = identity_property_names_for_node(
+        left, identity_properties, entity_types
+    ) & identity_property_names_for_node(right, identity_properties, entity_types)
+    if not shared_property_names:
+        return False
+
+    left_attributes = left.attributes or {}
+    right_attributes = right.attributes or {}
+    for property_name in shared_property_names:
+        left_value = _normalize_identity_value(left_attributes.get(property_name))
+        right_value = _normalize_identity_value(right_attributes.get(property_name))
+        if left_value is None or right_value is None:
+            continue
+        if left_value != right_value:
+            return True
+    return False
+
+
+def can_merge_nodes(
+    left: EntityNode,
+    right: EntityNode,
+    entity_types: dict[str, type[BaseModel]] | None = None,
+    identity_properties: dict[str, list[str]] | None = None,
+) -> bool:
+    """Unified merge guard: same group, compatible type hierarchy, and no identity conflict."""
+    if left.group_id != right.group_id:
+        return False
+    if not entity_types_compatible(left, right, entity_types):
+        return False
+    return not has_identity_conflict(left, right, identity_properties, entity_types)
+
+
 def _resolve_with_identity_properties(
     extracted_nodes: list[EntityNode],
     indexes: DedupCandidateIndexes,
@@ -311,6 +441,7 @@ def _resolve_with_identity_properties(
             for candidate in indexes.existing_nodes
             if candidate.uuid != node.uuid
             and identity_key_for_node(candidate, identity_properties, entity_types) == identity_key
+            and can_merge_nodes(node, candidate, entity_types, identity_properties)
         ]
         if not matches:
             continue
@@ -355,6 +486,7 @@ def _resolve_with_similarity(
     indexes: DedupCandidateIndexes,
     state: DedupResolutionState,
     entity_types: dict[str, type[BaseModel]] | None = None,
+    identity_properties: dict[str, list[str]] | None = None,
 ) -> None:
     """Attempt deterministic resolution using exact name hits and fuzzy MinHash comparisons.
 
@@ -367,7 +499,11 @@ def _resolve_with_similarity(
         normalized_fuzzy = normalize_name_for_fuzzy(node.name)
 
         # --- exact-name matching (always attempted) ---
-        existing_matches = indexes.normalized_existing.get(normalized_exact, [])
+        existing_matches = [
+            candidate
+            for candidate in indexes.normalized_existing.get(normalized_exact, [])
+            if can_merge_nodes(node, candidate, entity_types, identity_properties)
+        ]
         if len(existing_matches) == 1:
             match = promote_resolved_node(node, existing_matches[0], entity_types)
             state.resolved_nodes[idx] = match
@@ -396,11 +532,16 @@ def _resolve_with_similarity(
         best_candidate: EntityNode | None = None
         best_score = 0.0
         for candidate_id in candidate_ids:
+            candidate = indexes.nodes_by_uuid.get(candidate_id)
+            if candidate is None or not can_merge_nodes(
+                node, candidate, entity_types, identity_properties
+            ):
+                continue
             candidate_shingles = indexes.shingles_by_candidate.get(candidate_id, set())
             score = jaccard_similarity(shingles, candidate_shingles)
             if score > best_score:
                 best_score = score
-                best_candidate = indexes.nodes_by_uuid.get(candidate_id)
+                best_candidate = candidate
 
         if best_candidate is not None and best_score >= FUZZY_JACCARD_THRESHOLD:
             best_candidate = promote_resolved_node(node, best_candidate, entity_types)
@@ -428,6 +569,11 @@ __all__ = [
     'promote_resolved_node',
     'identity_key_for_node',
     'identity_type_for_node',
+    'identity_property_names_for_node',
+    'has_identity_conflict',
+    'can_merge_nodes',
+    'entity_type_is_ancestor',
+    'entity_types_compatible',
     '_resolve_with_identity_properties',
     '_resolve_with_similarity',
 ]

@@ -38,6 +38,7 @@ from graphiti_core.utils.maintenance.dedup_helpers import (
     DedupResolutionState,
     _resolve_with_similarity,
     build_candidate_indexes,
+    can_merge_nodes,
     normalize_string_exact,
     promote_resolved_node,
 )
@@ -443,16 +444,28 @@ async def dedupe_nodes_bulk(
         duplicate_pairs.extend((source.uuid, target.uuid) for source, target in duplicates)
 
     canonical_nodes: dict[str, EntityNode] = {}
-    identity_index: dict[tuple[str, tuple[tuple[str, object], ...]], EntityNode] = {}
-    identity_keys_by_uuid: dict[str, set[tuple[str, tuple[tuple[str, object], ...]]]] = {}
+    identity_index: dict[
+        tuple[str, tuple[str, tuple[tuple[str, object], ...]]], list[EntityNode]
+    ] = {}
+    identity_keys_by_uuid: dict[
+        str, set[tuple[str, tuple[str, tuple[tuple[str, object], ...]]]]
+    ] = {}
 
     def index_identity_keys(node: EntityNode) -> None:
         if not identity_properties:
             return
         for previous_key in identity_keys_by_uuid.pop(node.uuid, set()):
-            if identity_index.get(previous_key) is node:
-                del identity_index[previous_key]
-        current_keys: set[tuple[str, tuple[tuple[str, object], ...]]] = set()
+            indexed_nodes = identity_index.get(previous_key)
+            if indexed_nodes is None:
+                continue
+            remaining_nodes = [
+                candidate for candidate in indexed_nodes if candidate.uuid != node.uuid
+            ]
+            if remaining_nodes:
+                identity_index[previous_key] = remaining_nodes
+            else:
+                identity_index.pop(previous_key, None)
+        current_keys: set[tuple[str, tuple[str, tuple[tuple[str, object], ...]]]] = set()
         for identity_type in node.labels:
             if identity_type not in identity_properties:
                 continue
@@ -462,9 +475,11 @@ async def dedupe_nodes_bulk(
                 entity_types,
                 identity_type=identity_type,
             )
-            if identity_key is not None:
-                identity_index[identity_key] = node
-                current_keys.add(identity_key)
+            if identity_key is None:
+                continue
+            indexed_key = (node.group_id, identity_key)
+            identity_index.setdefault(indexed_key, []).append(node)
+            current_keys.add(indexed_key)
         identity_keys_by_uuid[node.uuid] = current_keys
 
     for _, resolved_nodes in episode_resolutions:
@@ -491,7 +506,14 @@ async def dedupe_nodes_bulk(
                     identity_type=identity_type,
                 )
                 if identity_type is not None and identity_key is not None:
-                    identity_match = identity_index.get(identity_key)
+                    identity_match = next(
+                        (
+                            candidate
+                            for candidate in identity_index.get((node.group_id, identity_key), [])
+                            if can_merge_nodes(node, candidate, entity_types, identity_properties)
+                        ),
+                        None,
+                    )
                     if identity_match is not None:
                         for key, value in node.attributes.items():
                             identity_match.attributes.setdefault(key, value)
@@ -503,23 +525,26 @@ async def dedupe_nodes_bulk(
                             duplicate_pairs.append((node.uuid, identity_match.uuid))
                         continue
 
+            eligible_existing_candidates = [
+                candidate
+                for candidate in existing_candidates
+                if can_merge_nodes(node, candidate, entity_types, identity_properties)
+            ]
             normalized = normalize_string_exact(node.name)
-            exact_match = next(
-                (
-                    candidate
-                    for candidate in existing_candidates
-                    if normalize_string_exact(candidate.name) == normalized
-                ),
-                None,
-            )
-            if exact_match is not None:
+            exact_matches = [
+                candidate
+                for candidate in eligible_existing_candidates
+                if normalize_string_exact(candidate.name) == normalized
+            ]
+            if len(exact_matches) == 1:
+                exact_match = exact_matches[0]
                 promote_resolved_node(node, exact_match, entity_types, merge_attributes=False)
                 index_identity_keys(exact_match)
                 if exact_match.uuid != node.uuid:
                     duplicate_pairs.append((node.uuid, exact_match.uuid))
                 continue
 
-            indexes = build_candidate_indexes(existing_candidates)
+            indexes = build_candidate_indexes(eligible_existing_candidates)
             state = DedupResolutionState(
                 resolved_nodes=[None],
                 uuid_map={},
