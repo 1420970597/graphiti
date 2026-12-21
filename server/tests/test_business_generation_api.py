@@ -22,6 +22,7 @@ from business_core.datasets import (
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
 from fastapi import FastAPI
+from graphiti_core.errors import NodeNotFoundError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
@@ -463,6 +464,53 @@ class FakeDocumentStore:
             page_count=8,
             chunks=[chunk],
         )
+
+
+def configure_mixed_document_store(document_store: FakeDocumentStore) -> tuple[str, str]:
+    book = document_store.get('book-1')
+    assert book is not None
+    first_chunk = book.chunks[0]
+    second_text = '第二本公开书籍记载了独立证据。'
+    second_chunk_id = 'books:book-2:0'
+    second_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{second_chunk_id}'))
+    second_hash = hashlib.sha256(second_text.encode()).hexdigest()
+    second_locator = SourceLocator(
+        kind='pdf_page', block_start=1, block_end=1, page_start=3, page_end=3
+    )
+    second_chunk = SimpleNamespace(
+        **(
+            vars(first_chunk)
+            | {
+                'chunk_id': second_chunk_id,
+                'document_id': 'book-2',
+                'text': second_text,
+                'text_sha256': second_hash,
+                'page_start': 3,
+                'page_end': 3,
+                'source_locators': (second_locator,),
+            }
+        )
+    )
+    second_document = SimpleNamespace(
+        **(
+            vars(book)
+            | {
+                'document_id': 'book-2',
+                'title': 'Second public book',
+                'file_name': 'second-book.pdf',
+                'file_sha256': 'd' * 64,
+                'chunks': [second_chunk],
+            }
+        )
+    )
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    documents = {
+        'book-1': book,
+        'book-2': second_document,
+        'restricted-book': restricted_book,
+    }
+    document_store.get = lambda document_id: documents.get(document_id)
+    return second_episode_id, second_text
 
 
 def save_relation_review_for_test(
@@ -1368,6 +1416,588 @@ async def test_generation_expands_saturated_candidates_until_authorized_evidence
     assert {reference.source_id for reference in evidence} == {'edge-1', EPISODE_ID}
     assert {reference.document_id for reference in evidence} == {'book-1'}
     assert all('Restricted' not in reference.excerpt for reference in evidence)
+
+
+@pytest.mark.asyncio
+async def test_generation_expands_saturated_standalone_episode_candidates(app_state):
+    repository, samples, _, _ = app_state
+
+    class SaturatedStandaloneEpisodesGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            episodes = []
+            for index in range(100):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                episodes.append(episode)
+            episodes.append(self.episode_nodes[EPISODE_ID])
+            return SimpleNamespace(edges=[], episodes=episodes[:limit])
+
+    graphiti = SaturatedStandaloneEpisodesGraph()
+    document_store = FakeDocumentStore()
+    get_document = document_store.get
+    book = get_document('book-1')
+    assert book is not None
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    document_store.get = lambda document_id: (
+        restricted_book if document_id == 'restricted-book' else get_document(document_id)
+    )
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'cross-corpus episodes', limit=1)
+
+    assert graphiti.search_limits == [4, 8, 16, 32, 64, 128]
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', EPISODE_ID)
+    ]
+    assert {reference.document_id for reference in evidence} == {'book-1'}
+    assert all('Restricted' not in reference.excerpt for reference in evidence)
+
+
+@pytest.mark.asyncio
+async def test_generation_stops_standalone_episode_expansion_when_authorized_limit_met(app_state):
+    repository, samples, _, _ = app_state
+
+    class MixedStandaloneEpisodesGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            restricted = []
+            for index in range(100):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                restricted.append(episode)
+            episodes = [*restricted[:4], self.episode_nodes[EPISODE_ID], *restricted[4:]]
+            return SimpleNamespace(edges=[], episodes=episodes[:limit])
+
+    graphiti = MixedStandaloneEpisodesGraph()
+    document_store = FakeDocumentStore()
+    get_document = document_store.get
+    book = get_document('book-1')
+    assert book is not None
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    document_store.get = lambda document_id: (
+        restricted_book if document_id == 'restricted-book' else get_document(document_id)
+    )
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'cross-corpus episodes', limit=1)
+
+    assert graphiti.search_limits == [4, 8]
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', EPISODE_ID)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_expands_mixed_blocked_relation_episode_window(app_state):
+    repository, samples, _, _ = app_state
+    document_store = FakeDocumentStore()
+    authorized_episode_id, second_book_text = configure_mixed_document_store(document_store)
+
+    class MixedBlockedStandaloneGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            restricted = []
+            for index in range(100):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                restricted.append(episode)
+            self.episode_nodes[authorized_episode_id] = self._episode(
+                authorized_episode_id, 'book-2', second_book_text
+            )
+            episodes = [
+                self.episode_nodes[EPISODE_ID],
+                restricted[0],
+                restricted[1],
+                restricted[2],
+                self.episode_nodes[authorized_episode_id],
+                *restricted[3:],
+            ]
+            blocked_edge = SimpleNamespace(
+                uuid='blocked-edge',
+                group_id='books-graph',
+                fact='未经复核的关系。',
+                name=self.edge_name,
+                source_node_uuid=self.source_node_uuid,
+                target_node_uuid=self.target_node_uuid,
+                episodes=[EPISODE_ID],
+            )
+            return SimpleNamespace(edges=[blocked_edge], episodes=episodes[:limit])
+
+    graphiti = MixedBlockedStandaloneGraph()
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'mixed blocked episode', limit=1)
+
+    assert graphiti.search_limits == [4, 8]
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', authorized_episode_id)
+    ]
+    assert all(reference.document_id == 'book-2' for reference in evidence)
+
+
+@pytest.mark.asyncio
+async def test_retrieval_keeps_disappeared_blocked_relation_episode_out_of_standalone_evidence(
+    app_state,
+):
+    repository, samples, _, _ = app_state
+    document_store = FakeDocumentStore()
+    authorized_episode_id, second_book_text = configure_mixed_document_store(document_store)
+
+    class DriftingEdgeRankingGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            restricted = []
+            for index in range(100):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                restricted.append(episode)
+            self.episode_nodes[authorized_episode_id] = self._episode(
+                authorized_episode_id, 'book-2', second_book_text
+            )
+            episodes = [
+                self.episode_nodes[EPISODE_ID],
+                restricted[0],
+                restricted[1],
+                restricted[2],
+                self.episode_nodes[authorized_episode_id],
+                *restricted[3:],
+            ]
+            blocked_edge = SimpleNamespace(
+                uuid='blocked-edge',
+                group_id='books-graph',
+                fact='未经复核的关系。',
+                name=self.edge_name,
+                source_node_uuid=self.source_node_uuid,
+                target_node_uuid=self.target_node_uuid,
+                episodes=[EPISODE_ID],
+            )
+            edges = [blocked_edge] if limit < 8 else []
+            return SimpleNamespace(edges=edges, episodes=episodes[:limit])
+
+    graphiti = DriftingEdgeRankingGraph()
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'drifting blocked relation', limit=1)
+
+    assert graphiti.search_limits == [4, 8]
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', authorized_episode_id)
+    ]
+    assert all(reference.source_id != EPISODE_ID for reference in evidence)
+
+
+@pytest.mark.asyncio
+async def test_retrieval_does_not_count_duplicate_direct_episode_uuids_toward_saturation(
+    app_state,
+):
+    repository, samples, _, _ = app_state
+    document_store = FakeDocumentStore()
+    configure_mixed_document_store(document_store)
+
+    class DuplicateDirectEpisodesGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            restricted = []
+            for index in range(6):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                restricted.append(episode)
+            episodes = [
+                self.episode_nodes[EPISODE_ID],
+                self.episode_nodes[EPISODE_ID],
+                *restricted,
+            ]
+            if limit >= 16:
+                episodes.append(self.episode_nodes[EPISODE_ID])
+            return SimpleNamespace(edges=[], episodes=episodes[:limit])
+
+    graphiti = DuplicateDirectEpisodesGraph()
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'duplicate direct episodes', limit=2)
+
+    assert graphiti.search_limits == [8]
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', EPISODE_ID)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_keeps_blocked_relation_episode_out_of_standalone_evidence(app_state):
+    repository, samples, _, _ = app_state
+    graphiti = FakeGraphiti()
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'unreviewed relation', limit=10)
+
+    assert evidence == []
+
+
+@pytest.mark.asyncio
+async def test_retrieval_batches_relation_source_lookups_in_stable_unique_order(app_state):
+    repository, samples, _, _ = app_state
+    missing_ids = [f'missing-{index}' for index in range(30)]
+
+    class ManyMissingSourcesGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='edge-missing',
+                        group_id='books-graph',
+                        fact='关系来源缺失。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=[*missing_ids, 'missing-0', 'missing-7'],
+                    ),
+                    SimpleNamespace(
+                        uuid='edge-1',
+                        group_id='books-graph',
+                        fact='实体甲与实体乙存在关系。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=[EPISODE_ID],
+                    ),
+                ],
+                episodes=[self.episode_nodes[EPISODE_ID]],
+            )
+
+    graphiti = ManyMissingSourcesGraph()
+    batches: list[list[str]] = []
+    get_episodes = graphiti.get_episodes
+
+    async def record_batches(uuids, group_id):
+        batches.append(list(uuids))
+        return await get_episodes(uuids, group_id)
+
+    graphiti.nodes.episode.get_by_uuids = record_batches
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'many missing sources', limit=10)
+
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('graph_edge', 'edge-1'),
+        ('episode', EPISODE_ID),
+    ]
+    assert graphiti.requested_episode_ids == missing_ids
+    assert batches == [missing_ids[:25], missing_ids[25:]]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_validates_looked_up_episode_ids_and_scope(app_state):
+    repository, samples, _, _ = app_state
+
+    class RogueLookupGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='edge-missing',
+                        group_id='books-graph',
+                        fact='关系来源缺失。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=['missing-episode'],
+                    )
+                ],
+                episodes=[self.episode_nodes[EPISODE_ID]],
+            )
+
+        async def get_episodes(self, uuids, group_id):
+            self.requested_episode_ids.extend(uuids)
+            rogue_unrequested = self._episode(EPISODE_ID, 'book-1', CHUNK_TEXT)
+            rogue_unrequested.group_id = 'restricted-graph'
+            wrong_scope_requested = self._episode('missing-episode', 'book-1', CHUNK_TEXT)
+            wrong_scope_requested.group_id = 'restricted-graph'
+            return [rogue_unrequested, wrong_scope_requested]
+
+    graphiti = RogueLookupGraph()
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'rogue lookup', limit=10)
+
+    assert graphiti.requested_episode_ids == ['missing-episode']
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', EPISODE_ID)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_keeps_evidenced_relation_when_missing_source_lookup_fails(app_state):
+    repository, samples, _, _ = app_state
+
+    class FailingLookupGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='edge-missing',
+                        group_id='books-graph',
+                        fact='关系来源缺失。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=['missing-episode'],
+                    ),
+                    SimpleNamespace(
+                        uuid='edge-1',
+                        group_id='books-graph',
+                        fact='实体甲与实体乙存在关系。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=[EPISODE_ID],
+                    ),
+                ],
+                episodes=[self.episode_nodes[EPISODE_ID]],
+            )
+
+        async def get_episodes(self, uuids, group_id):
+            self.requested_episode_ids.extend(uuids)
+            raise NodeNotFoundError(uuids[0])
+
+    graphiti = FailingLookupGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'missing lookup', limit=10)
+
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('graph_edge', 'edge-1'),
+        ('episode', EPISODE_ID),
+    ]
+    assert all('缺失' not in reference.excerpt for reference in evidence)
+
+
+@pytest.mark.asyncio
+async def test_retrieval_checks_cancellation_between_relation_source_batches(app_state):
+    repository, samples, _, _ = app_state
+    missing_ids = [f'missing-{index}' for index in range(26)]
+
+    class ManyMissingSourcesGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='edge-missing',
+                        group_id='books-graph',
+                        fact='关系来源缺失。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=missing_ids,
+                    )
+                ],
+                episodes=[],
+            )
+
+    graphiti = ManyMissingSourcesGraph()
+    batches: list[list[str]] = []
+    cancelled = False
+
+    async def lookup(uuids, group_id):
+        batches.append(list(uuids))
+        nonlocal cancelled
+        cancelled = True
+        return []
+
+    def check_cancelled():
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    graphiti.nodes.episode.get_by_uuids = lookup
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=FakeDocumentStore(),
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service._retrieve('books-graph', 'many missing sources', limit=10)
+    assert batches == [missing_ids[:25]]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_avoids_repeating_lookups_and_verification_across_expansion(app_state):
+    repository, samples, _, _ = app_state
+
+    class MixedSourceExpansionGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.search_limits = []
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.search_limits.append(limit)
+            episodes = []
+            for index in range(4):
+                episode_id = f'restricted-episode-{index}'
+                episode = self._episode(episode_id, 'restricted-book', f'Restricted source {index}')
+                self.episode_nodes[episode_id] = episode
+                episodes.append(episode)
+            if limit >= 8:
+                episodes.append(self.episode_nodes[EPISODE_ID])
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='edge-missing',
+                        group_id='books-graph',
+                        fact='关系来源缺失。',
+                        name=self.edge_name,
+                        source_node_uuid=self.source_node_uuid,
+                        target_node_uuid=self.target_node_uuid,
+                        episodes=['missing-episode'],
+                    )
+                ],
+                episodes=episodes,
+            )
+
+    graphiti = MixedSourceExpansionGraph()
+    document_store = FakeDocumentStore()
+    get_document = document_store.get
+    book = get_document('book-1')
+    assert book is not None
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    document_calls: list[str] = []
+
+    def get_document_with_count(document_id: str) -> SimpleNamespace | None:
+        document_calls.append(document_id)
+        if document_id == 'restricted-book':
+            return restricted_book
+        return get_document(document_id)
+
+    document_store.get = get_document_with_count
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=_unexpected_llm_call,
+        model_id='test-model',
+    )
+
+    evidence = await service._retrieve('books-graph', 'mixed sources', limit=1)
+
+    assert graphiti.search_limits == [4, 8]
+    assert graphiti.requested_episode_ids == ['missing-episode']
+    assert document_calls.count('restricted-book') == 4
+    assert document_calls.count('book-1') == 1
+    assert [(reference.kind, reference.source_id) for reference in evidence] == [
+        ('episode', EPISODE_ID)
+    ]
 
 
 @pytest.mark.asyncio

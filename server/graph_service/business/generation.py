@@ -19,6 +19,7 @@ from business_core.datasets import (
     Rubric,
 )
 from business_core.documents import EvidenceRef
+from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -34,6 +35,7 @@ JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
+_EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 
 
 class GenerationModelParameters(BaseModel):
@@ -855,12 +857,18 @@ class GenerationService:
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
         evidence: list[EvidenceRef] = []
+        episode_references: dict[str, EvidenceRef | None] = {}
+        looked_up_episode_ids: set[str] = set()
+        connected_episode_ids: set[str] = set()
         for candidate_limit in authorization_search_candidate_limits(limit):
             evidence, saturated = await self._retrieve_candidates(
                 group_id,
                 query,
                 limit=limit,
                 candidate_limit=candidate_limit,
+                episode_references=episode_references,
+                looked_up_episode_ids=looked_up_episode_ids,
+                connected_episode_ids=connected_episode_ids,
             )
             if not saturated:
                 break
@@ -873,7 +881,16 @@ class GenerationService:
         *,
         limit: int,
         candidate_limit: int,
+        episode_references: dict[str, EvidenceRef | None] | None = None,
+        looked_up_episode_ids: set[str] | None = None,
+        connected_episode_ids: set[str] | None = None,
     ) -> tuple[list[EvidenceRef], bool]:
+        if episode_references is None:
+            episode_references = {}
+        if looked_up_episode_ids is None:
+            looked_up_episode_ids = set()
+        if connected_episode_ids is None:
+            connected_episode_ids = set()
         self._check_cancelled()
         result = await self.graphiti.search(
             group_ids=[group_id],
@@ -884,22 +901,33 @@ class GenerationService:
         self._check_cancelled()
         scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
+        for episode_id, episode in episodes_by_id.items():
+            if episode_id not in episode_references:
+                episode_references[episode_id] = self._verified_episode_reference(episode, group_id)
         relation_episode_ids = list(
             dict.fromkeys(episode_id for edge in scoped_edges for episode_id in edge.episodes or [])
         )
         missing_episode_ids = [
-            episode_id for episode_id in relation_episode_ids if episode_id not in episodes_by_id
+            episode_id
+            for episode_id in relation_episode_ids
+            if episode_id not in episodes_by_id
+            and episode_id not in episode_references
+            and episode_id not in looked_up_episode_ids
         ]
         if missing_episode_ids:
-            episodes = await self.graphiti.nodes.episode.get_by_uuids(
-                missing_episode_ids, group_id=group_id
-            )
-            episodes_by_id.update({episode.uuid: episode for episode in episodes})
+            loaded = await self._load_missing_episodes(group_id, missing_episode_ids)
+            looked_up_episode_ids.update(missing_episode_ids)
+            for episode_id in missing_episode_ids:
+                episode = loaded.get(episode_id)
+                if episode is not None:
+                    episode_references[episode_id] = self._verified_episode_reference(
+                        episode, group_id
+                    )
         self._check_cancelled()
         verified = {
             episode_id: reference
-            for episode_id, episode in episodes_by_id.items()
-            if (reference := self._verified_episode_reference(episode, group_id)) is not None
+            for episode_id, reference in episode_references.items()
+            if reference is not None
         }
         evidence: list[EvidenceRef] = []
         reviews = self.business_repository.get_graph_relation_reviews(
@@ -954,12 +982,16 @@ class GenerationService:
             )
             evidence.extend(source_refs)
             accepted_edge_ids.add(edge.uuid)
-        connected_episode_ids = {
+        connected_episode_ids.update(
             episode_id for edge in scoped_edges for episode_id in edge.episodes or []
-        }
+        )
         standalone_episode_count = 0
+        seen_standalone_episode_ids: set[str] = set()
         for episode in result.episodes:
             episode_id = episode.uuid
+            if episode_id in seen_standalone_episode_ids:
+                continue
+            seen_standalone_episode_ids.add(episode_id)
             reference = verified.get(episode_id)
             if reference is None or episode_id in connected_episode_ids:
                 continue
@@ -970,8 +1002,41 @@ class GenerationService:
         unique: dict[tuple[str, str], EvidenceRef] = {}
         for ref in evidence:
             unique[(ref.kind, ref.source_id)] = ref
-        saturated = len(scoped_edges) >= candidate_limit and len(accepted_edge_ids) < limit
+        returned_episode_ids = {episode.uuid for episode in result.episodes}
+        returned_edge_ids = {edge.uuid for edge in scoped_edges}
+        edge_saturated = (
+            len(returned_edge_ids) >= candidate_limit and len(accepted_edge_ids) < limit
+        )
+        episode_saturated = (
+            len(returned_episode_ids) >= candidate_limit
+            and standalone_episode_count < limit
+            and len(accepted_edge_ids) < limit
+        )
+        saturated = edge_saturated or episode_saturated
         return list(unique.values()), saturated
+
+    async def _load_missing_episodes(self, group_id: str, episode_ids: list[str]) -> dict[str, Any]:
+        loaded: dict[str, Any] = {}
+        ordered_ids = list(dict.fromkeys(episode_ids))
+        for batch_start in range(0, len(ordered_ids), _EPISODE_SOURCE_LOOKUP_BATCH_SIZE):
+            batch_ids = ordered_ids[batch_start : batch_start + _EPISODE_SOURCE_LOOKUP_BATCH_SIZE]
+            self._check_cancelled()
+            try:
+                episodes: list[Any] = await self.graphiti.nodes.episode.get_by_uuids(
+                    batch_ids, group_id=group_id
+                )
+            except NodeNotFoundError:
+                episodes = []
+            self._check_cancelled()
+            requested_ids = set(batch_ids)
+            for episode in episodes or []:
+                episode_id = getattr(episode, 'uuid', None)
+                if episode_id not in requested_ids:
+                    continue
+                if getattr(episode, 'group_id', None) != group_id:
+                    continue
+                loaded[episode_id] = episode
+        return loaded
 
     def _verified_episode_reference(self, episode: Any, group_id: str) -> EvidenceRef | None:
         return verified_episode_reference(
