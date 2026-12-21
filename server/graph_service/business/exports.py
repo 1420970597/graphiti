@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -11,6 +13,8 @@ from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
 
 EXPORT_RETENTION = timedelta(days=7)
+_EXPORT_ID_NAMESPACE = UUID('75b8de62-e10f-40ed-9e80-0aca31b2f317')
+_EXPORT_INITIAL_AUDIT_ACTIONS = ('dataset_export_created', 'dataset_export_downloaded')
 
 
 class DatasetExportManifest(BaseModel):
@@ -37,9 +41,34 @@ class DatasetExportManifest(BaseModel):
     media_type: str
     created_at: datetime
     expires_at: datetime
+    archived_at: datetime | None = None
     revoked_at: datetime | None = None
     revoked_by: str | None = None
     revocation_reason: str | None = None
+
+
+def _export_request_sha256(manifest: DatasetExportManifest) -> str:
+    identity = manifest.model_dump(
+        mode='json',
+        exclude={
+            'export_id',
+            'created_at',
+            'expires_at',
+            'archived_at',
+            'revoked_at',
+            'revoked_by',
+            'revocation_reason',
+        },
+    )
+    canonical = json.dumps(
+        identity, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    ).encode('utf-8')
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _validate_export_content(manifest: DatasetExportManifest, content: bytes) -> None:
+    if hashlib.sha256(content).hexdigest() != manifest.file_sha256:
+        raise ValueError('export content does not match manifest file_sha256 hash')
 
 
 class DatasetExportRepository:
@@ -47,93 +76,287 @@ class DatasetExportRepository:
         self.business_repository = business_repository
         self.connection = business_repository._connection
 
-    def create(self, manifest: DatasetExportManifest, content: bytes) -> None:
+    def _record_initial_audits(self, manifest: DatasetExportManifest) -> None:
+        for action in _EXPORT_INITIAL_AUDIT_ACTIONS:
+            self.business_repository.record_audit(
+                actor=manifest.actor,
+                action=action,
+                object_ref=str(manifest.export_id),
+                method='POST',
+                status_code=200,
+                commit=False,
+            )
+
+    def _archive_payload(
+        self,
+        export_id: str,
+        manifest: DatasetExportManifest,
+        archived_at: datetime,
+        *,
+        record_purge_audit: bool,
+    ) -> DatasetExportManifest:
+        archived = manifest.model_copy(update={'archived_at': archived_at})
         self.connection.execute(
-            'INSERT INTO dataset_exports (export_id, created_at, payload, content) '
-            'VALUES (?, ?, ?, ?)',
-            (
-                str(manifest.export_id),
-                manifest.created_at.isoformat(),
-                manifest.model_dump_json(),
-                content,
-            ),
+            'UPDATE dataset_exports '
+            'SET content = zeroblob(0), archived_at = ?, payload = ? '
+            'WHERE export_id = ? AND archived_at IS NULL',
+            (archived_at.isoformat(), archived.model_dump_json(), export_id),
         )
-        self.connection.commit()
+        if record_purge_audit and manifest.revoked_at is None:
+            self.business_repository.record_audit(
+                actor='system',
+                action='dataset_export_payload_purged',
+                object_ref=export_id,
+                method='SYSTEM',
+                status_code=200,
+                commit=False,
+                details={
+                    'reason': 'expired',
+                    'archived_at': archived_at.isoformat(),
+                    'expires_at': manifest.expires_at.isoformat(),
+                    'file_sha256': manifest.file_sha256,
+                },
+            )
+        return archived
 
-    def get(self, export_id: UUID | str) -> tuple[DatasetExportManifest, bytes] | None:
-        row = self.connection.execute(
-            'SELECT payload, content FROM dataset_exports WHERE export_id = ?',
-            (str(export_id),),
-        ).fetchone()
-        if row is None:
-            return None
-        return DatasetExportManifest.model_validate_json(row['payload']), bytes(row['content'])
-
-    def list(self) -> list[DatasetExportManifest]:
-        rows = self.connection.execute(
-            'SELECT payload FROM dataset_exports ORDER BY created_at DESC, export_id DESC'
-        ).fetchall()
-        return [DatasetExportManifest.model_validate_json(row['payload']) for row in rows]
-
-    def purge_expired(self, *, now: datetime | None = None) -> int:
-        """Physically remove expired or revoked export payloads.
-
-        Audit records remain append-only in the business repository. This method only removes
-        the export manifest and its associated file bytes after the retention gate has passed.
-        """
-
-        current = now or utc_now()
-        self.connection.execute('BEGIN IMMEDIATE')
-        try:
-            rows = self.connection.execute(
-                'SELECT export_id, payload FROM dataset_exports'
-            ).fetchall()
-            removable: list[str] = []
+    def _active_equivalent(
+        self, request_sha256: str, *, now: datetime
+    ) -> tuple[DatasetExportManifest, bytes] | None:
+        cursor = self.connection.execute(
+            'SELECT export_id, payload FROM dataset_exports WHERE archived_at IS NULL '
+            'ORDER BY created_at DESC, export_id DESC'
+        )
+        while rows := cursor.fetchmany(64):
             for row in rows:
                 manifest = DatasetExportManifest.model_validate_json(row['payload'])
-                if manifest.revoked_at is not None or manifest.expires_at <= current:
-                    removable.append(row['export_id'])
-            if removable:
-                self.connection.executemany(
-                    'DELETE FROM dataset_exports WHERE export_id = ?',
-                    [(export_id,) for export_id in removable],
-                )
-            self.connection.commit()
-            return len(removable)
-        except BaseException:
-            self.connection.rollback()
-            raise
+                if manifest.revoked_at is not None or manifest.expires_at <= now:
+                    continue
+                if _export_request_sha256(manifest) != request_sha256:
+                    continue
+                content_row = self.connection.execute(
+                    'SELECT content FROM dataset_exports WHERE export_id = ?',
+                    (row['export_id'],),
+                ).fetchone()
+                if content_row is not None:
+                    return manifest, bytes(content_row['content'])
+        return None
+
+    def _replacement_export_id(self, manifest: DatasetExportManifest, request_sha256: str) -> UUID:
+        seed = (
+            f'{request_sha256}:{manifest.created_at.isoformat()}:{manifest.expires_at.isoformat()}'
+        )
+        attempt = 0
+        while True:
+            candidate = uuid5(_EXPORT_ID_NAMESPACE, seed if attempt == 0 else f'{seed}:{attempt}')
+            exists = self.connection.execute(
+                'SELECT 1 FROM dataset_exports WHERE export_id = ?',
+                (str(candidate),),
+            ).fetchone()
+            if exists is None:
+                return candidate
+            attempt += 1
+
+    def create(
+        self,
+        manifest: DatasetExportManifest,
+        content: bytes,
+        *,
+        before_persist: Callable[[], None] | None = None,
+    ) -> DatasetExportManifest:
+        """Persist one archive and its initial request audits atomically.
+
+        Initial POST audits are written only when a new archive row is inserted, so equivalent
+        retries return the stored manifest without duplicating audit history. Expired requests
+        are archived and a fresh export is issued a new ID so expiry cannot lock out later valid
+        requests; revoked archives are never resurrected.
+        """
+
+        _validate_export_content(manifest, content)
+        request_sha256 = _export_request_sha256(manifest)
+        with self.business_repository._lock:
+            self.connection.execute('BEGIN IMMEDIATE')
+            try:
+                if before_persist is not None:
+                    before_persist()
+                now = utc_now()
+                row = self.connection.execute(
+                    'SELECT payload, content, archived_at FROM dataset_exports WHERE export_id = ?',
+                    (str(manifest.export_id),),
+                ).fetchone()
+                if row is None:
+                    stored = manifest
+                    self.connection.execute(
+                        'INSERT INTO dataset_exports (export_id, created_at, payload, content) '
+                        'VALUES (?, ?, ?, ?)',
+                        (
+                            str(stored.export_id),
+                            stored.created_at.isoformat(),
+                            stored.model_dump_json(),
+                            content,
+                        ),
+                    )
+                    self._record_initial_audits(stored)
+                else:
+                    stored = DatasetExportManifest.model_validate_json(row['payload'])
+                    if _export_request_sha256(stored) != request_sha256:
+                        raise ValueError('export ID is already bound to a different export request')
+                    if stored.revoked_at is not None:
+                        raise ValueError('dataset export request is no longer available: revoked')
+                    if row['archived_at'] is None and stored.expires_at > now:
+                        if bytes(row['content']) != content:
+                            raise ValueError(
+                                'export request content differs from the archived content'
+                            )
+                    else:
+                        if row['archived_at'] is None:
+                            self._archive_payload(
+                                str(stored.export_id),
+                                stored,
+                                now,
+                                record_purge_audit=True,
+                            )
+                        active = self._active_equivalent(request_sha256, now=now)
+                        if active is not None:
+                            active_manifest, active_content = active
+                            if active_content != content:
+                                raise ValueError(
+                                    'export request content differs from the archived content'
+                                )
+                            stored = active_manifest
+                        else:
+                            if manifest.expires_at <= now:
+                                raise ValueError(
+                                    'dataset export request is no longer available: expired'
+                                )
+                            stored = manifest.model_copy(
+                                update={
+                                    'export_id': self._replacement_export_id(
+                                        manifest, request_sha256
+                                    )
+                                }
+                            )
+                            self.connection.execute(
+                                'INSERT INTO dataset_exports '
+                                '(export_id, created_at, payload, content) '
+                                'VALUES (?, ?, ?, ?)',
+                                (
+                                    str(stored.export_id),
+                                    stored.created_at.isoformat(),
+                                    stored.model_dump_json(),
+                                    content,
+                                ),
+                            )
+                            self._record_initial_audits(stored)
+                self.connection.commit()
+                return stored
+            except BaseException:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
+
+    def get(self, export_id: UUID | str) -> tuple[DatasetExportManifest, bytes] | None:
+        with self.business_repository._lock:
+            row = self.connection.execute(
+                'SELECT payload, content FROM dataset_exports '
+                'WHERE export_id = ? AND archived_at IS NULL',
+                (str(export_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            manifest = DatasetExportManifest.model_validate_json(row['payload'])
+            content = bytes(row['content'])
+            now = utc_now()
+            if manifest.revoked_at is not None or manifest.expires_at <= now:
+                self.purge_expired(now=now)
+                archived_row = self.connection.execute(
+                    'SELECT payload FROM dataset_exports WHERE export_id = ?', (str(export_id),)
+                ).fetchone()
+                if archived_row is not None:
+                    manifest = DatasetExportManifest.model_validate_json(archived_row['payload'])
+                content = b''
+            return manifest, content
+
+    def list(self) -> list[DatasetExportManifest]:
+        with self.business_repository._lock:
+            self.purge_expired()
+            rows = self.connection.execute(
+                'SELECT payload FROM dataset_exports ORDER BY created_at DESC, export_id DESC'
+            ).fetchall()
+            return [DatasetExportManifest.model_validate_json(row['payload']) for row in rows]
+
+    def purge_expired(self, *, now: datetime | None = None) -> int:
+        """Remove expired or revoked bytes while retaining manifests for export history."""
+
+        current = now or utc_now()
+        with self.business_repository._lock:
+            self.connection.execute('BEGIN IMMEDIATE')
+            try:
+                rows = self.connection.execute(
+                    'SELECT export_id, payload FROM dataset_exports WHERE archived_at IS NULL'
+                ).fetchall()
+                removed = 0
+                for row in rows:
+                    manifest = DatasetExportManifest.model_validate_json(row['payload'])
+                    if manifest.revoked_at is None and manifest.expires_at > current:
+                        continue
+                    self._archive_payload(
+                        row['export_id'],
+                        manifest,
+                        current,
+                        record_purge_audit=manifest.revoked_at is None,
+                    )
+                    removed += 1
+                self.connection.commit()
+                return removed
+            except BaseException:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
 
     def revoke(
         self, export_id: UUID | str, *, actor: str, reason: str
     ) -> DatasetExportManifest | None:
-        self.connection.execute('BEGIN IMMEDIATE')
-        try:
-            row = self.connection.execute(
-                'SELECT payload FROM dataset_exports WHERE export_id = ?', (str(export_id),)
-            ).fetchone()
-            if row is None:
+        with self.business_repository._lock:
+            self.connection.execute('BEGIN IMMEDIATE')
+            try:
+                row = self.connection.execute(
+                    'SELECT payload FROM dataset_exports '
+                    'WHERE export_id = ? AND archived_at IS NULL',
+                    (str(export_id),),
+                ).fetchone()
+                if row is None:
+                    self.connection.commit()
+                    return None
+                manifest = DatasetExportManifest.model_validate_json(row['payload'])
+                if manifest.revoked_at is not None:
+                    raise ValueError('dataset export is already revoked')
+                revoked = manifest.model_copy(
+                    update={
+                        'revoked_at': utc_now(),
+                        'revoked_by': actor,
+                        'revocation_reason': reason,
+                    }
+                )
+                self.connection.execute(
+                    'UPDATE dataset_exports SET payload = ?, content = zeroblob(0) '
+                    'WHERE export_id = ? AND archived_at IS NULL',
+                    (revoked.model_dump_json(), str(export_id)),
+                )
+                self.business_repository.record_audit(
+                    actor=actor,
+                    action='dataset_export_revoked',
+                    object_ref=str(export_id),
+                    method='POST',
+                    status_code=200,
+                    commit=False,
+                    details={'reason': reason},
+                )
                 self.connection.commit()
-                return None
-            manifest = DatasetExportManifest.model_validate_json(row['payload'])
-            if manifest.revoked_at is not None:
-                raise ValueError('dataset export is already revoked')
-            revoked = manifest.model_copy(
-                update={
-                    'revoked_at': utc_now(),
-                    'revoked_by': actor,
-                    'revocation_reason': reason,
-                }
-            )
-            self.connection.execute(
-                'UPDATE dataset_exports SET payload = ? WHERE export_id = ?',
-                (revoked.model_dump_json(), str(export_id)),
-            )
-            self.connection.commit()
-            return revoked
-        except BaseException:
-            self.connection.rollback()
-            raise
+                return revoked
+            except BaseException:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
 
 
 def new_export_manifest(
@@ -157,8 +380,8 @@ def new_export_manifest(
     content: bytes,
 ) -> DatasetExportManifest:
     created_at = utc_now()
-    return DatasetExportManifest(
-        export_id=uuid4(),
+    manifest = DatasetExportManifest(
+        export_id=UUID(int=0),
         actor=actor,
         format=format,
         schema_version=schema_version,
@@ -179,4 +402,7 @@ def new_export_manifest(
         media_type=media_type,
         created_at=created_at,
         expires_at=created_at + EXPORT_RETENTION,
+    )
+    return manifest.model_copy(
+        update={'export_id': uuid5(_EXPORT_ID_NAMESPACE, _export_request_sha256(manifest))}
     )
