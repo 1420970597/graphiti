@@ -455,6 +455,77 @@ def test_revoked_archive_collision_does_not_resurrect_or_clear_revocation() -> N
     )
 
 
+def test_revoked_replacement_blocks_replay_of_expired_request(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'exports.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        content = b'revoked-replacement-content'
+        expired = new_export_manifest(**_manifest_kwargs(content=content)).model_copy(
+            update={'expires_at': utc_now() - timedelta(seconds=1)}
+        )
+        exports.create(expired, content)
+        replacement = exports.create(
+            new_export_manifest(**_manifest_kwargs(content=content)), content
+        )
+
+        assert replacement.export_id != expired.export_id
+        assert _archive_row(repository, expired.export_id)['archived_at'] is not None
+        revoked = exports.revoke(
+            replacement.export_id, actor='admin', reason='permission withdrawn'
+        )
+        assert revoked is not None
+        audits_before = repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events'
+        ).fetchone()[0]
+
+        replay_manifest = new_export_manifest(**_manifest_kwargs(content=content))
+        assert replay_manifest.export_id == expired.export_id
+        with pytest.raises(ValueError, match='revoked'):
+            exports.create(replay_manifest, content)
+
+        assert repository._connection.in_transaction is False
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM dataset_exports').fetchone()[0]
+            == 2
+        )
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM audit_events').fetchone()[0]
+            == audits_before
+        )
+        original_row = _archive_row(repository, expired.export_id)
+        assert original_row['archived_at'] is not None
+        assert bytes(original_row['content']) == b''
+        stored = DatasetExportManifest.model_validate_json(
+            _archive_row(repository, replacement.export_id)['payload']
+        )
+        assert stored.revoked_at is not None
+        assert stored.revoked_by == 'admin'
+        assert stored.revocation_reason == 'permission withdrawn'
+
+        assert exports.purge_expired() == 1
+        assert _archive_row(repository, replacement.export_id)['archived_at'] is not None
+        with pytest.raises(ValueError, match='revoked'):
+            exports.create(new_export_manifest(**_manifest_kwargs(content=content)), content)
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM dataset_exports').fetchone()[0]
+            == 2
+        )
+        assert repository._connection.in_transaction is False
+
+        other_requests = (
+            _manifest_kwargs(content=b'other-sample-content', sample_ids=['sample-2']),
+            _manifest_kwargs(content=b'other-actor-content', actor='exporter-b'),
+            _manifest_kwargs(content=b'other-scope-content', graph_scopes={'graph-b'}),
+        )
+        for kwargs in other_requests:
+            other = new_export_manifest(**kwargs)
+            created = exports.create(other, kwargs['content'])
+            assert created.export_id == other.export_id
+            assert exports.get(other.export_id) == (other, kwargs['content'])
+    finally:
+        repository.close()
+
+
 def test_stored_content_tampering_is_detected_on_retry() -> None:
     repository = BusinessRepository(':memory:')
     exports = DatasetExportRepository(repository)

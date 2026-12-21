@@ -141,6 +141,19 @@ class DatasetExportRepository:
                     return manifest, bytes(content_row['content'])
         return None
 
+    def _has_revoked_equivalent(self, request_sha256: str) -> bool:
+        cursor = self.connection.execute(
+            'SELECT payload FROM dataset_exports ORDER BY created_at DESC, export_id DESC'
+        )
+        while rows := cursor.fetchmany(64):
+            for row in rows:
+                manifest = DatasetExportManifest.model_validate_json(row['payload'])
+                if manifest.revoked_at is None:
+                    continue
+                if _export_request_sha256(manifest) == request_sha256:
+                    return True
+        return False
+
     def _replacement_export_id(self, manifest: DatasetExportManifest, request_sha256: str) -> UUID:
         seed = (
             f'{request_sha256}:{manifest.created_at.isoformat()}:{manifest.expires_at.isoformat()}'
@@ -224,6 +237,10 @@ class DatasetExportRepository:
                                 )
                             stored = active_manifest
                         else:
+                            if self._has_revoked_equivalent(request_sha256):
+                                raise ValueError(
+                                    'dataset export request is no longer available: revoked'
+                                )
                             if manifest.expires_at <= now:
                                 raise ValueError(
                                     'dataset export request is no longer available: expired'
