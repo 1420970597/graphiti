@@ -619,6 +619,39 @@ function EmptyRow({ colSpan, children }) {
   return <TableRow><TableCell colSpan={colSpan} className="empty-cell">{children}</TableCell></TableRow>
 }
 
+export function DocumentListRow({
+  document,
+  jobs = [],
+  canWrite = false,
+  submitting = false,
+  onOpenDetails,
+  onIngest,
+  onCancelJob,
+}) {
+  const unresolved = document.unresolved_pages ?? []
+  const documentJobs = (Array.isArray(jobs) ? jobs : []).filter((job) => (
+    job?.job_type === 'document_ingest' && job.document_id === document.document_id
+  ))
+  const activeIngestJob = documentJobs.find(isActiveJob)
+  const terminalIngestJob = documentJobs.find((job) => !isActiveJob(job))
+  const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
+  const title = String(document.title ?? '').trim()
+  const fileName = String(document.file_name ?? '')
+  const showFileName = Boolean(title) && title !== fileName
+  const canIngest = canWrite && document.parse_status === 'parsed' && ['not_started', 'failed'].includes(document.ingest_status) && !activeIngestJob
+  return <TableRow>
+    <TableCell><div className="document-name"><FileText size={16} /><div><strong>{title || fileName}</strong><div className="secondary-text">{showFileName ? `${fileName} · ` : ''}SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
+    <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
+    <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
+    <TableCell>{document.chunk_count}</TableCell>
+    <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
+    <TableCell className="row-actions">
+      <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => onOpenDetails(document.document_id)}>查看详情</Button>
+      {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
+    </TableCell>
+  </TableRow>
+}
+
 function App() {
   const [page, setPage] = useState(() => window.location.hash.slice(1) || 'overview')
   const [tokenPresent, setTokenPresent] = useState(() => Boolean(sessionStorage.getItem('graphitiBusinessToken')))
@@ -3009,24 +3042,16 @@ function App() {
               {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
               <DataTable headers={['文档', '语料 / 图谱范围', '格式 / 内容量', '片段', '处理状态', '操作']}>
                 {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
-                {!documentState.loading && !documentState.error && visibleDocuments.map((document) => {
-                  const unresolved = document.unresolved_pages ?? []
-                  const ingestJob = jobs.find((job) => job.job_type === 'document_ingest' && job.document_id === document.document_id)
-                  const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
-                  return <React.Fragment key={document.document_id}>
-                    <TableRow>
-                      <TableCell><div className="document-name"><FileText size={16} /><div><strong>{document.title || document.file_name}</strong><div className="secondary-text">{document.file_name} · SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
-                      <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
-                      <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
-                      <TableCell>{document.chunk_count}</TableCell>
-                      <TableCell><StatusTag status={ingestJob?.status ?? status} />{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{ingestJob && <JobProgress job={ingestJob} onCancel={cancelJob} canCancel={capabilities.documentWrites} />}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
-                      <TableCell className="row-actions">
-                        <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => openDocumentDetails(document.document_id)}>查看详情</Button>
-                        {capabilities.documentWrites && document.parse_status === 'parsed' && document.ingest_status !== 'completed' && !ingestJob && <Button variant="primary" size="small" disabled={ingestSubmittingIds.has(document.document_id)} onClick={() => ingestDocument(document)}>{ingestSubmittingIds.has(document.document_id) ? '正在提交…' : '写入图谱'}</Button>}
-                      </TableCell>
-                    </TableRow>
-                  </React.Fragment>
-                })}
+                {!documentState.loading && !documentState.error && visibleDocuments.map((document) => <DocumentListRow
+                  key={document.document_id}
+                  document={document}
+                  jobs={jobs}
+                  canWrite={capabilities.documentWrites}
+                  submitting={ingestSubmittingIds.has(document.document_id)}
+                  onOpenDetails={openDocumentDetails}
+                  onIngest={ingestDocument}
+                  onCancelJob={cancelJob}
+                />)}
                 {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
               </DataTable>
               <div className="table-footer">显示 {visibleDocuments.length} 份，共 {documents.length} 份<span>来源哈希 · 原文定位 · 语料范围隔离</span></div>

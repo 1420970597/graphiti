@@ -121,6 +121,29 @@ test('mobile document list cancels sticky first column and wraps long document n
   assert.match(ruleBody(mobile, '.ops-table'), /min-width:\s*680px;/)
 })
 
+test('desktop document list caps the title column and wraps long names without clipping', () => {
+  const desktop = mediaBlock('(min-width: 761px)')
+  const headRule = ruleBody(desktop, documentHeadSelector)
+  const cellRule = ruleBody(desktop, documentCellSelector)
+
+  assert.match(headRule, /max-width:\s*min\(360px,\s*38vw\)/)
+  assert.match(cellRule, /max-width:\s*min\(360px,\s*38vw\)/)
+  assert.doesNotMatch(cellRule, /overflow(-x)?:\s*(hidden|clip)/)
+
+  const nameRule = ruleBody(desktop, `${documentNameSelector} .document-name`)
+  assert.match(nameRule, /max-width:\s*min\(360px,\s*38vw\)/)
+  assert.doesNotMatch(nameRule, /overflow(-x)?:\s*(hidden|clip)/)
+
+  const strongRule = ruleBody(desktop, `${documentNameSelector} .document-name strong`)
+  assert.match(strongRule, /white-space:\s*normal;/)
+  assert.match(strongRule, /overflow-wrap:\s*anywhere;/)
+  assert.doesNotMatch(strongRule, /overflow(-x)?:\s*(hidden|clip)|text-overflow:\s*ellipsis/)
+
+  assert.match(ruleBody(stylesSource, '.table-wrap'), /overflow-x:\s*auto;/)
+  assert.match(ruleBody(stylesSource, '.ops-table'), /min-width:\s*700px;/)
+  assert.doesNotMatch(desktop, /\.row-actions\s*\{|display:\s*none|visibility:\s*hidden/)
+})
+
 test('mobile document list reserves readable column and title widths', () => {
   const mobile = mediaBlock('(max-width: 760px)')
   const headRule = ruleBody(mobile, documentHeadSelector)

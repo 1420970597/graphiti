@@ -466,6 +466,14 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .review-detail-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
+@media (min-width: 761px) {
+  .ops-table:has(.document-name) .openui-table-head:first-child,
+  .ops-table:has(.document-name) .openui-table-cell:first-child { width: min(360px, 38vw); max-width: min(360px, 38vw); }
+  .ops-table:has(.document-name) .document-name { min-width: 0; max-width: min(360px, 38vw); }
+  .ops-table:has(.document-name) .document-name > div { min-width: 0; }
+  .ops-table:has(.document-name) .document-name strong { white-space: normal; overflow-wrap: anywhere; }
+}
+
 @media (max-width: 760px) {
   .document-detail-modal { top: 0; right: 0; bottom: 0; left: 0; width: 100vw; height: 100vh; height: 100dvh; padding: 13px; }
   .document-page-workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
