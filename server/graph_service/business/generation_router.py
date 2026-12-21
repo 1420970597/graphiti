@@ -52,10 +52,24 @@ from graph_service.business.generation import (
     ScoreCandidatesRequest,
     _evidence_digest,
     _source_key,
+    pinned_correction_dependency_errors,
+    pinned_correction_document_ids,
+    sample_correction_dependency_errors,
+    sample_correction_document_ids,
     scenario_field_evidence,
     score_candidates,
 )
-from graph_service.business.graph_review import relation_review_blocks_evidence
+from graph_service.business.graph_corrections import (
+    CorrectionConflict,
+    EndpointCorrection,
+    correction_document_ids,
+    effective_endpoints,
+    get_corrections,
+)
+from graph_service.business.graph_review import (
+    relation_evidence_hash,
+    relation_review_blocks_evidence,
+)
 from graph_service.business.jobs import ActiveResourceConflictError, IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.models import utc_now
@@ -129,9 +143,25 @@ def _dataset_schema_version(format_name: str) -> str:
     }[format_name]
 
 
+def _required_correction_document_ids(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+) -> tuple[str, ...] | None:
+    try:
+        current = sample_correction_document_ids(sample, business_repository)
+        pinned = pinned_correction_document_ids(sample)
+    except ValueError:
+        return None
+    document_ids = set(current)
+    if pinned:
+        document_ids.update(pinned)
+    return tuple(sorted(document_ids))
+
+
 def _sample_source_documents(
     sample: DatasetSample,
     document_store: DocumentStore,
+    business_repository: BusinessRepository | None = None,
 ) -> dict[str, StoredDocument] | None:
     documents: dict[str, StoredDocument] = {}
     for reference in sample.evidence:
@@ -143,6 +173,17 @@ def _sample_source_documents(
         if document is None:
             return None
         documents[reference.document_id] = document
+    if business_repository is not None:
+        dependency_document_ids = _required_correction_document_ids(sample, business_repository)
+        if dependency_document_ids is None:
+            return None
+        for document_id in dependency_document_ids:
+            if document_id in documents:
+                continue
+            document = document_store.get(document_id)
+            if document is None:
+                return None
+            documents[document_id] = document
     return documents
 
 
@@ -150,6 +191,7 @@ def _sample_export_visible(
     sample: DatasetSample,
     principal: BusinessPrincipal,
     document_store: DocumentStore,
+    business_repository: BusinessRepository,
 ) -> bool:
     graph_scope = sample.metadata.get('graph_scope')
     if not isinstance(graph_scope, str) or not graph_scope.strip():
@@ -160,7 +202,7 @@ def _sample_export_visible(
         return False
     if not sample.evidence:
         return False
-    documents = _sample_source_documents(sample, document_store)
+    documents = _sample_source_documents(sample, document_store, business_repository)
     if documents is None:
         return False
     return principal.can_access_all_scopes or not any(
@@ -173,10 +215,11 @@ def _sample_matches_corpora(
     sample: DatasetSample,
     requested_corpora: set[str],
     document_store: DocumentStore,
+    business_repository: BusinessRepository,
 ) -> bool:
     if not requested_corpora:
         return True
-    documents = _sample_source_documents(sample, document_store)
+    documents = _sample_source_documents(sample, document_store, business_repository)
     if not documents:
         return False
     return all(document.corpus_id in requested_corpora for document in documents.values())
@@ -191,7 +234,7 @@ async def _matching_export_samples(
     principal: BusinessPrincipal,
     graphiti: ZepGraphitiDep,
 ) -> list[DatasetSample]:
-    del business_repository, graphiti
+    del graphiti
     samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
@@ -223,9 +266,11 @@ async def _matching_export_samples(
         ]
     visible: list[DatasetSample] = []
     for sample in samples:
-        if not _sample_export_visible(sample, principal, document_store):
+        if not _sample_export_visible(sample, principal, document_store, business_repository):
             continue
-        if not _sample_matches_corpora(sample, requested_corpora, document_store):
+        if not _sample_matches_corpora(
+            sample, requested_corpora, document_store, business_repository
+        ):
             continue
         visible.append(sample)
     return visible
@@ -540,6 +585,11 @@ def _export_sample_binding_errors(
     document_ids = {
         reference.document_id for reference in sample.evidence if reference.document_id is not None
     }
+    dependency_document_ids = _required_correction_document_ids(sample, business_repository)
+    if dependency_document_ids is None:
+        errors.append('sample correction dependencies could not be verified')
+    else:
+        document_ids.update(dependency_document_ids)
     disabled_sources = disabled_export_sources(business_repository, document_ids)
     if disabled_sources:
         errors.append('disabled export source documents: ' + ', '.join(sorted(disabled_sources)))
@@ -559,9 +609,13 @@ def _sample_scope_errors(
     return []
 
 
-async def _graph_edge_errors(sample: DatasetSample, graphiti: ZepGraphitiDep) -> list[str]:
+async def _graph_edge_errors(
+    sample: DatasetSample,
+    graphiti: ZepGraphitiDep,
+    business_repository: BusinessRepository | None = None,
+) -> list[str]:
     try:
-        await _verify_graph_edges(sample, graphiti)
+        await _verify_graph_edges(sample, graphiti, business_repository)
     except HTTPException as error:
         return [str(error.detail)[:500]]
     return []
@@ -572,6 +626,7 @@ def _sample_export_filter_errors(
     request: ExportRequest,
     principal: BusinessPrincipal,
     document_store: DocumentStore,
+    business_repository: BusinessRepository,
 ) -> list[str]:
     errors: list[str] = []
     if request.task_id is not None and sample.task_id != request.task_id:
@@ -591,9 +646,11 @@ def _sample_export_filter_errors(
         sample.coverage_units
     ):
         errors.append('sample coverage units no longer match the export filter')
-    if not _sample_export_visible(sample, principal, document_store):
+    if not _sample_export_visible(sample, principal, document_store, business_repository):
         errors.append('sample is no longer visible within the caller export scopes')
-    elif not _sample_matches_corpora(sample, set(request.corpus_ids), document_store):
+    elif not _sample_matches_corpora(
+        sample, set(request.corpus_ids), document_store, business_repository
+    ):
         errors.append('sample sources no longer match the requested corpora')
     return errors
 
@@ -630,8 +687,105 @@ def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRe
     return errors[:20]
 
 
-def _relation_review_errors(
-    sample: DatasetSample, business_repository: BusinessRepository
+def _relation_endpoint_validation_error(
+    relation: EvidenceRef,
+    verified_sources: list[EvidenceRef],
+    *,
+    graph_scope: str,
+    correction: EndpointCorrection | None,
+) -> str | None:
+    if (
+        relation.relation_name is None
+        or relation.source_node_uuid is None
+        or relation.target_node_uuid is None
+    ):
+        return f'graph relation {relation.source_id} lacks a current supporting review'
+    original_source_node_uuid = (
+        correction.original_source_node_uuid
+        if correction is not None
+        else relation.source_node_uuid
+    )
+    original_target_node_uuid = (
+        correction.original_target_node_uuid
+        if correction is not None
+        else relation.target_node_uuid
+    )
+    raw_evidence_sha256 = relation_evidence_hash(
+        relation.excerpt,
+        verified_sources,
+        graph_scope=graph_scope,
+        edge_uuid=relation.source_id,
+        edge_name=relation.relation_name,
+        source_node_uuid=original_source_node_uuid,
+        target_node_uuid=original_target_node_uuid,
+    )
+    try:
+        source_node_uuid, target_node_uuid = effective_endpoints(
+            correction,
+            raw_evidence_sha256=raw_evidence_sha256,
+            source_node_uuid=original_source_node_uuid,
+            target_node_uuid=original_target_node_uuid,
+        )
+    except CorrectionConflict:
+        return f'graph relation {relation.source_id} lacks a current supporting review'
+    if (
+        relation.source_node_uuid != source_node_uuid
+        or relation.target_node_uuid != target_node_uuid
+    ):
+        return f'graph relation {relation.source_id} lacks a current supporting review'
+    return None
+
+
+def _correction_dependency_pin_errors(
+    sample: DatasetSample,
+    corrections: dict[str, EndpointCorrection],
+) -> list[str]:
+    current = tuple(
+        sorted(
+            {
+                document_id
+                for correction in corrections.values()
+                for document_id in correction_document_ids(correction)
+            }
+        )
+    )
+    return pinned_correction_dependency_errors(sample, current)
+
+
+def _correction_dependency_document_errors(
+    dependency_document_ids: tuple[str, ...],
+    *,
+    graph_scope: str,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+) -> list[str]:
+    errors: list[str] = []
+    for document_id in dependency_document_ids:
+        document = document_store.get(document_id)
+        if (
+            document is None
+            or getattr(document, 'group_id', None) != graph_scope
+            or getattr(document, 'ingest_status', None) != 'completed'
+        ):
+            errors.append('sample correction dependency is invalid')
+            continue
+        corpus_id = getattr(document, 'corpus_id', None)
+        if not corpus_id:
+            errors.append('sample correction dependency is invalid')
+            continue
+        if not principal.can_access_all_scopes and (
+            principal.corpus_ids is None or corpus_id not in principal.corpus_ids
+        ):
+            errors.append('sample correction dependency corpus scope is not assigned')
+    return errors
+
+
+def _correction_endpoint_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+    *,
+    document_store: DocumentStore | None = None,
+    principal: BusinessPrincipal | None = None,
 ) -> list[str]:
     graph_scope = sample.metadata.get('graph_scope')
     relations = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
@@ -647,9 +801,107 @@ def _relation_review_errors(
         for reference in sample.evidence
         if reference.kind == 'episode'
     }
-    reviews = business_repository.get_graph_relation_reviews(
-        graph_scope, [reference.source_id for reference in relations]
-    )
+    edge_ids = [reference.source_id for reference in relations]
+    try:
+        corrections = get_corrections(business_repository, graph_scope, edge_ids)
+    except ValueError:
+        return [
+            f'graph relation {relation.source_id} lacks a current supporting review'
+            for relation in relations
+        ]
+    dependency_errors = _correction_dependency_pin_errors(sample, corrections)
+    if dependency_errors:
+        return dependency_errors
+    if document_store is not None and principal is not None:
+        dependency_errors = _correction_dependency_document_errors(
+            tuple(
+                sorted(
+                    {
+                        document_id
+                        for correction in corrections.values()
+                        for document_id in correction_document_ids(correction)
+                    }
+                )
+            ),
+            graph_scope=graph_scope,
+            principal=principal,
+            document_store=document_store,
+        )
+        if dependency_errors:
+            return dependency_errors
+    if not corrections:
+        return []
+    errors: list[str] = []
+    for relation in relations:
+        correction = corrections.get(relation.source_id)
+        if correction is None:
+            continue
+        sources = [episode_references.get(source_id) for source_id in relation.episode_source_ids]
+        if not relation.episode_source_ids or any(source is None for source in sources):
+            errors.append(f'graph relation {relation.source_id} source evidence is incomplete')
+            continue
+        verified_sources = [source for source in sources if source is not None]
+        endpoint_error = _relation_endpoint_validation_error(
+            relation,
+            verified_sources,
+            graph_scope=graph_scope,
+            correction=correction,
+        )
+        if endpoint_error is not None:
+            errors.append(endpoint_error)
+    return errors
+
+
+def _relation_review_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+    *,
+    document_store: DocumentStore | None = None,
+    principal: BusinessPrincipal | None = None,
+) -> list[str]:
+    graph_scope = sample.metadata.get('graph_scope')
+    relations = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
+    if not relations:
+        return []
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        return [
+            f'graph relation {relation.source_id} lacks a current supporting review'
+            for relation in relations
+        ]
+    episode_references = {
+        reference.source_id: reference
+        for reference in sample.evidence
+        if reference.kind == 'episode'
+    }
+    edge_ids = [reference.source_id for reference in relations]
+    reviews = business_repository.get_graph_relation_reviews(graph_scope, edge_ids)
+    try:
+        corrections = get_corrections(business_repository, graph_scope, edge_ids)
+    except ValueError:
+        return [
+            f'graph relation {relation.source_id} lacks a current supporting review'
+            for relation in relations
+        ]
+    dependency_errors = _correction_dependency_pin_errors(sample, corrections)
+    if dependency_errors:
+        return dependency_errors
+    if document_store is not None and principal is not None:
+        dependency_errors = _correction_dependency_document_errors(
+            tuple(
+                sorted(
+                    {
+                        document_id
+                        for correction in corrections.values()
+                        for document_id in correction_document_ids(correction)
+                    }
+                )
+            ),
+            graph_scope=graph_scope,
+            principal=principal,
+            document_store=document_store,
+        )
+        if dependency_errors:
+            return dependency_errors
     errors: list[str] = []
     for relation in relations:
         sources = [episode_references.get(source_id) for source_id in relation.episode_source_ids]
@@ -657,6 +909,15 @@ def _relation_review_errors(
             errors.append(f'graph relation {relation.source_id} source evidence is incomplete')
             continue
         verified_sources = [source for source in sources if source is not None]
+        endpoint_error = _relation_endpoint_validation_error(
+            relation,
+            verified_sources,
+            graph_scope=graph_scope,
+            correction=corrections.get(relation.source_id),
+        )
+        if endpoint_error is not None:
+            errors.append(endpoint_error)
+            continue
         if relation_review_blocks_evidence(
             relation.excerpt,
             verified_sources,
@@ -704,7 +965,7 @@ async def preview_dataset_export(
         errors.extend(_export_sample_binding_errors(sample, business_repository))
         errors.extend(_sample_scope_errors(sample, principal, document_store, business_repository))
         errors.extend(_relation_review_errors(sample, business_repository))
-        errors.extend(await _graph_edge_errors(sample, graphiti))
+        errors.extend(await _graph_edge_errors(sample, graphiti, business_repository))
         errors = errors[:20]
         sample_warnings = []
         if not request.include_think and sample.think:
@@ -858,7 +1119,7 @@ async def get_sample(
     if not _can_read_unapproved_samples(principal) and sample.status is not DatasetStatus.APPROVED:
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
-    await _verify_graph_edges(sample, graphiti)
+    await _verify_graph_edges(sample, graphiti, business_repository)
     return sample
 
 
@@ -882,7 +1143,7 @@ async def score_sample(
         raise HTTPException(status_code=404, detail='dataset sample not found')
     sample, sample_updated_at = versioned_sample
     _require_sample_scope(sample, principal, document_store, business_repository)
-    await _verify_graph_edges(sample, graphiti)
+    await _verify_graph_edges(sample, graphiti, business_repository)
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
     try:
@@ -918,6 +1179,14 @@ async def score_sample(
         database = business_repository._connection
         database.execute('BEGIN IMMEDIATE')
         try:
+            correction_errors = _correction_endpoint_errors(
+                updated,
+                business_repository,
+                document_store=document_store,
+                principal=principal,
+            )
+            if correction_errors:
+                raise DatasetSampleConflictError('; '.join(correction_errors))
             persisted = repository.update_review(
                 updated,
                 expected_status=sample.status,
@@ -975,7 +1244,7 @@ async def review_sample(
         raise HTTPException(status_code=404, detail='dataset sample not found')
     sample, sample_updated_at = versioned_sample
     _require_sample_scope(sample, principal, document_store, business_repository)
-    await _verify_graph_edges(sample, graphiti)
+    await _verify_graph_edges(sample, graphiti, business_repository)
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))
@@ -1006,6 +1275,22 @@ async def review_sample(
         database = business_repository._connection
         database.execute('BEGIN IMMEDIATE')
         try:
+            if updated.status is DatasetStatus.APPROVED:
+                relation_errors = _relation_review_errors(
+                    updated,
+                    business_repository,
+                    document_store=document_store,
+                    principal=principal,
+                )
+            else:
+                relation_errors = _correction_endpoint_errors(
+                    updated,
+                    business_repository,
+                    document_store=document_store,
+                    principal=principal,
+                )
+            if relation_errors:
+                raise DatasetSampleConflictError('; '.join(relation_errors))
             persisted = repository.update_review(
                 updated,
                 expected_status=sample.status,
@@ -1085,7 +1370,7 @@ async def export_dataset(
             _sample_scope_errors(sample, principal, document_store, business_repository)
         )
         failures.extend(_relation_review_errors(sample, business_repository))
-        failures.extend(await _graph_edge_errors(sample, graphiti))
+        failures.extend(await _graph_edge_errors(sample, graphiti, business_repository))
         if failures:
             sample_failures.append((sample.sample_id, failures))
         else:
@@ -1126,11 +1411,25 @@ async def export_dataset(
         ) from error
     except RuntimeError as error:
         raise HTTPException(status_code=501, detail=str(error)) from error
+    sample_source_document_ids: dict[str, set[str]] = {}
+    for sample in export_samples:
+        document_ids = {
+            reference.document_id
+            for reference in sample.evidence
+            if reference.document_id is not None
+        }
+        dependency_document_ids = _required_correction_document_ids(sample, business_repository)
+        if dependency_document_ids is None:
+            raise HTTPException(
+                status_code=422,
+                detail='export source provenance bindings could not be verified',
+            )
+        document_ids.update(dependency_document_ids)
+        sample_source_document_ids[sample.sample_id] = document_ids
     source_document_ids = {
-        reference.document_id
-        for sample in export_samples
-        for reference in sample.evidence
-        if reference.document_id is not None
+        document_id
+        for document_ids in sample_source_document_ids.values()
+        for document_id in document_ids
     }
     source_documents = {
         document_id: document
@@ -1183,9 +1482,8 @@ async def export_dataset(
         and all(
             document.group_id == sample.metadata.get('graph_scope')
             for sample in export_samples
-            for reference in sample.evidence
-            if reference.document_id is not None
-            for document in [source_documents.get(reference.document_id)]
+            for document_id in sample_source_document_ids[sample.sample_id]
+            for document in [source_documents.get(document_id)]
             if document is not None
         )
     )
@@ -1253,7 +1551,7 @@ async def export_dataset(
             if binding_errors:
                 raise ValueError(binding_errors[0])
             filter_errors = _sample_export_filter_errors(
-                current, request, principal, document_store
+                current, request, principal, document_store, business_repository
             )
             if filter_errors:
                 raise ValueError(filter_errors[0])
@@ -1262,7 +1560,12 @@ async def export_dataset(
             )
             if scope_errors:
                 raise ValueError(scope_errors[0])
-            relation_errors = _relation_review_errors(current, business_repository)
+            relation_errors = _relation_review_errors(
+                current,
+                business_repository,
+                document_store=document_store,
+                principal=principal,
+            )
             if relation_errors:
                 raise ValueError(relation_errors[0])
         disabled_sources = disabled_export_sources(business_repository, source_document_ids)
@@ -1556,11 +1859,32 @@ def _require_sample_scope(
             )
     if not source_references:
         raise HTTPException(status_code=403, detail='sample has no verified graph source evidence')
+    dependency_errors = sample_correction_dependency_errors(sample, business_repository)
+    if dependency_errors:
+        raise HTTPException(status_code=403, detail=dependency_errors[0])
+    try:
+        dependency_document_ids = sample_correction_document_ids(sample, business_repository)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=403, detail='sample correction dependencies could not be verified'
+        ) from error
+    dependency_errors = _correction_dependency_document_errors(
+        dependency_document_ids,
+        graph_scope=graph_scope,
+        principal=principal,
+        document_store=document_store,
+    )
+    if dependency_errors:
+        raise HTTPException(status_code=403, detail=dependency_errors[0])
 
 
-async def _verify_graph_edges(sample: DatasetSample, graphiti: ZepGraphitiDep) -> None:
+async def _verify_graph_edges(
+    sample: DatasetSample,
+    graphiti: ZepGraphitiDep,
+    business_repository: BusinessRepository | None = None,
+) -> None:
     graph_scope = sample.metadata.get('graph_scope')
-    if not isinstance(graph_scope, str):
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
         raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
     edge_references = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
     if not edge_references:
@@ -1573,6 +1897,22 @@ async def _verify_graph_edges(sample: DatasetSample, graphiti: ZepGraphitiDep) -
             status_code=403, detail='sample graph edge verification failed'
         ) from error
     edges_by_id = {edge.uuid: edge for edge in edges}
+    corrections: dict[str, EndpointCorrection] = {}
+    if business_repository is not None:
+        try:
+            corrections = get_corrections(business_repository, graph_scope, edge_ids)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=403, detail='sample graph edge verification failed'
+            ) from error
+        dependency_errors = _correction_dependency_pin_errors(sample, corrections)
+        if dependency_errors:
+            raise HTTPException(status_code=403, detail='sample graph edge verification failed')
+    episode_references = {
+        reference.source_id: reference
+        for reference in sample.evidence
+        if reference.kind == 'episode'
+    }
     for reference in edge_references:
         edge = edges_by_id.get(reference.source_id)
         if (
@@ -1580,14 +1920,41 @@ async def _verify_graph_edges(sample: DatasetSample, graphiti: ZepGraphitiDep) -
             or edge.group_id != graph_scope
             or edge.fact[:10_000] != reference.excerpt
             or tuple(edge.episodes or []) != reference.episode_source_ids
-            or (
-                reference.relation_name is not None
-                and (
-                    reference.relation_name != edge.name
-                    or reference.source_node_uuid != edge.source_node_uuid
-                    or reference.target_node_uuid != edge.target_node_uuid
-                )
+            or (reference.relation_name is not None and reference.relation_name != edge.name)
+        ):
+            raise HTTPException(status_code=403, detail='sample graph edge verification failed')
+        correction = corrections.get(reference.source_id)
+        if reference.relation_name is None:
+            if correction is not None:
+                raise HTTPException(status_code=403, detail='sample graph edge verification failed')
+            continue
+        sources = [episode_references.get(source_id) for source_id in reference.episode_source_ids]
+        if not sources or any(source is None for source in sources):
+            raise HTTPException(status_code=403, detail='sample graph edge verification failed')
+        source_refs = [source for source in sources if source is not None]
+        raw_evidence_sha256 = relation_evidence_hash(
+            edge.fact,
+            source_refs,
+            graph_scope=graph_scope,
+            edge_uuid=edge.uuid,
+            edge_name=edge.name,
+            source_node_uuid=edge.source_node_uuid,
+            target_node_uuid=edge.target_node_uuid,
+        )
+        try:
+            source_node_uuid, target_node_uuid = effective_endpoints(
+                correction,
+                raw_evidence_sha256=raw_evidence_sha256,
+                source_node_uuid=edge.source_node_uuid,
+                target_node_uuid=edge.target_node_uuid,
             )
+        except CorrectionConflict:
+            raise HTTPException(
+                status_code=403, detail='sample graph edge verification failed'
+            ) from None
+        if (
+            reference.source_node_uuid != source_node_uuid
+            or reference.target_node_uuid != target_node_uuid
         ):
             raise HTTPException(status_code=403, detail='sample graph edge verification failed')
 
@@ -1609,7 +1976,7 @@ async def _sample_visible(
             business_repository,
             verify_scenario=verify_scenario,
         )
-        await _verify_graph_edges(sample, graphiti)
+        await _verify_graph_edges(sample, graphiti, business_repository)
     except HTTPException:
         return False
     return bool(sample.evidence)

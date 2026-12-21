@@ -5,6 +5,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -23,19 +24,160 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from graph_service.business.graph_review import relation_review_blocks_evidence
+from graph_service.business.graph_corrections import (
+    CorrectionConflict,
+    EndpointCorrection,
+    correction_document_ids,
+    effective_endpoints,
+    get_corrections,
+)
+from graph_service.business.graph_review import (
+    relation_evidence_hash,
+    relation_review_blocks_evidence,
+)
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.retrieval import authorization_search_candidate_limits
+from graph_service.business.retrieval import (
+    authorization_search_candidate_limits,
+    business_query_vector,
+)
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
+CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
+
+
+@dataclass(frozen=True)
+class _AcceptedRelationSnapshot:
+    graph_scope: str
+    edge_uuid: str
+    revision: int
+    document_ids: tuple[str, ...]
+    review_fingerprint: str
+
+
+def _review_supports_fingerprint(
+    review: dict[str, str] | None,
+    fingerprint: str,
+) -> bool:
+    if review is None:
+        return False
+    reviewer = review.get('reviewer')
+    return (
+        review.get('status') == 'supported'
+        and isinstance(reviewer, str)
+        and bool(reviewer.strip())
+        and review.get('evidence_sha256') == fingerprint
+    )
+
+
+def correction_document_ids_for_relations(
+    business_repository: BusinessRepository,
+    graph_scope: str,
+    edge_ids: list[str],
+) -> tuple[str, ...]:
+    if not edge_ids:
+        return ()
+    corrections = get_corrections(business_repository, graph_scope, edge_ids)
+    return tuple(
+        sorted(
+            {
+                document_id
+                for correction in corrections.values()
+                for document_id in correction_document_ids(correction)
+            }
+        )
+    )
+
+
+def sample_correction_document_ids(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+) -> tuple[str, ...]:
+    graph_scope = sample.metadata.get('graph_scope')
+    edge_ids = [
+        reference.source_id for reference in sample.evidence if reference.kind == 'graph_edge'
+    ]
+    if not edge_ids:
+        return ()
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        raise ValueError('sample graph scope is not assigned')
+    return correction_document_ids_for_relations(business_repository, graph_scope, edge_ids)
+
+
+def pinned_correction_document_ids(sample: DatasetSample) -> tuple[str, ...] | None:
+    if CORRECTION_DOCUMENT_IDS_METADATA_KEY not in sample.metadata:
+        return None
+    value = sample.metadata.get(CORRECTION_DOCUMENT_IDS_METADATA_KEY)
+    if not isinstance(value, list | tuple):
+        raise ValueError('sample correction dependencies are invalid')
+    document_ids: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item
+            or item != item.strip()
+            or any(character.isspace() for character in item)
+        ):
+            raise ValueError('sample correction dependencies are invalid')
+        document_ids.append(item)
+    if len(document_ids) != len(set(document_ids)):
+        raise ValueError('sample correction dependencies are invalid')
+    return tuple(sorted(document_ids))
+
+
+def pinned_correction_dependency_errors(
+    sample: DatasetSample,
+    current_document_ids: tuple[str, ...],
+) -> list[str]:
+    try:
+        pinned = pinned_correction_document_ids(sample)
+    except ValueError:
+        return ['sample correction dependencies are invalid']
+    if pinned is None:
+        if current_document_ids:
+            return ['sample correction dependencies are not pinned']
+        return []
+    if pinned != tuple(sorted(current_document_ids)):
+        return ['sample correction dependencies do not match current relation corrections']
+    return []
+
+
+def sample_correction_dependency_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+) -> list[str]:
+    try:
+        current = sample_correction_document_ids(sample, business_repository)
+    except ValueError:
+        return ['sample correction dependencies could not be verified']
+    return pinned_correction_dependency_errors(sample, current)
+
+
+def correction_dependencies_valid(
+    correction: EndpointCorrection | None,
+    *,
+    graph_scope: str,
+    document_store: Any,
+    allowed_corpus_ids: set[str] | None,
+) -> bool:
+    for document_id in correction_document_ids(correction):
+        document = document_store.get(document_id)
+        if (
+            document is None
+            or getattr(document, 'group_id', None) != graph_scope
+            or getattr(document, 'ingest_status', None) != 'completed'
+            or not getattr(document, 'corpus_id', None)
+            or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+        ):
+            return False
+    return True
 
 
 class GenerationModelParameters(BaseModel):
@@ -256,6 +398,7 @@ class DatasetSampleRepository:
         job_id: str | None = None,
         lease_token: str | None = None,
         result: GenerationResult | dict[str, Any] | None = None,
+        before_persist: Callable[[], None] | None = None,
     ) -> None:
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
@@ -323,6 +466,8 @@ class DatasetSampleRepository:
                             raise ValueError(
                                 'generation result sample_ids do not match persisted samples'
                             )
+            if before_persist is not None:
+                before_persist()
             self.connection.executemany(
                 'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
                 [
@@ -470,6 +615,131 @@ class GenerationService:
         self.defer_task_failure = defer_task_failure
         self.job_id = job_id
         self.job_lease_token = job_lease_token
+        self._accepted_relation_snapshots: dict[str, _AcceptedRelationSnapshot] = {}
+        self._conflicting_relation_edges: set[str] = set()
+
+    def _reset_relation_evidence_snapshots(self) -> None:
+        self._accepted_relation_snapshots = {}
+        self._conflicting_relation_edges = set()
+
+    def _record_relation_evidence_snapshot(self, snapshot: _AcceptedRelationSnapshot) -> None:
+        existing = self._accepted_relation_snapshots.get(snapshot.edge_uuid)
+        if existing is None:
+            self._accepted_relation_snapshots[snapshot.edge_uuid] = snapshot
+        elif existing != snapshot:
+            self._conflicting_relation_edges.add(snapshot.edge_uuid)
+
+    def _relation_snapshot(self, graph_scope: str, edge_uuid: str) -> _AcceptedRelationSnapshot:
+        if edge_uuid in self._conflicting_relation_edges:
+            raise CorrectionConflict(
+                f'relation {edge_uuid} corrections changed during evidence retrieval'
+            )
+        snapshot = self._accepted_relation_snapshots.get(edge_uuid)
+        if snapshot is None or snapshot.graph_scope != graph_scope:
+            raise CorrectionConflict(
+                f'relation {edge_uuid} evidence was not validated for generation scope'
+            )
+        return snapshot
+
+    def _sample_dependency_document_ids(
+        self, graph_scope: str, evidence: list[EvidenceRef]
+    ) -> tuple[str, ...]:
+        document_ids: set[str] = set()
+        for reference in evidence:
+            if reference.kind != 'graph_edge':
+                continue
+            snapshot = self._relation_snapshot(graph_scope, reference.source_id)
+            document_ids.update(snapshot.document_ids)
+        return tuple(sorted(document_ids))
+
+    def _sample_relation_snapshots(
+        self, graph_scope: str, samples: list[DatasetSample]
+    ) -> dict[str, _AcceptedRelationSnapshot]:
+        snapshots: dict[str, _AcceptedRelationSnapshot] = {}
+        for sample in samples:
+            sample_document_ids: set[str] = set()
+            for reference in sample.evidence:
+                if reference.kind != 'graph_edge':
+                    continue
+                snapshot = self._relation_snapshot(graph_scope, reference.source_id)
+                existing = snapshots.get(reference.source_id)
+                if existing is not None and existing != snapshot:
+                    raise CorrectionConflict(
+                        f'relation {reference.source_id} evidence state was mixed in samples'
+                    )
+                snapshots[reference.source_id] = snapshot
+                sample_document_ids.update(snapshot.document_ids)
+            try:
+                pinned = pinned_correction_document_ids(sample)
+            except ValueError as error:
+                raise CorrectionConflict('sample correction dependencies are invalid') from error
+            expected_document_ids = tuple(sorted(sample_document_ids))
+            if pinned != expected_document_ids and (pinned is not None or expected_document_ids):
+                raise CorrectionConflict(
+                    'sample correction dependencies do not match validated evidence'
+                )
+        return snapshots
+
+    def _sample_persistence_guard(
+        self, graph_scope: str, samples: list[DatasetSample]
+    ) -> Callable[[], None]:
+        expected_snapshots = self._sample_relation_snapshots(graph_scope, samples)
+
+        def before_persist() -> None:
+            if expected_snapshots:
+                edge_ids = list(expected_snapshots)
+                corrections = get_corrections(self.business_repository, graph_scope, edge_ids)
+                reviews = self.business_repository.get_graph_relation_reviews(graph_scope, edge_ids)
+                for edge_id, snapshot in expected_snapshots.items():
+                    correction = corrections.get(edge_id)
+                    current_revision = correction.revision if correction is not None else 0
+                    if current_revision != snapshot.revision:
+                        raise CorrectionConflict(
+                            f'relation {edge_id} endpoint correction changed during generation'
+                        )
+                    if correction_document_ids(correction) != snapshot.document_ids:
+                        raise CorrectionConflict(
+                            f'relation {edge_id} correction dependencies changed during generation'
+                        )
+                    if not correction_dependencies_valid(
+                        correction,
+                        graph_scope=graph_scope,
+                        document_store=self.document_store,
+                        allowed_corpus_ids=self.allowed_corpus_ids,
+                    ):
+                        raise ValueError(
+                            f'relation {edge_id} correction dependencies are no longer accessible'
+                        )
+                    if not _review_supports_fingerprint(
+                        reviews.get(edge_id), snapshot.review_fingerprint
+                    ):
+                        raise ValueError(
+                            f'relation {edge_id} no longer has a current supporting review'
+                        )
+            if self.document_store is not None:
+                source_document_ids = {
+                    reference.document_id
+                    for sample in samples
+                    for reference in sample.evidence
+                    if reference.document_id is not None
+                }
+                for document_id in sorted(source_document_ids):
+                    document = self.document_store.get(document_id)
+                    if (
+                        document is None
+                        or getattr(document, 'group_id', None) != graph_scope
+                        or getattr(document, 'ingest_status', None) != 'completed'
+                        or not getattr(document, 'corpus_id', None)
+                        or (
+                            self.allowed_corpus_ids is not None
+                            and document.corpus_id not in self.allowed_corpus_ids
+                        )
+                    ):
+                        raise ValueError(
+                            'sample source document is no longer valid for generation scope'
+                        )
+
+        return before_persist
 
     def _check_cancelled(self) -> None:
         if self.check_cancelled:
@@ -493,6 +763,7 @@ class GenerationService:
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
+            self._reset_relation_evidence_snapshots()
             self._check_cancelled()
             self._progress('retrieving_coverage_evidence', 10)
             scenario_context = _scenario_context(snapshot)
@@ -696,6 +967,9 @@ class GenerationService:
                         answer_evidence,
                         prompt_version=answer_prompt_version,
                     )
+                    dependency_document_ids = self._sample_dependency_document_ids(
+                        scope, graph_evidence
+                    )
                     sample_metadata: dict[str, Any] = {
                         'include_think': request.include_think,
                         'answer_template_version': request.answer_template_version,
@@ -707,6 +981,10 @@ class GenerationService:
                         'stage_sources': stage_sources,
                         'answer_template_snapshot': request.answer_template,
                     }
+                    if dependency_document_ids:
+                        sample_metadata[CORRECTION_DOCUMENT_IDS_METADATA_KEY] = list(
+                            dependency_document_ids
+                        )
                     if request.include_think:
                         if think_template is None or think_template_version is None:
                             raise ValueError(
@@ -826,6 +1104,7 @@ class GenerationService:
                 ),
             )
             self._check_cancelled()
+            before_persist = self._sample_persistence_guard(scope, prepared)
             self.sample_repository.create_many(
                 prepared,
                 job_id=self.job_id,
@@ -835,6 +1114,7 @@ class GenerationService:
                     if self.job_id is not None and self.job_lease_token is not None
                     else None
                 ),
+                before_persist=before_persist,
             )
             self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
             self._progress(
@@ -860,6 +1140,14 @@ class GenerationService:
         episode_references: dict[str, EvidenceRef | None] = {}
         looked_up_episode_ids: set[str] = set()
         connected_episode_ids: set[str] = set()
+        self._check_cancelled()
+        query_vector = await business_query_vector(
+            self.graphiti,
+            group_id,
+            query,
+            allowed_corpus_ids=self.allowed_corpus_ids,
+        )
+        self._check_cancelled()
         for candidate_limit in authorization_search_candidate_limits(limit):
             evidence, saturated = await self._retrieve_candidates(
                 group_id,
@@ -869,6 +1157,7 @@ class GenerationService:
                 episode_references=episode_references,
                 looked_up_episode_ids=looked_up_episode_ids,
                 connected_episode_ids=connected_episode_ids,
+                query_vector=query_vector,
             )
             if not saturated:
                 break
@@ -881,6 +1170,7 @@ class GenerationService:
         *,
         limit: int,
         candidate_limit: int,
+        query_vector: list[float] | None = None,
         episode_references: dict[str, EvidenceRef | None] | None = None,
         looked_up_episode_ids: set[str] | None = None,
         connected_episode_ids: set[str] | None = None,
@@ -892,12 +1182,15 @@ class GenerationService:
         if connected_episode_ids is None:
             connected_episode_ids = set()
         self._check_cancelled()
-        result = await self.graphiti.search(
-            group_ids=[group_id],
-            query=query,
-            scope=[SearchScope.edges, SearchScope.episodes],
-            limit=candidate_limit,
-        )
+        search_kwargs: dict[str, Any] = {
+            'group_ids': [group_id],
+            'query': query,
+            'scope': [SearchScope.edges, SearchScope.episodes],
+            'limit': candidate_limit,
+        }
+        if query_vector is not None:
+            search_kwargs['query_vector'] = query_vector
+        result = await self.graphiti.search(**search_kwargs)
         self._check_cancelled()
         scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
@@ -930,9 +1223,9 @@ class GenerationService:
             if reference is not None
         }
         evidence: list[EvidenceRef] = []
-        reviews = self.business_repository.get_graph_relation_reviews(
-            group_id, [edge.uuid for edge in scoped_edges]
-        )
+        edge_ids = [edge.uuid for edge in scoped_edges]
+        reviews = self.business_repository.get_graph_relation_reviews(group_id, edge_ids)
+        corrections = get_corrections(self.business_repository, group_id, edge_ids)
         accepted_edge_ids: set[str] = set()
         for edge in scoped_edges:
             if len(accepted_edge_ids) >= limit:
@@ -941,6 +1234,32 @@ class GenerationService:
             if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
                 continue
             source_refs = [verified[episode_id] for episode_id in episode_ids]
+            correction = corrections.get(edge.uuid)
+            raw_evidence_sha256 = relation_evidence_hash(
+                edge.fact,
+                source_refs,
+                graph_scope=group_id,
+                edge_uuid=edge.uuid,
+                edge_name=edge.name,
+                source_node_uuid=edge.source_node_uuid,
+                target_node_uuid=edge.target_node_uuid,
+            )
+            try:
+                source_node_uuid, target_node_uuid = effective_endpoints(
+                    correction,
+                    raw_evidence_sha256=raw_evidence_sha256,
+                    source_node_uuid=edge.source_node_uuid,
+                    target_node_uuid=edge.target_node_uuid,
+                )
+            except CorrectionConflict:
+                continue
+            if not correction_dependencies_valid(
+                correction,
+                graph_scope=group_id,
+                document_store=self.document_store,
+                allowed_corpus_ids=self.allowed_corpus_ids,
+            ):
+                continue
             review = reviews.get(edge.uuid)
             if relation_review_blocks_evidence(
                 edge.fact,
@@ -949,10 +1268,27 @@ class GenerationService:
                 graph_scope=group_id,
                 edge_uuid=edge.uuid,
                 edge_name=edge.name,
-                source_node_uuid=edge.source_node_uuid,
-                target_node_uuid=edge.target_node_uuid,
+                source_node_uuid=source_node_uuid,
+                target_node_uuid=target_node_uuid,
             ):
                 continue
+            self._record_relation_evidence_snapshot(
+                _AcceptedRelationSnapshot(
+                    graph_scope=group_id,
+                    edge_uuid=edge.uuid,
+                    revision=correction.revision if correction is not None else 0,
+                    document_ids=correction_document_ids(correction),
+                    review_fingerprint=relation_evidence_hash(
+                        edge.fact,
+                        source_refs,
+                        graph_scope=group_id,
+                        edge_uuid=edge.uuid,
+                        edge_name=edge.name,
+                        source_node_uuid=source_node_uuid,
+                        target_node_uuid=target_node_uuid,
+                    ),
+                )
+            )
             source = source_refs[0]
             evidence.append(
                 EvidenceRef(
@@ -976,8 +1312,8 @@ class GenerationService:
                     enrichment_model_ids=source.enrichment_model_ids,
                     episode_source_ids=tuple(reference.source_id for reference in source_refs),
                     relation_name=edge.name,
-                    source_node_uuid=edge.source_node_uuid,
-                    target_node_uuid=edge.target_node_uuid,
+                    source_node_uuid=source_node_uuid,
+                    target_node_uuid=target_node_uuid,
                 )
             )
             evidence.extend(source_refs)
