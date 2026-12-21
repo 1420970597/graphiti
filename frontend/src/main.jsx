@@ -4081,7 +4081,7 @@ function Modal({ title, description, onClose, closeDisabled = false, className =
   </DialogPrimitive.Root>
 }
 
-function DocumentDetailView({
+export function DocumentDetailView({
   document,
   loading,
   pageOffset,
@@ -4494,9 +4494,9 @@ function DocumentDetailView({
     <Tabs className="document-detail-tabs" defaultValue={isPdf ? 'pages' : 'sources'}>
       <TabsList aria-label="文档详情视图">
         {isPdf
-          ? <TabsTrigger value="pages">页面与识别</TabsTrigger>
-          : <TabsTrigger value="sources">结构与来源</TabsTrigger>}
-        <TabsTrigger value="chunks">分块预览</TabsTrigger>
+          ? <TabsTrigger value="pages" text="页面与识别" />
+          : <TabsTrigger value="sources" text="结构与来源" />}
+        <TabsTrigger value="chunks" text="分块预览" />
       </TabsList>
       <TabsContent value={isPdf ? 'pages' : 'sources'} className="document-detail-tab-content">
     {isPdf && integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
