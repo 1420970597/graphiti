@@ -616,6 +616,67 @@ test('full-source loading validates real chunk fields, identity, and sha256 mism
     loadGraphEvidenceChunk(evidence, async () => ({ chunks: [validChunk] })),
     /响应无效/,
   )
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => [{ ...validChunk }, { ...validChunk }]),
+    /与当前文档或分块标识不一致/,
+  )
+})
+
+test('full-source wrapper rejects duplicate, extra, and missing chunks using the shared contract without exposing raw text', async () => {
+  const rawText = 'RAW WRAPPER SOURCE TEXT'
+  const hashA = 'a'.repeat(64)
+  const evidence = {
+    document_id: 'document-1',
+    chunk_id: 'chunk-1',
+    chunk_sha256: hashA,
+    file_sha256: 'b'.repeat(64),
+  }
+  const validChunk = {
+    document_id: 'document-1',
+    chunk_id: 'chunk-1',
+    text: rawText,
+    text_sha256: hashA,
+  }
+
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => [validChunk, { ...validChunk }]),
+    /与当前文档或分块标识不一致/,
+  )
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => [
+      validChunk,
+      { ...validChunk, chunk_id: 'chunk-2', text: 'unrelated' },
+    ]),
+    /与当前文档或分块标识不一致/,
+  )
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => []),
+    /来源分块已变化/,
+  )
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => [
+      { ...validChunk, document_id: 'document-2' },
+    ]),
+    (error) => {
+      assert.match(error.message, /与当前文档或分块标识不一致/)
+      assert.ok(!error.message.includes(rawText))
+      return true
+    },
+  )
+  await assert.rejects(
+    loadGraphEvidenceChunk(evidence, async () => [
+      { ...validChunk, text_sha256: 'b'.repeat(64) },
+    ]),
+    (error) => {
+      assert.match(error.message, /来源分块已变化/)
+      assert.ok(!error.message.includes(rawText))
+      return true
+    },
+  )
+  await assert.rejects(
+    loadGraphEvidenceChunk({ ...evidence, chunk_sha256: 'A'.repeat(64) }, async () => []),
+    /有效分块摘要/,
+  )
 })
 
 test('main document views integrate compact source metadata without removing existing controls or content', () => {

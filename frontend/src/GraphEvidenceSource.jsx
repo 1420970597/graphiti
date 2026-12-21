@@ -287,45 +287,7 @@ export function classifyGraphEvidenceSourceError(error) {
 }
 
 export async function loadGraphEvidenceChunk(evidence, getChunks) {
-  if (!evidence || typeof evidence !== 'object') {
-    throw new Error('来源记录缺少文档或分块标识')
-  }
-  const documentId = safeText(evidence.document_id)
-  const chunkId = safeText(evidence.chunk_id)
-  const expectedChunkSha256 = safeText(evidence.chunk_sha256)
-  if (!documentId || !chunkId) throw new Error('来源记录缺少文档或分块标识')
-  if (!/^[0-9a-f]{64}$/.test(expectedChunkSha256)) {
-    throw new Error('来源记录缺少有效分块摘要')
-  }
-  if (typeof getChunks !== 'function') throw new Error('完整来源读取不可用')
-  const guardedGetChunks = async (requestedDocumentId, requestedChunkIds) => {
-    const chunks = await getChunks(requestedDocumentId, requestedChunkIds)
-    if (!Array.isArray(chunks)) throw new Error('来源分块响应无效')
-    const requestedIds = new Set(requestedChunkIds)
-    for (const chunk of chunks) {
-      if (
-        !chunk
-        || typeof chunk !== 'object'
-        || chunk.document_id !== requestedDocumentId
-        || typeof chunk.chunk_id !== 'string'
-        || !requestedIds.has(chunk.chunk_id)
-      ) {
-        throw new Error('来源分块与当前文档或分块标识不一致')
-      }
-      if (typeof chunk.text !== 'string' || chunk.text.length === 0) {
-        throw new Error('来源分块响应缺少正文文本')
-      }
-      if (typeof chunk.text_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(chunk.text_sha256)) {
-        throw new Error('来源分块响应缺少有效摘要')
-      }
-    }
-    return chunks
-  }
-  const loaded = await loadGraphReviewEvidence({ evidence: [evidence] }, guardedGetChunks)
-  const item = loaded?.[0]
-  if (!item || typeof item.full_excerpt !== 'string' || item.full_excerpt.length === 0) {
-    throw new Error('来源分块响应缺少正文文本')
-  }
+  const [item] = await loadGraphReviewEvidence({ evidence: [evidence] }, getChunks)
   return {
     document_id: item.document_id,
     chunk_id: item.chunk_id,
