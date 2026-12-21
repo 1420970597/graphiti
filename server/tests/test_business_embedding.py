@@ -1,9 +1,12 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder.client import EMBEDDING_DIM
+from graphiti_core.nodes import EntityNode
 
-from graph_service.business.embedding import OpenAICompatibleEmbedder
+from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
 
 
 class FakeEmbeddings:
@@ -557,3 +560,125 @@ async def test_openai_compatible_embedder_does_not_split_single_token_sequence(m
 
     assert client.calls == [{'model': 'configured-embedding-model', 'input': tokens}]
     assert vector == embedding_vector(0)
+
+
+class FakeFastVector:
+    def __init__(self, values):
+        self.values = values
+
+    def tolist(self):
+        return list(self.values)
+
+
+class FakeFastEmbedModel:
+    def __init__(self, vectors=None):
+        self.vectors = vectors or {}
+        self.calls = []
+
+    def embed(self, texts, batch_size=64):
+        self.calls.append((list(texts), batch_size))
+        return [FakeFastVector(list(self.vectors.get(text, [0.25, 0.5]))) for text in texts]
+
+
+def make_fast_embedder(monkeypatch, model=None):
+    model = model or FakeFastEmbedModel()
+    monkeypatch.setattr('graph_service.business.embedding._load_model', lambda *_: model)
+    embedder = FastEmbedder(
+        model_name='synthetic-fastembed-model',
+        cache_dir='/tmp/unused-fastembed-cache',
+    )
+    return embedder, model
+
+
+def fastembed_vector(values):
+    return values + [0.0] * (EMBEDDING_DIM - len(values))
+
+
+@pytest.mark.asyncio
+async def test_fast_embedder_create_accepts_single_text_list(monkeypatch):
+    embedder, model = make_fast_embedder(
+        monkeypatch,
+        FakeFastEmbedModel({'source excerpt': [0.5, 0.25]}),
+    )
+
+    vector = await embedder.create(['source excerpt'])
+
+    assert vector == fastembed_vector([0.5, 0.25])
+    assert model.calls == [(['source excerpt'], 64)]
+
+
+@pytest.mark.asyncio
+async def test_fast_embedder_create_routes_single_text_inputs_through_create_batch(monkeypatch):
+    embedder, _ = make_fast_embedder(monkeypatch)
+    calls = []
+
+    async def fake_create_batch(texts):
+        calls.append(texts)
+        return [[0.125] * EMBEDDING_DIM]
+
+    monkeypatch.setattr(embedder, 'create_batch', fake_create_batch)
+
+    assert await embedder.create('source excerpt') == [0.125] * EMBEDDING_DIM
+    assert await embedder.create(['source excerpt']) == [0.125] * EMBEDDING_DIM
+    assert calls == [['source excerpt'], ['source excerpt']]
+
+
+@pytest.mark.asyncio
+async def test_fast_embedder_create_supports_graphiti_entity_node_embedding(monkeypatch):
+    embedder, model = make_fast_embedder(
+        monkeypatch,
+        FakeFastEmbedModel({'Synthetic Entity Name': [0.5, 0.75]}),
+    )
+    node = EntityNode(name='Synthetic\nEntity Name', group_id='synthetic-scope')
+
+    embedding = await node.generate_name_embedding(embedder)
+
+    assert embedding == fastembed_vector([0.5, 0.75])
+    assert node.name_embedding == fastembed_vector([0.5, 0.75])
+    assert model.calls == [(['Synthetic Entity Name'], 64)]
+
+
+@pytest.mark.asyncio
+async def test_fast_embedder_create_supports_graphiti_entity_edge_embedding(monkeypatch):
+    embedder, model = make_fast_embedder(
+        monkeypatch,
+        FakeFastEmbedModel({'Synthetic relation fact': [0.75, 0.5]}),
+    )
+    edge = EntityEdge(
+        name='RELATES_TO',
+        fact='Synthetic\nrelation fact',
+        group_id='synthetic-scope',
+        source_node_uuid='synthetic-source-node',
+        target_node_uuid='synthetic-target-node',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    embedding = await edge.generate_embedding(embedder)
+
+    assert embedding == fastembed_vector([0.75, 0.5])
+    assert edge.fact_embedding == fastembed_vector([0.75, 0.5])
+    assert model.calls == [(['Synthetic relation fact'], 64)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('input_data', 'error'),
+    [
+        ([], ValueError),
+        (['first source excerpt', 'second source excerpt'], ValueError),
+        ([101, 102], TypeError),
+        ([[101, 102], [201, 202]], TypeError),
+        ([101], TypeError),
+        (['source excerpt', 101], TypeError),
+        ((101, 102), TypeError),
+    ],
+)
+async def test_fast_embedder_create_rejects_empty_multiple_and_token_inputs(
+    monkeypatch, input_data, error
+):
+    embedder, model = make_fast_embedder(monkeypatch)
+
+    with pytest.raises(error):
+        await embedder.create(input_data)
+
+    assert model.calls == []

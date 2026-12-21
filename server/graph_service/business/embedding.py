@@ -44,9 +44,15 @@ class FastEmbedder(EmbedderClient):
     async def create(
         self, input_data: str | list[str] | Iterable[int] | Iterable[Iterable[int]]
     ) -> list[float]:
-        if not isinstance(input_data, str):
+        if isinstance(input_data, str):
+            texts = [input_data]
+        elif isinstance(input_data, list) and all(isinstance(item, str) for item in input_data):
+            if len(input_data) != 1:
+                raise ValueError('FastEmbedder requires exactly one text input')
+            texts = cast(list[str], input_data)
+        else:
             raise TypeError('FastEmbedder accepts text input only')
-        vectors = await self.create_batch([input_data])
+        vectors = await self.create_batch(texts)
         return vectors[0]
 
     async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
