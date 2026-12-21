@@ -548,6 +548,171 @@ def test_chunk_source_blocks_keeps_heading_context_without_repeating_heading_tex
     assert chunks[0].text == 'Fleet doctrine\nAlpha supports Beta.'
 
 
+def test_chunk_source_blocks_keeps_heading_context_distinct_from_body_fragments() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('Fleet doctrine', 'Operations')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='heading',
+            text='Fleet doctrine',
+            sequence=0,
+            section_path=('Fleet doctrine',),
+            locator=SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=len('Fleet doctrine'),
+                section_path=('Fleet doctrine',),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='heading',
+            text='Operations',
+            sequence=1,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='heading',
+                block_start=1,
+                block_end=1,
+                char_start=0,
+                char_end=len('Operations'),
+                section_path=section_path,
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:2',
+            document_id='book',
+            block_type='paragraph',
+            text='Operation details. ' * 60,
+            sequence=2,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=2,
+                block_end=2,
+                char_start=0,
+                char_end=len('Operation details. ' * 60),
+                section_path=section_path,
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-structure-v2',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks) > 1
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    for chunk in chunks:
+        assert chunk.text.startswith('Fleet doctrine\n')
+        heading_locators = [
+            locator for locator in chunk.source_locators if locator.kind == 'heading'
+        ]
+        assert {locator.block_start for locator in heading_locators} == {0, 1}
+        for locator in heading_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start == 0
+            assert locator.char_end == len(block.text)
+            assert block.section_path and block.section_path[-1] == block.text
+            if block.text not in chunk.text:
+                assert any(
+                    other.kind != 'heading'
+                    and other.section_path[: len(block.section_path)] == block.section_path
+                    for other in chunk.source_locators
+                )
+        body_locators = [
+            locator for locator in chunk.source_locators if locator.kind == 'paragraph'
+        ]
+        assert body_locators
+        for locator in body_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            recovered = block.text[locator.char_start : locator.char_end]
+            assert recovered and recovered in chunk.text
+
+
+def test_chunk_source_blocks_keeps_heading_context_for_overlap_fragments() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+
+    def heading(sequence: int, text: str, path: tuple[str, ...]) -> DocumentSourceBlock:
+        return DocumentSourceBlock(
+            block_id=f'book:md:{sequence}',
+            document_id='book',
+            block_type='heading',
+            text=text,
+            sequence=sequence,
+            section_path=path,
+            locator=SourceLocator(
+                kind='heading',
+                block_start=sequence,
+                block_end=sequence,
+                char_start=0,
+                char_end=len(text),
+                section_path=path,
+            ),
+        )
+
+    def paragraph(sequence: int, text: str, path: tuple[str, ...]) -> DocumentSourceBlock:
+        return DocumentSourceBlock(
+            block_id=f'book:md:{sequence}',
+            document_id='book',
+            block_type='paragraph',
+            text=text,
+            sequence=sequence,
+            section_path=path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=sequence,
+                block_end=sequence,
+                char_start=0,
+                char_end=len(text),
+                section_path=path,
+            ),
+        )
+
+    blocks = [
+        heading(0, 'Chapter', ('Chapter',)),
+        heading(1, 'Alpha', ('Chapter', 'Alpha')),
+        paragraph(2, 'A' * 240, ('Chapter', 'Alpha')),
+        heading(3, 'Beta', ('Chapter', 'Beta')),
+        paragraph(4, 'B' * 300, ('Chapter', 'Beta')),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-structure-v2',
+        max_characters=256,
+        overlap_characters=64,
+        min_characters=0,
+    )
+
+    cross_section = next(
+        chunk
+        for chunk in chunks
+        if any(locator.block_start == 2 for locator in chunk.source_locators)
+        and any(locator.block_start == 4 for locator in chunk.source_locators)
+    )
+    assert cross_section.overlap_characters > 0
+    heading_starts = {
+        locator.block_start
+        for locator in cross_section.source_locators
+        if locator.kind == 'heading'
+    }
+    assert {0, 1, 3}.issubset(heading_starts)
+
+
 def test_chunk_source_blocks_repeats_heading_locator_on_later_windows() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     section_path = ('Fleet doctrine',)

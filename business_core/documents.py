@@ -242,7 +242,19 @@ def build_document_integrity_report(
 
 
 class SourceLocator(BaseModel):
-    """Stable location within a source document, including non-paginated formats."""
+    """Stable location within a source document, including non-paginated formats.
+
+    ``char_start``/``char_end`` are 0-based, half-open Python ``str`` code-point
+    offsets in the parser's coordinate space. Plain-text and legacy DOC blocks use
+    document-relative offsets into the decoded source; HTML, DOCX and Markdown
+    blocks use normalized block-local offsets (``char_start=0``,
+    ``char_end=len(block.text)``). PDF blocks keep page locators with page-region
+    character offsets. Chunk locators stay in their source block's coordinate
+    space, so ``block.text[char_start - block.locator.char_start:
+    char_end - block.locator.char_start]`` recovers the fragment. Heading-kind
+    chunk locators may be retained as section context and are not required to
+    appear verbatim in the rendered chunk text.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -772,7 +784,14 @@ def chunk_source_blocks(
     min_characters: int = 0,
     chunking_strategy_version: str = CHUNKING_STRATEGY_VERSION,
 ) -> list[DocumentChunk]:
-    """Build bounded, section-aware windows while preserving source locators."""
+    """Build bounded, section-aware windows while preserving source locators.
+
+    Chunk character offsets preserve the coordinate space of each source block
+    (document-relative for raw text adapters, block-local for normalized adapters).
+    Non-heading locators recover fragments that appear verbatim in ``chunk.text``.
+    Heading-kind locators also carry section context, so they may identify a heading
+    block that is represented in ``section_path`` rather than repeated in chunk text.
+    """
 
     if max_characters < 256:
         raise ValueError('max_characters must be at least 256')
@@ -1109,13 +1128,17 @@ def chunk_source_blocks(
                     f'chunk exceeds max_characters after rendering ({len(text)} > {max_characters})'
                 )
             core_locators = [locator for _, locator in parts]
+            body_locators = overlap_locators + core_locators
             heading_locators = [
                 heading_locator
-                for locator in core_locators
+                for locator in body_locators
                 if locator.block_start is not None
                 for heading_locator in heading_context_by_block.get(locator.block_start, ())
             ]
-            locators = list(dict.fromkeys(overlap_locators + core_locators + heading_locators))
+            # Heading locators are retained as section context for both core and
+            # overlap fragments, even when a heading block is represented only by
+            # section_path or the top-level prefix.
+            locators = list(dict.fromkeys(body_locators + heading_locators))
             pages = [
                 (locator.page_start, locator.page_end)
                 for locator in locators

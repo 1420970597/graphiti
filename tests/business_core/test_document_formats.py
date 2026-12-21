@@ -118,6 +118,7 @@ node_a -> node_b
         'table_row',
         'code_block',
     ]
+    assert parsed.parser_version == 'markdown-structure-v2'
     relation_heading = parsed.source_blocks[1]
     assert relation_heading.section_path == ('Chapter One', 'Relations')
     assert parsed.source_blocks[2].section_path == ('Chapter One', 'Relations')
@@ -126,6 +127,10 @@ node_a -> node_b
     assert parsed.source_blocks[6].locator.row_index == 2
     assert parsed.source_blocks[-1].text == 'node_a -> node_b'
     assert all(block.locator.char_end >= block.locator.char_start for block in parsed.source_blocks)
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
 
 
 @pytest.mark.parametrize('file_name', ['source.html', 'source.htm'])
@@ -499,6 +504,86 @@ Alpha | supports Beta
 
     assert [block.block_type for block in parsed.source_blocks] == ['table_row', 'table_row']
     assert parsed.source_blocks[1].text == 'Entity: Alpha | Relation: supports Beta'
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_chunk_locators_recover_normalized_text_and_heading_context() -> None:
+    source = (
+        '# Fleet Doctrine\n\n'
+        '## Operations\n\n'
+        '- Alpha supports Beta with communications.\n'
+        '1. Gamma escorts Delta.\n\n'
+        '| Unit | Role |\n'
+        '| --- | --- |\n'
+        '| Alpha | Screening |\n'
+        '| Beta | Escort |\n\n'
+        '```text\n'
+        'node_a -> node_b\n'
+        'node_b -> node_c\n'
+        '```\n\n' + ('Operation paragraph sentence. ' * 30)
+    )
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+
+    assert parsed.parser_version == 'markdown-structure-v2'
+    blocks = list(parsed.source_blocks)
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+    table_rows = [block for block in blocks if block.block_type == 'table_row']
+    assert table_rows[-1].text == 'Unit: Beta | Role: Escort'
+    code_blocks = [block for block in blocks if block.block_type == 'code_block']
+    assert code_blocks[0].text == 'node_a -> node_b\nnode_b -> node_c'
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    recovered_by_type: dict[str, list[str]] = {}
+    for chunk in chunks:
+        assert chunk.text.startswith('Fleet Doctrine\n')
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            relative_start = locator.char_start - block.locator.char_start
+            relative_end = locator.char_end - block.locator.char_start
+            assert 0 <= relative_start <= relative_end <= len(block.text)
+            recovered = block.text[relative_start:relative_end]
+            assert recovered
+            if locator.kind == 'heading':
+                assert block.block_type == 'heading'
+                assert recovered == block.text
+                assert block.section_path and block.section_path[-1] == recovered
+                if recovered not in chunk.text:
+                    assert any(
+                        other.kind != 'heading'
+                        and other.section_path[: len(block.section_path)] == block.section_path
+                        for other in chunk.source_locators
+                    )
+            else:
+                assert recovered in chunk.text
+                recovered_by_type.setdefault(locator.kind, []).append(recovered)
+
+    assert any('Alpha supports Beta' in fragment for fragment in recovered_by_type['list_item'])
+    assert any(
+        'Unit: Beta | Role: Escort' in fragment for fragment in recovered_by_type['table_row']
+    )
+    assert any('node_b -> node_c' in fragment for fragment in recovered_by_type['code_block'])
+    assert any(
+        locator.kind == 'heading' and locator.block_start == 1
+        for chunk in chunks[1:]
+        for locator in chunk.source_locators
+    )
 
 
 def test_docx_keeps_paragraph_and_table_order_with_heading_provenance() -> None:

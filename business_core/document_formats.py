@@ -33,7 +33,15 @@ _NS = {'w': _W_NS}
 
 
 class ParsedTextDocument(BaseModel):
-    """Parsed non-PDF content with block-based provenance locations."""
+    """Parsed non-PDF content with block-based provenance locations.
+
+    Character offsets in source locators follow the adapter's coordinate contract:
+    raw document-relative offsets for plain text and legacy DOC where each block
+    text is an exact slice of the decoded source, and normalized block-local offsets
+    (``char_start=0``, ``char_end=len(block.text)``) for HTML, DOCX and Markdown where
+    markup, inline whitespace or table/code formatting is normalized. Document order
+    and structure remain in the block sequence and structural locator fields.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -461,14 +469,24 @@ def _parse_plain_text(text: str, *, document_id: str) -> list[DocumentSourceBloc
 
 
 def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]:
+    """Parse Markdown with block-local normalized character offsets.
+
+    Markdown block text removes heading markers and line endings, labels table
+    cells with column headers, and drops code fences, so raw document offsets
+    cannot address the normalized block text that is later split into chunks.
+    Each block therefore records a 0-based, half-open Python ``str`` code-point
+    range into its own normalized ``text`` (``char_start=0``,
+    ``char_end=len(text)``), matching the HTML and DOCX adapters. Document order
+    and structure remain in ``sequence``, ``section_path``, ``table_index`` and
+    ``row_index``.
+    """
     blocks: list[DocumentSourceBlock] = []
     heading_stack: list[str] = []
-    paragraph_lines: list[tuple[str, int, int]] = []
-    code_lines: list[tuple[str, int, int]] = []
+    paragraph_lines: list[str] = []
+    code_lines: list[str] = []
     code_marker: str | None = None
-    table_lines: list[tuple[str, int, int]] = []
+    table_lines: list[str] = []
     table_index = 0
-    offset = 0
 
     def section_path() -> tuple[str, ...]:
         return tuple(heading_stack)
@@ -476,12 +494,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     def emit(
         value: str,
         block_type: Literal['paragraph', 'heading', 'list_item', 'table_row', 'code_block'],
-        start: int,
-        end: int,
         *,
         row_index: int | None = None,
         current_table: int | None = None,
     ) -> None:
+        value = value.strip()
         blocks.append(
             _block(
                 document_id=document_id,
@@ -489,8 +506,8 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
                 sequence=len(blocks),
                 text=value,
                 block_type=block_type,
-                char_start=start,
-                char_end=end,
+                char_start=0,
+                char_end=len(value),
                 section_path=section_path(),
                 table_index=current_table,
                 row_index=row_index,
@@ -500,26 +517,16 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     def flush_paragraph() -> None:
         if not paragraph_lines:
             return
-        source_start = paragraph_lines[0][1]
-        source_end = paragraph_lines[-1][2]
-        source_text = text[source_start:source_end]
-        leading = len(source_text) - len(source_text.lstrip())
-        value = source_text.strip()
-        emit(
-            value,
-            'paragraph',
-            source_start + leading,
-            source_start + leading + len(value),
-        )
+        emit(''.join(paragraph_lines).strip(), 'paragraph')
         paragraph_lines.clear()
 
     def flush_table() -> None:
         nonlocal table_index
         if not table_lines:
             return
-        rows = [_markdown_cells(line) for line, _, _ in table_lines]
+        rows = [_markdown_cells(line) for line in table_lines]
         headers = rows[0] if rows else []
-        for row_index, (_, start, end) in enumerate(table_lines):
+        for row_index in range(len(table_lines)):
             cells = rows[row_index]
             if row_index == 1 and all(re.fullmatch(r':?-{3,}:?', cell.strip()) for cell in cells):
                 continue
@@ -533,8 +540,6 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             emit(
                 formatted,
                 'table_row',
-                start,
-                end,
                 row_index=row_index,
                 current_table=table_index,
             )
@@ -543,24 +548,16 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
 
     lines = text.splitlines(keepends=True)
     for line_index, line in enumerate(lines):
-        line_start = offset
-        offset += len(line)
-        line_end = offset
         clean = line.rstrip('\r\n')
         stripped = clean.strip()
 
         if code_marker is not None:
             if re.match(rf'^\s*{re.escape(code_marker)}', clean):
-                emit(
-                    '\n'.join(value for value, _, _ in code_lines),
-                    'code_block',
-                    code_lines[0][1] if code_lines else line_start,
-                    line_end,
-                )
+                emit('\n'.join(code_lines), 'code_block')
                 code_lines.clear()
                 code_marker = None
             else:
-                code_lines.append((clean, line_start, line_end))
+                code_lines.append(clean)
             continue
 
         fence = re.match(r'^\s*(```+|~~~+)', clean)
@@ -579,7 +576,7 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             title = heading.group(2).strip()
             heading_stack = heading_stack[: level - 1]
             heading_stack.append(title)
-            emit(title, 'heading', line_start, line_end)
+            emit(title, 'heading')
             continue
 
         if not stripped:
@@ -590,25 +587,20 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
         next_line = lines[line_index + 1].strip() if line_index + 1 < len(lines) else ''
         if _is_markdown_table_row(stripped, next_line=next_line, inside_table=bool(table_lines)):
             flush_paragraph()
-            table_lines.append((stripped, line_start, line_end))
+            table_lines.append(stripped)
             continue
         if table_lines:
             flush_table()
 
         if re.match(r'^\s*(?:[-*+]\s+|\d+[.)]\s+)', clean):
             flush_paragraph()
-            emit(stripped, 'list_item', line_start, line_end)
+            emit(stripped, 'list_item')
             continue
 
-        paragraph_lines.append((clean, line_start, line_end))
+        paragraph_lines.append(line)
 
     if code_marker is not None and code_lines:
-        emit(
-            '\n'.join(value for value, _, _ in code_lines),
-            'code_block',
-            code_lines[0][1],
-            code_lines[-1][2],
-        )
+        emit('\n'.join(code_lines), 'code_block')
     flush_paragraph()
     flush_table()
     return blocks
@@ -939,7 +931,7 @@ def _parse_markdown_adapter(content: bytes, document_id: str) -> ParsedTextDocum
         source_format='md',
         content_type='text/markdown',
         text_encoding=encoding,
-        parser_version='markdown-structure-v1',
+        parser_version='markdown-structure-v2',
         source_blocks=tuple(_parse_markdown(text, document_id=document_id)),
     )
 
