@@ -105,6 +105,105 @@ def provenance_fixture():
     return episode, store, document
 
 
+def _stored_reference(document, chunk) -> EvidenceRef:
+    return EvidenceRef(
+        kind='episode',
+        source_id=str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}')),
+        document_id=document.document_id,
+        source_title=document.title or document.file_name,
+        page_start=chunk.page_start,
+        page_end=chunk.page_end,
+        source_locators=chunk.source_locators,
+        excerpt=chunk.text[:10_000],
+        file_sha256=document.file_sha256,
+        chunk_id=chunk.chunk_id,
+        chunk_sha256=chunk.text_sha256,
+        parser_version=chunk.parser_version,
+        chunking_strategy_version=chunk.chunking_strategy_version,
+        enrichment_model_ids=chunk.enrichment_model_ids,
+    )
+
+
+PROVENANCE_CORRUPTIONS = (
+    'duplicate_chunk',
+    'misbound_document',
+    'misbound_chunk_document',
+    'misbound_chunk_corpus',
+    'misbound_chunk_group',
+    'blank_text',
+    'unencodable_text',
+    'bad_digest',
+)
+
+
+def _corrupted_provenance_fixture(corruption: str):
+    episode, store, document = provenance_fixture()
+    chunk = document.chunks[0]
+    reference = _stored_reference(document, chunk)
+    if corruption == 'duplicate_chunk':
+        document.chunks.append(SimpleNamespace(**vars(chunk)))
+    elif corruption == 'misbound_document':
+        document.document_id = 'other-document'
+        chunk.document_id = 'other-document'
+    elif corruption == 'misbound_chunk_document':
+        chunk.document_id = 'other-document'
+    elif corruption == 'misbound_chunk_corpus':
+        chunk.corpus_id = 'other-corpus'
+    elif corruption == 'misbound_chunk_group':
+        chunk.group_id = 'other-graph'
+    elif corruption == 'blank_text':
+        chunk.text = ' \n\t '
+        chunk.text_sha256 = hashlib.sha256(chunk.text.encode('utf-8')).hexdigest()
+        episode.content = chunk.text
+        reference = reference.model_copy(
+            update={'excerpt': chunk.text[:10_000], 'chunk_sha256': chunk.text_sha256}
+        )
+    elif corruption == 'unencodable_text':
+        chunk.text = '\ud800'
+        chunk.text_sha256 = 'a' * 64
+        episode.content = chunk.text
+        reference = reference.model_copy(
+            update={'excerpt': '\ud800', 'chunk_sha256': chunk.text_sha256}
+        )
+    elif corruption == 'bad_digest':
+        chunk.text_sha256 = 'a' * 64
+        reference = reference.model_copy(update={'chunk_sha256': chunk.text_sha256})
+    else:
+        raise AssertionError(corruption)
+    return episode, store, document, reference
+
+
+@pytest.mark.parametrize('corruption', PROVENANCE_CORRUPTIONS)
+def test_verified_episode_reference_rejects_corrupted_stored_chunks(corruption):
+    episode, store, document, _ = _corrupted_provenance_fixture(corruption)
+    chunks_before = list(document.chunks)
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert document.chunks == chunks_before
+
+
+@pytest.mark.parametrize('corruption', PROVENANCE_CORRUPTIONS)
+def test_verified_stored_episode_reference_rejects_corrupted_stored_chunks(corruption):
+    _, store, document, reference = _corrupted_provenance_fixture(corruption)
+    chunks_before = list(document.chunks)
+
+    assert not verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert document.chunks == chunks_before
+
+
 def test_verified_episode_reference_requires_exact_registered_chunk():
     episode, store, _ = provenance_fixture()
 

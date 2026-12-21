@@ -22,6 +22,47 @@ def _matches_document_declarations(reference: EvidenceRef, document: Any) -> boo
     )
 
 
+def _verified_document_chunk(
+    document_store: Any,
+    *,
+    document_id: str,
+    chunk_id: str,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None,
+) -> tuple[Any, Any] | None:
+    """Return the uniquely matched, integrity-checked chunk for a scoped document."""
+    document = document_store.get(document_id)
+    if (
+        document is None
+        or document.document_id != document_id
+        or document.group_id != graph_scope
+        or document.ingest_status != 'completed'
+        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+    ):
+        return None
+
+    matches = [item for item in document.chunks if item.chunk_id == chunk_id]
+    if len(matches) != 1:
+        return None
+    chunk = matches[0]
+    text = getattr(chunk, 'text', None)
+    if (
+        not isinstance(text, str)
+        or not text.strip()
+        or chunk.document_id != document.document_id
+        or chunk.corpus_id != document.corpus_id
+        or chunk.group_id != graph_scope
+    ):
+        return None
+    try:
+        text_digest = sha256(text.encode('utf-8')).hexdigest()
+    except UnicodeEncodeError:
+        return None
+    if text_digest != getattr(chunk, 'text_sha256', None):
+        return None
+    return document, chunk
+
+
 def verified_episode_reference(
     episode: Any,
     *,
@@ -36,18 +77,16 @@ def verified_episode_reference(
     if not isinstance(document_id, str) or not isinstance(chunk_id, str):
         return None
 
-    document = document_store.get(document_id)
-    if (
-        document is None
-        or document.group_id != graph_scope
-        or document.ingest_status != 'completed'
-        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
-    ):
+    verified = _verified_document_chunk(
+        document_store,
+        document_id=document_id,
+        chunk_id=chunk_id,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
+    if verified is None:
         return None
-
-    chunk = next((item for item in document.chunks if item.chunk_id == chunk_id), None)
-    if chunk is None:
-        return None
+    document, chunk = verified
 
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     enrichment_model_ids = metadata.get('enrichment_model_ids')
@@ -57,7 +96,6 @@ def verified_episode_reference(
         episode.uuid != expected_episode_id
         or episode.group_id != graph_scope
         or episode.content != chunk.text
-        or sha256(chunk.text.encode()).hexdigest() != chunk.text_sha256
         or chunk.document_id != document.document_id
         or chunk.corpus_id != document.corpus_id
         or chunk.group_id != document.group_id
@@ -107,20 +145,23 @@ def verified_stored_episode_reference(
     allowed_corpus_ids: set[str] | None = None,
 ) -> bool:
     """Validate a persisted episode reference against its current registered chunk."""
-    if reference.kind not in {'episode', 'document_chunk'} or reference.document_id is None:
-        return False
-    document = document_store.get(reference.document_id)
     if (
-        document is None
-        or document.group_id != graph_scope
-        or document.ingest_status != 'completed'
-        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
+        reference.kind not in {'episode', 'document_chunk'}
+        or reference.document_id is None
         or reference.chunk_id is None
     ):
         return False
-    chunk = next((item for item in document.chunks if item.chunk_id == reference.chunk_id), None)
-    if chunk is None:
+    verified = _verified_document_chunk(
+        document_store,
+        document_id=reference.document_id,
+        chunk_id=reference.chunk_id,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
+    if verified is None:
         return False
+    document, chunk = verified
+
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     expected_source_id = expected_episode_id if reference.kind == 'episode' else chunk.chunk_id
     if document.source_format == 'pdf':
@@ -147,7 +188,6 @@ def verified_stored_episode_reference(
         and reference.excerpt == chunk.text[:10_000]
         and reference.file_sha256 == document.file_sha256
         and reference.chunk_sha256 == chunk.text_sha256
-        and sha256(chunk.text.encode()).hexdigest() == chunk.text_sha256
         and reference.parser_version == chunk.parser_version
         and reference.chunking_strategy_version
         == getattr(chunk, 'chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION)
