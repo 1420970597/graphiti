@@ -466,6 +466,9 @@ class BusinessJobWorker:
         ):
             raise ValueError('job document or scope is invalid')
         graphiti = _create_graphiti_client(self.settings)
+        clients = getattr(graphiti, 'clients', None)
+        if clients is not None:
+            clients.require_entity_context = True
         try:
 
             def check_cancelled() -> None:
