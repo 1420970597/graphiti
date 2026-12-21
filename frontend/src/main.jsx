@@ -53,9 +53,12 @@ import { describeRecentJob } from './recent-job-display.js'
 import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
+  isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
   reconcileAuthorizedJobs,
+  retainRecentJobs,
+  updateRecentJob,
 } from './job-session-state.js'
 import {
   EMPTY_EXTRACTION_PROFILE,
@@ -176,7 +179,6 @@ const statusAppearance = {
   not_applicable: ['无图像内容', 'neutral'],
 }
 
-const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
 const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
 const JOB_POLL_INTERVAL_MS = 5000
@@ -456,10 +458,6 @@ export function buildDocumentUploadMetadata(formData) {
 
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
-}
-
-function isActiveJob(job) {
-  return ACTIVE_JOB_STATUSES.has(job?.status)
 }
 
 function describeJobStage(job) {
@@ -899,7 +897,7 @@ function App() {
             const latest = await jobsApi.get(tracked.job_id)
             if (!isCurrent()) return
             const updated = { ...tracked, ...latest, pollError: '' }
-            setJobs((current) => current.map((job) => job.job_id === updated.job_id ? updated : job))
+            setJobs((current) => updateRecentJob(current, updated))
             if (!isActiveJob(updated)) handleTerminalJob(updated)
           } catch (error) {
             if (!isCurrent()) return
@@ -1323,7 +1321,7 @@ function App() {
 
   function trackJob(job, context = {}) {
     const tracked = { ...job, ...context }
-    setJobs((current) => [tracked, ...current.filter((item) => item.job_id !== tracked.job_id)].slice(0, 40))
+    setJobs((current) => retainRecentJobs([tracked, ...current]))
     return tracked
   }
 
@@ -1340,7 +1338,7 @@ function App() {
       const latest = await jobsApi.cancel(job.job_id)
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       const updated = { ...job, ...latest, cancellationSaving: false, pollError: '' }
-      setJobs((current) => current.map((item) => item.job_id === job.job_id ? updated : item))
+      setJobs((current) => updateRecentJob(current, updated))
       if (!isActiveJob(updated)) handleTerminalJob(updated)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return

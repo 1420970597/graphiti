@@ -5,12 +5,24 @@ import {
   JOB_STORAGE_KEY,
   clearLegacyJobStorage,
   clearSessionBrowserData,
+  isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
   reconcileAuthorizedJobs,
+  retainRecentJobs,
+  updateRecentJob,
 } from '../src/job-session-state.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+
+function jobFixture(index, overrides = {}) {
+  return {
+    job_id: `job-${index}`,
+    job_type: 'document_ingest',
+    status: 'succeeded',
+    ...overrides,
+  }
+}
 
 test('legacy job cache is removed tolerantly while preserving other preferences', () => {
   assert.equal(JOB_STORAGE_KEY, 'graphitiBusinessJobs')
@@ -161,6 +173,147 @@ test('authorized list refresh preserves in-memory tracked context and newer prog
   )
   assert.deepEqual(localOnly.jobs.map((job) => job.job_id), ['local-only', 'remote-only'])
   assert.equal(localOnly.jobs[0].document_title, 'Doc')
+})
+
+test('active job statuses share one definition across session retention and polling', () => {
+  assert.equal(typeof isActiveJob, 'function')
+  for (const status of ['queued', 'running', 'retry_wait']) {
+    assert.equal(isActiveJob({ job_id: 'job-active', status }), true)
+  }
+  for (const status of ['succeeded', 'failed', 'cancelled', 'unknown', undefined]) {
+    assert.equal(isActiveJob({ job_id: 'job-terminal', status }), false)
+  }
+  assert.equal(isActiveJob(null), false)
+  assert.doesNotMatch(mainSource, /const ACTIVE_JOB_STATUSES\b/)
+  assert.doesNotMatch(mainSource, /function isActiveJob\(/)
+})
+
+test('authorized refresh keeps active jobs beyond the 100-job window and drops old terminal jobs', () => {
+  const activeStatuses = { 105: 'running', 110: 'retry_wait', 115: 'queued' }
+  const remoteJobs = Array.from({ length: 120 }, (_, index) => jobFixture(index, {
+    status: activeStatuses[index] ?? 'succeeded',
+  }))
+  const restored = reconcileAuthorizedJobs([], remoteJobs)
+  const recentIds = remoteJobs.slice(0, 100).map((job) => job.job_id)
+
+  assert.deepEqual(restored.jobs.slice(0, 100).map((job) => job.job_id), recentIds)
+  assert.deepEqual(
+    restored.jobs.slice(100).map((job) => [job.job_id, job.status]),
+    [
+      ['job-105', 'running'],
+      ['job-110', 'retry_wait'],
+      ['job-115', 'queued'],
+    ],
+  )
+  assert.equal(restored.jobs.some((job) => ['job-100', 'job-119'].includes(job.job_id)), false)
+
+  const refreshed = reconcileAuthorizedJobs(restored.jobs, remoteJobs)
+  assert.deepEqual(refreshed.jobs.map((job) => job.job_id), restored.jobs.map((job) => job.job_id))
+
+  const finished = restored.jobs.map((job) => (
+    ['job-105', 'job-110', 'job-115'].includes(job.job_id)
+      ? { ...job, status: job.job_id === 'job-115' ? 'failed' : 'succeeded' }
+      : job
+  ))
+  const cleaned = reconcileAuthorizedJobs(finished, remoteJobs.slice(0, 100))
+  assert.deepEqual(cleaned.jobs.map((job) => job.job_id), recentIds)
+  assert.equal(cleaned.jobs.length, 100)
+})
+
+test('tracking a job after restoring 100 jobs retains active jobs at 41+ and outside the window', () => {
+  const restoredJobs = Array.from({ length: 100 }, (_, index) => jobFixture(index, {
+    status: index === 45 ? 'running' : index === 99 ? 'retry_wait' : 'succeeded',
+  }))
+  const tracked = {
+    job_id: 'job-new',
+    job_type: 'dataset_generation',
+    status: 'queued',
+    snapshot: { scenario_id: 'scenario-new' },
+  }
+  const next = retainRecentJobs([tracked, ...restoredJobs])
+
+  assert.equal(next.length, 101)
+  assert.deepEqual(
+    next.slice(0, 5).map((job) => job.job_id),
+    ['job-new', 'job-0', 'job-1', 'job-2', 'job-3'],
+  )
+  assert.deepEqual(
+    next.slice(0, 100).map((job) => job.job_id),
+    ['job-new', ...Array.from({ length: 99 }, (_, index) => `job-${index}`)],
+  )
+  assert.equal(next[46].job_id, 'job-45')
+  assert.equal(next[46].status, 'running')
+  assert.equal(next[100].job_id, 'job-99')
+  assert.equal(next[100].status, 'retry_wait')
+
+  const deduplicated = retainRecentJobs([
+    { ...tracked, job_id: 'job-45', status: 'running', progress: 80, snapshot: { scenario_id: 'newer' } },
+    ...restoredJobs,
+  ])
+  assert.equal(deduplicated.filter((job) => job.job_id === 'job-45').length, 1)
+  assert.equal(deduplicated[0].progress, 80)
+  assert.deepEqual(deduplicated[0].snapshot, { scenario_id: 'newer' })
+
+  assert.match(mainSource, /setJobs\(\(current\) => retainRecentJobs\(\[tracked, \.\.\.current\]\)\)/)
+  assert.doesNotMatch(mainSource, /\.slice\(0, 40\)/)
+  assert.match(mainSource, /jobs\.slice\(0, 5\)\.map/)
+})
+
+test('out-of-window jobs stay only while active and are cleared after terminal updates', () => {
+  const recentJobs = Array.from({ length: 100 }, (_, index) => jobFixture(index))
+  const overflowJobs = [
+    jobFixture(100, { status: 'queued' }),
+    jobFixture(101, { status: 'failed' }),
+    jobFixture(102, { status: 'running' }),
+  ]
+  const retained = retainRecentJobs([...recentJobs, ...overflowJobs])
+  assert.deepEqual(
+    retained.map((job) => job.job_id),
+    [...recentJobs.map((job) => job.job_id), 'job-100', 'job-102'],
+  )
+
+  const updated = retained.map((job) => (
+    job.job_id === 'job-100' ? { ...job, status: 'succeeded' } : job
+  ))
+  const afterSuccess = retainRecentJobs(updated)
+  assert.deepEqual(
+    afterSuccess.map((job) => job.job_id),
+    [...recentJobs.map((job) => job.job_id), 'job-102'],
+  )
+
+  const cancelled = afterSuccess.map((job) => (
+    job.job_id === 'job-102' ? { ...job, status: 'cancelled' } : job
+  ))
+  assert.deepEqual(
+    retainRecentJobs(cancelled).map((job) => job.job_id),
+    recentJobs.map((job) => job.job_id),
+  )
+
+  const reconciled = reconcileAuthorizedJobs([], [...recentJobs, jobFixture(100, { status: 'running' })])
+  assert.equal(reconciled.jobs.length, 101)
+  const reconciledDone = reconciled.jobs.map((job) => (
+    job.job_id === 'job-100' ? { ...job, status: 'failed' } : job
+  ))
+  assert.equal(reconcileAuthorizedJobs(reconciledDone, recentJobs).jobs.length, 100)
+})
+
+test('polling and cancellation terminal updates prune out-of-window jobs', () => {
+  const recentJobs = Array.from({ length: 100 }, (_, index) => jobFixture(index))
+  const overflow = jobFixture(100, { status: 'running' })
+  const current = [...recentJobs, overflow]
+
+  const running = updateRecentJob(current, { ...overflow, progress: 50 })
+  assert.equal(running.length, 101)
+  assert.equal(running[100].progress, 50)
+  assert.equal(running[100].status, 'running')
+
+  const succeeded = updateRecentJob(running, { ...overflow, status: 'succeeded' })
+  assert.deepEqual(succeeded.map((job) => job.job_id), recentJobs.map((job) => job.job_id))
+  assert.equal(succeeded.length, 100)
+
+  const cancelled = updateRecentJob(current, { ...overflow, status: 'cancelled' })
+  assert.deepEqual(cancelled.map((job) => job.job_id), recentJobs.map((job) => job.job_id))
+  assert.equal(cancelled.length, 100)
 })
 
 test('session epoch guards reject late job results and errors after logout', () => {
