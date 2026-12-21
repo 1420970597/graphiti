@@ -367,4 +367,8 @@ export const graphApi = {
       body: JSON.stringify(values),
     })
   },
+  getEpisodeResolution(episodeId, graphScope) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope })
+    return request(`/graph/episodes/${encodeURIComponent(episodeId)}/resolution?${parameters}`)
+  },
 }

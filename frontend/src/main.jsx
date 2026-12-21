@@ -28,6 +28,7 @@ import {
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
+import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
   deriveGraphScopeOptions,
@@ -2885,6 +2886,7 @@ function App() {
   function renderDocuments() {
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     const canReviewGraph = capabilities.graphReview
+    const canInspectResolution = canViewGraphResolution(identity?.roles ?? [])
     const canManageGraphProfile = capabilities.graphProfileWrites
     const graphProfileLocked = Boolean(extractionProfileMeta?.locked)
     const graphReviewReady = canSubmitGraphReview({
@@ -2982,7 +2984,22 @@ function App() {
                       </div>
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
                       {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
-                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}><div><FileText size={13} /><span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span>{evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}</div>{evidence.excerpt && <p>{evidence.excerpt}</p>}</div>)}
+                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}>
+                        <div>
+                          <FileText size={13} />
+                          <span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span>
+                          {evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}
+                        </div>
+                        {canInspectResolution && <GraphResolutionDetails
+                          key={`${identityKey}:${graphResults.graph_scope}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
+                          evidence={evidence}
+                          relation={selectedGraphRelation}
+                          graphScope={graphResults.graph_scope}
+                          roles={identity?.roles ?? []}
+                          sessionKey={identityKey}
+                        />}
+                        {evidence.excerpt && <p>{evidence.excerpt}</p>}
+                      </div>)}
                       {selectedGraphRelation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
                     </article>}
                   </div> : <div className="empty-state">当前检索没有返回关系。</div>}

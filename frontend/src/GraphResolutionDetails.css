@@ -1,0 +1,31 @@
+.graph-resolution-details { min-width: 0; margin-top: 6px; color: #4f5e61; font-size: 11px; }
+.graph-resolution-toggle { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 7px; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: #335650; font-size: 11px; line-height: 1.35; }
+.graph-resolution-toggle:hover { border-color: #90b9ac; background: #f5f9f7; }
+.graph-resolution-toggle:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.graph-resolution-toggle[aria-expanded="true"] { border-color: #90b9ac; background: #edf5f1; }
+.graph-resolution-panel { display: grid; min-width: 0; gap: 8px; margin-top: 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfb; }
+.graph-resolution-state, .graph-resolution-empty, .graph-resolution-unavailable, .graph-resolution-caption { margin: 0; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.graph-resolution-unavailable { color: #7a5a26; }
+.graph-resolution-error { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.graph-resolution-error p { margin: 0; color: var(--red); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-resolution-retry { padding: 2px 7px; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: #335650; font-size: 11px; line-height: 1.35; }
+.graph-resolution-retry:hover { border-color: #90b9ac; background: #f5f9f7; }
+.graph-resolution-retry:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.graph-resolution-records { display: grid; min-width: 0; gap: 8px; }
+.graph-resolution-section { min-width: 0; }
+.graph-resolution-section + .graph-resolution-section { padding-top: 8px; border-top: 1px solid #edf1ee; }
+.graph-resolution-section h4 { margin: 0 0 4px; color: #3f5254; font-size: 11px; font-weight: 650; overflow-wrap: anywhere; }
+.graph-resolution-list { display: grid; min-width: 0; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.graph-resolution-list > li { display: grid; min-width: 0; gap: 4px; padding: 6px 7px; border: 1px solid #edf1ee; border-radius: 4px; background: #fff; }
+.graph-resolution-line { display: grid; min-width: 0; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: 6px; line-height: 1.45; }
+.graph-resolution-line > span:first-child, .graph-resolution-candidates > span { color: #667477; font-size: 10px; }
+.graph-resolution-line code, .graph-resolution-candidate-list code { min-width: 0; color: #405053; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.graph-resolution-candidates { display: grid; min-width: 0; gap: 3px; line-height: 1.45; }
+.graph-resolution-candidate-list { display: grid; min-width: 0; gap: 2px; color: #586669; font-size: 10px; }
+.graph-resolution-candidate-list code { display: block; }
+
+@media (max-width: 520px) {
+  .graph-resolution-line { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .graph-resolution-panel { padding: 7px; }
+  .graph-resolution-list > li { padding: 6px; }
+}
