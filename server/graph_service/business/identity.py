@@ -7,6 +7,7 @@ import json
 import secrets
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,46 @@ from graph_service.business.repository import BusinessRepository
 
 _SQLITE_NOCASE_TRANSLATION = str.maketrans(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'
+)
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS business_users (
+        user_id TEXT PRIMARY KEY,
+        username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        password_hash TEXT NOT NULL,
+        roles_json TEXT NOT NULL,
+        corpus_ids_json TEXT,
+        graph_scopes_json TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS business_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES business_users(user_id),
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS business_sessions_user_id
+        ON business_sessions(user_id, expires_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS business_login_attempts (
+        bucket_hash TEXT PRIMARY KEY,
+        window_started_at TEXT NOT NULL,
+        failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+        pending_attempts INTEGER NOT NULL DEFAULT 0 CHECK (pending_attempts >= 0)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS business_login_attempts_window
+        ON business_login_attempts(window_started_at)
+    """,
 )
 
 
@@ -60,74 +101,78 @@ class BusinessUserStore:
             else sqlite3.connect(database_path, check_same_thread=False, timeout=30)
         )
         self._connection.row_factory = sqlite3.Row
-        self._connection.execute('PRAGMA foreign_keys = ON')
-        self._connection.execute('PRAGMA busy_timeout = 30000')
-        if database_path != ':memory:':
-            self._connection.execute('PRAGMA journal_mode = WAL')
         self._lock = audit_repository._lock if audit_repository is not None else threading.RLock()
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS business_users (
-                user_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                password_hash TEXT NOT NULL,
-                roles_json TEXT NOT NULL,
-                corpus_ids_json TEXT,
-                graph_scopes_json TEXT,
-                is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS business_sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES business_users(user_id),
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS business_sessions_user_id
-                ON business_sessions(user_id, expires_at);
-            CREATE TABLE IF NOT EXISTS business_login_attempts (
-                bucket_hash TEXT PRIMARY KEY,
-                window_started_at TEXT NOT NULL,
-                failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
-                pending_attempts INTEGER NOT NULL DEFAULT 0 CHECK (pending_attempts >= 0)
-            );
-            CREATE INDEX IF NOT EXISTS business_login_attempts_window
-                ON business_login_attempts(window_started_at);
-            """
-        )
-        login_attempt_columns = {
-            row['name']
-            for row in self._connection.execute('PRAGMA table_info(business_login_attempts)')
-        }
-        if 'attempts' in login_attempt_columns:
-            self._connection.execute('DROP INDEX IF EXISTS business_login_attempts_window')
-            self._connection.execute(
-                'ALTER TABLE business_login_attempts RENAME TO business_login_attempts_legacy'
-            )
-            self._connection.execute(
-                'CREATE TABLE business_login_attempts ('
-                'bucket_hash TEXT PRIMARY KEY, window_started_at TEXT NOT NULL, '
-                'failed_attempts INTEGER NOT NULL DEFAULT 0 '
-                'CHECK (failed_attempts >= 0), '
-                'pending_attempts INTEGER NOT NULL DEFAULT 0 '
-                'CHECK (pending_attempts >= 0))'
-            )
-            self._connection.execute(
-                'INSERT INTO business_login_attempts '
-                '(bucket_hash, window_started_at, failed_attempts, pending_attempts) '
-                'SELECT bucket_hash, window_started_at, attempts, 0 '
-                'FROM business_login_attempts_legacy'
-            )
-            self._connection.execute('DROP TABLE business_login_attempts_legacy')
-            self._connection.execute(
-                'CREATE INDEX business_login_attempts_window '
-                'ON business_login_attempts(window_started_at)'
-            )
-        self._connection.commit()
         self._login_attempts_since_cleanup = 0
-        self._bootstrap_user(bootstrap_username, bootstrap_password)
+        try:
+            self._connection.execute('PRAGMA foreign_keys = ON')
+            self._connection.execute('PRAGMA busy_timeout = 30000')
+            if database_path != ':memory:':
+                self._enable_wal_mode()
+            self._initialize_schema()
+            self._bootstrap_user(bootstrap_username, bootstrap_password)
+        except Exception:
+            if self._owns_connection:
+                self._connection.close()
+            raise
+
+    def _enable_wal_mode(self) -> None:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                self._connection.execute('PRAGMA journal_mode = WAL')
+                return
+            except sqlite3.OperationalError as error:
+                message = str(error).lower()
+                if ('locked' not in message and 'busy' not in message) or (
+                    time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+
+    def _initialize_schema(self) -> None:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                for statement in _SCHEMA_STATEMENTS:
+                    self._connection.execute(statement)
+                login_attempt_columns = {
+                    row['name']
+                    for row in self._connection.execute(
+                        'PRAGMA table_info(business_login_attempts)'
+                    ).fetchall()
+                }
+                if 'attempts' in login_attempt_columns:
+                    self._migrate_legacy_login_attempts()
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+
+    def _migrate_legacy_login_attempts(self) -> None:
+        self._connection.execute('DROP INDEX IF EXISTS business_login_attempts_window')
+        self._connection.execute(
+            'ALTER TABLE business_login_attempts RENAME TO business_login_attempts_legacy'
+        )
+        self._connection.execute(
+            'CREATE TABLE business_login_attempts ('
+            'bucket_hash TEXT PRIMARY KEY, '
+            'window_started_at TEXT NOT NULL, '
+            'failed_attempts INTEGER NOT NULL DEFAULT 0 '
+            'CHECK (failed_attempts >= 0), '
+            'pending_attempts INTEGER NOT NULL DEFAULT 0 '
+            'CHECK (pending_attempts >= 0))'
+        )
+        self._connection.execute(
+            'INSERT INTO business_login_attempts '
+            '(bucket_hash, window_started_at, failed_attempts, pending_attempts) '
+            'SELECT bucket_hash, window_started_at, attempts, 0 '
+            'FROM business_login_attempts_legacy'
+        )
+        self._connection.execute('DROP TABLE business_login_attempts_legacy')
+        self._connection.execute(
+            'CREATE INDEX business_login_attempts_window '
+            'ON business_login_attempts(window_started_at)'
+        )
 
     def close(self) -> None:
         if self._owns_connection:
@@ -218,13 +263,41 @@ class BusinessUserStore:
             raise ValueError('both bootstrap username and password must be configured')
         if not username or not password or self.has_users():
             return
-        self.create_user(
-            username=username,
-            password=password,
-            roles=['system_admin'],
-            corpus_ids=None,
-            graph_scopes=None,
-        )
+        normalized_username = username.strip()
+        if len(normalized_username) < 3 or len(normalized_username) > 64:
+            raise ValueError('username must be between 3 and 64 characters')
+        if len(password) < 12 or len(password) > 1024:
+            raise ValueError('password must be between 12 and 1024 characters')
+        now = datetime.now(UTC).isoformat()
+        user_id = str(uuid4())
+        password_hash = self._password_hash(password)
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT 1 FROM business_users LIMIT 1'
+                ).fetchone()
+                if existing is not None:
+                    self._connection.rollback()
+                    return
+                self._connection.execute(
+                    'INSERT INTO business_users '
+                    '(user_id, username, password_hash, roles_json, corpus_ids_json, '
+                    'graph_scopes_json, is_active, created_at, updated_at) '
+                    'VALUES (?, ?, ?, ?, NULL, NULL, 1, ?, ?)',
+                    (
+                        user_id,
+                        normalized_username,
+                        password_hash,
+                        json.dumps(['system_admin']),
+                        now,
+                        now,
+                    ),
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
 
     def create_user(
         self,
