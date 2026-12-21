@@ -6,6 +6,21 @@ from uuid import NAMESPACE_URL, uuid5
 
 from business_core.documents import LEGACY_CHUNKING_STRATEGY_VERSION, EvidenceRef
 
+EVIDENCE_DECLARATION_FIELDS = ('author', 'source_url', 'authorization_note', 'usage_note')
+
+
+def _matches_document_declarations(reference: EvidenceRef, document: Any) -> bool:
+    """Compare persisted source declarations with the registered document.
+
+    References persisted before declarations were recorded carry empty defaults.
+    They are accepted only when the document also has no declarations. Validation
+    never backfills or otherwise mutates the stored reference metadata.
+    """
+    return all(
+        (getattr(reference, field, '') or '') == (getattr(document, field, '') or '')
+        for field in EVIDENCE_DECLARATION_FIELDS
+    )
+
 
 def verified_episode_reference(
     episode: Any,
@@ -65,6 +80,10 @@ def verified_episode_reference(
         source_id=episode.uuid,
         document_id=document.document_id,
         source_title=document.title or document.file_name,
+        author=getattr(document, 'author', '') or '',
+        source_url=getattr(document, 'source_url', '') or '',
+        authorization_note=getattr(document, 'authorization_note', '') or '',
+        usage_note=getattr(document, 'usage_note', '') or '',
         page_start=chunk.page_start,
         page_end=chunk.page_end,
         source_locators=chunk.source_locators,
@@ -133,6 +152,7 @@ def verified_stored_episode_reference(
         and reference.chunking_strategy_version
         == getattr(chunk, 'chunking_strategy_version', LEGACY_CHUNKING_STRATEGY_VERSION)
         and reference.enrichment_model_ids == chunk.enrichment_model_ids
+        and _matches_document_declarations(reference, document)
         and chunk.document_id == document.document_id
         and chunk.corpus_id == document.corpus_id
         and chunk.group_id == graph_scope

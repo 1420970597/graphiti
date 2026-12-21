@@ -1,18 +1,37 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
-from business_core.documents import SourceLocator
+from business_core.documents import (
+    CorpusScope,
+    DocumentManifest,
+    EvidenceRef,
+    PageContent,
+    SourceLocator,
+    chunk_pages,
+)
 
-from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.document_store import DocumentStore, StoredDocument
+from graph_service.business.provenance import (
+    EVIDENCE_DECLARATION_FIELDS,
+    verified_episode_reference,
+    verified_stored_episode_reference,
+)
 
 CHUNK_ID = 'corpus:document:0'
 FILE_HASH = 'd' * 64
 TEXT = 'A registered source chunk.'
 TEXT_HASH = hashlib.sha256(TEXT.encode()).hexdigest()
+DECLARATIONS = {
+    'author': 'Example Author',
+    'source_url': 'https://sources.example/document',
+    'authorization_note': 'Authorized for offline training.',
+    'usage_note': 'Evaluation and training use only.',
+}
 
 
 def provenance_fixture():
@@ -134,3 +153,231 @@ def test_verified_episode_reference_rejects_modified_stored_chunk():
     document.chunks[0].text = 'Modified database text.'
 
     assert verified_episode_reference(episode, document_store=store, graph_scope='graph') is None
+
+
+def _episode_for_persisted_document(document):
+    chunk = document.chunks[0]
+    return SimpleNamespace(
+        uuid=str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}')),
+        group_id='graph',
+        content=chunk.text,
+        episode_metadata={
+            'document_id': document.document_id,
+            'file_sha256': document.file_sha256,
+            'chunk_id': chunk.chunk_id,
+            'page_start': chunk.page_start,
+            'page_end': chunk.page_end,
+            'source_locators': [
+                locator.model_dump(mode='json') for locator in chunk.source_locators
+            ],
+            'parser_version': chunk.parser_version,
+            'chunking_strategy_version': chunk.chunking_strategy_version,
+            'enrichment_model_ids': list(chunk.enrichment_model_ids),
+            'business_ingestion_status': 'completed',
+        },
+    )
+
+
+@pytest.fixture
+def persisted_document_factory(tmp_path):
+    stores = []
+    builds = 0
+
+    def build(declarations: dict[str, str] | None = None):
+        nonlocal builds
+        builds += 1
+        root = tmp_path / f'document-{builds}'
+        store = DocumentStore(str(root / 'business.db'), str(root / 'documents'))
+        stores.append(store)
+        page = PageContent(document_id='document', page_number=1, text=TEXT)
+        scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+        chunks = chunk_pages([page], scope=scope, parser_version='parser-v1')
+        manifest = DocumentManifest(
+            document_id='document',
+            file_name='source.pdf',
+            file_sha256=FILE_HASH,
+            title='Public document',
+            parser_version='parser-v1',
+            chunking_strategy_version=chunks[0].chunking_strategy_version,
+            page_count=1,
+            status='parsed',
+            **(declarations or {}),
+        )
+        store.save(
+            StoredDocument(
+                **manifest.model_dump(),
+                corpus_id=scope.corpus_id,
+                group_id=scope.group_id,
+                storage_key='document.pdf',
+                pages=[page],
+                chunks=chunks,
+                ingest_status='completed',
+            )
+        )
+        document = store.get('document')
+        assert document is not None
+        return _episode_for_persisted_document(document), store, document
+
+    yield build
+    for store in stores:
+        store.close()
+
+
+def _legacy_reference_without_declarations(reference: EvidenceRef) -> EvidenceRef:
+    payload = json.loads(reference.model_dump_json())
+    for field in EVIDENCE_DECLARATION_FIELDS:
+        payload.pop(field)
+    legacy = EvidenceRef.model_validate_json(json.dumps(payload))
+    assert all(getattr(legacy, field) == '' for field in EVIDENCE_DECLARATION_FIELDS)
+    return legacy
+
+
+def test_verified_episode_reference_populates_declarations_from_persisted_document(
+    persisted_document_factory,
+):
+    episode, store, document = persisted_document_factory(DECLARATIONS)
+
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    for field, expected in DECLARATIONS.items():
+        assert getattr(reference, field) == expected
+    chunk = document.chunks[0]
+    assert reference.page_start == chunk.page_start
+    assert reference.page_end == chunk.page_end
+    assert reference.source_locators == chunk.source_locators
+    assert verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+
+@pytest.mark.parametrize('field', EVIDENCE_DECLARATION_FIELDS)
+def test_verified_stored_episode_reference_rejects_mismatched_declarations(
+    persisted_document_factory, field
+):
+    episode, store, _ = persisted_document_factory(DECLARATIONS)
+    reference = verified_episode_reference(
+        episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert reference is not None
+
+    tampered = reference.model_copy(update={field: 'Unregistered declaration.'})
+
+    assert not verified_stored_episode_reference(
+        tampered, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+
+
+@pytest.mark.parametrize('field', EVIDENCE_DECLARATION_FIELDS)
+def test_verified_stored_episode_reference_rejects_blanked_declarations_as_bypass(
+    persisted_document_factory, field
+):
+    episode, store, _ = persisted_document_factory(DECLARATIONS)
+    reference = verified_episode_reference(
+        episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert reference is not None
+
+    blanked = reference.model_copy(update={field: ''})
+
+    assert not verified_stored_episode_reference(
+        blanked, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+
+
+def test_verified_stored_episode_reference_rejects_declarations_on_blank_document(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory()
+    reference = verified_episode_reference(
+        episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert reference is not None
+    assert all(getattr(reference, field) == '' for field in EVIDENCE_DECLARATION_FIELDS)
+
+    with_declaration = reference.model_copy(update={'usage_note': 'Added after evidence creation.'})
+
+    assert not verified_stored_episode_reference(
+        with_declaration, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+
+
+def test_legacy_reference_without_declaration_fields_remains_empty_and_explicit(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory()
+    reference = verified_episode_reference(
+        episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert reference is not None
+    legacy = _legacy_reference_without_declarations(reference)
+
+    assert verified_stored_episode_reference(
+        legacy, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert legacy.model_fields_set.isdisjoint(EVIDENCE_DECLARATION_FIELDS)
+
+    declared_episode, declared_store, declared_document = persisted_document_factory(DECLARATIONS)
+    declared_reference = verified_episode_reference(
+        declared_episode,
+        document_store=declared_store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert declared_reference is not None
+    legacy_for_declared_document = _legacy_reference_without_declarations(declared_reference)
+
+    assert not verified_stored_episode_reference(
+        legacy_for_declared_document,
+        document_store=declared_store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert all(
+        getattr(legacy_for_declared_document, field) == '' for field in EVIDENCE_DECLARATION_FIELDS
+    )
+    assert declared_document.usage_note == DECLARATIONS['usage_note']
+
+
+def test_document_store_defaults_missing_legacy_usage_note_on_persisted_document(
+    persisted_document_factory,
+):
+    declarations_without_usage = {
+        field: value for field, value in DECLARATIONS.items() if field != 'usage_note'
+    }
+    episode, store, _ = persisted_document_factory(declarations_without_usage)
+    row = store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', ('document',)
+    ).fetchone()
+    legacy_payload = json.loads(row['payload'])
+    legacy_payload.pop('usage_note')
+    store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (json.dumps(legacy_payload), 'document'),
+    )
+    store._connection.commit()
+
+    document = store.get('document')
+    assert document is not None
+    assert document.usage_note == ''
+    reference = verified_episode_reference(
+        _episode_for_persisted_document(document),
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    assert reference.author == DECLARATIONS['author']
+    assert reference.usage_note == ''
+    assert verified_stored_episode_reference(
+        reference, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )

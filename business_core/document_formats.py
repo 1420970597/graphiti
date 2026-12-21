@@ -106,6 +106,15 @@ def parse_text_document(
 
 
 class _StructuredHtmlParser(HTMLParser):
+    """Extract normalized blocks with block-local, not raw-markup, character offsets.
+
+    HTML parsing collapses inline markup, entities, and whitespace, so raw document
+    offsets cannot address the normalized block text that is later split into chunks.
+    Each block therefore records a 0-based, half-open Python ``str`` code-point range
+    into its own normalized ``text`` (``char_start=0``, ``char_end=len(text)``).
+    Document position is preserved separately by the block sequence/locator.
+    """
+
     _BLOCK_TAGS: dict[str, tuple[str, int | None]] = {
         'p': ('paragraph', None),
         'h1': ('heading', 1),
@@ -142,12 +151,9 @@ class _StructuredHtmlParser(HTMLParser):
     }
     _IGNORED_TAGS = {'script', 'style', 'noscript', 'template'}
 
-    def __init__(self, *, document_id: str, source: str) -> None:
+    def __init__(self, *, document_id: str) -> None:
         super().__init__(convert_charrefs=True)
         self.document_id = document_id
-        self.source = source
-        self.line_offsets = [0]
-        self.line_offsets.extend(match.end() for match in re.finditer('\n', source))
         self.blocks: list[DocumentSourceBlock] = []
         self.heading_stack: list[str] = []
         self.active_tag: str | None = None
@@ -156,21 +162,21 @@ class _StructuredHtmlParser(HTMLParser):
         ) = None
         self.active_heading_level: int | None = None
         self.active_parts: list[str] = []
-        self.active_start: int | None = None
-        self.active_end: int | None = None
         self.ignored_depth = 0
         self.table_index = -1
         self.row_index = 0
+        self.table_headers: list[str] = []
+        self.in_table_head = False
+        self.row_in_table_head = False
+        self.table_has_data_rows = False
         self.row_cells: list[str] | None = None
+        self.row_cell_tags: list[str] = []
+        self.row_cell_scopes: list[str | None] = []
         self.cell_parts: list[str] | None = None
-        self.row_start: int | None = None
-        self.row_end: int | None = None
+        self.cell_tag: str | None = None
+        self.cell_scope: str | None = None
 
-    def _offset(self) -> int:
-        line, column = self.getpos()
-        return self.line_offsets[min(line - 1, len(self.line_offsets) - 1)] + column
-
-    def _flush_block(self, *, end_offset: int | None = None) -> None:
+    def _flush_block(self) -> None:
         if self.active_type is None:
             return
         value = ' '.join(''.join(self.active_parts).split())
@@ -178,9 +184,6 @@ class _StructuredHtmlParser(HTMLParser):
             if self.active_type == 'heading' and self.active_heading_level is not None:
                 self.heading_stack = self.heading_stack[: self.active_heading_level - 1]
                 self.heading_stack.append(value)
-            start = self.active_start if self.active_start is not None else 0
-            end = end_offset if end_offset is not None else self.active_end
-            end = max(start, end if end is not None else start + len(value))
             self.blocks.append(
                 _block(
                     document_id=self.document_id,
@@ -188,8 +191,8 @@ class _StructuredHtmlParser(HTMLParser):
                     sequence=len(self.blocks),
                     text=value,
                     block_type=self.active_type,
-                    char_start=start,
-                    char_end=end,
+                    char_start=0,
+                    char_end=len(value),
                     section_path=tuple(self.heading_stack),
                 )
             )
@@ -197,17 +200,61 @@ class _StructuredHtmlParser(HTMLParser):
         self.active_type = None
         self.active_heading_level = None
         self.active_parts.clear()
-        self.active_start = None
-        self.active_end = None
 
-    def _flush_row(self, *, end_offset: int | None = None) -> None:
+    def _finish_cell(self) -> None:
+        if self.cell_parts is None or self.row_cells is None:
+            self.cell_parts = None
+            self.cell_tag = None
+            self.cell_scope = None
+            return
+        self.row_cells.append(' '.join(''.join(self.cell_parts).split()))
+        self.row_cell_tags.append(self.cell_tag or 'td')
+        self.row_cell_scopes.append(self.cell_scope)
+        self.cell_parts = None
+        self.cell_tag = None
+        self.cell_scope = None
+
+    def _flush_row(self) -> None:
+        self._finish_cell()
         if self.row_cells is None:
             return
-        value = ' | '.join(cell for cell in self.row_cells if cell)
-        if value:
-            start = self.row_start if self.row_start is not None else 0
-            end = end_offset if end_offset is not None else self.row_end
-            end = max(start, end if end is not None else start + len(value))
+        cells = self.row_cells
+        if any(cells):
+            has_row_scope = any(
+                scope in {'row', 'rowgroup'} for scope in self.row_cell_scopes if scope
+            )
+            all_header_cells = all(tag == 'th' for tag in self.row_cell_tags) and len(
+                self.row_cell_tags
+            ) == len(cells)
+            column_header_row = (
+                not has_row_scope
+                and all_header_cells
+                and (
+                    self.row_in_table_head
+                    or (not self.table_headers and not self.table_has_data_rows)
+                )
+            )
+            if column_header_row and not self.table_headers:
+                self.table_headers = list(cells)
+                value = ' | '.join(cells)
+            elif column_header_row:
+                value = ' | '.join(cells)
+            elif self.table_headers:
+                value = ' | '.join(
+                    (
+                        f'{self.table_headers[index]}: {cell}'
+                        if cell
+                        else f'{self.table_headers[index]}:'
+                    )
+                    if index < len(self.table_headers) and self.table_headers[index]
+                    else cell
+                    for index, cell in enumerate(cells)
+                )
+                self.table_has_data_rows = True
+            else:
+                value = ' | '.join(cells)
+                self.table_has_data_rows = True
+            value = value.strip()
             self.blocks.append(
                 _block(
                     document_id=self.document_id,
@@ -215,17 +262,20 @@ class _StructuredHtmlParser(HTMLParser):
                     sequence=len(self.blocks),
                     text=value,
                     block_type='table_row',
-                    char_start=start,
-                    char_end=end,
+                    char_start=0,
+                    char_end=len(value),
                     section_path=tuple(self.heading_stack),
                     table_index=self.table_index,
                     row_index=self.row_index,
                 )
             )
         self.row_cells = None
+        self.row_cell_tags = []
+        self.row_cell_scopes = []
         self.cell_parts = None
-        self.row_start = None
-        self.row_end = None
+        self.cell_tag = None
+        self.cell_scope = None
+        self.row_in_table_head = False
         self.row_index += 1
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -234,38 +284,62 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if self.ignored_depth:
             return
-        offset = self._offset()
         if tag == 'img':
             alt_text = next((value for name, value in attrs if name.lower() == 'alt' and value), '')
             normalized_alt_text = ' '.join(alt_text.split())
             if normalized_alt_text:
-                tag_end = offset + len(self.get_starttag_text() or '')
                 if self.cell_parts is not None:
                     self.cell_parts.append(normalized_alt_text)
-                    self.row_end = tag_end
                 else:
                     if self.active_type is None:
                         self.active_tag = None
                         self.active_type = 'text_block'
                         self.active_parts = []
-                        self.active_start = offset
                     self.active_parts.append(normalized_alt_text)
-                    self.active_end = tag_end
+            return
+        if tag == 'br':
+            if self.cell_parts is not None:
+                self.cell_parts.append(' ')
+            elif self.active_type is not None:
+                self.active_parts.append(' ')
             return
         if tag == 'table':
-            self._flush_block(end_offset=offset)
+            self._flush_block()
+            self._flush_row()
             self.table_index += 1
             self.row_index = 0
+            self.table_headers = []
+            self.in_table_head = False
+            self.row_in_table_head = False
+            self.table_has_data_rows = False
+            return
+        if tag == 'thead':
+            self.in_table_head = True
+            return
+        if tag in {'tbody', 'tfoot'}:
+            self.in_table_head = False
             return
         if tag == 'tr':
-            self._flush_block(end_offset=offset)
-            self._flush_row(end_offset=offset)
+            self._flush_block()
+            self._flush_row()
             self.row_cells = []
-            self.row_start = offset
+            self.row_cell_tags = []
+            self.row_cell_scopes = []
+            self.row_in_table_head = self.in_table_head
             return
         if tag in {'td', 'th'}:
             if self.row_cells is not None:
+                self._finish_cell()
                 self.cell_parts = []
+                self.cell_tag = tag
+                self.cell_scope = next(
+                    (
+                        value.strip().lower()
+                        for name, value in attrs
+                        if name.lower() == 'scope' and value
+                    ),
+                    None,
+                )
             return
         if self.cell_parts is not None:
             return
@@ -273,13 +347,13 @@ class _StructuredHtmlParser(HTMLParser):
         if block_type is not None:
             if self.active_tag == 'li' and tag == 'p':
                 return
-            self._flush_block(end_offset=offset)
+            self._flush_block()
             self.active_tag = tag
             self.active_type = block_type[0]  # type: ignore[assignment]
             self.active_heading_level = block_type[1]
             return
         if tag in self._CONTAINER_TAGS:
-            self._flush_block(end_offset=offset)
+            self._flush_block()
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._IGNORED_TAGS and self.ignored_depth:
@@ -287,36 +361,36 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if self.ignored_depth:
             return
-        offset = self._offset()
-        if tag in {'td', 'th'} and self.cell_parts is not None and self.row_cells is not None:
-            self.row_cells.append(' '.join(''.join(self.cell_parts).split()))
-            self.cell_parts = None
-            self.row_end = offset
+        if tag in {'td', 'th'}:
+            self._finish_cell()
             return
         if tag == 'tr':
-            self._flush_row(end_offset=offset)
+            self._flush_row()
             return
         if tag == 'table':
-            self._flush_row(end_offset=offset)
+            self._flush_row()
+            self.in_table_head = False
+            self.row_in_table_head = False
+            return
+        if tag == 'thead':
+            self.in_table_head = False
             return
         if tag == self.active_tag or tag in self._CONTAINER_TAGS:
-            self._flush_block(end_offset=offset)
+            self._flush_block()
 
     def handle_data(self, data: str) -> None:
-        if self.ignored_depth or not data.strip():
+        if self.ignored_depth or not data:
             return
-        offset = self._offset()
         if self.cell_parts is not None:
             self.cell_parts.append(data)
-            self.row_end = offset + len(data)
+            return
+        if not data.strip() and self.active_type is None:
             return
         if self.active_type is None:
             self.active_tag = None
             self.active_type = 'text_block'
             self.active_parts = []
-            self.active_start = offset
         self.active_parts.append(data)
-        self.active_end = offset + len(data)
 
     def handle_entityref(self, name: str) -> None:
         self.handle_data(f'&{name};')
@@ -325,8 +399,8 @@ class _StructuredHtmlParser(HTMLParser):
         self.handle_data(f'&#{name};')
 
     def result(self) -> list[DocumentSourceBlock]:
-        self._flush_block(end_offset=len(self.source))
-        self._flush_row(end_offset=len(self.source))
+        self._flush_block()
+        self._flush_row()
         return self.blocks
 
 
@@ -844,7 +918,7 @@ def _parse_doc_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
 
 def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     text, encoding = _decode_text(content)
-    parser = _StructuredHtmlParser(document_id=document_id, source=text)
+    parser = _StructuredHtmlParser(document_id=document_id)
     parser.feed(text)
     parser.close()
     blocks = parser.result()
@@ -854,7 +928,7 @@ def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
         source_format='html',
         content_type='text/html',
         text_encoding=encoding,
-        parser_version='html-structure-v1',
+        parser_version='html-structure-v2',
         source_blocks=tuple(blocks),
     )
 

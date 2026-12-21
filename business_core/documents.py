@@ -104,6 +104,7 @@ class DocumentManifest(BaseModel):
     author: str = Field(default='', max_length=500)
     source_url: str = Field(default='', max_length=2_000)
     authorization_note: str = Field(default='', max_length=2_000)
+    usage_note: str = Field(default='', max_length=2_000)
     language: str = Field(default='und', max_length=32)
     source_format: SourceFormat = 'pdf'
     content_type: str = Field(default='application/pdf', max_length=200)
@@ -352,6 +353,10 @@ class EvidenceRef(BaseModel):
     source_id: str = Field(min_length=1, max_length=300)
     document_id: str | None = Field(default=None, max_length=200)
     source_title: str | None = Field(default=None, max_length=500)
+    author: str = Field(default='', max_length=500)
+    source_url: str = Field(default='', max_length=2_000)
+    authorization_note: str = Field(default='', max_length=2_000)
+    usage_note: str = Field(default='', max_length=2_000)
     page_start: int | None = Field(default=None, ge=1)
     page_end: int | None = Field(default=None, ge=1)
     source_locators: tuple[SourceLocator, ...] = ()

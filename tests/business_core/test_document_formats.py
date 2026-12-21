@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
@@ -13,7 +14,13 @@ from business_core.document_formats import (
     register_document_format_adapter,
     supported_document_extensions,
 )
-from business_core.documents import DocumentManifest, DocumentSourceBlock, SourceLocator
+from business_core.documents import (
+    CorpusScope,
+    DocumentManifest,
+    DocumentSourceBlock,
+    SourceLocator,
+    chunk_source_blocks,
+)
 
 
 def _docx_document() -> bytes:
@@ -151,7 +158,7 @@ def test_html_preserves_sections_lists_tables_and_ignores_executable_content(
     assert parsed.source_blocks[2].text == 'Alpha supports Beta & Gamma.'
     assert parsed.source_blocks[2].section_path == ('Fleet doctrine', 'Relations')
     assert parsed.source_blocks[5].text == 'Entity | Relation'
-    assert parsed.source_blocks[6].text == 'Alpha | supports Beta'
+    assert parsed.source_blocks[6].text == 'Entity: Alpha | Relation: supports Beta'
     assert parsed.source_blocks[6].locator.table_index == 0
     assert parsed.source_blocks[6].locator.row_index == 1
     assert all(
@@ -175,13 +182,309 @@ def test_html_preserves_image_alt_text_in_paragraph_and_table_cells() -> None:
         'Unit | Screening vessel',
     ]
     paragraph = parsed.source_blocks[1]
-    image_start = source.index('<img')
-    image_end = source.index('>', image_start) + 1
-    assert paragraph.locator.char_start <= image_start
-    assert paragraph.locator.char_end >= image_end
+    assert paragraph.locator.char_start == 0
+    assert paragraph.locator.char_end == len(paragraph.text)
     table_row = parsed.source_blocks[2]
     assert table_row.locator.table_index == 0
     assert table_row.locator.row_index == 0
+
+
+def test_html_table_rows_keep_column_names_and_empty_cell_positions() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<table><thead><tr><th>Unit</th><th>Role</th><th>Partner</th></tr></thead>'
+            b'<tbody><tr><td>Alpha</td><td>Screening</td><td></td></tr>'
+            b'<tr><td>Beta</td><td></td><td>Gamma</td></tr></tbody></table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role | Partner',
+        'Unit: Alpha | Role: Screening | Partner:',
+        'Unit: Beta | Role: | Partner: Gamma',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2]
+
+
+def test_html_mixed_row_headers_preserve_values_without_inventing_column_names() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<table><tbody>'
+            b'<tr><th scope="row">Unit</th><td>Alpha</td><td>Beta</td></tr>'
+            b'<tr><th scope="row">Role</th><td>Screening</td><td>Escort</td></tr>'
+            b'<tr><th scope="row">Status</th><td>Ready</td><td>Ready</td></tr>'
+            b'</tbody></table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Alpha | Beta',
+        'Role | Screening | Escort',
+        'Status | Ready | Ready',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_mixed_thead_and_unscoped_row_headers_are_not_column_headers() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<table>'
+            b'<thead>'
+            b'<tr><th scope="row">Unit</th><td>Alpha</td><td>Beta</td></tr>'
+            b'<tr><th>Role</th><td>Screening</td><td>Escort</td></tr>'
+            b'</thead>'
+            b'<tbody>'
+            b'<tr><th scope="row">Status</th><td>Ready</td><td>Ready</td></tr>'
+            b'</tbody>'
+            b'</table>'
+            b'<table>'
+            b'<tr><th>Unit</th><td>Alpha</td></tr>'
+            b'<tr><th>Role</th><td>Screening</td></tr>'
+            b'</table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Alpha | Beta',
+        'Role | Screening | Escort',
+        'Status | Ready | Ready',
+        'Unit | Alpha',
+        'Role | Screening',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0, 1, 1]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 0, 1]
+
+
+def test_html_column_headers_without_thead_and_row_headers_stay_distinct() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<table>'
+            b'<tr><th>Unit</th><th>Role</th></tr>'
+            b'<tr><td>Alpha</td><td>Screening</td></tr>'
+            b'<tr><td>Beta</td><td></td></tr>'
+            b'</table>'
+            b'<table>'
+            b'<tr><th scope="row">Alpha</th><td>Ready</td><td>Escort</td></tr>'
+            b'<tr><th scope="row">Beta</th><td>Standby</td></tr>'
+            b'</table>'
+            b'<table>'
+            b'<thead><tr><th>Unit</th><th>Status</th></tr></thead>'
+            b'<tbody><tr><th scope="row">Gamma</th><td>Ready</td></tr></tbody>'
+            b'</table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role',
+        'Unit: Alpha | Role: Screening',
+        'Unit: Beta | Role:',
+        'Alpha | Ready | Escort',
+        'Beta | Standby',
+        'Unit | Status',
+        'Unit: Gamma | Status: Ready',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0, 1, 1, 2, 2]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 0, 1, 0, 1]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_normalizes_inline_whitespace_entities_and_unicode_offsets() -> None:
+    source = '<p><strong>Alpha</strong>\n  <em>Beta</em>&nbsp; &amp; &#x1F680;<br>Gamma</p>'
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == ['Alpha Beta & 🚀 Gamma']
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(block.text)
+    assert block.text[block.locator.char_start : block.locator.char_end] == block.text
+
+
+def test_html_chunk_locators_recover_normalized_text_with_inline_markup() -> None:
+    source_sentences = [
+        (
+            f'Report-{index:02d} records <strong>readiness-{index:02d}</strong> '
+            f'before sortie {index + 100}. '
+            f'Escort-{index:02d} uses <em>screening-{index + 20}</em> &amp; verifies '
+            f'<a href="/report-{index}">communications-{index:02d}</a> with command.'
+        )
+        for index in range(18)
+    ]
+    source = '<p data-source-marker="not-document-text">' + ' '.join(source_sentences) + '</p>'
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    source_block = parsed.source_blocks[0]
+    assert source_block.locator.char_start == 0
+    assert source_block.locator.char_end == len(source_block.text)
+    assert len(source_block.text) > 1_000
+    assert source_block.text.startswith(
+        'Report-00 records readiness-00 before sortie 100. '
+        'Escort-00 uses screening-20 & verifies communications-00 with command.'
+    )
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=48,
+    )
+
+    assert len(chunks) > 1
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        assert 'data-source-marker' not in chunk.text
+        assert '<strong>' not in chunk.text
+        for locator in chunk.source_locators:
+            assert locator.block_start == source_block.sequence
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered_text = source_block.text[locator.char_start : locator.char_end]
+            assert recovered_text
+            assert recovered_text in chunk.text
+            recovered_fragments.append(recovered_text)
+
+    for index in range(18):
+        normalized_sentence = (
+            f'Report-{index:02d} records readiness-{index:02d} before sortie {index + 100}.'
+        )
+        assert any(normalized_sentence in fragment for fragment in recovered_fragments)
+
+
+def test_html_split_normalized_paragraph_offsets_recover_unicode_and_entities() -> None:
+    sentences = [
+        (
+            f'<strong>报告-{index:02d}</strong> 记录 <em>舰队-{index:02d}</em> '
+            f'与 &amp; 状态-{index + 20}é 🚀；'
+            f'<a href="/舰队/{index}?a=1&amp;b=2">通信-{index:02d}</a>'
+            '&nbsp;保持 待命。'
+        )
+        for index in range(18)
+    ]
+    source = (
+        '<article><h1>舰队 &amp; 准备 🚀</h1><p data-source-marker="ignored">\n  '
+        + ' '.join(sentences)
+        + '\n</p></article>'
+    )
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.block_type for block in parsed.source_blocks] == ['heading', 'paragraph']
+    heading, paragraph = parsed.source_blocks
+    assert heading.text == '舰队 & 准备 🚀'
+    assert paragraph.text.startswith('报告-00 记录 舰队-00 与 & 状态-20é 🚀；通信-00 保持 待命。')
+    assert len(paragraph.text) > 512
+    for block in parsed.source_blocks:
+        assert block.locator.char_start == 0
+        assert block.locator.char_end == len(block.text)
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=48,
+    )
+
+    assert len(chunks) > 1
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        assert 'data-source-marker' not in chunk.text
+        assert '<strong>' not in chunk.text
+        assert '&amp;' not in chunk.text
+        assert '&nbsp;' not in chunk.text
+        for locator in chunk.source_locators:
+            if locator.kind == 'heading':
+                continue
+            assert locator.block_start == paragraph.sequence
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = paragraph.text[locator.char_start : locator.char_end]
+            assert recovered
+            assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+
+    for index in range(18):
+        assert any(f'报告-{index:02d}' in fragment for fragment in recovered_fragments)
+        assert any(f'舰队-{index:02d}' in fragment for fragment in recovered_fragments)
+        assert any(f'状态-{index + 20}é 🚀' in fragment for fragment in recovered_fragments)
+        assert any(f'通信-{index:02d}' in fragment for fragment in recovered_fragments)
+
+
+def test_html_long_normalized_fragment_offsets_reconstruct_chunk_text() -> None:
+    parts = [
+        (
+            f'<strong>Record-{index:02d}</strong> says '
+            f'<em>alpha-{index:02d}</em> &amp; '
+            f'<a href="/x/{index}">beta-{index:02d}</a> &#x1F680; &lt;tag&gt;'
+        )
+        for index in range(24)
+    ]
+    parsed = parse_text_document(
+        'book.html', ('<p>' + ' '.join(parts) + '</p>').encode(), document_id='book'
+    )
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert '<strong>' not in block.text
+    assert '&amp;' not in block.text
+    assert '&#x1F680;' not in block.text
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(block.text)
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=300,
+        overlap_characters=60,
+    )
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        locators = [
+            locator for locator in chunk.source_locators if locator.block_start == block.sequence
+        ]
+        assert locators
+        fragments = [
+            block.text[locator.char_start : locator.char_end]
+            for locator in locators
+            if locator.char_start is not None and locator.char_end is not None
+        ]
+        assert len(fragments) == len(locators)
+        assert all(fragment and fragment in chunk.text for fragment in fragments)
+        assert '\n'.join(fragments) == chunk.text
+
+
+def test_html_parser_accepts_project_entry_html_file() -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    parsed = parse_text_document(
+        'index.html',
+        (project_root / 'frontend' / 'index.html').read_bytes(),
+        document_id='project-ui',
+    )
+
+    assert parsed.source_format == 'html'
+    assert any('Graphiti' in block.text for block in parsed.source_blocks)
+    assert all('src/main.jsx' not in block.text for block in parsed.source_blocks)
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
 
 
 def test_markdown_recognizes_tables_without_outer_pipes() -> None:
