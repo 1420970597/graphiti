@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
+from numbers import Integral
 from typing import Any, cast
 
 from graphiti_core.embedder.client import EMBEDDING_DIM, EmbedderClient
 from openai import AsyncOpenAI
+
+_MISSING_INDEX = object()
 
 
 @lru_cache(maxsize=2)
@@ -84,8 +88,7 @@ class OpenAICompatibleEmbedder(EmbedderClient):
             embedding_input = [list(cast(Iterable[int], item)) for item in normalized]
             expected_count = len(embedding_input)
         response = await self.client.embeddings.create(model=self.model_name, input=embedding_input)
-        vectors = [item.embedding for item in response.data]
-        self._validate_vectors(vectors, expected_count)
+        vectors = self._response_vectors(response.data, expected_count)
         return vectors[0]
 
     async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
@@ -95,19 +98,92 @@ class OpenAICompatibleEmbedder(EmbedderClient):
             model=self.model_name,
             input=input_data_list,
         )
-        vectors = [item.embedding for item in response.data]
-        self._validate_vectors(vectors, len(input_data_list))
-        return vectors
+        return self._response_vectors(response.data, len(input_data_list))
+
+    @classmethod
+    def _response_vectors(
+        cls, response_data: Iterable[Any], expected_count: int
+    ) -> list[list[float]]:
+        items = list(response_data)
+        if len(items) != expected_count:
+            raise ValueError(
+                f'embedding endpoint returned {len(items)} vectors for {expected_count} inputs'
+            )
+        vectors = [getattr(item, 'embedding', None) for item in items]
+        if any(vector is None for vector in vectors):
+            raise ValueError('embedding endpoint returned an item without an embedding vector')
+
+        indices = [getattr(item, 'index', _MISSING_INDEX) for item in items]
+        if all(index is _MISSING_INDEX for index in indices):
+            ordered_vectors = vectors
+        elif any(index is _MISSING_INDEX for index in indices):
+            raise ValueError('embedding endpoint returned a partially indexed response')
+        else:
+            ordered_vectors = [None] * expected_count
+            seen: set[int] = set()
+            for position, (index, vector) in enumerate(zip(indices, vectors, strict=True)):
+                if isinstance(index, bool) or not isinstance(index, Integral):
+                    raise ValueError(
+                        f'embedding endpoint returned invalid index {index!r} '
+                        f'at response position {position}'
+                    )
+                aligned_index = int(index)
+                if aligned_index < 0 or aligned_index >= expected_count:
+                    raise ValueError(
+                        f'embedding endpoint returned out-of-range index {aligned_index} '
+                        f'for {expected_count} inputs'
+                    )
+                if aligned_index in seen:
+                    raise ValueError(f'embedding endpoint returned duplicate index {aligned_index}')
+                seen.add(aligned_index)
+                ordered_vectors[aligned_index] = vector
+            missing = [index for index in range(expected_count) if index not in seen]
+            if missing:
+                raise ValueError(f'embedding endpoint returned partial indices, missing {missing}')
+
+        return cls._validate_vectors(ordered_vectors, expected_count)
 
     @staticmethod
-    def _validate_vectors(vectors: list[list[float]], expected_count: int) -> None:
+    def _validate_vectors(vectors: list[Any], expected_count: int) -> list[list[float]]:
         if len(vectors) != expected_count:
             raise ValueError(
                 f'embedding endpoint returned {len(vectors)} vectors for {expected_count} inputs'
             )
-        dimensions = {len(vector) for vector in vectors}
+        normalized: list[list[Any]] = []
+        for position, vector in enumerate(vectors):
+            if isinstance(vector, str | bytes | bytearray | Mapping) or not isinstance(
+                vector, Iterable
+            ):
+                raise ValueError(
+                    f'embedding endpoint returned an invalid vector at position {position}'
+                )
+            normalized.append(list(vector))
+
+        dimensions = {len(vector) for vector in normalized}
         if dimensions != {EMBEDDING_DIM}:
             raise ValueError(
                 f'embedding endpoint returned dimensions {sorted(dimensions)}, '
                 f'expected EMBEDDING_DIM={EMBEDDING_DIM}'
             )
+
+        validated: list[list[float]] = []
+        for position, vector in enumerate(normalized):
+            components: list[float] = []
+            for component in vector:
+                if isinstance(component, bool | str | bytes | bytearray):
+                    raise ValueError(
+                        f'embedding endpoint returned an invalid component at position {position}'
+                    )
+                try:
+                    value = float(component)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(
+                        f'embedding endpoint returned a non-numeric component at position {position}'
+                    ) from exc
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f'embedding endpoint returned a non-finite component at position {position}'
+                    )
+                components.append(value)
+            validated.append(components)
+        return validated
