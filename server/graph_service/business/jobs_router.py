@@ -13,6 +13,7 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.jobs import (
     Job,
     JobEvent,
@@ -159,26 +160,33 @@ async def cancel_job(
     job = _get_job(queue, job_id)
     _require_access(job, principal)
     try:
+        was_terminal = job.status in {
+            JobStatus.SUCCEEDED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        }
         cancelled = queue.request_cancel(job_id)
         if cancelled.status.value == 'cancelled':
-            task_id = cancelled.payload.get('task_id')
-            if isinstance(task_id, str):
-                task = repository.get_task(UUID(task_id))
-                if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
-                    repository.update_task(
-                        task.task_id, TaskStatus.CANCELLED, task.progress, 'Cancelled by user'
-                    )
-            document_id = cancelled.payload.get('document_id')
-            if cancelled.job_type == 'document_ingest' and isinstance(document_id, str):
-                document = document_store.get(document_id)
-                if document and document.ingest_status != 'completed':
-                    document_store.set_ingest_status(
-                        document_id,
-                        'failed',
-                        'Ingestion cancelled by user',
-                        only_if_unclaimed=True,
-                    )
-            queue.mark_domain_reconciled(job_id)
+            if not was_terminal:
+                task_id = cancelled.payload.get('task_id')
+                if isinstance(task_id, str):
+                    task = repository.get_task(UUID(task_id))
+                    if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+                        repository.update_task(
+                            task.task_id,
+                            TaskStatus.CANCELLED,
+                            task.progress,
+                            'Cancelled by user',
+                        )
+            if cancelled.job_type == 'document_ingest':
+                document_store.reconcile_cancelled_ingestion(
+                    str(cancelled.job_id),
+                    error=INGESTION_CANCELLED_ERROR,
+                    release_unclaimed=not was_terminal or not cancelled.domain_reconciled,
+                    release_failed=not was_terminal,
+                )
+            if not cancelled.domain_reconciled:
+                queue.mark_domain_reconciled(job_id)
         return _response(cancelled)
     except JobNotFoundError as error:
         raise HTTPException(status_code=404, detail='job not found') from error

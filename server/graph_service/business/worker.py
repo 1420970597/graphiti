@@ -21,7 +21,10 @@ from graph_service.business.document_integrity import (
     DocumentIntegrityError,
     validate_document_source,
 )
-from graph_service.business.document_store import DocumentStore
+from graph_service.business.document_store import (
+    INGESTION_CANCELLED_ERROR,
+    DocumentStore,
+)
 from graph_service.business.documents_router import (
     enrich_document_pages_work,
     get_document_store,
@@ -628,22 +631,10 @@ class BusinessJobWorker:
             except (KeyError, ValueError):
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
         elif job.job_type == 'document_ingest':
-            if job.lease_token:
-                self.document_store.set_ingest_status(
-                    job.payload['document_id'],
-                    'failed',
-                    'Ingestion cancelled by user',
-                    expected_job_id=str(job.job_id),
-                    expected_lease_token=job.lease_token,
-                    allow_cancelled_lease=True,
-                )
-            else:
-                self.document_store.set_ingest_status(
-                    job.payload['document_id'],
-                    'failed',
-                    'Ingestion cancelled by user',
-                    only_if_unclaimed=True,
-                )
+            self.document_store.reconcile_cancelled_ingestion(
+                str(job.job_id),
+                error=INGESTION_CANCELLED_ERROR,
+            )
 
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
         if job.job_type != 'dataset_generation':

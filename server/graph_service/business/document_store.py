@@ -40,6 +40,7 @@ from graph_service.business.graph_extraction_profiles import (
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 
 SUPPORTED_CHUNKING_STRATEGY_VERSIONS: tuple[str, ...] = get_args(ChunkingStrategyVersion)
+INGESTION_CANCELLED_ERROR = 'Ingestion cancelled by user'
 
 
 def resolve_chunking_strategy_version(
@@ -1100,14 +1101,54 @@ class DocumentStore:
     ) -> StoredDocument | None:
         """Release a processing document only when this failed job still owns it."""
 
+        return self._reconcile_terminal_ingestion(
+            job_id,
+            expected_status='failed',
+            error=error,
+            release_unclaimed=False,
+            release_failed=False,
+        )
+
+    def reconcile_cancelled_ingestion(
+        self,
+        job_id: str,
+        *,
+        error: str = INGESTION_CANCELLED_ERROR,
+        release_unclaimed: bool = True,
+        release_failed: bool = False,
+    ) -> StoredDocument | None:
+        """Release a cancelled ingestion job's document without overwriting later work."""
+
+        return self._reconcile_terminal_ingestion(
+            job_id,
+            expected_status='cancelled',
+            error=error,
+            release_unclaimed=release_unclaimed,
+            release_failed=release_failed,
+        )
+
+    def _reconcile_terminal_ingestion(
+        self,
+        job_id: str,
+        *,
+        expected_status: Literal['failed', 'cancelled'],
+        error: str,
+        release_unclaimed: bool,
+        release_failed: bool,
+    ) -> StoredDocument | None:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 job = self._connection.execute(
-                    'SELECT job_type, status, payload FROM business_jobs WHERE job_id = ?',
+                    'SELECT job_type, status, payload, lease_token '
+                    'FROM business_jobs WHERE job_id = ?',
                     (job_id,),
                 ).fetchone()
-                if job is None or job['job_type'] != 'document_ingest' or job['status'] != 'failed':
+                if (
+                    job is None
+                    or job['job_type'] != 'document_ingest'
+                    or job['status'] != expected_status
+                ):
                     self._connection.commit()
                     return None
                 try:
@@ -1147,11 +1188,38 @@ class DocumentStore:
                     document.document_id != document_id
                     or document.group_id != graph_scope
                     or document.corpus_id != corpus_id
-                    or document.ingest_status != 'processing'
-                    or document.ingest_job_id != job_id
                 ):
                     self._connection.commit()
                     return None
+                if document.ingest_status == 'processing':
+                    if document.ingest_job_id != job_id:
+                        self._connection.commit()
+                        return None
+                else:
+                    allowed_unclaimed = {'not_started'}
+                    if release_failed:
+                        allowed_unclaimed.add('failed')
+                    if (
+                        not release_unclaimed
+                        or job['lease_token'] is not None
+                        or document.ingest_status not in allowed_unclaimed
+                        or document.ingest_job_id is not None
+                        or document.ingest_lease_token is not None
+                    ):
+                        self._connection.commit()
+                        return None
+                    if 'source_snapshot_sha256' in payload:
+                        try:
+                            validate_document_source(
+                                document,
+                                requested_document_id=document_id,
+                                expected_source_snapshot_sha256=payload.get(
+                                    'source_snapshot_sha256'
+                                ),
+                            )
+                        except DocumentIntegrityError:
+                            self._connection.commit()
+                            return None
                 updated = document.model_copy(
                     update={
                         'ingest_status': 'failed',
