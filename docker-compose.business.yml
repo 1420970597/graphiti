@@ -25,7 +25,7 @@ services:
       BUSINESS_GRAPH_INGESTION_STATE_PATH: ${BUSINESS_GRAPH_INGESTION_STATE_PATH:-}
       BUSINESS_GRAPH_INGESTION_WINDOW: ${BUSINESS_GRAPH_INGESTION_WINDOW:-4}
       BUSINESS_STORAGE_PATH: /data/documents
-      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-unknown}
+      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-}
       BUSINESS_TRUST_PROXY_HEADERS: "true"
     volumes:
       - business_data:/data
@@ -75,10 +75,12 @@ services:
       BUSINESS_STORAGE_PATH: /data/documents
       BUSINESS_WORKER_CONCURRENCY: ${BUSINESS_WORKER_CONCURRENCY:-4}
       BUSINESS_PAGE_ENRICHMENT_CONCURRENCY: ${BUSINESS_PAGE_ENRICHMENT_CONCURRENCY:-2}
-      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-unknown}
+      BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-}
     volumes:
       - business_data:/data
     depends_on:
+      business-api:
+        condition: service_healthy
       neo4j:
         condition: service_healthy
     command: ["python", "-m", "graph_service.business.worker"]
@@ -87,6 +89,7 @@ services:
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
+      - provider_egress
       - graph
     security_opt:
       - no-new-privileges:true
@@ -156,6 +159,8 @@ services:
 
 networks:
   application:
+  provider_egress:
+    driver: bridge
   graph:
     internal: true
 
