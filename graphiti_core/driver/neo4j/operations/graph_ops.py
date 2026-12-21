@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import asyncio
 import logging
 from typing import LiteralString
 
@@ -24,7 +25,7 @@ from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.driver.operations.graph_ops import GraphMaintenanceOperations
 from graphiti_core.driver.query_executor import QueryExecutor
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
-from graphiti_core.helpers import semaphore_gather
+from graphiti_core.helpers import DEFAULT_SEMAPHORE_LIMIT
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +43,13 @@ class Neo4jGraphMaintenanceOperations(GraphMaintenanceOperations):
         fulltext_indices = get_fulltext_indices(GraphProvider.NEO4J)
         index_queries = range_indices + fulltext_indices
 
-        await semaphore_gather(
-            *[self._execute_index_query(executor, query) for query in index_queries]
-        )
+        index_semaphore = asyncio.Semaphore(DEFAULT_SEMAPHORE_LIMIT)
+
+        async def execute_index_query(query: LiteralString) -> EagerResult | None:
+            async with index_semaphore:
+                return await self._execute_index_query(executor, query)
+
+        await asyncio.gather(*(execute_index_query(query) for query in index_queries))
 
     async def _execute_index_query(
         self,
