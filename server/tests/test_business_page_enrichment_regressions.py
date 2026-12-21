@@ -14,6 +14,7 @@ from business_core.documents import (
     PageContent,
     build_document_integrity_report,
     chunk_source_blocks,
+    sha256_bytes,
     source_blocks_from_pages,
 )
 
@@ -90,6 +91,9 @@ def _enrich_page(
     )
 
 
+_ORIGINAL_PDF_BYTES = b'original-pdf'
+
+
 def _new_document(document_id: str, pages: list[PageContent]) -> StoredDocument:
     scope = CorpusScope(
         corpus_id='public-books',
@@ -100,7 +104,7 @@ def _new_document(document_id: str, pages: list[PageContent]) -> StoredDocument:
     manifest = DocumentManifest(
         document_id=document_id,
         file_name=f'{document_id}.pdf',
-        file_sha256='a' * 64,
+        file_sha256=sha256_bytes(_ORIGINAL_PDF_BYTES),
         parser_version='page-enrichment-test-v1',
         chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
         page_count=len(pages),
@@ -130,7 +134,7 @@ def _save_document(store: DocumentStore, document: StoredDocument) -> None:
     saved, created = store.save(document)
     assert created is True
     assert saved.document_id == document.document_id
-    (store.storage_path / document.storage_key).write_bytes(b'original-pdf')
+    (store.storage_path / document.storage_key).write_bytes(_ORIGINAL_PDF_BYTES)
 
 
 def test_concurrent_document_store_initialization_serializes_legacy_migration(
@@ -490,4 +494,75 @@ async def test_page_enrichment_attempt_rebuilds_and_persists_document_once(
     assert [page.image_status for page in completed.pages] == ['completed'] * 3
     assert [page.enrichment_model_id for page in completed.pages] == ['vision-test-model'] * 3
     assert [page.page_number for page in completed.pages] == [1, 2, 3]
+    assert queued.job_id == claimed.job_id
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_worker_rejects_mismatched_stored_pdf_without_page_changes(
+    document_store: DocumentStore,
+    job_queue: SQLiteJobQueue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document_id = 'mismatched-source-document'
+    pages = [
+        PageContent(
+            document_id=document_id,
+            page_number=1,
+            ocr_status='pending',
+            image_status='unresolved',
+        )
+    ]
+    document = _new_document(document_id, pages)
+    _save_document(document_store, document)
+    (document_store.storage_path / document.storage_key).write_bytes(b'other-book-pdf')
+    calls = {'parser': 0, 'enricher': 0}
+
+    class Parser:
+        def __init__(self) -> None:
+            calls['parser'] += 1
+
+    class Enricher:
+        def __init__(self, **kwargs: Any) -> None:
+            calls['enricher'] += 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    queued = job_queue.enqueue(
+        'page_enrichment',
+        {
+            'document_id': document_id,
+            'corpus_id': 'public-books',
+            'graph_scope': 'public-books-graph',
+            'page_numbers': [1],
+        },
+    )
+    claimed = job_queue.claim_next('mismatch-test-worker')
+    assert claimed is not None
+    lease_token = claimed.lease_token
+    assert lease_token is not None
+    before = document_store.get(document_id)
+    assert before is not None
+
+    with pytest.raises(ValueError) as error:
+        await enrich_document_pages_work(
+            document_id,
+            [1],
+            document_store,
+            model_id='vision-test-model',
+            api_key='test-key',
+            base_url=None,
+            job_id=str(claimed.job_id),
+            lease_token=lease_token,
+            page_concurrency=1,
+            check_cancelled=lambda: job_queue.check_cancelled(claimed.job_id, lease_token),
+            on_progress=lambda _stage, _value, _detail: None,
+        )
+
+    assert document_store.get(document_id) == before
+    assert calls == {'parser': 0, 'enricher': 0}
+    message = str(error.value)
+    assert 'stored PDF' in message
+    assert document.file_sha256 not in message
+    assert 'other-book-pdf' not in message
+    assert 'original-pdf' not in message
     assert queued.job_id == claimed.job_id

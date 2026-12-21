@@ -35,6 +35,7 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import (
     DocumentIngestionResult,
+    enrich_document_pages_work,
     get_document_store,
     ingest_document_work,
 )
@@ -372,9 +373,174 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     page_image = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/1/image')
     assert page_image.status_code == 200
     assert page_image.headers['content-type'] == 'image/png'
+    assert page_image.headers['cache-control'] == 'private, no-store'
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_page_image_rejects_stored_pdf_not_matching_registered_digest(client, document_store):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _text_pdf(), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    replacement = _blank_pdf()
+    assert sha256_bytes(replacement) != document.file_sha256
+    (document_store.storage_path / document.storage_key).write_bytes(replacement)
+
+    response = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+
+    assert response.status_code == 409, response.text
+    assert document.file_sha256 not in response.text
+    assert document.storage_key not in response.text
+
+
+@pytest.mark.parametrize('digest', [None, ''])
+@pytest.mark.asyncio
+async def test_page_image_rejects_missing_registered_digest(
+    client, document_store, monkeypatch, digest
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    corrupted = document.model_copy(update={'file_sha256': digest})
+    original_get = document_store.get
+    monkeypatch.setattr(
+        document_store,
+        'get',
+        lambda requested_id: corrupted
+        if requested_id == document_id
+        else original_get(requested_id),
+    )
+
+    response = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+
+    assert response.status_code == 409, response.text
+    assert document.storage_key not in response.text
+
+
+@pytest.mark.parametrize('digest', [None, ''])
+@pytest.mark.asyncio
+async def test_batch_page_enrichment_worker_rejects_missing_registered_digest(
+    client, document_store, monkeypatch, digest
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    corrupted = document.model_copy(update={'file_sha256': digest})
+    original_get = document_store.get
+    monkeypatch.setattr(
+        document_store,
+        'get',
+        lambda requested_id: corrupted
+        if requested_id == document_id
+        else original_get(requested_id),
+    )
+    calls = {'parser': 0, 'enricher': 0}
+
+    class Parser:
+        def __init__(self):
+            calls['parser'] += 1
+            raise RuntimeError('parser must not run without a registered source digest')
+
+    class Enricher:
+        def __init__(self, **_kwargs):
+            calls['enricher'] += 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    with pytest.raises(ValueError, match='stored PDF'):
+        await enrich_document_pages_work(
+            document_id,
+            [1],
+            document_store,
+            model_id='vision-test-model',
+            api_key='test-key',
+            base_url=None,
+            job_id='missing-digest-job',
+            lease_token='missing-digest-lease',
+            page_concurrency=1,
+            check_cancelled=lambda: None,
+            on_progress=lambda _stage, _progress, _detail: None,
+        )
+
+    assert calls == {'parser': 0, 'enricher': 0}
+
+
+@pytest.mark.asyncio
+async def test_page_image_rejects_misbound_document_record_after_scope(client, document_store):
+    original = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _text_pdf(), 'application/pdf')},
+    )
+    other = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('other.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    assert original.status_code == 201, original.text
+    assert other.status_code == 201, other.text
+    requested_id = original.json()['document_id']
+    other_document = document_store.get(other.json()['document_id'])
+    assert other_document is not None
+    _misbind_stored_document(document_store, requested_id, other_document)
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='wrong-corpus-reader',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'other-corpus'},
+        graph_scopes={'public-books-graph'},
+    )
+    denied = await client.get(f'/api/v1/documents/{requested_id}/pages/1/image')
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    response = await client.get(f'/api/v1/documents/{requested_id}/pages/1/image')
+
+    assert denied.status_code == 403
+    assert response.status_code == 409, response.text
+    assert other_document.file_sha256 not in response.text
+    assert other_document.storage_key not in response.text
 
 
 @pytest.mark.asyncio
@@ -423,6 +589,257 @@ async def test_document_chunk_endpoint_returns_full_authorized_source_chunk(clie
             json={'chunk_ids': [chunks[0]['chunk_id']]},
         )
         assert denied.status_code == 403
+
+
+def _stored_document_payload(document_store, document_id: str) -> str:
+    return document_store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?',
+        (document_id,),
+    ).fetchone()['payload']
+
+
+def _misbind_stored_document(document_store, document_id: str, document: StoredDocument) -> None:
+    document_store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (document.model_dump_json(), document_id),
+    )
+    document_store._connection.commit()
+
+
+@pytest.mark.asyncio
+async def test_document_chunk_lookup_rejects_misbound_document_record_after_scope(
+    client, document_store
+):
+    first = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('first-evidence.txt', 'First source text. ' * 100, 'text/plain')},
+    )
+    second = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={
+            'file': (
+                'second-evidence.txt',
+                'RESTRICTED_MISBOUND_TEXT_91c2 ' * 100,
+                'text/plain',
+            )
+        },
+    )
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    requested_id = first.json()['document_id']
+    other = document_store.get(second.json()['document_id'])
+    assert other is not None
+    _misbind_stored_document(document_store, requested_id, other)
+    payload_before = _stored_document_payload(document_store, requested_id)
+    requested_ids = [chunk.chunk_id for chunk in other.chunks]
+
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='wrong-graph-reader',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'public-books'},
+        graph_scopes={'other-graph'},
+    )
+    denied = await client.post(
+        f'/api/v1/documents/{requested_id}/chunks/lookup',
+        json={'chunk_ids': requested_ids},
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    response = await client.post(
+        f'/api/v1/documents/{requested_id}/chunks/lookup',
+        json={'chunk_ids': requested_ids},
+    )
+
+    assert denied.status_code == 403
+    assert response.status_code == 409, response.text
+    assert 'RESTRICTED_MISBOUND_TEXT_91c2' not in response.text
+    assert _stored_document_payload(document_store, requested_id) == payload_before
+
+
+@pytest.mark.asyncio
+async def test_document_chunk_lookup_preserves_order_for_legacy_text_document(
+    client, document_store
+):
+    source_text = (
+        'The cited source continues beyond the short search preview. 证据摘录持续保留。 ' * 100
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('legacy-evidence.txt', source_text, 'text/plain')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    assert len(document.chunks) > 1
+    legacy = document.model_copy(
+        update={
+            'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION,
+            'chunks': [
+                chunk.model_copy(
+                    update={'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION}
+                )
+                for chunk in document.chunks
+            ],
+        }
+    )
+    document_store.update(legacy)
+    payload_before = _stored_document_payload(document_store, document_id)
+    requested_ids = [chunk.chunk_id for chunk in reversed(legacy.chunks)]
+
+    response = await client.post(
+        f'/api/v1/documents/{document_id}/chunks/lookup',
+        json={'chunk_ids': requested_ids},
+    )
+
+    assert response.status_code == 200, response.text
+    returned = response.json()
+    assert [chunk['chunk_id'] for chunk in returned] == requested_ids
+    assert [chunk['text'] for chunk in returned] == [
+        chunk.text for chunk in reversed(legacy.chunks)
+    ]
+    assert [chunk['text_sha256'] for chunk in returned] == [
+        chunk.text_sha256 for chunk in reversed(legacy.chunks)
+    ]
+    assert _stored_document_payload(document_store, document_id) == payload_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'corruption',
+    [
+        'digest',
+        'document_id',
+        'corpus_id',
+        'group_id',
+        'blank_text',
+        'duplicate_chunk_id',
+    ],
+)
+async def test_document_chunk_lookup_rejects_corrupted_stored_chunks(
+    client, document_store, corruption
+):
+    source_text = 'RESTRICTED_SOURCE_TEXT_7f3a ' * 200
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('corrupted-evidence.txt', source_text, 'text/plain')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    assert len(document.chunks) > 1
+    first, second = document.chunks[0], document.chunks[1]
+    if corruption == 'duplicate_chunk_id':
+        replacement = second.model_copy(update={'chunk_id': first.chunk_id})
+        chunks = [first, replacement, *document.chunks[2:]]
+        requested_ids = [first.chunk_id]
+    else:
+        updates = {
+            'digest': {'text_sha256': '0' * 64},
+            'document_id': {'document_id': 'other-document'},
+            'corpus_id': {'corpus_id': 'other-corpus'},
+            'group_id': {'group_id': 'other-graph'},
+            'blank_text': {
+                'text': ' \n\t ',
+                'text_sha256': sha256_bytes(b' \n\t '),
+            },
+        }[corruption]
+        chunks = [first.model_copy(update=updates), *document.chunks[1:]]
+        requested_ids = [second.chunk_id, first.chunk_id]
+    document_store.update(document.model_copy(update={'chunks': chunks}))
+    payload_before = _stored_document_payload(document_store, document_id)
+
+    response = await client.post(
+        f'/api/v1/documents/{document_id}/chunks/lookup',
+        json={'chunk_ids': requested_ids},
+    )
+
+    assert response.status_code == 409, response.text
+    assert 'RESTRICTED_SOURCE_TEXT_7f3a' not in response.text
+    assert _stored_document_payload(document_store, document_id) == payload_before
+
+
+@pytest.mark.asyncio
+async def test_document_chunk_lookup_checks_not_found_and_scope_before_integrity(
+    client, document_store
+):
+    source_text = 'RESTRICTED_SOURCE_TEXT_7f3a ' * 100
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('scoped-evidence.txt', source_text, 'text/plain')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    document = document_store.get(document_id)
+    assert document is not None
+    first = document.chunks[0]
+    document_store.update(
+        document.model_copy(
+            update={
+                'chunks': [
+                    first.model_copy(update={'text_sha256': '0' * 64}),
+                    *document.chunks[1:],
+                ]
+            }
+        )
+    )
+
+    missing_document = await client.post(
+        '/api/v1/documents/missing-document/chunks/lookup',
+        json={'chunk_ids': [first.chunk_id]},
+    )
+    missing_chunk = await client.post(
+        f'/api/v1/documents/{document_id}/chunks/lookup',
+        json={'chunk_ids': ['missing-chunk']},
+    )
+
+    assert missing_document.status_code == 404
+    assert missing_chunk.status_code == 404
+    for corpus_ids, graph_scopes in [
+        ({'other-books'}, {'public-books-graph'}),
+        ({'public-books'}, {'other-books-graph'}),
+    ]:
+        app.dependency_overrides[get_business_principal] = (
+            lambda c=corpus_ids, g=graph_scopes: BusinessPrincipal(
+                subject='out-of-scope-reader',
+                roles={BusinessRole.READ_ONLY},
+                corpus_ids=c,
+                graph_scopes=g,
+            )
+        )
+        denied = await client.post(
+            f'/api/v1/documents/{document_id}/chunks/lookup',
+            json={'chunk_ids': [first.chunk_id]},
+        )
+        assert denied.status_code == 403
+        assert 'RESTRICTED_SOURCE_TEXT_7f3a' not in denied.text
 
 
 @pytest.mark.asyncio
@@ -1049,6 +1466,308 @@ async def test_document_operations_enforce_corpus_and_graph_assignments(client, 
     assert denied_corpus_adoption.status_code == 403
     assert denied_role_preview.status_code == 403
     assert denied_role_adoption.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_checks_stored_pdf_digest_before_parsing_or_model(
+    client, document_store, monkeypatch
+):
+    calls = {'parse': 0, 'enrich': 0}
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            calls['parse'] += 1
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            calls['enrich'] += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='completed',
+                image_description='Diagram.',
+                enrichment_model_id=self.model_id,
+            )
+
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            model_name='vision-test-model',
+            openai_api_key='test-key',
+            openai_base_url='https://example.invalid/v1',
+        ),
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    before = document_store.get(document_id)
+    assert before is not None
+    replacement = _text_pdf()
+    assert sha256_bytes(replacement) != before.file_sha256
+    (document_store.storage_path / before.storage_key).write_bytes(replacement)
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    response = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
+
+    assert response.status_code == 409, response.text
+    assert calls == {'parse': 0, 'enrich': 0}
+    assert document_store.get(document_id) == before
+    assert before.file_sha256 not in response.text
+    assert before.storage_key not in response.text
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_rejects_misbound_document_record_after_scope(
+    client, document_store, monkeypatch
+):
+    calls = {'parse': 0, 'enrich': 0}
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            calls['parse'] += 1
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            calls['enrich'] += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='completed',
+                image_description='Diagram.',
+                enrichment_model_id=self.model_id,
+            )
+
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            model_name='vision-test-model',
+            openai_api_key='test-key',
+            openai_base_url='https://example.invalid/v1',
+        ),
+    )
+    original = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    other = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('other.pdf', _text_pdf(), 'application/pdf')},
+    )
+    assert original.status_code == 201, original.text
+    assert other.status_code == 201, other.text
+    requested_id = original.json()['document_id']
+    other_document = document_store.get(other.json()['document_id'])
+    assert other_document is not None
+    _misbind_stored_document(document_store, requested_id, other_document)
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    payload_before = _stored_document_payload(document_store, requested_id)
+
+    response = await client.post(f'/api/v1/documents/{requested_id}/pages/1/enrich')
+
+    assert response.status_code == 409, response.text
+    assert calls == {'parse': 0, 'enrich': 0}
+    assert _stored_document_payload(document_store, requested_id) == payload_before
+    assert other_document.file_sha256 not in response.text
+    assert other_document.storage_key not in response.text
+
+
+@pytest.mark.asyncio
+async def test_batch_page_enrichment_rejects_misbound_document_record(
+    client, document_store, monkeypatch
+):
+    calls = {'parser': 0, 'enricher': 0, 'parse': 0, 'enrich': 0}
+
+    class Parser:
+        def __init__(self):
+            calls['parser'] += 1
+
+        def render_page(self, pdf_bytes, page_number):
+            calls['parse'] += 1
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            calls['enricher'] += 1
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            calls['enrich'] += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='completed',
+                image_description='Diagram.',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url=None,
+        business_page_enrichment_concurrency=1,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    original = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    other = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('other.pdf', _text_pdf(), 'application/pdf')},
+    )
+    assert original.status_code == 201, original.text
+    assert other.status_code == 201, other.text
+    requested_id = original.json()['document_id']
+    other_document = document_store.get(other.json()['document_id'])
+    assert other_document is not None
+    _misbind_stored_document(document_store, requested_id, other_document)
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    payload_before = _stored_document_payload(document_store, requested_id)
+
+    queued = await client.post(f'/api/v1/documents/{requested_id}/page-enrichment-jobs', json={})
+    with pytest.raises(ValueError, match='identity'):
+        await enrich_document_pages_work(
+            requested_id,
+            [1],
+            document_store,
+            model_id='vision-test-model',
+            api_key='test-key',
+            base_url=None,
+            job_id='misbound-job',
+            lease_token='misbound-lease',
+            page_concurrency=1,
+            check_cancelled=lambda: None,
+            on_progress=lambda _stage, _progress, _detail: None,
+        )
+
+    assert queued.status_code == 409, queued.text
+    assert _stored_document_payload(document_store, requested_id) == payload_before
+    assert calls == {'parser': 0, 'enricher': 0, 'parse': 0, 'enrich': 0}
+
+
+@pytest.mark.asyncio
+async def test_batch_page_enrichment_rechecks_misbound_document_record_per_page(
+    client, document_store, monkeypatch
+):
+    calls = {'parse': 0, 'enrich': 0}
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            calls['parse'] += 1
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            calls['enrich'] += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='completed',
+                image_description='Diagram.',
+                enrichment_model_id=self.model_id,
+            )
+
+    original = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('original.pdf', _blank_pdf(), 'application/pdf')},
+    )
+    other = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('other.pdf', _text_pdf(), 'application/pdf')},
+    )
+    assert original.status_code == 201, original.text
+    assert other.status_code == 201, other.text
+    requested_id = original.json()['document_id']
+    other_document = document_store.get(other.json()['document_id'])
+    assert other_document is not None
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    corrupted = {'done': False}
+
+    def check_cancelled() -> None:
+        if not corrupted['done']:
+            corrupted['done'] = True
+            _misbind_stored_document(document_store, requested_id, other_document)
+
+    with pytest.raises(ValueError, match='identity'):
+        await enrich_document_pages_work(
+            requested_id,
+            [1],
+            document_store,
+            model_id='vision-test-model',
+            api_key='test-key',
+            base_url=None,
+            job_id='rebound-job',
+            lease_token='rebound-lease',
+            page_concurrency=1,
+            check_cancelled=check_cancelled,
+            on_progress=lambda _stage, _progress, _detail: None,
+        )
+
+    assert corrupted['done'] is True
+    assert calls == {'parse': 0, 'enrich': 0}
 
 
 @pytest.mark.asyncio

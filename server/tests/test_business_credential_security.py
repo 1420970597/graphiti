@@ -7,7 +7,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from business_core.documents import PageContent
+from business_core.documents import PageContent, sha256_bytes
 from fastapi import HTTPException
 from pydantic import SecretStr
 
@@ -417,6 +417,7 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         ingest_status='not_started',
         page_count=1,
         pages=[page],
+        file_sha256=sha256_bytes(b'pdf'),
     )
     repository = SimpleNamespace(
         get=lambda _document_id: document,
@@ -428,11 +429,15 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         def render_page(self, _pdf, _page_number):
             return 'source text', b'png', False
 
+    enrich_calls = 0
+
     class FailingEnricher:
         def __init__(self, **_kwargs):
             pass
 
         def enrich(self, **_kwargs):
+            nonlocal enrich_calls
+            enrich_calls += 1
             raise RuntimeError(f'provider echoed {GENERATION_SECRET}')
 
     monkeypatch.setattr(documents_router, 'get_settings', lambda: _settings())
@@ -443,6 +448,7 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         await enrich_document_page('book-1', 1, cast(Any, repository), _principal())
 
     assert caught.value.status_code == 502
+    assert enrich_calls == 1
     _assert_no_credentials(str(caught.value.detail))
 
 

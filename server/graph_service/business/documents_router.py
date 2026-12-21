@@ -208,6 +208,52 @@ def get_document_store() -> DocumentStore:
 DocumentStoreDep = Annotated[DocumentStore, Depends(get_document_store)]
 
 
+class _StoredPdfMissingError(ValueError):
+    """The stored original PDF is not available."""
+
+
+class _StoredPdfIntegrityError(ValueError):
+    """The stored original PDF no longer matches its registered digest."""
+
+
+class _StoredDocumentIdentityError(ValueError):
+    """The stored document record does not match the requested document."""
+
+
+def _require_matching_document_id(document: StoredDocument, document_id: str) -> None:
+    if document.document_id != document_id:
+        raise _StoredDocumentIdentityError(
+            'stored document identity does not match the requested document'
+        )
+
+
+def _ensure_matching_document_id(document: StoredDocument, document_id: str) -> None:
+    try:
+        _require_matching_document_id(document, document_id)
+    except _StoredDocumentIdentityError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _read_verified_pdf_bytes(repository: DocumentStore, document: StoredDocument) -> bytes:
+    """Read the stored original and verify it still matches its registered digest."""
+    pdf_bytes = repository.read_pdf(document.document_id)
+    if pdf_bytes is None:
+        raise _StoredPdfMissingError('stored PDF is missing')
+    expected_digest = getattr(document, 'file_sha256', None)
+    if not expected_digest or sha256_bytes(pdf_bytes) != expected_digest:
+        raise _StoredPdfIntegrityError('stored PDF does not match the registered source digest')
+    return pdf_bytes
+
+
+async def _read_verified_pdf(repository: DocumentStore, document: StoredDocument) -> bytes:
+    try:
+        return await run_in_threadpool(_read_verified_pdf_bytes, repository, document)
+    except _StoredPdfMissingError as error:
+        raise HTTPException(status_code=410, detail=str(error)) from error
+    except _StoredPdfIntegrityError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 def _summary(document: StoredDocument) -> DocumentSummary:
     unresolved = [
         page.page_number
@@ -439,10 +485,36 @@ async def get_document_chunks(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
-    chunks_by_id = {chunk.chunk_id: chunk for chunk in document.chunks}
-    chunks = [chunks_by_id[chunk_id] for chunk_id in request.chunk_ids if chunk_id in chunks_by_id]
-    if len(chunks) != len(request.chunk_ids):
-        raise HTTPException(status_code=404, detail='one or more document chunks not found')
+    _ensure_matching_document_id(document, document_id)
+    matches_by_id: dict[str, list[DocumentChunk]] = {}
+    for chunk in document.chunks:
+        matches_by_id.setdefault(chunk.chunk_id, []).append(chunk)
+    matches: list[list[DocumentChunk]] = []
+    for chunk_id in request.chunk_ids:
+        candidates = matches_by_id.get(chunk_id)
+        if not candidates:
+            raise HTTPException(status_code=404, detail='one or more document chunks not found')
+        matches.append(candidates)
+    chunks: list[DocumentChunk] = []
+    integrity_detail = 'stored document chunks failed source integrity validation'
+    for candidates in matches:
+        if len(candidates) != 1:
+            raise HTTPException(status_code=409, detail=integrity_detail)
+        chunk = candidates[0]
+        if (
+            chunk.document_id != document.document_id
+            or chunk.corpus_id != document.corpus_id
+            or chunk.group_id != document.group_id
+            or not chunk.text.strip()
+        ):
+            raise HTTPException(status_code=409, detail=integrity_detail)
+        try:
+            text_digest = sha256_bytes(chunk.text.encode('utf-8'))
+        except UnicodeEncodeError as error:
+            raise HTTPException(status_code=409, detail=integrity_detail) from error
+        if text_digest != chunk.text_sha256:
+            raise HTTPException(status_code=409, detail=integrity_detail)
+        chunks.append(chunk)
     return chunks
 
 
@@ -545,13 +617,12 @@ async def get_document_page_image(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id)
     if document.source_format != 'pdf':
         raise HTTPException(status_code=404, detail='page images are only available for PDF files')
     if page_number < 1 or page_number > document.page_count:
         raise HTTPException(status_code=404, detail='PDF page not found')
-    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
-    if pdf_bytes is None:
-        raise HTTPException(status_code=410, detail='stored PDF is missing')
+    pdf_bytes = await _read_verified_pdf(repository, document)
     try:
         _, page_png, _ = await run_in_threadpool(
             PyMuPdfPageParser().render_page, pdf_bytes, page_number
@@ -563,7 +634,7 @@ async def get_document_page_image(
     return Response(
         content=page_png,
         media_type='image/png',
-        headers={'Cache-Control': 'private, max-age=300'},
+        headers={'Cache-Control': 'private, no-store'},
     )
 
 
@@ -583,6 +654,7 @@ async def enrich_document_page(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id)
     if document.source_format != 'pdf':
         raise HTTPException(
             status_code=422, detail='page enrichment is only available for PDF files'
@@ -598,9 +670,7 @@ async def enrich_document_page(
     settings = get_settings()
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for page enrichment')
-    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
-    if pdf_bytes is None:
-        raise HTTPException(status_code=410, detail='stored PDF is missing')
+    pdf_bytes = await _read_verified_pdf(repository, document)
 
     try:
         parser = PyMuPdfPageParser()
@@ -673,6 +743,7 @@ async def create_page_enrichment_job(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id)
     if document.source_format != 'pdf':
         raise HTTPException(
             status_code=422, detail='page enrichment is only available for PDF files'
@@ -748,6 +819,7 @@ async def enrich_document_pages_work(
     document = repository.get(document_id)
     if document is None:
         raise ValueError('document not found')
+    _require_matching_document_id(document, document_id)
     if document.ingest_status != 'not_started':
         raise ValueError('page enrichment is only allowed before graph ingestion starts')
     selected_pages = page_numbers or [
@@ -756,9 +828,10 @@ async def enrich_document_pages_work(
     if any(page_number < 1 or page_number > document.page_count for page_number in selected_pages):
         raise ValueError('page number is outside the document range')
 
-    pdf_bytes = await run_in_threadpool(repository.read_pdf, document_id)
-    if pdf_bytes is None:
-        raise ValueError('stored PDF is missing')
+    try:
+        pdf_bytes = await run_in_threadpool(_read_verified_pdf_bytes, repository, document)
+    except (_StoredPdfMissingError, _StoredPdfIntegrityError) as error:
+        raise ValueError(str(error)) from error
     parser = PyMuPdfPageParser()
     enricher = OpenAICompatiblePageEnricher(
         api_key=api_key,
@@ -772,6 +845,7 @@ async def enrich_document_pages_work(
         current_document = repository.get(document_id)
         if current_document is None or current_document.ingest_status != 'not_started':
             raise ValueError('document is unavailable for page enrichment')
+        _require_matching_document_id(current_document, document_id)
         previous_page = current_document.pages[page_number - 1]
         if not page_needs_enrichment(previous_page):
             return _PageEnrichmentOutcome(page_number=page_number, state='skipped')
