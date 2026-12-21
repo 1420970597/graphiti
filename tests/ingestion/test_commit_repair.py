@@ -104,6 +104,30 @@ async def test_c1_retry_applies_the_stored_final_change_set(monkeypatch):
     h.llm.assert_not_awaited()
 
 
+async def test_c1_retry_keeps_the_resolution_records_of_the_stored_final_change_set(monkeypatch):
+    clock = FakeClock()
+    h = Harness(monkeypatch, clock=clock)
+    unit = await h.admit('u1')
+    change_set = await h.analyze(
+        unit,
+        create_nodes=[make_node('a1', 'Acme')],
+        node_resolutions={'a1': 'a1'},
+        seen_node_candidates={'a1': ['s0']},
+        seen_duplicate_candidates={'e1': ['e0']},
+    )
+    turn = await h.store.begin_commit(GROUP, unit.seq, h.config.lease_seconds)
+    await h.store.save_final(GROUP, unit.seq, turn.fence, change_set.to_bytes())
+    clock.advance(h.config.lease_seconds + 1)
+
+    result = await h.commit(unit, change_set)
+
+    assert result.report['retry'] == 1
+    assert result.change_set.node_resolutions == {'a1': 'a1'}
+    assert result.change_set.seen_node_candidates == {'a1': ['s0']}
+    assert result.change_set.seen_duplicate_candidates == {'e1': ['e0']}
+    h.llm.assert_not_awaited()
+
+
 # --- C3 --------------------------------------------------------------------------
 
 
@@ -390,6 +414,99 @@ async def test_c3_a_label_that_the_analysis_saw_does_not_make_a_collision(monkey
 
     assert result_2.report['node.collided'] == 0
     h.llm.assert_not_awaited()
+
+
+async def test_c3_repair_records_new_candidates_and_final_node_ownership(monkeypatch):
+    h = Harness(monkeypatch)
+    h.graph.add(make_node('s1', 'Acme'))
+    unit = await h.admit('u1')
+    change_set = await h.analyze(
+        unit,
+        create_nodes=[make_node('a2', 'Acme'), make_node('b2', 'Bo', Y)],
+        create_edges=[make_edge('e2', 'a2', 'b2', 'Acme hired Bo', Z)],
+        node_resolutions={'x-original': 'a2', 'a2': 'a2', 'b2': 'b2'},
+        seen_node_candidates={'a2': ['old-candidate'], 'b2': []},
+        seen_duplicate_candidates={'e2': ['old-edge']},
+    )
+
+    result = await h.commit(unit, change_set)
+
+    final = result.change_set
+    assert final.uuid_map == {'a2': 's1'}
+    assert final.node_resolutions == {
+        'x-original': 's1',
+        'a2': 's1',
+        'b2': 'b2',
+    }
+    assert final.seen_node_candidates == {
+        'a2': ['old-candidate', 's1'],
+        'b2': [],
+    }
+    # The edge keeps its own mapping and the existing duplicate candidates.
+    assert final.seen_duplicate_candidates == {'e2': ['old-edge']}
+    assert h.graph.edges['e2'].source_node_uuid == 's1'
+    assert h.graph.edges['e2'].target_node_uuid == 'b2'
+    stored = ChangeSet.from_bytes(h.store._groups[GROUP].units[unit.seq].payload)
+    assert stored.node_resolutions == final.node_resolutions
+    assert stored.seen_node_candidates == final.seen_node_candidates
+
+
+async def test_c3_repair_records_a_new_candidate_when_the_model_keeps_the_node(monkeypatch):
+    h = Harness(monkeypatch)
+    h.graph.add(make_node('s1', 'Zenith Corporation'))
+    use_llm(
+        h,
+        {'entity_resolutions': [{'id': 0, 'name': 'Zenith GmbH', 'duplicate_candidate_id': -1}]},
+    )
+    unit = await h.admit('u1')
+    change_set = await h.analyze(
+        unit,
+        create_nodes=[make_node('a1', 'Zenith GmbH', NEAR_X)],
+        node_resolutions={'a1': 'a1'},
+        seen_node_candidates={'a1': ['previous']},
+    )
+
+    result = await h.commit(unit, change_set)
+
+    assert result.change_set.uuid_map == {}
+    assert result.change_set.node_resolutions == {'a1': 'a1'}
+    assert result.change_set.seen_node_candidates == {'a1': ['previous', 's1']}
+    assert set(h.graph.nodes) == {'s1', 'a1'}
+
+
+async def test_c3_repair_does_not_record_a_candidate_of_another_group(monkeypatch):
+    h = Harness(monkeypatch)
+    other_group = make_node('other-group', 'Acme')
+    other_group.group_id = 'other-group-id'
+    h.graph.add(other_group)
+    unit = await h.admit('u1')
+    change_set = await h.analyze(
+        unit,
+        create_nodes=[make_node('a2', 'Acme')],
+        node_resolutions={'a2': 'a2'},
+        seen_node_candidates={'a2': []},
+    )
+
+    result = await h.commit(unit, change_set)
+
+    assert result.change_set.uuid_map == {}
+    assert result.change_set.node_resolutions == {'a2': 'a2'}
+    assert result.change_set.seen_node_candidates == {'a2': []}
+    assert set(h.graph.nodes) == {'other-group', 'a2'}
+
+
+async def test_c3_repair_of_a_change_set_without_node_resolutions_records_ownership(monkeypatch):
+    h = Harness(monkeypatch)
+    h.graph.add(make_node('s1', 'Acme'))
+    unit = await h.admit('u1')
+    change_set = await h.analyze(unit, create_nodes=[make_node('a2', 'Acme')])
+    assert change_set.node_resolutions == {}
+
+    result = await h.commit(unit, change_set)
+
+    assert result.change_set.uuid_map == {'a2': 's1'}
+    assert result.change_set.node_resolutions == {'a2': 's1'}
+    assert result.change_set.seen_node_candidates == {'a2': ['s1']}
 
 
 # --- C2a -------------------------------------------------------------------------

@@ -104,6 +104,9 @@ class ChangeSet(BaseModel):
     operations: list[Operation] = Field(default_factory=list)
     node_uuids: list[str] = Field(default_factory=list)
     node_first_episode: dict[str, str] = Field(default_factory=dict)
+    # The original extracted node UUID -> the final node UUID of the change set.
+    # An unmerged node maps to itself.
+    node_resolutions: dict[str, str] = Field(default_factory=dict)
     seen_node_candidates: dict[str, list[str]] = Field(default_factory=dict)
     # The labels of each node candidate at the time when the analysis read it.
     seen_node_labels: dict[str, list[str]] = Field(default_factory=dict)
@@ -160,6 +163,7 @@ class ResolutionTrace:
     stored record.
     """
 
+    node_resolutions: dict[str, str] = field(default_factory=dict)
     seen_node_candidates: dict[str, list[str]] = field(default_factory=dict)
     seen_node_labels: dict[str, list[str]] = field(default_factory=dict)
     seen_duplicate_candidates: dict[str, list[str]] = field(default_factory=dict)
@@ -181,7 +185,8 @@ class ResolutionTrace:
             self.seen_node_labels.setdefault(candidate.uuid, list(candidate.labels))
 
     def record_node_resolution(self, extracted_node: EntityNode, resolved_uuid: str) -> None:
-        """Record that an extracted node resolved to a stored node."""
+        """Record the node that an extracted node resolved to, including itself."""
+        self.node_resolutions[extracted_node.uuid] = resolved_uuid
         if resolved_uuid == extracted_node.uuid:
             return
         self.stored_node_uuids.add(resolved_uuid)

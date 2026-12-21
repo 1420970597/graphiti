@@ -77,7 +77,7 @@ from graphiti_core.utils.bulk_utils import (
     update_entity_nodes_tx,
 )
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
-from graphiti_core.utils.maintenance.dedup_helpers import promote_resolved_node
+from graphiti_core.utils.maintenance.dedup_helpers import can_merge_nodes, promote_resolved_node
 from graphiti_core.utils.maintenance.edge_operations import (
     apply_temporal_invalidation,
     build_episodic_edges,
@@ -567,8 +567,11 @@ def _change_set_from_trace(
     unit: AdmittedUnit,
     analysis: AnalysisStart,
     trace: ResolutionTrace,
+    *,
+    node_resolutions: dict[str, str] | None = None,
     **specific: Any,
 ) -> ChangeSet:
+    resolutions = trace.node_resolutions if node_resolutions is None else node_resolutions
     return ChangeSet(
         group_id=unit.group_id,
         unit_id=unit.unit_id,
@@ -576,6 +579,7 @@ def _change_set_from_trace(
         snapshot_seq=analysis.snapshot_seq,
         analysis_started_at=analysis.started_at,
         operations=list(trace.operations),
+        node_resolutions=dict(resolutions),
         seen_node_candidates=trace.seen_node_candidates,
         seen_node_labels=trace.seen_node_labels,
         edges_ended_by_candidate=sorted(trace.ended_by_candidate),
@@ -702,10 +706,14 @@ async def analyze_episode(
             )
 
             nodes = _unique_by_uuid(nodes)
+            # `uuid_map` also has the endpoints that edge extraction materialized
+            # for this episode, including endpoints that matched a node of the episode.
+            node_resolutions = {**trace.node_resolutions, **uuid_map}
             change_set = _change_set_from_trace(
                 unit,
                 analysis,
                 trace,
+                node_resolutions=node_resolutions,
                 episodes=[
                     _written_episode(
                         graphiti,
@@ -721,6 +729,8 @@ async def analyze_episode(
                 node_uuids=[node.uuid for node in nodes],
                 node_first_episode={node.uuid: episode.uuid for node in nodes},
             )
+            for node in change_set.create_nodes:
+                change_set.node_resolutions.setdefault(node.uuid, node.uuid)
             await _save_analysis(store, unit, change_set, clients, span, start)
         except BaseException as error:
             await _fail_unit_on_error(store, group_id, unit.seq, error)
@@ -775,6 +785,9 @@ async def analyze_bulk(
                 trace=trace,
                 identity_properties=identity_properties,
             )
+            # The first pass read the original extracted nodes. The later passes
+            # resolve canonical nodes, so keep the original keys before they change.
+            first_pass_node_resolutions = dict(trace.node_resolutions)
 
             episodic_edges: list[EpisodicEdge] = []
             for episode_uuid, episode_nodes in nodes_by_episode.items():
@@ -830,6 +843,15 @@ async def analyze_bulk(
             for node in nodes:
                 node_first_episode.setdefault(node.uuid, unit.episodes[0].uuid)
 
+            node_resolutions = {
+                original_uuid: final_uuid(resolved_uuid)
+                for original_uuid, resolved_uuid in first_pass_node_resolutions.items()
+            }
+            if not first_pass_node_resolutions:
+                node_resolutions = {
+                    original_uuid: final_uuid(resolved_uuid)
+                    for original_uuid, resolved_uuid in trace.node_resolutions.items()
+                }
             edges_to_save = [*resolved_edges, *invalidated_edges]
             # An extracted edge is a key of the candidate record of the trace.
             created_edge_uuids = set(trace.seen_duplicate_candidates)
@@ -837,6 +859,7 @@ async def analyze_bulk(
                 unit,
                 analysis,
                 trace,
+                node_resolutions=node_resolutions,
                 episodes=[
                     _written_episode(
                         graphiti,
@@ -855,6 +878,8 @@ async def analyze_bulk(
                 node_uuids=[node.uuid for node in nodes],
                 node_first_episode=node_first_episode,
             )
+            for node in change_set.create_nodes:
+                change_set.node_resolutions.setdefault(node.uuid, node.uuid)
             await _save_analysis(store, unit, change_set, clients, span, start)
         except BaseException as error:
             await _fail_unit_on_error(store, group_id, unit.seq, error)
@@ -915,6 +940,24 @@ def _unit_request_scope(
     if unit.clients is not None:
         return unit.group_id, unit.clients.driver, unit.clients
     return graphiti._resolve_request_scope(unit.group_id)
+
+
+def _update_node_resolutions(resolutions: dict[str, str], updates: dict[str, str]) -> None:
+    """Point each original node UUID at the final node UUID after a repair."""
+    if not updates:
+        return
+
+    def final_uuid(node_uuid: str) -> str:
+        seen: set[str] = set()
+        while node_uuid in updates and node_uuid not in seen:
+            seen.add(node_uuid)
+            node_uuid = updates[node_uuid]
+        return node_uuid
+
+    for original_uuid, resolved_uuid in list(resolutions.items()):
+        resolutions[original_uuid] = final_uuid(resolved_uuid)
+    for source_uuid, target_uuid in updates.items():
+        resolutions[source_uuid] = final_uuid(target_uuid)
 
 
 async def _repair_nodes(
@@ -996,6 +1039,23 @@ async def _repair_nodes(
     if not collided:
         return
 
+    # Record the new candidates that the repair actually considered. The existing
+    # candidates of the analysis stay in their order. The eligibility rule is the
+    # one of node resolution, so a candidate of another group or an incompatible
+    # type is not a candidate of this node.
+    for node, candidates in collided:
+        eligible = [
+            candidate
+            for candidate in candidates
+            if can_merge_nodes(node, candidate, entity_types, identity_properties)
+        ]
+        if not eligible:
+            continue
+        seen = final.seen_node_candidates.setdefault(node.uuid, [])
+        for candidate in eligible:
+            if candidate.uuid not in seen:
+                seen.append(candidate.uuid)
+
     context, groups = _group_by_first_episode(
         unit,
         final,
@@ -1004,6 +1064,7 @@ async def _repair_nodes(
     )
 
     merged: dict[str, str] = {}
+    resolution_updates: dict[str, str] = {}
     patches: list[PatchNode] = []
     for episode_uuid, items in groups.items():
         episode, previous_episodes = context[episode_uuid]
@@ -1018,12 +1079,15 @@ async def _repair_nodes(
             identity_properties,
             trace=trace,
         )
+        resolution_updates.update(trace.node_resolutions)
+        resolution_updates.update(uuid_map)
         merged.update({uuid: target for uuid, target in uuid_map.items() if uuid != target})
         patches.extend(
             operation for operation in trace.operations if isinstance(operation, PatchNode)
         )
         report['repair.llm_calls'] += trace.node_llm_calls
 
+    _update_node_resolutions(final.node_resolutions, resolution_updates)
     if not merged:
         return
     final.create_nodes = [node for node in final.create_nodes if node.uuid not in merged]

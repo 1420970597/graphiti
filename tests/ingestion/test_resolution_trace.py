@@ -230,6 +230,7 @@ async def test_node_resolution_trace_records_candidates_and_patch(monkeypatch):
     trace = ResolutionTrace()
     await run_node_resolution(monkeypatch, trace)
 
+    assert trace.node_resolutions == {'x1': 'stored', 'x2': 'x2'}
     assert trace.seen_node_candidates == {'x1': ['stored', 'other'], 'x2': []}
     assert trace.stored_node_uuids == {'stored'}
     # The trace keeps the labels of each candidate at the time of the analysis.
@@ -241,6 +242,76 @@ async def test_node_resolution_trace_records_candidates_and_patch(monkeypatch):
             attributes={'email': 'ana@example.com'},
         )
     ]
+
+
+async def test_analyze_single_records_node_ownership_including_materialized_endpoints(
+    monkeypatch,
+):
+    from graphiti_core import graphiti as graphiti_module
+    from graphiti_core.graphiti import Graphiti
+    from graphiti_core.ingestion import phases
+    from tests.ingestion.ingestion_fixtures import Harness, make_node
+
+    h = Harness(monkeypatch)
+    stored = make_node('stored-ana', 'Ana Lopez')
+    stored_bolt = make_node('stored-bolt', 'Bolt')
+    extracted = [
+        make_node('x-merged', 'Ana Lopez', [0.0, 1.0, 0.0]),
+        make_node('x-new', 'Acme', [0.0, 0.0, 1.0]),
+    ]
+    materialized_existing = make_node('materialized-existing', 'Acme')
+    materialized_new = make_node('materialized-new', 'Bolt')
+    monkeypatch.setattr(phases, 'extract_nodes', AsyncMock(return_value=(extracted, {})))
+
+    async def collect_candidates(clients, nodes, *args, **kwargs):
+        return [
+            [stored] if node.name == 'Ana Lopez' else [stored_bolt] if node.name == 'Bolt' else []
+            for node in nodes
+        ]
+
+    async def extract_edges(
+        clients,
+        episode,
+        extracted_nodes,
+        previous_episodes,
+        edge_type_map,
+        group_id,
+        edge_types,
+        strict_edge_types=False,
+        custom_extraction_instructions=None,
+    ):
+        return [], [materialized_existing, materialized_new]
+
+    async def resolve_extracted_edges(
+        clients, edges, episode, nodes, edge_types, edge_type_map, **kwargs
+    ):
+        assert edges == []
+        return [], [], []
+
+    monkeypatch.setattr(node_ops, 'collect_candidate_nodes', collect_candidates)
+    monkeypatch.setattr(graphiti_module, 'extract_edges', extract_edges)
+    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edges', resolve_extracted_edges)
+    # Use the real single-episode edge resolution and materialized endpoint merge.
+    h.graphiti._merge_materialized_endpoint_nodes = (
+        Graphiti._merge_materialized_endpoint_nodes.__get__(h.graphiti)
+    )
+    h.graphiti._extract_and_resolve_edges = Graphiti._extract_and_resolve_edges.__get__(h.graphiti)
+    unit = await h.admit('u1')
+    change_set = await phases.analyze_episode(h.graphiti, h.store, unit)
+
+    assert change_set.node_resolutions == {
+        'x-merged': 'stored-ana',
+        'x-new': 'x-new',
+        'materialized-existing': 'x-new',
+        'materialized-new': 'stored-bolt',
+    }
+    assert change_set.seen_node_candidates == {
+        'x-merged': ['stored-ana'],
+        'x-new': [],
+        'materialized-new': ['stored-bolt'],
+    }
+    assert [node.uuid for node in change_set.create_nodes] == ['x-new']
+    h.llm.assert_not_awaited()
 
 
 async def test_semantic_search_reuses_name_embeddings_only_when_requested(monkeypatch):

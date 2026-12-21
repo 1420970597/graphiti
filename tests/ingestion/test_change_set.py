@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
+import zlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -94,6 +96,7 @@ def test_change_set_round_trip_keeps_embeddings_and_datetimes():
         ],
         node_uuids=['n1', 'n9'],
         node_first_episode={'n1': 'ep1', 'n9': 'ep1'},
+        node_resolutions={'x': 'n9', 'n1': 'n1'},
         seen_node_candidates={'n1': ['n9']},
         seen_duplicate_candidates={'e1': ['e9']},
         seen_invalidation_candidates={'e1': ['e8']},
@@ -109,6 +112,7 @@ def test_change_set_round_trip_keeps_embeddings_and_datetimes():
     assert isinstance(payload, bytes)
     # `Edge.__eq__` does not compare edges, so the test compares the dumps.
     assert restored.model_dump() == change_set.model_dump()
+    assert restored.node_resolutions == {'x': 'n9', 'n1': 'n1'}
     assert restored.create_nodes[0].name_embedding == [0.1, 0.2, 0.3]
     assert restored.create_edges[0].fact_embedding == [0.4, 0.5]
     assert restored.create_edges[0].valid_at == T0
@@ -120,6 +124,32 @@ def test_change_set_round_trip_keeps_embeddings_and_datetimes():
     ]
     assert list(restored.patches_by_node()) == ['n9']
     assert len(restored.edge_operations()) == 3
+
+
+def test_change_set_loads_old_payload_without_node_resolutions():
+    change_set = ChangeSet(
+        group_id='g',
+        unit_id='u1',
+        seq=1,
+        snapshot_seq=0,
+        analysis_started_at=1.0,
+        operations=[EndEdge(edge_uuid='e1', expired_at=T0)],
+        node_uuids=['n1'],
+        node_first_episode={'n1': 'ep1'},
+        seen_node_candidates={'n1': ['n2']},
+        seen_duplicate_candidates={'e1': ['e2']},
+    )
+    payload = json.loads(change_set.model_dump_json())
+    payload.pop('node_resolutions')
+    old_payload = zlib.compress(json.dumps(payload).encode())
+
+    restored = ChangeSet.from_bytes(old_payload)
+
+    assert restored.node_resolutions == {}
+    assert restored.seen_node_candidates == {'n1': ['n2']}
+    assert restored.seen_duplicate_candidates == {'e1': ['e2']}
+    assert restored.model_dump() == change_set.model_dump()
+    assert ChangeSet.from_bytes(restored.to_bytes()).model_dump() == restored.model_dump()
 
 
 def apply_twice(edge: EntityEdge, operation) -> tuple[bool, bool]:
@@ -249,8 +279,10 @@ def test_trace_records_node_resolution():
     trace = ResolutionTrace()
     trace.record_node_candidates('new', [stored])
     trace.record_node_resolution(extracted, 'new')
+    assert trace.node_resolutions == {'new': 'new'}
     assert trace.operations == []
     trace.record_node_resolution(extracted, 'stored')
+    assert trace.node_resolutions == {'new': 'stored'}
     assert trace.seen_node_candidates == {'new': ['stored']}
     assert trace.stored_node_uuids == {'stored'}
     assert trace.operations == [

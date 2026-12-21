@@ -91,6 +91,11 @@ async def test_bulk_analysis_does_not_create_a_node_that_is_in_the_graph(monkeyp
 
     assert [node.uuid for node in change_set.create_nodes] == ['x2']
     assert change_set.node_uuids == ['stored', 'x2']
+    assert change_set.node_resolutions == {
+        'x1': 'stored',
+        'x2': 'x2',
+        'x3': 'stored',
+    }
     assert change_set.seen_node_candidates['x1'] == ['stored']
     assert change_set.seen_node_candidates['x3'] == ['stored']
     assert (
