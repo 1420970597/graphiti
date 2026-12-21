@@ -190,6 +190,32 @@ async def test_extract_nodes_collapses_duplicate_entities_with_ordered_episode_i
 
 
 @pytest.mark.asyncio
+async def test_extract_nodes_strict_keeps_same_name_records_separate_with_provenance():
+    clients, llm_generate = _make_clients()
+    clients.require_entity_context = True
+    episodes = [_make_episode('one'), _make_episode('two')]
+    llm_generate.return_value = {
+        'extracted_entities': [
+            {'name': 'Alice', 'entity_type_id': 0, 'episode_indices': [0]},
+            {'name': ' alice ', 'entity_type_id': 0, 'episode_indices': [1]},
+        ]
+    }
+
+    nodes, node_episode_index_map = await extract_nodes(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert [node.name for node in nodes] == ['Alice', ' alice ']
+    assert len({node.uuid for node in nodes}) == 2
+    assert node_episode_index_map == {
+        nodes[0].uuid: [0],
+        nodes[1].uuid: [1],
+    }
+
+
+@pytest.mark.asyncio
 async def test_extract_nodes_skips_malformed_raw_rows_and_keeps_valid_siblings():
     clients, llm_generate = _make_clients()
     episodes = [_make_episode('one'), _make_episode('two')]

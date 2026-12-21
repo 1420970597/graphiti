@@ -186,9 +186,10 @@ async def extract_nodes(
     extracted_nodes, node_episode_index_map = _create_entity_nodes(
         filtered_entities, entity_types_context, excluded_entity_types, episodes
     )
-    extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
-        extracted_nodes, node_episode_index_map, entity_types=entity_types
-    )
+    if not _require_entity_context(clients):
+        extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
+            extracted_nodes, node_episode_index_map, entity_types=entity_types
+        )
 
     logger.debug(f'Extracted nodes: {[n.uuid for n in extracted_nodes]}')
     return extracted_nodes, node_episode_index_map

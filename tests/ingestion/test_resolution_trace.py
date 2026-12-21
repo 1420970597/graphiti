@@ -314,6 +314,64 @@ async def test_analyze_single_records_node_ownership_including_materialized_endp
     h.llm.assert_not_awaited()
 
 
+async def test_analyze_single_strict_does_not_merge_materialized_endpoint_by_name(monkeypatch):
+    from graphiti_core import graphiti as graphiti_module
+    from graphiti_core.graphiti import Graphiti
+    from graphiti_core.ingestion import phases
+    from tests.ingestion.ingestion_fixtures import Harness, make_node
+
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    extracted = [make_node('x-ana', 'Ana Lopez', [0.0, 1.0, 0.0])]
+    materialized_same_name = make_node('materialized-ana', ' ana lopez ', [0.0, 1.0, 0.0])
+    monkeypatch.setattr(
+        phases,
+        'extract_nodes',
+        AsyncMock(return_value=(extracted, {'x-ana': [0]})),
+    )
+    monkeypatch.setattr(node_ops, 'collect_candidate_nodes', AsyncMock(return_value=[[]]))
+
+    async def extract_edges(
+        clients,
+        episode,
+        extracted_nodes,
+        previous_episodes,
+        edge_type_map,
+        group_id,
+        edge_types,
+        strict_edge_types=False,
+        custom_extraction_instructions=None,
+    ):
+        return [], [materialized_same_name]
+
+    async def resolve_extracted_edges(
+        clients, edges, episode, nodes, edge_types, edge_type_map, **kwargs
+    ):
+        assert edges == []
+        return [], [], []
+
+    monkeypatch.setattr(graphiti_module, 'extract_edges', extract_edges)
+    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edges', resolve_extracted_edges)
+    h.graphiti._merge_materialized_endpoint_nodes = (
+        Graphiti._merge_materialized_endpoint_nodes.__get__(h.graphiti)
+    )
+    h.graphiti._extract_and_resolve_edges = Graphiti._extract_and_resolve_edges.__get__(h.graphiti)
+    unit = await h.admit('u1')
+
+    change_set = await phases.analyze_episode(h.graphiti, h.store, unit)
+
+    assert change_set.node_resolutions == {
+        'x-ana': 'x-ana',
+        'materialized-ana': 'materialized-ana',
+    }
+    assert change_set.seen_node_candidates == {
+        'x-ana': [],
+        'materialized-ana': [],
+    }
+    assert [node.uuid for node in change_set.create_nodes] == ['x-ana', 'materialized-ana']
+    h.llm.assert_not_awaited()
+
+
 async def test_semantic_search_reuses_name_embeddings_only_when_requested(monkeypatch):
     monkeypatch.setattr(node_ops, 'node_similarity_search', AsyncMock(return_value=[]))
     with_embedding = EntityNode(uuid='n1', name='Ana', group_id='g', name_embedding=[1.0, 0.0])

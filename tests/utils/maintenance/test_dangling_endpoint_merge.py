@@ -1,12 +1,15 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import create_model
 
 from graphiti_core.edges import EntityEdge
 from graphiti_core.graphiti import Graphiti
+from graphiti_core.ingestion.change_set import PatchNode, ResolutionTrace
 from graphiti_core.nodes import EntityNode, EpisodicNode
 from graphiti_core.utils.datetime_utils import utc_now
+from graphiti_core.utils.maintenance import node_operations as node_ops
 from tests.graphiti_test_helpers import make_bare_graphiti
 
 
@@ -404,3 +407,127 @@ async def test_materialized_endpoint_reuses_same_name_node_from_this_episode(mon
     assert uuid_map['materialized-version'] == 'resolved-version'
     assert [node.uuid for node in nodes] == ['ami-uuid', 'resolved-version']
     assert resolved[0].target_node_uuid == 'resolved-version'
+
+
+@pytest.mark.asyncio
+async def test_strict_materialized_endpoint_does_not_merge_by_name_and_records_trace(monkeypatch):
+    """Strict mode must resolve materialized endpoints instead of merging normalized names."""
+    graphiti = _make_graphiti()
+    graphiti.clients.require_entity_context = True
+    existing = EntityNode(
+        uuid='existing-node', name='Acme Robotics', group_id='group_1', labels=['Entity']
+    )
+    materialized = EntityNode(
+        uuid='materialized-node',
+        name=' acme robotics ',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    nodes = [existing]
+    uuid_map = {'existing-node': 'existing-node'}
+    trace = ResolutionTrace()
+    collect = AsyncMock(return_value=[[]])
+    monkeypatch.setattr(node_ops, 'collect_candidate_nodes', collect)
+
+    await graphiti._merge_materialized_endpoint_nodes(
+        [materialized],
+        _make_episode(),
+        [],
+        None,
+        nodes,
+        uuid_map,
+        clients=graphiti.clients,
+        trace=trace,
+    )
+
+    assert collect.await_count == 1
+    assert [node.uuid for node in nodes] == ['existing-node', 'materialized-node']
+    assert uuid_map == {
+        'existing-node': 'existing-node',
+        'materialized-node': 'materialized-node',
+    }
+    assert trace.seen_node_candidates == {'materialized-node': []}
+    assert trace.node_resolutions == {'materialized-node': 'materialized-node'}
+
+
+@pytest.mark.asyncio
+async def test_strict_materialized_endpoint_reuses_known_same_uuid(monkeypatch):
+    graphiti = _make_graphiti()
+    graphiti.clients.require_entity_context = True
+    existing = EntityNode(
+        uuid='shared-node', name='Acme Robotics', group_id='group_1', labels=['Entity']
+    )
+    materialized = EntityNode(
+        uuid='shared-node', name='Acme Robotics Inc.', group_id='group_1', labels=['Entity']
+    )
+    nodes = [existing]
+    uuid_map = {'shared-node': 'shared-node'}
+    trace = ResolutionTrace()
+    collect = AsyncMock(side_effect=AssertionError('known UUID should not be resolved again'))
+    monkeypatch.setattr(node_ops, 'collect_candidate_nodes', collect)
+
+    await graphiti._merge_materialized_endpoint_nodes(
+        [materialized],
+        _make_episode(),
+        [],
+        None,
+        nodes,
+        uuid_map,
+        clients=graphiti.clients,
+        trace=trace,
+    )
+
+    assert collect.await_count == 0
+    assert [node.uuid for node in nodes] == ['shared-node']
+    assert uuid_map == {'shared-node': 'shared-node'}
+    assert trace.node_resolutions == {}
+
+
+@pytest.mark.asyncio
+async def test_strict_materialized_endpoint_still_matches_unique_identity_key(monkeypatch):
+    graphiti = _make_graphiti()
+    graphiti.clients.require_entity_context = True
+    entity_types = {'Person': create_model('Person')}
+    candidate = EntityNode(
+        uuid='stored-alex',
+        name='Alex Morgan',
+        group_id='group_1',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'alex@example.com'},
+    )
+    materialized = EntityNode(
+        uuid='materialized-alex',
+        name='Alex M.',
+        group_id='group_1',
+        labels=['Entity', 'Person'],
+        attributes={'email': 'alex@example.com'},
+    )
+    nodes: list[EntityNode] = []
+    uuid_map: dict[str, str] = {}
+    trace = ResolutionTrace()
+    collect = AsyncMock(return_value=[[candidate]])
+    monkeypatch.setattr(node_ops, 'collect_candidate_nodes', collect)
+
+    await graphiti._merge_materialized_endpoint_nodes(
+        [materialized],
+        _make_episode(),
+        [],
+        entity_types,
+        nodes,
+        uuid_map,
+        identity_properties={'Person': ['email']},
+        clients=graphiti.clients,
+        trace=trace,
+    )
+
+    assert collect.await_args is not None
+    assert collect.await_args.kwargs['identity_properties'] == {'Person': ['email']}
+    assert [node.uuid for node in nodes] == ['stored-alex']
+    assert uuid_map == {'materialized-alex': 'stored-alex'}
+    assert trace.seen_node_candidates == {'materialized-alex': ['stored-alex']}
+    assert trace.node_resolutions == {'materialized-alex': 'stored-alex'}
+    assert trace.stored_node_uuids == {'stored-alex'}
+    assert any(
+        isinstance(operation, PatchNode) and operation.node_uuid == 'stored-alex'
+        for operation in trace.operations
+    )

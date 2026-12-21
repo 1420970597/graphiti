@@ -151,6 +151,107 @@ async def test_combined_extraction_preserves_same_name_entities_of_distinct_type
 
 
 @pytest.mark.asyncio
+async def test_combined_extraction_default_collapses_same_name_records():
+    clients, llm_generate = _make_clients()
+    episodes = [_make_episode(), _make_episode()]
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': ' alice ', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob across both episodes.',
+                    'episode_indices': [0, 1],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert len(nodes) == 2
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert len(edges) == 1
+    nodes_by_name = {node.name: node for node in nodes}
+    assert edges[0].source_node_uuid == nodes_by_name['Alice'].uuid
+    assert edges[0].target_node_uuid == nodes_by_name['Bob'].uuid
+    assert node_episode_index_map == {
+        nodes_by_name['Alice'].uuid: [0, 1],
+        nodes_by_name['Bob'].uuid: [0, 1],
+    }
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_strict_keeps_same_name_records_and_rejects_ambiguity(
+    monkeypatch,
+):
+    clients, llm_generate = _make_clients()
+    clients.require_entity_context = True
+    collapse_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    original_collapse = combined_extraction._collapse_exact_duplicate_extracted_nodes
+
+    def capture_collapse(*args, **kwargs):
+        collapse_calls.append((args, kwargs))
+        return original_collapse(*args, **kwargs)
+
+    monkeypatch.setattr(
+        combined_extraction,
+        '_collapse_exact_duplicate_extracted_nodes',
+        capture_collapse,
+    )
+    episodes = [_make_episode(), _make_episode()]
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': ' alice ', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob in episode zero.',
+                    'episode_indices': [0],
+                },
+                {
+                    'source_entity_name': 'alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob in episode one.',
+                    'episode_indices': [1],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}] * 2},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert collapse_calls == []
+    assert nodes == []
+    assert edges == []
+    assert node_episode_index_map == {}
+    assert llm_generate.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_combined_extraction_strict_edge_types_filters_derived_relations():
     class Product(BaseModel):
         """A named commercial product."""

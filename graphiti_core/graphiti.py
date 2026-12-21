@@ -806,20 +806,30 @@ class Graphiti:
         These names never went through node extraction, so they still have to be
         deduplicated the way ordinary extracted nodes are. Nodes resolved for this
         episode are not persisted yet and are therefore invisible to graph search,
-        so match against them by name first and send only the remainder through
-        ``resolve_extracted_nodes``. ``nodes`` and ``uuid_map`` are updated in place.
+        so in the default mode match against them by name first and send only the
+        remainder through ``resolve_extracted_nodes``. With strict entity-context
+        resolution, keep distinct endpoints separate and let
+        ``resolve_extracted_nodes`` decide by identity key or context; only reuse a
+        known endpoint with the same UUID. ``nodes`` and ``uuid_map`` are updated in
+        place.
         """
-        nodes_by_name = {normalize_string_exact(node.name): node for node in nodes}
+        strict_entity_context = getattr(clients, 'require_entity_context', False) is True
+        nodes_by_name = (
+            {}
+            if strict_entity_context
+            else {normalize_string_exact(node.name): node for node in nodes}
+        )
         known_uuids = {node.uuid for node in nodes}
 
         unresolved: list[EntityNode] = []
         for materialized_node in materialized_nodes:
             if materialized_node.uuid in known_uuids:
                 continue
-            existing = nodes_by_name.get(normalize_string_exact(materialized_node.name))
-            if existing is not None:
-                uuid_map[materialized_node.uuid] = existing.uuid
-                continue
+            if not strict_entity_context:
+                existing = nodes_by_name.get(normalize_string_exact(materialized_node.name))
+                if existing is not None:
+                    uuid_map[materialized_node.uuid] = existing.uuid
+                    continue
             unresolved.append(materialized_node)
 
         if not unresolved:

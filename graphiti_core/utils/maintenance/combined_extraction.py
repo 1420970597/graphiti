@@ -315,12 +315,15 @@ async def extract_nodes_and_edges(
         )
         extracted_nodes.append(new_node)
 
-    # Collapse exact-duplicate nodes (same normalized name).
+    # Collapse exact-duplicate nodes (same normalized name) in default mode.
+    # Strict entity-context mode keeps independent records and relies on the
+    # ambiguous endpoint name check below instead of folding by name.
     # Temporarily use an empty map — real attribution comes from edges below.
     node_episode_index_map: dict[str, list[int]] = {}
-    extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
-        extracted_nodes, node_episode_index_map, entity_types=entity_types
-    )
+    if getattr(clients, 'require_entity_context', False) is not True:
+        extracted_nodes = _collapse_exact_duplicate_extracted_nodes(
+            extracted_nodes, node_episode_index_map, entity_types=entity_types
+        )
 
     # --- Process edges ---
 
