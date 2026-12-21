@@ -106,4 +106,59 @@ test('chunk profile toolbar uses compact four-part layout with mobile wrapping',
   assert.notEqual(mobileStart, -1)
   const mobileStyles = stylesSource.slice(mobileStart)
   assert.match(mobileStyles, /\.chunk-profile-strategy\s*\{[^}]*grid-column:\s*1 \/ -1/)
+  assert.match(
+    mobileStyles,
+    /\.chunk-profile-fields\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/,
+  )
+})
+
+function cssRuleBody(selector, source = stylesSource) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = source.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`))
+  return match?.[1] ?? ''
+}
+
+test('document detail constrains grid tracks and chunk controls without hiding wide tables', () => {
+  const constrainedRules = [
+    ['.document-detail-content', /grid-template-columns:\s*minmax\(0,\s*1fr\)/],
+    ['.document-detail-content', /min-width:\s*0/],
+    ['.document-detail-tabs', /grid-template-columns:\s*minmax\(0,\s*1fr\)/],
+    ['.document-detail-tab-content', /grid-template-columns:\s*minmax\(0,\s*1fr\)/],
+    ['.document-detail-content > *', /min-width:\s*0/],
+    ['.document-detail-tab-content > *', /min-width:\s*0/],
+    ['.document-detail-toolbar', /min-width:\s*0/],
+    ['.document-detail-meta', /min-width:\s*0/],
+    ['.document-chunks-section', /min-width:\s*0/],
+    ['.document-source-blocks', /min-width:\s*0/],
+    ['.document-integrity-report', /grid-template-columns:\s*minmax\(0,\s*1fr\)/],
+    ['.page-enrichment-toolbar', /min-width:\s*0/],
+    ['.page-enrichment-toolbar', /flex-wrap:\s*wrap/],
+    ['.page-batch-controls', /min-width:\s*0/],
+    ['.page-batch-controls', /flex-wrap:\s*wrap/],
+    ['.chunk-profile-toolbar', /min-width:\s*0/],
+    ['.chunk-profile-toolbar', /flex-wrap:\s*wrap/],
+    ['.chunk-profile-fields', /min-width:\s*0/],
+    ['.chunk-profile-fields', /max-width:\s*min\(820px,\s*100%\)/],
+    ['.chunk-profile-fields > *', /min-width:\s*0/],
+    ['.chunk-profile-fields .openui-input', /width:\s*100%/],
+    ['.chunk-profile-fields .openui-input', /min-width:\s*0/],
+    ['.chunk-profile-fields .openui-select-trigger', /width:\s*100%/],
+    ['.chunk-profile-fields .openui-select-trigger', /min-width:\s*0/],
+    ['.chunk-profile-actions', /min-width:\s*0/],
+    ['.chunk-profile-actions', /flex-wrap:\s*wrap/],
+    ['.document-detail-content .table-wrap', /overflow-x:\s*auto/],
+  ]
+  for (const [selector, pattern] of constrainedRules) {
+    const body = cssRuleBody(selector)
+    assert.ok(body, `${selector} rule should exist`)
+    assert.match(body, pattern, `${selector} should match ${pattern}`)
+    assert.doesNotMatch(body, /overflow(-x)?:\s*(hidden|clip)/, `${selector} must not hide overflow`)
+  }
+  const mobileStart = stylesSource.indexOf('@media (max-width: 760px)')
+  const mobileStyles = stylesSource.slice(mobileStart)
+  assert.match(
+    mobileStyles,
+    /\.chunk-profile-fields\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/,
+  )
+  assert.match(stylesSource, /\.ops-table\s*\{[^}]*min-width:\s*700px/)
 })
