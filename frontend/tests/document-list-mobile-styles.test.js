@@ -149,7 +149,15 @@ test('mobile document list reserves readable column and title widths', () => {
   const headRule = ruleBody(mobile, documentHeadSelector)
   const cellRule = ruleBody(mobile, documentCellSelector)
   const nameRule = ruleBody(mobile, `${documentNameSelector} .document-name`)
+  const nameTextRule = ruleBody(mobile, `${documentNameSelector} .document-name > div`)
   const strongRule = ruleBody(mobile, `${documentNameSelector} .document-name strong`)
+
+  assert.match(nameTextRule, /min-width:\s*0;/)
+  assert.match(
+    nameTextRule,
+    /flex:\s*1 1 0;/,
+    'document title text wrapper should fill the remaining mobile title width',
+  )
 
   const headMinWidth = declarationValue(headRule, 'min-width')
   const cellMinWidth = declarationValue(cellRule, 'min-width')
