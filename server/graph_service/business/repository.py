@@ -10,17 +10,28 @@ from uuid import UUID, uuid4
 
 from graph_service.business.models import (
     DatasetTask,
+    ScenarioInstance,
     ScenarioInstanceCreate,
     ScenarioSnapshot,
     ScenarioTemplate,
     ScenarioTemplateCreate,
     ScenarioTemplateFieldChange,
+    ScenarioTemplateFields,
+    ScenarioTemplateInput,
     TaskCreate,
     TaskStatus,
     TemplateStatus,
     utc_now,
-    validate_scenario_payload,
 )
+
+SCENARIO_OVERRIDABLE_FIELDS = {
+    'description',
+    'initial_situation',
+    'forces',
+    'objectives',
+    'constraints',
+    'parameters',
+}
 
 
 class IdempotencyConflictError(ValueError):
@@ -49,158 +60,245 @@ class BusinessRepository:
         self.initialize()
 
     def initialize(self) -> None:
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS scenario_templates (
-                template_id TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                published_at TEXT,
-                PRIMARY KEY (template_id, version)
-            );
-            CREATE TABLE IF NOT EXISTS scenario_snapshots (
-                scenario_id TEXT NOT NULL,
-                snapshot_version INTEGER NOT NULL,
-                template_id TEXT NOT NULL,
-                template_version INTEGER NOT NULL,
-                graph_scope TEXT,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (scenario_id, snapshot_version),
-                FOREIGN KEY (template_id, template_version)
-                    REFERENCES scenario_templates (template_id, version)
-            );
-            CREATE TABLE IF NOT EXISTS dataset_tasks (
-                task_id TEXT PRIMARY KEY,
-                task_type TEXT NOT NULL,
-                scenario_id TEXT NOT NULL,
-                scenario_snapshot_version INTEGER NOT NULL,
-                graph_scope TEXT NOT NULL,
-                status TEXT NOT NULL,
-                progress INTEGER NOT NULL,
-                error TEXT,
-                idempotency_key TEXT UNIQUE,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS dataset_samples (
-                sample_id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS dataset_samples_task_status
-                ON dataset_samples(task_id, status);
-            CREATE TABLE IF NOT EXISTS dataset_exports (
-                export_id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                content BLOB NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS graph_relation_reviews (
-                graph_scope TEXT NOT NULL,
-                edge_uuid TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN (
-                    'supported', 'partially_supported', 'unsupported'
-                )),
-                reviewer TEXT NOT NULL,
-                note TEXT NOT NULL,
-                evidence_sha256 TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (graph_scope, edge_uuid)
-            );
-            CREATE INDEX IF NOT EXISTS dataset_exports_created_at
-                ON dataset_exports(created_at DESC);
-            CREATE TABLE IF NOT EXISTS audit_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                object_ref TEXT NOT NULL,
-                details_json TEXT NOT NULL DEFAULT '{}',
-                method TEXT NOT NULL,
-                status_code INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                previous_hash TEXT NOT NULL,
-                event_hash TEXT NOT NULL UNIQUE
-            );
-            CREATE TRIGGER IF NOT EXISTS audit_events_no_update
-            BEFORE UPDATE ON audit_events BEGIN
-                SELECT RAISE(ABORT, 'audit events are append-only');
-            END;
-            CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
-            BEFORE DELETE ON audit_events BEGIN
-                SELECT RAISE(ABORT, 'audit events are append-only');
-            END;
-            """
-        )
-        audit_columns = {
-            row['name'] for row in self._connection.execute('PRAGMA table_info(audit_events)')
-        }
-        if 'details_json' not in audit_columns:
-            self._connection.execute(
-                "ALTER TABLE audit_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'"
-            )
-        template_columns = {
-            row['name'] for row in self._connection.execute('PRAGMA table_info(scenario_templates)')
-        }
-        for column in ('submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'):
-            if column not in template_columns:
-                self._connection.execute(f'ALTER TABLE scenario_templates ADD COLUMN {column} TEXT')
-        self._connection.execute(
-            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)',
-            (utc_now().isoformat(),),
-        )
-        snapshot_columns = {
-            row['name'] for row in self._connection.execute('PRAGMA table_info(scenario_snapshots)')
-        }
-        if 'graph_scope' not in snapshot_columns:
-            self._connection.execute('ALTER TABLE scenario_snapshots ADD COLUMN graph_scope TEXT')
-        self._connection.execute(
-            """UPDATE scenario_snapshots
-               SET graph_scope = (
-                   SELECT MIN(task.graph_scope)
-                   FROM dataset_tasks AS task
-                   WHERE task.scenario_id = scenario_snapshots.scenario_id
-                     AND task.scenario_snapshot_version = scenario_snapshots.snapshot_version
-                   GROUP BY task.scenario_id, task.scenario_snapshot_version
-                   HAVING COUNT(DISTINCT task.graph_scope) = 1
-               )
-               WHERE graph_scope IS NULL
-                 AND EXISTS (
-                   SELECT 1
-                   FROM dataset_tasks AS task
-                   WHERE task.scenario_id = scenario_snapshots.scenario_id
-                     AND task.scenario_snapshot_version = scenario_snapshots.snapshot_version
-                   GROUP BY task.scenario_id, task.scenario_snapshot_version
-                   HAVING COUNT(DISTINCT task.graph_scope) = 1
-               )"""
-        )
-        self._connection.execute(
-            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)',
-            (utc_now().isoformat(),),
-        )
-        self._connection.execute(
-            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)',
-            (utc_now().isoformat(),),
-        )
-        self._connection.execute(
-            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)',
-            (utc_now().isoformat(),),
-        )
-        self._connection.execute(
-            'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?)',
-            (utc_now().isoformat(),),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                for statement in (
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version INTEGER PRIMARY KEY,
+                        applied_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS scenario_templates (
+                        template_id TEXT NOT NULL,
+                        version INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        published_at TEXT,
+                        PRIMARY KEY (template_id, version)
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS scenario_snapshots (
+                        scenario_id TEXT NOT NULL,
+                        snapshot_version INTEGER NOT NULL,
+                        template_id TEXT NOT NULL,
+                        template_version INTEGER NOT NULL,
+                        graph_scope TEXT,
+                        payload TEXT NOT NULL,
+                        input_parameters TEXT,
+                        overrides TEXT,
+                        instantiation_diff TEXT,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (scenario_id, snapshot_version),
+                        FOREIGN KEY (template_id, template_version)
+                            REFERENCES scenario_templates (template_id, version)
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_tasks (
+                        task_id TEXT PRIMARY KEY,
+                        task_type TEXT NOT NULL,
+                        scenario_id TEXT NOT NULL,
+                        scenario_snapshot_version INTEGER NOT NULL,
+                        graph_scope TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        progress INTEGER NOT NULL,
+                        error TEXT,
+                        idempotency_key TEXT UNIQUE,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_samples (
+                        sample_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_samples_task_status
+                        ON dataset_samples(task_id, status)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_exports (
+                        export_id TEXT PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        content BLOB NOT NULL,
+                        archived_at TEXT
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS graph_relation_reviews (
+                        graph_scope TEXT NOT NULL,
+                        edge_uuid TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN (
+                            'supported', 'partially_supported', 'unsupported'
+                        )),
+                        reviewer TEXT NOT NULL,
+                        note TEXT NOT NULL,
+                        evidence_sha256 TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (graph_scope, edge_uuid)
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_exports_created_at
+                        ON dataset_exports(created_at DESC)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS audit_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        actor TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        object_ref TEXT NOT NULL,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        method TEXT NOT NULL,
+                        status_code INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        previous_hash TEXT NOT NULL,
+                        event_hash TEXT NOT NULL UNIQUE
+                    )
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+                    BEFORE UPDATE ON audit_events BEGIN
+                        SELECT RAISE(ABORT, 'audit events are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+                    BEFORE DELETE ON audit_events BEGIN
+                        SELECT RAISE(ABORT, 'audit events are append-only');
+                    END
+                    """,
+                ):
+                    self._connection.execute(statement)
+                export_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(dataset_exports)')
+                }
+                if 'archived_at' not in export_columns:
+                    self._connection.execute(
+                        'ALTER TABLE dataset_exports ADD COLUMN archived_at TEXT'
+                    )
+                audit_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(audit_events)')
+                }
+                if 'details_json' not in audit_columns:
+                    self._connection.execute(
+                        "ALTER TABLE audit_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'"
+                    )
+                template_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(scenario_templates)')
+                }
+                for column in ('submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'):
+                    if column not in template_columns:
+                        self._connection.execute(
+                            f'ALTER TABLE scenario_templates ADD COLUMN {column} TEXT'
+                        )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)',
+                    (utc_now().isoformat(),),
+                )
+                snapshot_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(scenario_snapshots)')
+                }
+                if 'graph_scope' not in snapshot_columns:
+                    self._connection.execute(
+                        'ALTER TABLE scenario_snapshots ADD COLUMN graph_scope TEXT'
+                    )
+                for column in ('input_parameters', 'overrides', 'instantiation_diff'):
+                    if column not in snapshot_columns:
+                        self._connection.execute(
+                            f'ALTER TABLE scenario_snapshots ADD COLUMN {column} TEXT'
+                        )
+                self._connection.execute(
+                    'DROP TRIGGER IF EXISTS immutable_scenario_snapshots_update'
+                )
+                self._connection.execute(
+                    'DROP TRIGGER IF EXISTS immutable_scenario_snapshots_delete'
+                )
+                self._connection.execute(
+                    """UPDATE scenario_snapshots
+                       SET graph_scope = (
+                           SELECT MIN(task.graph_scope)
+                           FROM dataset_tasks AS task
+                           WHERE task.scenario_id = scenario_snapshots.scenario_id
+                             AND task.scenario_snapshot_version =
+                                 scenario_snapshots.snapshot_version
+                           GROUP BY task.scenario_id, task.scenario_snapshot_version
+                           HAVING COUNT(DISTINCT task.graph_scope) = 1
+                       )
+                       WHERE graph_scope IS NULL
+                         AND EXISTS (
+                           SELECT 1
+                           FROM dataset_tasks AS task
+                           WHERE task.scenario_id = scenario_snapshots.scenario_id
+                             AND task.scenario_snapshot_version =
+                                 scenario_snapshots.snapshot_version
+                           GROUP BY task.scenario_id, task.scenario_snapshot_version
+                           HAVING COUNT(DISTINCT task.graph_scope) = 1
+                       )"""
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_scenario_snapshots_update
+                    BEFORE UPDATE ON scenario_snapshots
+                    BEGIN
+                        SELECT RAISE(ABORT, 'scenario snapshots are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_scenario_snapshots_delete
+                    BEFORE DELETE ON scenario_snapshots
+                    BEGIN
+                        SELECT RAISE(ABORT, 'scenario snapshots are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     def close(self) -> None:
         self._connection.close()
@@ -445,6 +543,14 @@ class BusinessRepository:
         if before_row is None or after_row is None:
             return None
 
+        before_payload = json.loads(before_row['payload'])
+        after_payload = json.loads(after_row['payload'])
+        return self._diff_scenario_data(before_payload, after_payload)
+
+    @staticmethod
+    def _diff_scenario_data(
+        before_payload: dict[str, object], after_payload: dict[str, object]
+    ) -> list[ScenarioTemplateFieldChange]:
         changes: list[ScenarioTemplateFieldChange] = []
 
         def collect(
@@ -472,7 +578,11 @@ class BusinessRepository:
                         after_has_key,
                     )
                 return
-            if not before_present or not after_present or before != after:
+            if (
+                not before_present
+                or not after_present
+                or not BusinessRepository._same_json_value(before, after)
+            ):
                 changes.append(
                     ScenarioTemplateFieldChange(
                         path=path,
@@ -483,10 +593,29 @@ class BusinessRepository:
                     )
                 )
 
-        before_payload = json.loads(before_row['payload'])
-        after_payload = json.loads(after_row['payload'])
         collect('', before_payload, after_payload)
         return changes
+
+    @staticmethod
+    def _same_json_value(before: object, after: object) -> bool:
+        if before is None or after is None:
+            return before is after
+        if isinstance(before, bool) or isinstance(after, bool):
+            return isinstance(before, bool) and isinstance(after, bool) and before is after
+        if isinstance(before, int | float) and isinstance(after, int | float):
+            return before == after
+        if type(before) is not type(after):
+            return False
+        if isinstance(before, list) and isinstance(after, list):
+            return len(before) == len(after) and all(
+                BusinessRepository._same_json_value(left, right)
+                for left, right in zip(before, after, strict=True)
+            )
+        if isinstance(before, dict) and isinstance(after, dict):
+            return before.keys() == after.keys() and all(
+                BusinessRepository._same_json_value(before[key], after[key]) for key in before
+            )
+        return before == after
 
     def create_template_version(
         self,
@@ -653,59 +782,110 @@ class BusinessRepository:
                 raise
         return self.get_template(template_id, version)  # type: ignore[return-value]
 
+    def create_instance(self, request: ScenarioInstanceCreate) -> ScenarioInstance:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                template = self.get_template(request.template_id, request.template_version)
+                if template is None or template.status is not TemplateStatus.PUBLISHED:
+                    raise ValueError('scenario instances require a published template version')
+                if set(request.overrides) - SCENARIO_OVERRIDABLE_FIELDS:
+                    raise ValueError('scenario override contains a non-editable field')
+
+                scenario_fields = set(ScenarioTemplateFields.model_fields)
+                template_data = template.model_dump(mode='json', include=scenario_fields)
+                instance_data = template_data.copy()
+                instance_data['parameters'] = {
+                    **template_data['parameters'],
+                    **request.input_parameters,
+                }
+                instance_data.update(request.overrides)
+                validated = ScenarioTemplateInput.model_validate(instance_data)
+                data = validated.model_dump(mode='json')
+                diff = self._diff_scenario_data(template_data, data)
+
+                scenario_id = request.scenario_id or uuid4()
+                previous_snapshots = self._connection.execute(
+                    'SELECT graph_scope, template_id, template_version, snapshot_version '
+                    'FROM scenario_snapshots '
+                    'WHERE scenario_id = ?',
+                    (str(scenario_id),),
+                ).fetchall()
+                if any(row['graph_scope'] != request.graph_scope for row in previous_snapshots):
+                    raise ValueError(
+                        'scenario instances with the same scenario_id must use the same graph scope'
+                    )
+                if any(
+                    row['template_id'] != str(request.template_id)
+                    or row['template_version'] != request.template_version
+                    for row in previous_snapshots
+                ):
+                    raise ValueError(
+                        'scenario instances with the same scenario_id must use '
+                        'the same template version'
+                    )
+                snapshot_version = (
+                    max(row['snapshot_version'] for row in previous_snapshots) + 1
+                    if previous_snapshots
+                    else 1
+                )
+                now = utc_now()
+                self._connection.execute(
+                    'INSERT INTO scenario_snapshots '
+                    '(scenario_id, snapshot_version, template_id, template_version, graph_scope, '
+                    'payload, input_parameters, overrides, instantiation_diff, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(scenario_id),
+                        snapshot_version,
+                        str(request.template_id),
+                        request.template_version,
+                        request.graph_scope,
+                        json.dumps(data),
+                        json.dumps(request.input_parameters),
+                        json.dumps(request.overrides),
+                        json.dumps([change.model_dump(mode='json') for change in diff]),
+                        now.isoformat(),
+                    ),
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+
+        instance = self.get_instance(scenario_id, snapshot_version)
+        if instance is None:
+            raise RuntimeError('created scenario instance could not be read')
+        return instance
+
     def create_snapshot(self, request: ScenarioInstanceCreate) -> ScenarioSnapshot:
-        template = self.get_template(request.template_id, request.template_version)
-        if template is None or template.status is not TemplateStatus.PUBLISHED:
-            raise ValueError('scenario instances require a published template version')
-        scenario_id = request.scenario_id or uuid4()
-        existing = self._connection.execute(
-            'SELECT MAX(snapshot_version) AS version FROM scenario_snapshots WHERE scenario_id = ?',
-            (str(scenario_id),),
+        return self.create_instance(request).snapshot
+
+    def get_instance(self, scenario_id: UUID, version: int) -> ScenarioInstance | None:
+        row = self._connection.execute(
+            'SELECT * FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+            (str(scenario_id), version),
         ).fetchone()
-        snapshot_version = int(existing['version'] or 0) + 1
-        data = template.model_dump(mode='json')
-        allowed_overrides = {
-            'description',
-            'initial_situation',
-            'forces',
-            'objectives',
-            'constraints',
-            'parameters',
-        }
-        if set(request.overrides) - allowed_overrides:
-            raise ValueError('scenario override contains a non-editable field')
-        data.update(request.overrides)
-        validate_scenario_payload(
-            initial_situation=data.get('initial_situation', {}),
-            forces=data.get('forces', []),
-            objectives=data.get('objectives', []),
-            constraints=data.get('constraints', []),
-            parameters=data.get('parameters', {}),
-        )
-        now = utc_now()
-        self._connection.execute(
-            'INSERT INTO scenario_snapshots '
-            '(scenario_id, snapshot_version, template_id, template_version, graph_scope, payload, created_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(scenario_id),
-                snapshot_version,
-                str(request.template_id),
-                request.template_version,
-                request.graph_scope,
-                json.dumps(data),
-                now.isoformat(),
-            ),
-        )
-        self._connection.commit()
-        return ScenarioSnapshot(
-            scenario_id=scenario_id,
-            template_id=request.template_id,
-            template_version=request.template_version,
-            snapshot_version=snapshot_version,
-            graph_scope=request.graph_scope,
-            data=data,
-            created_at=now,
+        if row is None or any(
+            row[column] is None
+            for column in ('input_parameters', 'overrides', 'instantiation_diff')
+        ):
+            return None
+        snapshot = self._snapshot_from_row(row)
+        return ScenarioInstance(
+            scenario_id=snapshot.scenario_id,
+            template_id=snapshot.template_id,
+            template_version=snapshot.template_version,
+            snapshot_version=snapshot.snapshot_version,
+            graph_scope=row['graph_scope'],
+            input_parameters=json.loads(row['input_parameters'] or '{}'),
+            overrides=json.loads(row['overrides'] or '{}'),
+            diff=[
+                ScenarioTemplateFieldChange.model_validate(change)
+                for change in json.loads(row['instantiation_diff'] or '[]')
+            ],
+            snapshot=snapshot,
+            created_at=snapshot.created_at,
         )
 
     def get_snapshot(self, scenario_id: UUID, version: int) -> ScenarioSnapshot | None:
@@ -713,8 +893,10 @@ class BusinessRepository:
             'SELECT * FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
             (str(scenario_id), version),
         ).fetchone()
-        if not row:
-            return None
+        return self._snapshot_from_row(row) if row else None
+
+    @staticmethod
+    def _snapshot_from_row(row: sqlite3.Row) -> ScenarioSnapshot:
         data = json.loads(row['payload'])
         data.pop('simulated', None)
         return ScenarioSnapshot(

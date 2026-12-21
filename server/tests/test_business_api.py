@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
@@ -281,6 +282,126 @@ def test_concurrent_template_edits_with_stale_version_conflict(tmp_path):
     finally:
         second_repository.close()
         first_repository.close()
+
+
+def test_concurrent_repository_initialization_serializes_schema_migrations(tmp_path, monkeypatch):
+    database_path = str(tmp_path / 'concurrent-scenario-migrations.db')
+    with sqlite3.connect(database_path) as legacy_database:
+        legacy_database.executescript(
+            """
+            CREATE TABLE scenario_templates (
+                template_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                published_at TEXT,
+                PRIMARY KEY (template_id, version)
+            );
+            CREATE TABLE scenario_snapshots (
+                scenario_id TEXT NOT NULL,
+                snapshot_version INTEGER NOT NULL,
+                template_id TEXT NOT NULL,
+                template_version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scenario_id, snapshot_version)
+            );
+            """
+        )
+    barrier = threading.Barrier(2)
+    real_connect = sqlite3.connect
+
+    class BarrierConnection:
+        def __init__(self, connection):
+            object.__setattr__(self, '_connection', connection)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+        def __setattr__(self, name, value):
+            setattr(self._connection, name, value)
+
+        def execute(self, sql, parameters=(), /):
+            cursor = self._connection.execute(sql, parameters)
+            if sql.strip().startswith('PRAGMA table_info(scenario_snapshots)'):
+                rows = cursor.fetchall()
+                try:
+                    barrier.wait(timeout=0.2)
+                except threading.BrokenBarrierError:
+                    barrier.reset()
+                return rows
+            return cursor
+
+    def barrier_connect(*args, **kwargs):
+        return BarrierConnection(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, 'connect', barrier_connect)
+
+    def open_repository():
+        return BusinessRepository(database_path)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(open_repository) for _ in range(2)]
+        repositories = [future.result() for future in futures]
+    try:
+        template_columns = [
+            row['name']
+            for row in repositories[0]._connection.execute('PRAGMA table_info(scenario_templates)')
+        ]
+        snapshot_columns = [
+            row['name']
+            for row in repositories[1]._connection.execute('PRAGMA table_info(scenario_snapshots)')
+        ]
+        assert len(template_columns) == len(set(template_columns))
+        assert len(snapshot_columns) == len(set(snapshot_columns))
+        assert {'submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'} <= set(
+            template_columns
+        )
+        assert {'graph_scope', 'input_parameters', 'overrides', 'instantiation_diff'} <= set(
+            snapshot_columns
+        )
+    finally:
+        for repository in repositories:
+            repository.close()
+
+
+def test_repository_initialization_rolls_back_partial_schema_migrations(tmp_path):
+    database_path = str(tmp_path / 'failed-migration.db')
+    with sqlite3.connect(database_path) as legacy_database:
+        legacy_database.executescript(
+            """
+            CREATE TABLE scenario_snapshots (
+                scenario_id TEXT NOT NULL,
+                snapshot_version INTEGER NOT NULL,
+                template_id TEXT NOT NULL,
+                template_version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scenario_id, snapshot_version)
+            );
+            CREATE TABLE dataset_tasks (task_id TEXT PRIMARY KEY);
+            """
+        )
+
+    with pytest.raises(sqlite3.OperationalError, match='graph_scope'):
+        BusinessRepository(database_path)
+
+    with sqlite3.connect(database_path) as legacy_database:
+        snapshot_columns = {
+            row[1] for row in legacy_database.execute('PRAGMA table_info(scenario_snapshots)')
+        }
+        tables = {
+            row[0]
+            for row in legacy_database.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert {'graph_scope', 'input_parameters', 'overrides', 'instantiation_diff'}.isdisjoint(
+        snapshot_columns
+    )
+    assert 'schema_migrations' not in tables
 
 
 def test_snapshot_rejects_overriding_legacy_marker(repository):
@@ -639,6 +760,120 @@ async def test_scenario_api_validates_structured_time_and_force_fields(client):
 
 
 @pytest.mark.asyncio
+async def test_scenario_api_validates_force_unit_references(client):
+    valid = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Referenced forces',
+            'forces': [
+                {
+                    'id': 'blue',
+                    'extension_force': {'retained': True},
+                    'units': [
+                        {'unit_id': 'u-1', 'extension_unit': 'alpha'},
+                        {'id': 'u-2'},
+                    ],
+                    'unit_ids': ['u-1', 'u-2'],
+                },
+                {'id': 'red', 'units': [{'unit_id': 'u-3'}], 'unit_ids': []},
+            ],
+        },
+    )
+    unknown_unit = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Unknown unit reference',
+            'forces': [{'id': 'blue', 'units': [{'unit_id': 'u-1'}], 'unit_ids': ['missing-unit']}],
+        },
+    )
+    cross_force_unit = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Cross-force unit reference',
+            'forces': [
+                {'id': 'blue', 'unit_ids': ['u-1']},
+                {'id': 'red', 'units': [{'unit_id': 'u-1'}]},
+            ],
+        },
+    )
+    duplicate_reference = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Duplicate unit reference',
+            'forces': [
+                {
+                    'id': 'blue',
+                    'units': [{'unit_id': 'u-1'}],
+                    'unit_ids': ['u-1', 'u-1'],
+                }
+            ],
+        },
+    )
+    malformed_reference = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Malformed unit reference',
+            'forces': [
+                {
+                    'id': 'blue',
+                    'units': [{'unit_id': 'u-1'}],
+                    'unit_ids': ['u-1', ''],
+                }
+            ],
+        },
+    )
+    non_list_reference = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Non-list unit reference',
+            'forces': [{'id': 'blue', 'units': [{'unit_id': 'u-1'}], 'unit_ids': 'u-1'}],
+        },
+    )
+
+    assert valid.status_code == 201
+    valid_body = valid.json()
+    assert valid_body['forces'][0]['unit_ids'] == ['u-1', 'u-2']
+    assert valid_body['forces'][0]['extension_force'] == {'retained': True}
+    assert valid_body['forces'][0]['units'][0]['extension_unit'] == 'alpha'
+    assert unknown_unit.status_code == 422
+    assert 'forces[0].unit_ids references unknown unit ids: missing-unit' in unknown_unit.text
+    assert cross_force_unit.status_code == 422
+    assert 'forces[0].unit_ids references unknown unit ids: u-1' in cross_force_unit.text
+    assert duplicate_reference.status_code == 422
+    assert 'forces[0].unit_ids[1] duplicates unit id reference: u-1' in duplicate_reference.text
+    assert malformed_reference.status_code == 422
+    assert 'forces[0].unit_ids[1] must be a non-empty string' in malformed_reference.text
+    assert non_list_reference.status_code == 422
+    assert 'forces[0].unit_ids must be an array of non-empty strings' in non_list_reference.text
+
+
+def test_scenario_reference_lists_reject_duplicates_and_malformed_values():
+    with pytest.raises(ValueError) as duplicate_error:
+        ScenarioTemplateCreate.model_validate(
+            {
+                'name': 'Duplicate force reference',
+                'initial_situation': {'force_ids': ['blue', 'blue']},
+                'forces': [{'id': 'blue'}],
+            }
+        )
+    assert 'initial_situation.force_ids[1] duplicates force id reference: blue' in str(
+        duplicate_error.value
+    )
+
+    with pytest.raises(ValueError) as malformed_error:
+        ScenarioTemplateCreate.model_validate(
+            {
+                'name': 'Malformed active force reference',
+                'initial_situation': {'active_force_ids': ['']},
+                'forces': [{'id': 'blue'}],
+            }
+        )
+    assert 'initial_situation.active_force_ids[0] must be a non-empty string' in str(
+        malformed_error.value
+    )
+
+
+@pytest.mark.asyncio
 async def test_scenario_snapshot_revalidates_overrides_and_force_references(client):
     created = await client.post(
         '/api/v1/scenarios/templates',
@@ -676,6 +911,304 @@ async def test_scenario_snapshot_revalidates_overrides_and_force_references(clie
     assert invalid_override.status_code == 422
     assert 'unknown force ids' in invalid_override.text
     assert valid_override.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_api_persists_inputs_overrides_and_structured_diff(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Instantiation base',
+            'description': 'Base description',
+            'initial_situation': {'area': 'north'},
+            'objectives': ['Base objective'],
+            'parameters': {'sea_state': 1, 'visibility': 'clear'},
+        },
+    )
+    assert created.status_code == 201
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+    request = {
+        'template_id': template_id,
+        'template_version': 1,
+        'graph_scope': 'public-books',
+        'input_parameters': {'sea_state': 3},
+        'overrides': {'description': 'Instance copy', 'objectives': ['Hold north']},
+    }
+
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/instantiate', json=request
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body['template_id'] == template_id
+    assert body['template_version'] == 1
+    assert body['snapshot_version'] == 1
+    assert body['graph_scope'] == 'public-books'
+    assert body['input_parameters'] == {'sea_state': 3}
+    assert body['overrides'] == request['overrides']
+    assert body['snapshot']['data'] == {
+        'name': 'Instantiation base',
+        'description': 'Instance copy',
+        'initial_situation': {'area': 'north'},
+        'forces': [],
+        'objectives': ['Hold north'],
+        'constraints': [],
+        'parameters': {'sea_state': 3, 'visibility': 'clear'},
+        'source_reference': '',
+    }
+    assert body['diff'] == [
+        {
+            'path': '/description',
+            'before': 'Base description',
+            'after': 'Instance copy',
+            'before_present': True,
+            'after_present': True,
+        },
+        {
+            'path': '/objectives',
+            'before': ['Base objective'],
+            'after': ['Hold north'],
+            'before_present': True,
+            'after_present': True,
+        },
+        {
+            'path': '/parameters/sea_state',
+            'before': 1,
+            'after': 3,
+            'before_present': True,
+            'after_present': True,
+        },
+    ]
+
+    retrieved = await client.get(
+        f'/api/v1/scenarios/instances/{body["scenario_id"]}'
+        f'/snapshots/{body["snapshot_version"]}/instantiation'
+    )
+    snapshot = await client.get(f'/api/v1/scenarios/instances/{body["scenario_id"]}/snapshots/1')
+
+    assert retrieved.status_code == 200
+    assert retrieved.json() == body
+    assert snapshot.status_code == 200
+    assert snapshot.json() == body['snapshot']
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_api_rejects_forbidden_override(client):
+    created = await client.post('/api/v1/scenarios/templates', json={'name': 'Locked provenance'})
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/instantiate',
+        json={
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'overrides': {'source_reference': 'replacement source'},
+        },
+    )
+
+    assert response.status_code == 422
+    assert 'non-editable' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_api_rejects_invalid_override_structure(client):
+    created = await client.post('/api/v1/scenarios/templates', json={'name': 'Strict structure'})
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/instantiate',
+        json={
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'overrides': {'initial_situation': ['not-an-object']},
+        },
+    )
+
+    assert response.status_code == 422
+    assert 'initial_situation' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_api_pins_the_requested_template_version(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Version one', 'description': 'original', 'parameters': {'attempts': 1}},
+    )
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+    first = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/instantiate',
+        json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'public-books'},
+    )
+    assert first.status_code == 201
+
+    second_version = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions',
+        params={'expected_version': 1},
+        json={'name': 'Version two', 'description': 'replacement', 'parameters': {'attempts': 9}},
+    )
+    assert second_version.status_code == 201
+    assert (await publish_template_api(client, template_id, version=2)).status_code == 200
+    pinned_again = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions/1/instantiate',
+        json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'public-books'},
+    )
+
+    assert pinned_again.status_code == 201
+    assert pinned_again.json()['template_version'] == 1
+    assert pinned_again.json()['snapshot']['data']['description'] == 'original'
+    assert pinned_again.json()['snapshot']['data']['parameters'] == {'attempts': 1}
+
+
+def test_scenario_instance_repository_preserves_immutable_replay(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Replay base', description='template', parameters={'round': 0})
+    )
+    publish_template(repository, template)
+    scenario_id = uuid4()
+    first = repository.create_instance(
+        ScenarioInstanceCreate(
+            scenario_id=scenario_id,
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+            input_parameters={'round': 1},
+            overrides={'description': 'first instance'},
+        )
+    )
+    second = repository.create_instance(
+        ScenarioInstanceCreate(
+            scenario_id=scenario_id,
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+            input_parameters={'round': 2},
+            overrides={'description': 'second instance'},
+        )
+    )
+
+    replayed = repository.get_instance(first.scenario_id, first.snapshot_version)
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=first.scenario_id,
+            scenario_snapshot_version=first.snapshot_version,
+            graph_scope='public-books',
+        )
+    )
+
+    assert second.snapshot_version == 2
+    assert replayed == first
+    assert replayed.snapshot.data['description'] == 'first instance'
+    assert replayed.snapshot.data['parameters'] == {'round': 1}
+    assert task.scenario_snapshot_version == first.snapshot_version
+    with pytest.raises(sqlite3.IntegrityError, match='scenario snapshots are immutable'):
+        repository._connection.execute(
+            'UPDATE scenario_snapshots SET payload = ? WHERE scenario_id = ? AND snapshot_version = ?',
+            ('{}', str(first.scenario_id), first.snapshot_version),
+        )
+    with pytest.raises(sqlite3.IntegrityError, match='scenario snapshots are immutable'):
+        repository._connection.execute(
+            'DELETE FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+            (str(first.scenario_id), first.snapshot_version),
+        )
+
+
+def test_scenario_instance_rejects_rebinding_existing_scenario(repository):
+    template = repository.create_template(ScenarioTemplateCreate(name='Original template'))
+    other_template = repository.create_template(ScenarioTemplateCreate(name='Other template'))
+    publish_template(repository, template)
+    publish_template(repository, other_template)
+    second_version = repository.create_template_version(
+        template.template_id,
+        ScenarioTemplateCreate(name='Original template v2'),
+        expected_version=1,
+    )
+    publish_template(repository, second_version)
+    first = repository.create_instance(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+        )
+    )
+
+    def reuse(**updates):
+        values = {
+            'scenario_id': first.scenario_id,
+            'template_id': template.template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+        }
+        values.update(updates)
+        return ScenarioInstanceCreate(**values)
+
+    with pytest.raises(ValueError, match='same graph scope'):
+        repository.create_instance(reuse(graph_scope='private-books'))
+    with pytest.raises(ValueError, match='same template version'):
+        repository.create_instance(reuse(template_id=other_template.template_id))
+    with pytest.raises(ValueError, match='same template version'):
+        repository.create_instance(reuse(template_version=2))
+
+    remaining = repository._connection.execute(
+        'SELECT COUNT(*) AS count FROM scenario_snapshots WHERE scenario_id = ?',
+        (str(first.scenario_id),),
+    ).fetchone()
+    assert remaining['count'] == 1
+
+
+def test_scenario_instance_diff_distinguishes_json_booleans_from_numbers(repository):
+    template = repository.create_template(
+        ScenarioTemplateCreate(
+            name='Typed JSON diff', parameters={'enabled': True, 'disabled': False}
+        )
+    )
+    publish_template(repository, template)
+
+    instance = repository.create_instance(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+            overrides={'parameters': {'enabled': 1, 'disabled': 0}},
+        )
+    )
+
+    assert [change.model_dump() for change in instance.diff] == [
+        {
+            'path': '/parameters/disabled',
+            'before': False,
+            'after': 0,
+            'before_present': True,
+            'after_present': True,
+        },
+        {
+            'path': '/parameters/enabled',
+            'before': True,
+            'after': 1,
+            'before_present': True,
+            'after_present': True,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_template_version_requires_expected_base_version(client, repository):
+    created = await client.post('/api/v1/scenarios/templates', json={'name': 'Optimistic base'})
+    template_id = created.json()['template_id']
+
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{template_id}/versions', json={'name': 'Unsafe edit'}
+    )
+
+    assert response.status_code == 422
+    assert repository.get_template(UUID(template_id)).version == 1
 
 
 @pytest.mark.asyncio
@@ -1032,20 +1565,40 @@ async def test_task_api_freezes_scenario_reference(client):
 async def test_legacy_unscoped_snapshot_is_hidden_and_cannot_create_tasks(client, repository):
     template = repository.create_template(ScenarioTemplateCreate(name='Legacy unscoped snapshot'))
     publish_template(repository, template)
-    snapshot = repository.create_snapshot(
+    source_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=template.template_id, template_version=1, graph_scope='books-a'
         )
     )
+    source_row = repository._connection.execute(
+        'SELECT payload, input_parameters, overrides, instantiation_diff, created_at '
+        'FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+        (str(source_snapshot.scenario_id), source_snapshot.snapshot_version),
+    ).fetchone()
+    legacy_scenario_id = uuid4()
     repository._connection.execute(
-        'UPDATE scenario_snapshots SET graph_scope = NULL WHERE scenario_id = ?',
-        (str(snapshot.scenario_id),),
+        'INSERT INTO scenario_snapshots '
+        '(scenario_id, snapshot_version, template_id, template_version, graph_scope, payload, '
+        'input_parameters, overrides, instantiation_diff, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            str(legacy_scenario_id),
+            1,
+            str(template.template_id),
+            1,
+            None,
+            source_row['payload'],
+            source_row['input_parameters'],
+            source_row['overrides'],
+            source_row['instantiation_diff'],
+            source_row['created_at'],
+        ),
     )
     repository._connection.commit()
-    snapshot_url = f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1'
+    snapshot_url = f'/api/v1/scenarios/instances/{legacy_scenario_id}/snapshots/1'
     task_payload = {
         'task_type': 'generation',
-        'scenario_id': str(snapshot.scenario_id),
+        'scenario_id': str(legacy_scenario_id),
         'scenario_snapshot_version': 1,
         'graph_scope': 'books-a',
     }

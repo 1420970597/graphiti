@@ -121,6 +121,7 @@ def validate_scenario_payload(
         if force.get('strength') is not None:
             _validate_strength(force['strength'], f'{context}.strength')
 
+        force_unit_ids: set[str] = set()
         units = force.get('units')
         if units is not None:
             if not isinstance(units, list):
@@ -135,6 +136,7 @@ def validate_scenario_payload(
                     if unit_id in unit_ids:
                         raise ValueError(f'duplicate unit id: {unit_id}')
                     unit_ids.add(unit_id)
+                    force_unit_ids.add(unit_id)
                 for count_key in ('count', 'quantity'):
                     if count_key in unit and unit[count_key] is not None:
                         _validate_non_negative_number(
@@ -144,21 +146,44 @@ def validate_scenario_payload(
                     _validate_strength(unit['strength'], f'{unit_context}.strength')
 
         references = force.get('unit_ids')
-        if references is not None and (
-            not isinstance(references, list)
-            or not all(isinstance(reference, str) and reference.strip() for reference in references)
-        ):
-            raise ValueError(f'{context}.unit_ids must be an array of non-empty strings')
+        if references is not None:
+            if not isinstance(references, list):
+                raise ValueError(f'{context}.unit_ids must be an array of non-empty strings')
+            referenced_unit_ids: set[str] = set()
+            for reference_index, reference in enumerate(references):
+                reference_context = f'{context}.unit_ids[{reference_index}]'
+                if not isinstance(reference, str) or not reference.strip():
+                    raise ValueError(f'{reference_context} must be a non-empty string')
+                unit_reference = reference.strip()
+                if unit_reference in referenced_unit_ids:
+                    raise ValueError(
+                        f'{reference_context} duplicates unit id reference: {unit_reference}'
+                    )
+                referenced_unit_ids.add(unit_reference)
+            missing = sorted(referenced_unit_ids - force_unit_ids)
+            if missing:
+                raise ValueError(
+                    f'{context}.unit_ids references unknown unit ids: {", ".join(missing)}'
+                )
 
     for key in ('force_ids', 'active_force_ids'):
         references = initial_situation.get(key)
         if references is None:
             continue
-        if not isinstance(references, list) or not all(
-            isinstance(reference, str) and reference.strip() for reference in references
-        ):
+        if not isinstance(references, list):
             raise ValueError(f'initial_situation.{key} must be an array of non-empty strings')
-        missing = sorted(set(references) - force_ids)
+        referenced_force_ids: set[str] = set()
+        for reference_index, reference in enumerate(references):
+            reference_context = f'initial_situation.{key}[{reference_index}]'
+            if not isinstance(reference, str) or not reference.strip():
+                raise ValueError(f'{reference_context} must be a non-empty string')
+            force_reference = reference.strip()
+            if force_reference in referenced_force_ids:
+                raise ValueError(
+                    f'{reference_context} duplicates force id reference: {force_reference}'
+                )
+            referenced_force_ids.add(force_reference)
+        missing = sorted(referenced_force_ids - force_ids)
         if missing:
             raise ValueError(
                 f'initial_situation.{key} references unknown force ids: {", ".join(missing)}'
@@ -268,6 +293,7 @@ class ScenarioInstanceCreate(BusinessModel):
     template_id: UUID
     template_version: int = Field(ge=1)
     graph_scope: str = Field(min_length=1, max_length=200)
+    input_parameters: dict[str, Any] = Field(default_factory=dict)
     overrides: dict[str, Any] = Field(default_factory=dict)
     scenario_id: UUID | None = None
 
@@ -279,6 +305,19 @@ class ScenarioSnapshot(BusinessModel):
     snapshot_version: int
     graph_scope: str | None = Field(default=None, min_length=1, max_length=200)
     data: dict[str, Any]
+    created_at: datetime
+
+
+class ScenarioInstance(BusinessModel):
+    scenario_id: UUID
+    template_id: UUID
+    template_version: int = Field(ge=1)
+    snapshot_version: int = Field(ge=1)
+    graph_scope: str = Field(min_length=1, max_length=200)
+    input_parameters: dict[str, Any]
+    overrides: dict[str, Any]
+    diff: list[ScenarioTemplateFieldChange]
+    snapshot: ScenarioSnapshot
     created_at: datetime
 
 

@@ -16,6 +16,7 @@ from graph_service.business.auth import (
 )
 from graph_service.business.models import (
     DatasetTask,
+    ScenarioInstance,
     ScenarioInstanceCreate,
     ScenarioSnapshot,
     ScenarioTemplate,
@@ -62,6 +63,13 @@ def _require_scenario_catalog_access(
 def _resolve_instance_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
     if not principal.can_access_all_scopes:
         require_graph_scope(principal, graph_scope)
+
+
+def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | None) -> None:
+    if principal.can_access_all_scopes:
+        return
+    if graph_scope is None or graph_scope not in (principal.graph_scopes or set()):
+        raise HTTPException(status_code=404, detail='scenario snapshot not found')
 
 
 @router.get('/health', response_model=dict[str, str])
@@ -208,7 +216,7 @@ async def create_template_version(
     template_id: UUID,
     request: ScenarioTemplateCreate,
     repository: BusinessRepositoryDep,
-    expected_version: Annotated[int | None, Query(ge=1)] = None,
+    expected_version: Annotated[int, Query(ge=1)],
 ) -> ScenarioTemplate:
     try:
         return repository.create_template_version(
@@ -312,6 +320,46 @@ async def deactivate_template(
 
 
 @router.post(
+    '/scenarios/templates/{template_id}/versions/{version}/instantiate',
+    response_model=ScenarioInstance,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+)
+async def instantiate_scenario_template(
+    template_id: UUID,
+    version: int,
+    request: ScenarioInstanceCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> ScenarioInstance:
+    if request.template_id != template_id or request.template_version != version:
+        raise HTTPException(status_code=422, detail='instance template version does not match path')
+    _resolve_instance_graph_scope(principal, request.graph_scope)
+    try:
+        return repository.create_instance(request)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get(
+    '/scenarios/instances/{scenario_id}/snapshots/{version}/instantiation',
+    response_model=ScenarioInstance,
+    dependencies=[Depends(require_roles(*SCENARIO_ACCESS_ROLES))],
+)
+async def get_scenario_instance(
+    scenario_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> ScenarioInstance:
+    instance = repository.get_instance(scenario_id, version)
+    if instance is None:
+        raise HTTPException(status_code=404, detail='scenario instance not found')
+    _require_snapshot_access(principal, instance.graph_scope)
+    return instance
+
+
+@router.post(
     '/scenarios/instances',
     response_model=ScenarioSnapshot,
     status_code=status.HTTP_201_CREATED,
@@ -343,14 +391,7 @@ async def get_scenario_snapshot(
     snapshot = repository.get_snapshot(scenario_id, version)
     if snapshot is None:
         raise HTTPException(status_code=404, detail='scenario snapshot not found')
-    if snapshot.graph_scope is None:
-        if not principal.can_access_all_scopes:
-            raise HTTPException(status_code=404, detail='scenario snapshot not found')
-    else:
-        if not principal.can_access_all_scopes and snapshot.graph_scope not in (
-            principal.graph_scopes or set()
-        ):
-            raise HTTPException(status_code=404, detail='scenario snapshot not found')
+    _require_snapshot_access(principal, snapshot.graph_scope)
     return snapshot
 
 
