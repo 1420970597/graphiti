@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from io import BytesIO
 from typing import Protocol
 
 from business_core.documents import PageContent, PdfLayoutItem
+
+
+class _PdfTextPage(Protocol):
+    """Minimal PyMuPDF page surface needed for selectable text extraction."""
+
+    def get_text(self, option: str) -> object: ...
+
+
+class _PdfTableRow(Protocol):
+    """Minimal PyMuPDF table-row surface needed for row coordinates."""
+
+    @property
+    def bbox(self) -> Sequence[float]: ...
+
+
+class _PdfTable(Protocol):
+    """Minimal PyMuPDF table surface needed for table bounds."""
+
+    @property
+    def bbox(self) -> Sequence[float]: ...
 
 
 class PageEnricher(Protocol):
@@ -136,8 +156,9 @@ class PyMuPdfPageParser:
                     cause=RuntimeError('PyMuPDF opened the PDF but reported zero pages'),
                 )
             pages: list[PageContent] = []
-            for page_index, page in enumerate(document):
-                extracted_text = page.get_text('text')
+            for page_index in range(len(document)):
+                page = document[page_index]
+                extracted_text = _extract_page_text(page)
                 has_embedded_images = _has_visual_content(page)
                 page_png = (
                     self._render_page(page)
@@ -191,7 +212,7 @@ class PyMuPdfPageParser:
                 raise IndexError(f'page number out of range: {page_number}')
             page = document.load_page(page_number - 1)
             return (
-                page.get_text('text'),
+                _extract_page_text(page),
                 self._render_page(page),
                 _has_visual_content(page),
             )
@@ -260,6 +281,13 @@ class PyMuPdfPageParser:
         raise RuntimeError('PDF page count is zero in PyMuPDF and pypdf') from cause
 
 
+def _extract_page_text(page: _PdfTextPage) -> str:
+    text = page.get_text('text')
+    if not isinstance(text, str):
+        raise TypeError('PyMuPDF text extraction did not return a string')
+    return text
+
+
 def _has_visual_content(page: object) -> bool:
     return bool(
         page.get_images(full=True)  # type: ignore[union-attr]
@@ -270,7 +298,7 @@ def _has_visual_content(page: object) -> bool:
 def _extract_pdf_layout(
     page: object, fallback_text: str
 ) -> tuple[tuple[str, ...], tuple[PdfLayoutItem, ...]]:
-    tables: list[tuple[object, list[list[str]], tuple[str, ...]]] = []
+    tables: list[tuple[_PdfTable, list[tuple[_PdfTableRow, list[str]]], tuple[str, ...]]] = []
     page_blocks = [
         block
         for block in page.get_text('blocks')  # type: ignore[union-attr]
