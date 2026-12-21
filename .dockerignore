@@ -1,7 +1,12 @@
 .git
 frontend/node_modules
 frontend/dist
+/.env
+/.env.business
+/.playwright
 /.llm_config
+/output
+/business.db*
 spec/舰队战术合集/
 .venv
 **/.venv
