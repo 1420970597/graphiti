@@ -9,6 +9,10 @@ import {
   selectionGraphState,
   shortGraphId,
 } from './graph-neighborhood-model.js'
+import {
+  applyGraphNodeOverlapResolution,
+  fitGraphToContent,
+} from './graph-neighborhood-layout.js'
 import './GraphNeighborhood.css'
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
@@ -121,7 +125,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
   function fitGraph() {
     const graph = graphRef.current
     if (!graph) return
-    graph.fit(graph.elements(), 40)
+    fitGraphToContent(graph)
   }
 
   function selectEntity(uuid) {
@@ -196,15 +200,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
       graph = cytoscape({
         container: containerRef.current,
         elements,
-        layout: {
-          name: 'cose',
-          animate: false,
-          fit: true,
-          padding: 36,
-          idealEdgeLength: 115,
-          nodeRepulsion: 4_000,
-          componentSpacing: 70,
-        },
+        layout: { name: 'null' },
         minZoom: 0.35,
         maxZoom: 2,
         style: [
@@ -309,7 +305,22 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
         selectEntityRef.current?.(event.target.id())
       })
       graphRef.current = graph
-      setGraphReady(true)
+      const layout = graph.layout({
+        name: 'cose',
+        animate: false,
+        fit: false,
+        padding: 36,
+        idealEdgeLength: 115,
+        nodeRepulsion: 4_000,
+        componentSpacing: 70,
+      })
+      layout.one('layoutstop', () => {
+        if (!active || !containerRef.current) return
+        applyGraphNodeOverlapResolution(graph)
+        fitGraphToContent(graph)
+        setGraphReady(true)
+      })
+      layout.run()
     }).catch(() => {
       if (active) setGraphError('关联视图加载失败，请用关系列表查看证据。')
     })
