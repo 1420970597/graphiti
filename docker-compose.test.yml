@@ -1,0 +1,41 @@
+services:
+  app-dev:
+    env_file: !reset []
+    ports: !reset []
+    volumes: !override
+      - .:/workspace
+      - app_test_data:/data
+    environment:
+      LLM_API_KEY: compose-test-placeholder
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: testpass
+      BUSINESS_DATABASE_PATH: /data/business.db
+      BUSINESS_STORAGE_PATH: /data/documents
+      FASTEMBED_CACHE_PATH: /data/models
+      EMBEDDING_DIM: "4096"
+      GRAPHITI_EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+
+  business-api:
+    env_file: !reset []
+
+  business-worker:
+    env_file: !reset []
+
+  neo4j:
+    ports: !reset []
+    volumes: !override
+      - neo4j_test_data:/data
+    environment:
+      NEO4J_AUTH: neo4j/testpass
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 128m
+
+  falkordb:
+    ports: !reset []
+
+volumes:
+  neo4j_test_data:
+  app_test_data:
