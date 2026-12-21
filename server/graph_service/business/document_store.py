@@ -5,11 +5,13 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, cast, get_args
 
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
     DOCUMENT_INTEGRITY_REPORT_VERSION,
+    LEGACY_CHUNKING_STRATEGY_VERSION,
+    ChunkingStrategyVersion,
     CorpusScope,
     DocumentChunk,
     DocumentIntegrityReport,
@@ -30,6 +32,27 @@ from graph_service.business.graph_extraction_profiles import (
     profile_sha256,
 )
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
+
+SUPPORTED_CHUNKING_STRATEGY_VERSIONS: tuple[str, ...] = get_args(ChunkingStrategyVersion)
+
+
+def resolve_chunking_strategy_version(
+    requested: str | None,
+    *,
+    current: str | None = None,
+) -> ChunkingStrategyVersion:
+    """Resolve an optional strategy request without silently rewriting stored versions."""
+    if requested is not None:
+        if requested not in SUPPORTED_CHUNKING_STRATEGY_VERSIONS:
+            raise ValueError(f'unsupported chunking_strategy_version: {requested!r}')
+        return cast(ChunkingStrategyVersion, requested)
+    if current is None:
+        return CHUNKING_STRATEGY_VERSION
+    if current in SUPPORTED_CHUNKING_STRATEGY_VERSIONS:
+        return cast(ChunkingStrategyVersion, current)
+    if current == LEGACY_CHUNKING_STRATEGY_VERSION:
+        return CHUNKING_STRATEGY_VERSION
+    raise ValueError(f'stored chunking_strategy_version is not supported: {current!r}')
 
 
 class StoredDocument(DocumentManifest):
@@ -56,6 +79,28 @@ class DocumentIngestionPreconditionError(ValueError):
 
 class DocumentChunkProfilePreconditionError(ValueError):
     """Raised when a proposed chunk profile targets a stale or locked document."""
+
+
+class DocumentIdentityMismatchError(ValueError):
+    """Raised when stored document data belongs to a different document."""
+
+
+def require_matching_document_identity(
+    document: StoredDocument,
+    document_id: str,
+    *,
+    require_source_blocks: bool = False,
+) -> None:
+    if document.document_id != document_id:
+        raise DocumentIdentityMismatchError(
+            'stored document identity does not match the requested document'
+        )
+    if require_source_blocks and any(
+        block.document_id != document_id for block in document.source_blocks
+    ):
+        raise DocumentIdentityMismatchError(
+            'stored document source blocks do not match the requested document'
+        )
 
 
 class GraphExtractionProfileSnapshot(TypedDict):
@@ -235,6 +280,7 @@ class DocumentStore:
         chunk_overlap_characters: int,
         expected_source_blocks_sha256: str,
         expected_preview_sha256: str,
+        chunking_strategy_version: str | None = None,
     ) -> StoredDocument:
         """Atomically adopt a previewed profile against the current source snapshot."""
 
@@ -248,10 +294,20 @@ class DocumentStore:
                 if row is None:
                     raise KeyError(f'document not found: {document_id}')
                 document = StoredDocument.model_validate_json(row['payload'])
+                try:
+                    require_matching_document_identity(
+                        document, document_id, require_source_blocks=True
+                    )
+                except DocumentIdentityMismatchError as error:
+                    raise DocumentChunkProfilePreconditionError(str(error)) from error
                 if document.ingest_status != 'not_started':
                     raise DocumentChunkProfilePreconditionError(
                         'chunk profiles can only be adopted before graph ingestion starts'
                     )
+                resolved_strategy_version = resolve_chunking_strategy_version(
+                    chunking_strategy_version,
+                    current=document.chunking_strategy_version,
+                )
                 current_source_digest = source_blocks_sha256(document.source_blocks)
                 if current_source_digest != expected_source_blocks_sha256:
                     raise DocumentChunkProfilePreconditionError(
@@ -266,6 +322,7 @@ class DocumentStore:
                     current_chunk_max_characters=document.chunk_max_characters,
                     current_chunk_overlap_characters=document.chunk_overlap_characters,
                     current_chunking_strategy_version=document.chunking_strategy_version,
+                    proposed_chunking_strategy_version=resolved_strategy_version,
                 )
                 if current_preview_digest != expected_preview_sha256:
                     raise DocumentChunkProfilePreconditionError(
@@ -283,7 +340,7 @@ class DocumentStore:
                             'chunk_min_characters': chunk_min_characters,
                             'chunk_max_characters': chunk_max_characters,
                             'chunk_overlap_characters': chunk_overlap_characters,
-                            'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
+                            'chunking_strategy_version': resolved_strategy_version,
                             'chunks': chunk_source_blocks(
                                 document.source_blocks,
                                 scope=scope,
@@ -291,7 +348,7 @@ class DocumentStore:
                                 max_characters=chunk_max_characters,
                                 overlap_characters=chunk_overlap_characters,
                                 min_characters=chunk_min_characters,
-                                chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+                                chunking_strategy_version=resolved_strategy_version,
                             ),
                         }
                     ).model_dump()
@@ -490,11 +547,14 @@ class DocumentStore:
             display_name=document.corpus_id,
         )
         source_blocks = source_blocks_from_pages(pages)
+        strategy_version = resolve_chunking_strategy_version(
+            None, current=document.chunking_strategy_version
+        )
         return document.model_copy(
             update={
                 'pages': pages,
                 'source_blocks': source_blocks,
-                'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
+                'chunking_strategy_version': strategy_version,
                 'integrity_report': build_document_integrity_report(
                     document.integrity_report.declared_page_count
                     if document.integrity_report
@@ -513,7 +573,7 @@ class DocumentStore:
                     max_characters=document.chunk_max_characters,
                     overlap_characters=document.chunk_overlap_characters,
                     min_characters=document.chunk_min_characters,
-                    chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+                    chunking_strategy_version=strategy_version,
                 ),
             }
         )

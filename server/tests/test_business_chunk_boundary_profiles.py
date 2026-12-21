@@ -1,0 +1,745 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable
+
+import pymupdf as fitz
+import pytest
+import pytest_asyncio
+from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
+    LEGACY_CHUNKING_STRATEGY_VERSION,
+    SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
+    ChunkingStrategyVersion,
+    CorpusScope,
+    DocumentManifest,
+    DocumentSourceBlock,
+    SourceLocator,
+    chunk_profile_preview_sha256,
+    chunk_source_blocks,
+    sha256_bytes,
+    source_blocks_sha256,
+)
+from httpx import ASGITransport, AsyncClient
+
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessRole,
+    get_business_principal,
+)
+from graph_service.business.document_store import (
+    DocumentChunkProfilePreconditionError,
+    DocumentStore,
+    StoredDocument,
+)
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+DIFFERENTIATING_TEXT = ('甲' * 30 + '\n' + '乙' * 30 + '。') * 12
+SCOPE = CorpusScope(
+    corpus_id='public-books',
+    group_id='public-books-graph',
+    display_name='public-books',
+)
+
+
+@pytest.fixture
+def document_store(tmp_path):
+    store = DocumentStore(str(tmp_path / 'business.db'), str(tmp_path / 'documents'))
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def repository(document_store):
+    value = BusinessRepository(document_store.database_path)
+    yield value
+    value.close()
+
+
+@pytest.fixture
+def job_queue(document_store):
+    queue = SQLiteJobQueue(document_store.database_path)
+    yield queue
+    queue.close()
+
+
+@pytest_asyncio.fixture
+async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+    app.dependency_overrides[get_document_store] = lambda: document_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    app.dependency_overrides[get_job_queue] = lambda: job_queue
+    app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
+        yield value
+    app.dependency_overrides.pop(get_document_store, None)
+    app.dependency_overrides.pop(get_business_repository, None)
+    app.dependency_overrides.pop(get_job_queue, None)
+    app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_business_principal, None)
+
+
+async def _upload_text(
+    client: AsyncClient,
+    *,
+    content: str = DIFFERENTIATING_TEXT,
+    file_name: str = 'book.txt',
+    **extra_params: str | int,
+):
+    return await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 32,
+            **extra_params,
+        },
+        files={'file': (file_name, content.encode(), 'text/plain')},
+    )
+
+
+def _text_pdf(page_texts: list[str]) -> bytes:
+    pdf = fitz.open()
+    for text in page_texts:
+        page = pdf.new_page()
+        page.insert_text((72, 72), text)
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+def _profile(**extra: object) -> dict[str, object]:
+    return {
+        'chunk_min_characters': 0,
+        'chunk_max_characters': 256,
+        'chunk_overlap_characters': 32,
+        **extra,
+    }
+
+
+def _write_corrupted_document(
+    store: DocumentStore,
+    document_id: str,
+    mutate: Callable[[StoredDocument], StoredDocument],
+) -> tuple[StoredDocument, str]:
+    row = store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', (document_id,)
+    ).fetchone()
+    assert row is not None
+    document = StoredDocument.model_validate_json(row['payload'])
+    mutated = mutate(document)
+    corrupted_payload = mutated.model_dump_json()
+    store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (corrupted_payload, document_id),
+    )
+    store._connection.commit()
+    return mutated, corrupted_payload
+
+
+def _stored_payload(store: DocumentStore, document_id: str) -> str:
+    row = store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', (document_id,)
+    ).fetchone()
+    assert row is not None
+    return row['payload']
+
+
+def _stored_document(document_id: str, strategy: ChunkingStrategyVersion) -> StoredDocument:
+    scope = SCOPE
+    text = DIFFERENTIATING_TEXT
+    blocks = [
+        DocumentSourceBlock(
+            block_id=f'{document_id}:txt:0',
+            document_id=document_id,
+            block_type='paragraph',
+            text=text,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=len(text),
+            ),
+        )
+    ]
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=32,
+        chunking_strategy_version=strategy,
+    )
+    manifest = DocumentManifest(
+        document_id=document_id,
+        file_name=f'{document_id}.txt',
+        file_sha256=sha256_bytes(document_id.encode()),
+        parser_version='plain-text-structure-v1',
+        chunking_strategy_version=strategy,
+        source_format='txt',
+        content_type='text/plain',
+        page_count=0,
+        status='parsed',
+    )
+    return StoredDocument(
+        **manifest.model_dump(),
+        corpus_id=scope.corpus_id,
+        group_id=scope.group_id,
+        storage_key=f'{document_id}.txt',
+        pages=[],
+        source_blocks=blocks,
+        chunks=chunks,
+    )
+
+
+def test_registration_persists_strategy_and_survives_restart(tmp_path):
+    database_path = str(tmp_path / 'business.db')
+    storage_path = str(tmp_path / 'documents')
+    store = DocumentStore(database_path, storage_path)
+    try:
+        default_document = _stored_document('default-doc', CHUNKING_STRATEGY_VERSION)
+        sentence_document = _stored_document(
+            'sentence-doc', SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+        )
+        store.save(default_document)
+        store.save(sentence_document)
+    finally:
+        store.close()
+
+    reopened = DocumentStore(database_path, storage_path)
+    try:
+        default_read = reopened.get('default-doc')
+        sentence_read = reopened.get('sentence-doc')
+        assert default_read is not None
+        assert sentence_read is not None
+        assert default_read.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
+        assert {chunk.chunking_strategy_version for chunk in default_read.chunks} == {
+            CHUNKING_STRATEGY_VERSION
+        }
+        assert sentence_read.chunking_strategy_version == (SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION)
+        assert {chunk.chunking_strategy_version for chunk in sentence_read.chunks} == {
+            SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+        }
+        assert [chunk.text for chunk in sentence_read.chunks] != [
+            chunk.text for chunk in default_read.chunks
+        ]
+        assert (
+            sentence_read.chunks
+            == _stored_document('sentence-doc', SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION).chunks
+        )
+    finally:
+        reopened.close()
+
+
+def test_unknown_future_strategy_remains_readable_without_rewrite(tmp_path):
+    database_path = str(tmp_path / 'business.db')
+    storage_path = str(tmp_path / 'documents')
+    future_version = 'recursive-boundaries-v9'
+    store = DocumentStore(database_path, storage_path)
+    try:
+        current = _stored_document('future-doc', CHUNKING_STRATEGY_VERSION)
+        future = current.model_copy(
+            update={
+                'chunking_strategy_version': future_version,
+                'chunks': [
+                    chunk.model_copy(update={'chunking_strategy_version': future_version})
+                    for chunk in current.chunks
+                ],
+            }
+        )
+        store.save(future)
+    finally:
+        store.close()
+
+    reopened = DocumentStore(database_path, storage_path)
+    try:
+        stored = reopened.get('future-doc')
+        assert stored is not None
+        assert stored.chunking_strategy_version == future_version
+        assert {chunk.chunking_strategy_version for chunk in stored.chunks} == {future_version}
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_misbound_document_payload_is_rejected_without_leaking_or_writing(
+    client, document_store
+):
+    secret = 'Secret payload source text.'
+    uploaded = await _upload_text(
+        client, content=(secret + ' Alpha. ') * 20, file_name='payload-identity.txt'
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    preview = await client.post(f'/api/v1/documents/{document_id}/chunk-preview', json=_profile())
+    assert preview.status_code == 200, preview.text
+    source_digest = preview.json()['source_blocks_sha256']
+    preview_digest = preview.json()['preview_sha256']
+    _, corrupted_payload = _write_corrupted_document(
+        document_store,
+        document_id,
+        lambda document: document.model_copy(update={'document_id': 'other-document'}),
+    )
+
+    detail = await client.get(f'/api/v1/documents/{document_id}')
+    rejected_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=_profile()
+    )
+    rejected_adopt = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(),
+            'source_blocks_sha256': source_digest,
+            'preview_sha256': preview_digest,
+        },
+    )
+    with pytest.raises(DocumentChunkProfilePreconditionError):
+        document_store.adopt_chunk_profile(
+            document_id,
+            chunk_min_characters=0,
+            chunk_max_characters=256,
+            chunk_overlap_characters=32,
+            expected_source_blocks_sha256=source_digest,
+            expected_preview_sha256=preview_digest,
+        )
+
+    for response in (detail, rejected_preview, rejected_adopt):
+        assert response.status_code == 409, response.text
+        assert secret not in response.text
+    assert _stored_payload(document_store, document_id) == corrupted_payload
+
+
+@pytest.mark.asyncio
+async def test_misbound_source_block_is_rejected_without_rechunking_or_writing(
+    client, document_store
+):
+    secret = 'Secret source block text.'
+    uploaded = await _upload_text(
+        client, content=(secret + ' Beta. ') * 20, file_name='block-identity.txt'
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+
+    def misbind_source_block(document: StoredDocument) -> StoredDocument:
+        blocks = list(document.source_blocks)
+        assert blocks
+        blocks[0] = blocks[0].model_copy(update={'document_id': 'other-document'})
+        return document.model_copy(update={'source_blocks': blocks})
+
+    corrupted, corrupted_payload = _write_corrupted_document(
+        document_store, document_id, misbind_source_block
+    )
+    source_digest = source_blocks_sha256(corrupted.source_blocks)
+    preview_digest = chunk_profile_preview_sha256(
+        source_digest,
+        chunk_min_characters=0,
+        chunk_max_characters=256,
+        chunk_overlap_characters=32,
+        current_chunk_min_characters=corrupted.chunk_min_characters,
+        current_chunk_max_characters=corrupted.chunk_max_characters,
+        current_chunk_overlap_characters=corrupted.chunk_overlap_characters,
+        current_chunking_strategy_version=corrupted.chunking_strategy_version,
+        proposed_chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+    )
+
+    detail = await client.get(f'/api/v1/documents/{document_id}')
+    rejected_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=_profile()
+    )
+    rejected_adopt = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(),
+            'source_blocks_sha256': source_digest,
+            'preview_sha256': preview_digest,
+        },
+    )
+    with pytest.raises(DocumentChunkProfilePreconditionError):
+        document_store.adopt_chunk_profile(
+            document_id,
+            chunk_min_characters=0,
+            chunk_max_characters=256,
+            chunk_overlap_characters=32,
+            expected_source_blocks_sha256=source_digest,
+            expected_preview_sha256=preview_digest,
+        )
+
+    for response in (detail, rejected_preview, rejected_adopt):
+        assert response.status_code == 409, response.text
+        assert secret not in response.text
+    assert _stored_payload(document_store, document_id) == corrupted_payload
+
+
+@pytest.mark.asyncio
+async def test_registration_default_and_sentence_first_produce_different_chunks(client):
+    default_response = await _upload_text(client)
+    sentence_response = await _upload_text(
+        client,
+        content=DIFFERENTIATING_TEXT + 'End.',
+        file_name='sentence.txt',
+        chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
+    )
+
+    assert default_response.status_code == 201, default_response.text
+    assert sentence_response.status_code == 201, sentence_response.text
+    assert default_response.json()['chunking_strategy_version'] == CHUNKING_STRATEGY_VERSION
+    assert sentence_response.json()['chunking_strategy_version'] == (
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    )
+    default_detail = await client.get(f'/api/v1/documents/{default_response.json()["document_id"]}')
+    sentence_detail = await client.get(
+        f'/api/v1/documents/{sentence_response.json()["document_id"]}'
+    )
+    assert default_detail.status_code == 200
+    assert sentence_detail.status_code == 200
+    assert default_detail.json()['chunking_strategy_version'] == CHUNKING_STRATEGY_VERSION
+    assert sentence_detail.json()['chunking_strategy_version'] == (
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    )
+    assert {chunk['chunking_strategy_version'] for chunk in default_detail.json()['chunks']} == {
+        CHUNKING_STRATEGY_VERSION
+    }
+    assert {chunk['chunking_strategy_version'] for chunk in sentence_detail.json()['chunks']} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+
+    document_id = default_response.json()['document_id']
+    default_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=_profile()
+    )
+    sentence_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json=_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+    )
+    assert default_preview.status_code == 200, default_preview.text
+    assert sentence_preview.status_code == 200, sentence_preview.text
+    assert default_preview.json()['chunking_strategy_version'] == CHUNKING_STRATEGY_VERSION
+    assert sentence_preview.json()['chunking_strategy_version'] == (
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    )
+    assert [chunk['text'] for chunk in default_preview.json()['chunks']] != [
+        chunk['text'] for chunk in sentence_preview.json()['chunks']
+    ]
+    assert {chunk['chunking_strategy_version'] for chunk in sentence_preview.json()['chunks']} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+    assert default_preview.json()['preview_sha256'] != sentence_preview.json()['preview_sha256']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'invalid_version',
+    [LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v3', 'unknown-strategy'],
+)
+async def test_registration_rejects_invalid_strategy(client, invalid_version):
+    response = await _upload_text(client, chunking_strategy_version=invalid_version)
+
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'invalid_version',
+    [None, LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v3', 'unknown-strategy'],
+)
+async def test_preview_and_adopt_reject_invalid_or_explicit_null_strategy(client, invalid_version):
+    uploaded = await _upload_text(client)
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    valid_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=_profile()
+    )
+    assert valid_preview.status_code == 200, valid_preview.text
+
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json=_profile(chunking_strategy_version=invalid_version),
+    )
+    adopt = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(chunking_strategy_version=invalid_version),
+            'source_blocks_sha256': valid_preview.json()['source_blocks_sha256'],
+            'preview_sha256': valid_preview.json()['preview_sha256'],
+        },
+    )
+
+    assert preview.status_code == 422, preview.text
+    assert adopt.status_code == 422, adopt.text
+
+
+@pytest.mark.asyncio
+async def test_adopt_binds_current_and_proposed_strategy_to_preview_signature(
+    client, document_store
+):
+    uploaded = await _upload_text(client)
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    before = document_store.get(document_id)
+    assert before is not None
+
+    default_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=_profile()
+    )
+    sentence_preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json=_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+    )
+    assert default_preview.status_code == 200
+    assert sentence_preview.status_code == 200
+
+    mismatched = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+            'source_blocks_sha256': default_preview.json()['source_blocks_sha256'],
+            'preview_sha256': default_preview.json()['preview_sha256'],
+        },
+    )
+    assert mismatched.status_code == 409, mismatched.text
+    unchanged = document_store.get(document_id)
+    assert unchanged is not None
+    assert unchanged.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
+    assert unchanged.chunks == before.chunks
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+            'source_blocks_sha256': sentence_preview.json()['source_blocks_sha256'],
+            'preview_sha256': sentence_preview.json()['preview_sha256'],
+        },
+    )
+    assert adopted.status_code == 200, adopted.text
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.chunking_strategy_version == SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    assert {chunk.chunking_strategy_version for chunk in stored.chunks} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+
+    stale_default = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(chunking_strategy_version=CHUNKING_STRATEGY_VERSION),
+            'source_blocks_sha256': default_preview.json()['source_blocks_sha256'],
+            'preview_sha256': default_preview.json()['preview_sha256'],
+        },
+    )
+    assert stale_default.status_code == 409, stale_default.text
+    still_stored = document_store.get(document_id)
+    assert still_stored is not None
+    assert still_stored.chunking_strategy_version == (SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION)
+
+
+@pytest.mark.asyncio
+async def test_old_clients_inherit_stored_strategy_and_upgrade_legacy_to_default(
+    client, document_store
+):
+    uploaded = await _upload_text(
+        client,
+        chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    preview = await client.post(f'/api/v1/documents/{document_id}/chunk-preview', json=_profile())
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['chunking_strategy_version'] == (SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION)
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(),
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+    assert adopted.status_code == 200, adopted.text
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.chunking_strategy_version == SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    assert {chunk.chunking_strategy_version for chunk in stored.chunks} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+
+    legacy_upload = await _upload_text(
+        client,
+        content=DIFFERENTIATING_TEXT + 'Legacy.',
+        file_name='legacy.txt',
+    )
+    assert legacy_upload.status_code == 201, legacy_upload.text
+    legacy_id = legacy_upload.json()['document_id']
+    legacy_current = document_store.get(legacy_id)
+    assert legacy_current is not None
+    legacy_document = legacy_current.model_copy(
+        update={
+            'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION,
+            'chunks': [
+                chunk.model_copy(
+                    update={'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION}
+                )
+                for chunk in legacy_current.chunks
+            ],
+        }
+    )
+    document_store.update(legacy_document)
+    legacy_preview = await client.post(
+        f'/api/v1/documents/{legacy_id}/chunk-preview', json=_profile()
+    )
+    assert legacy_preview.status_code == 200, legacy_preview.text
+    assert legacy_preview.json()['chunking_strategy_version'] == CHUNKING_STRATEGY_VERSION
+    legacy_adopted = await client.put(
+        f'/api/v1/documents/{legacy_id}/chunk-profile',
+        json={
+            **_profile(),
+            'source_blocks_sha256': legacy_preview.json()['source_blocks_sha256'],
+            'preview_sha256': legacy_preview.json()['preview_sha256'],
+        },
+    )
+    assert legacy_adopted.status_code == 200, legacy_adopted.text
+    migrated = document_store.get(legacy_id)
+    assert migrated is not None
+    assert migrated.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
+    assert {chunk.chunking_strategy_version for chunk in migrated.chunks} == {
+        CHUNKING_STRATEGY_VERSION
+    }
+
+
+@pytest.mark.asyncio
+async def test_adopt_is_blocked_after_ingestion_lock(client, document_store):
+    uploaded = await _upload_text(
+        client,
+        chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json=_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+    )
+    assert preview.status_code == 200, preview.text
+    before = document_store.get(document_id)
+    assert before is not None
+    claimed = document_store.claim_ingestion(document_id, allow_unresolved_pages=True)
+    assert claimed is not None
+    assert claimed.ingest_status == 'processing'
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **_profile(chunking_strategy_version=SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION),
+            'source_blocks_sha256': preview.json()['source_blocks_sha256'],
+            'preview_sha256': preview.json()['preview_sha256'],
+        },
+    )
+
+    assert adopted.status_code == 409, adopted.text
+    current = document_store.get(document_id)
+    assert current is not None
+    assert current.ingest_status == 'processing'
+    assert current.chunking_strategy_version == before.chunking_strategy_version
+    assert current.chunks == before.chunks
+
+
+@pytest.mark.asyncio
+async def test_ocr_single_and_batch_rebuilds_preserve_sentence_first_strategy(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'chunking_strategy_version': SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
+        },
+        files={'file': ('ocr.pdf', _text_pdf(['Page one.', 'Page two.']), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    current = document_store.get(document_id)
+    assert current is not None
+    assert current.chunking_strategy_version == SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+
+    updated_page = current.pages[0].model_copy(update={'text': 'Updated page one with more text.'})
+    single_updated, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=current.pages[0],
+        page=updated_page,
+    )
+    assert persisted is True
+    assert single_updated.chunking_strategy_version == (SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION)
+    assert {chunk.chunking_strategy_version for chunk in single_updated.chunks} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+
+    enqueued = job_queue.enqueue('page_enrichment', {'document_id': document_id})
+    claimed = job_queue.claim_next('test-worker', lease_seconds=60)
+    assert claimed is not None
+    assert claimed.job_id == enqueued.job_id
+    assert claimed.lease_token is not None
+    before_batch = document_store.get(document_id)
+    assert before_batch is not None
+    updates = [
+        (page, page.model_copy(update={'text': f'Batch updated page {page.page_number}.'}))
+        for page in before_batch.pages
+    ]
+    batch_updated, applied_pages = document_store.update_pages_for_job(
+        document_id=document_id,
+        updates=updates,
+        job_id=str(claimed.job_id),
+        lease_token=claimed.lease_token,
+    )
+    assert applied_pages == [1, 2]
+    assert batch_updated.chunking_strategy_version == (SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION)
+    assert {chunk.chunking_strategy_version for chunk in batch_updated.chunks} == {
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    }
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.chunking_strategy_version == SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+
+
+@pytest.mark.asyncio
+async def test_ocr_rebuild_migrates_legacy_strategy_to_default(client, document_store):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('legacy-ocr.pdf', _text_pdf(['Legacy page.']), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    current = document_store.get(document_id)
+    assert current is not None
+    legacy = current.model_copy(
+        update={
+            'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION,
+            'chunks': [
+                chunk.model_copy(
+                    update={'chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION}
+                )
+                for chunk in current.chunks
+            ],
+        }
+    )
+    document_store.update(legacy)
+
+    updated, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=current.pages[0],
+        page=current.pages[0].model_copy(update={'text': 'Updated legacy page.'}),
+    )
+
+    assert persisted is True
+    assert updated.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
+    assert {chunk.chunking_strategy_version for chunk in updated.chunks} == {
+        CHUNKING_STRATEGY_VERSION
+    }
+    assert document_store.get(document_id).chunking_strategy_version == CHUNKING_STRATEGY_VERSION

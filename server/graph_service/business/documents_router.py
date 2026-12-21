@@ -18,7 +18,7 @@ from business_core.document_formats import (
     supported_document_extensions,
 )
 from business_core.documents import (
-    CHUNKING_STRATEGY_VERSION,
+    ChunkingStrategyVersion,
     CorpusScope,
     DocumentChunk,
     DocumentIntegrityReport,
@@ -67,10 +67,13 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import (
     DocumentChunkProfilePreconditionError,
+    DocumentIdentityMismatchError,
     DocumentIngestionPreconditionError,
     DocumentStore,
     StoredDocument,
     page_needs_enrichment,
+    require_matching_document_identity,
+    resolve_chunking_strategy_version,
 )
 from graph_service.business.graph_extraction_profiles import (
     DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
@@ -119,6 +122,7 @@ class DocumentSummary(BaseModel):
     chunk_min_characters: int
     chunk_max_characters: int
     chunk_overlap_characters: int
+    chunking_strategy_version: str
     source_block_count: int = 0
     parse_status: str
     ingest_status: str
@@ -156,9 +160,15 @@ class ChunkProfileRequest(BaseModel):
     chunk_min_characters: StrictInt = Field(default=0, ge=0, le=32_000)
     chunk_max_characters: StrictInt = Field(default=4_000, ge=256, le=32_000)
     chunk_overlap_characters: StrictInt = Field(default=400, ge=0, le=16_000)
+    chunking_strategy_version: ChunkingStrategyVersion | None = None
 
     @model_validator(mode='after')
     def validate_chunk_profile(self) -> ChunkProfileRequest:
+        if (
+            'chunking_strategy_version' in self.model_fields_set
+            and self.chunking_strategy_version is None
+        ):
+            raise ValueError('chunking_strategy_version must not be null')
         if self.chunk_min_characters + self.chunk_overlap_characters >= self.chunk_max_characters:
             raise ValueError(
                 'chunk_min_characters plus chunk_overlap_characters must be smaller '
@@ -216,21 +226,28 @@ class _StoredPdfIntegrityError(ValueError):
     """The stored original PDF no longer matches its registered digest."""
 
 
-class _StoredDocumentIdentityError(ValueError):
-    """The stored document record does not match the requested document."""
+def _require_matching_document_id(
+    document: StoredDocument,
+    document_id: str,
+    *,
+    require_source_blocks: bool = False,
+) -> None:
+    require_matching_document_identity(
+        document, document_id, require_source_blocks=require_source_blocks
+    )
 
 
-def _require_matching_document_id(document: StoredDocument, document_id: str) -> None:
-    if document.document_id != document_id:
-        raise _StoredDocumentIdentityError(
-            'stored document identity does not match the requested document'
-        )
-
-
-def _ensure_matching_document_id(document: StoredDocument, document_id: str) -> None:
+def _ensure_matching_document_id(
+    document: StoredDocument,
+    document_id: str,
+    *,
+    require_source_blocks: bool = False,
+) -> None:
     try:
-        _require_matching_document_id(document, document_id)
-    except _StoredDocumentIdentityError as error:
+        _require_matching_document_id(
+            document, document_id, require_source_blocks=require_source_blocks
+        )
+    except DocumentIdentityMismatchError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
@@ -279,6 +296,7 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         chunk_min_characters=document.chunk_min_characters,
         chunk_max_characters=document.chunk_max_characters,
         chunk_overlap_characters=document.chunk_overlap_characters,
+        chunking_strategy_version=document.chunking_strategy_version,
         source_block_count=len(document.source_blocks),
         parse_status=document.status,
         ingest_status=document.ingest_status,
@@ -315,9 +333,14 @@ async def register_document(
     chunk_min_characters: Annotated[int, Query(ge=0, le=32_000)] = 0,
     chunk_max_characters: Annotated[int, Query(ge=256, le=32_000)] = 4_000,
     chunk_overlap_characters: Annotated[int, Query(ge=0, le=16_000)] = 400,
+    chunking_strategy_version: Annotated[ChunkingStrategyVersion | None, Query()] = None,
 ) -> DocumentSummary:
     require_corpus_scope(principal, corpus_id)
     require_graph_scope(principal, group_id)
+    try:
+        resolved_strategy_version = resolve_chunking_strategy_version(chunking_strategy_version)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     if chunk_min_characters + chunk_overlap_characters >= chunk_max_characters:
         raise HTTPException(
             status_code=422,
@@ -385,7 +408,7 @@ async def register_document(
         max_characters=chunk_max_characters,
         overlap_characters=chunk_overlap_characters,
         min_characters=chunk_min_characters,
-        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+        chunking_strategy_version=resolved_strategy_version,
     )
     if not chunks and extension != '.pdf':
         raise HTTPException(status_code=422, detail='document contains no extractable text')
@@ -405,7 +428,7 @@ async def register_document(
         content_type=content_type,
         text_encoding=text_encoding,
         parser_version=parser_version,
-        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+        chunking_strategy_version=resolved_strategy_version,
         page_count=declared_page_count,
         chunk_min_characters=chunk_min_characters,
         chunk_max_characters=chunk_max_characters,
@@ -470,6 +493,7 @@ async def get_document(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id, require_source_blocks=True)
     return document
 
 
@@ -535,6 +559,14 @@ async def preview_document_chunks(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id, require_source_blocks=True)
+    try:
+        resolved_strategy_version = resolve_chunking_strategy_version(
+            request.chunking_strategy_version,
+            current=document.chunking_strategy_version,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     scope = CorpusScope(
         corpus_id=document.corpus_id,
         group_id=document.group_id,
@@ -548,7 +580,7 @@ async def preview_document_chunks(
         max_characters=request.chunk_max_characters,
         overlap_characters=request.chunk_overlap_characters,
         min_characters=request.chunk_min_characters,
-        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+        chunking_strategy_version=resolved_strategy_version,
     )
     source_digest = source_blocks_sha256(document.source_blocks)
     return ChunkProfilePreview(
@@ -562,11 +594,12 @@ async def preview_document_chunks(
             current_chunk_max_characters=document.chunk_max_characters,
             current_chunk_overlap_characters=document.chunk_overlap_characters,
             current_chunking_strategy_version=document.chunking_strategy_version,
+            proposed_chunking_strategy_version=resolved_strategy_version,
         ),
         chunk_min_characters=request.chunk_min_characters,
         chunk_max_characters=request.chunk_max_characters,
         chunk_overlap_characters=request.chunk_overlap_characters,
-        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+        chunking_strategy_version=resolved_strategy_version,
         chunks=chunks,
     )
 
@@ -588,6 +621,7 @@ async def adopt_document_chunk_profile(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id, require_source_blocks=True)
     try:
         return await run_in_threadpool(
             repository.adopt_chunk_profile,
@@ -595,6 +629,7 @@ async def adopt_document_chunk_profile(
             chunk_min_characters=request.chunk_min_characters,
             chunk_max_characters=request.chunk_max_characters,
             chunk_overlap_characters=request.chunk_overlap_characters,
+            chunking_strategy_version=request.chunking_strategy_version,
             expected_source_blocks_sha256=request.source_blocks_sha256,
             expected_preview_sha256=request.preview_sha256,
         )
@@ -602,6 +637,8 @@ async def adopt_document_chunk_profile(
         raise HTTPException(status_code=404, detail='document not found') from error
     except DocumentChunkProfilePreconditionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.get('/documents/{document_id}/pages/{page_number}/image')
