@@ -60,6 +60,16 @@ import {
   preserveChunkProfileWrite,
 } from './chunkProfileState.js'
 import {
+  ChunkLengthStatus,
+  ChunkPreviewSummary,
+  buildChunkPreviewModel,
+  chunkPageSlice,
+  filterChunkEntries,
+  formatChunkStrategyLabel,
+  formatChunkTargetLabel,
+  truncateUnicode,
+} from './ChunkPreviewSummary.jsx'
+import {
   isSupportedDocumentFileName,
   normalizeSupportedExtensions,
 } from './document-formats.js'
@@ -4051,6 +4061,7 @@ function DocumentDetailView({
   const [selectedPageNumbers, setSelectedPageNumbers] = useState([])
   const [sourceBlockPage, setSourceBlockPage] = useState(0)
   const [chunkPage, setChunkPage] = useState(0)
+  const [chunkOnlyAnomalies, setChunkOnlyAnomalies] = useState(false)
   const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
   const [enrichmentError, setEnrichmentError] = useState('')
   const [pageImageUrl, setPageImageUrl] = useState('')
@@ -4067,12 +4078,29 @@ function DocumentDetailView({
     () => JSON.stringify([document.document_id, document.source_blocks ?? []]),
     [document.document_id, document.source_blocks],
   )
+  const chunkDocumentSnapshot = useMemo(
+    () => ({
+      chunking_strategy_version: document.chunking_strategy_version,
+      chunk_min_characters: document.chunk_min_characters,
+      chunk_max_characters: document.chunk_max_characters,
+      chunk_overlap_characters: document.chunk_overlap_characters,
+      chunks: document.chunks ?? [],
+    }),
+    [
+      document.chunking_strategy_version,
+      document.chunk_min_characters,
+      document.chunk_max_characters,
+      document.chunk_overlap_characters,
+      document.chunks,
+    ],
+  )
   const currentDocumentSourceSnapshot = useRef(documentSourceSnapshot)
   currentDocumentSourceSnapshot.current = documentSourceSnapshot
   useEffect(() => {
     setSelectedPageNumbers([])
     setSourceBlockPage(0)
     setChunkPage(0)
+    setChunkOnlyAnomalies(false)
     setEnrichmentError('')
   }, [document.document_id])
   useEffect(() => {
@@ -4085,29 +4113,24 @@ function DocumentDetailView({
     setChunkPreview(null)
     setChunkProfileState(preserveChunkProfileWrite)
     setChunkPage(0)
+    setChunkOnlyAnomalies(false)
   }, [document.document_id, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
   useEffect(() => {
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkProfileState(preserveChunkProfileWrite)
     setChunkPage(0)
+    setChunkOnlyAnomalies(false)
   }, [document.document_id, documentSourceSnapshot])
 
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
   const sourceBlocks = [...(document.source_blocks ?? [])].sort((left, right) => left.sequence - right.sequence)
-  const chunks = [...(document.chunks ?? [])].sort((left, right) => left.sequence - right.sequence)
-  const displayedChunks = chunkPreview?.chunks ?? chunks
-  const chunkStats = chunks.reduce((stats, chunk) => ({
-    minLength: Math.min(stats.minLength, chunk.text.length),
-    maxLength: Math.max(stats.maxLength, chunk.text.length),
-    minOverlap: Math.min(stats.minOverlap, chunk.overlap_characters ?? 0),
-    maxOverlap: Math.max(stats.maxOverlap, chunk.overlap_characters ?? 0),
-  }), {
-    minLength: Number.POSITIVE_INFINITY,
-    maxLength: 0,
-    minOverlap: Number.POSITIVE_INFINITY,
-    maxOverlap: 0,
-  })
+  const chunkView = useMemo(
+    () => buildChunkPreviewModel({ document: chunkDocumentSnapshot, chunkPreview }),
+    [chunkDocumentSnapshot, chunkPreview],
+  )
+  const chunkCount = chunkView.entries.length
+  const chunkSummary = chunkView.summary
   const isPdf = document.source_format === 'pdf'
   const integrity = document.integrity_report
   const missingPages = integrity?.missing_pages ?? []
@@ -4125,8 +4148,10 @@ function DocumentDetailView({
   const sourcePageStart = sourceBlockPage * sourcePageSize
   const visibleSourceBlocks = sourceBlocks.slice(sourcePageStart, sourcePageStart + sourcePageSize)
   const chunksPerView = 20
-  const chunkPageStart = chunkPage * chunksPerView
-  const visibleChunks = displayedChunks.slice(chunkPageStart, chunkPageStart + chunksPerView)
+  const chunkOnlyAnomaliesActive = chunkOnlyAnomalies && chunkSummary.anomalyCount > 0
+  const listedChunkEntries = filterChunkEntries(chunkView.entries, chunkOnlyAnomaliesActive)
+  const chunkPageView = chunkPageSlice(listedChunkEntries, chunkPage, chunksPerView)
+  const visibleChunkEntries = chunkPageView.items
 
   useEffect(() => {
     let active = true
@@ -4194,6 +4219,7 @@ function DocumentDetailView({
     setChunkPreview(null)
     setChunkProfileState({ loading: false, operation: '', error: '' })
     setChunkPage(0)
+    setChunkOnlyAnomalies(false)
   }
 
   async function previewChunkProfile() {
@@ -4212,6 +4238,7 @@ function DocumentDetailView({
       })) return
       setChunkPreview(preview)
       setChunkPage(0)
+      setChunkOnlyAnomalies(false)
       setChunkProfileState({ loading: false, operation: '', error: '' })
     } catch (error) {
       if (!isCurrentChunkProfileRequest({
@@ -4244,6 +4271,7 @@ function DocumentDetailView({
       })) {
         setChunkPreview(null)
         setChunkPage(0)
+        setChunkOnlyAnomalies(false)
       }
       await onRefresh()
       setChunkProfileState((current) => current.operation === 'apply'
@@ -4258,6 +4286,7 @@ function DocumentDetailView({
       })) {
         setChunkPreview(null)
         setChunkPage(0)
+        setChunkOnlyAnomalies(false)
         setChunkProfileState({ loading: false, operation: '', error: error.message })
       } else {
         setChunkProfileState((current) => current.operation === 'apply'
@@ -4326,9 +4355,10 @@ function DocumentDetailView({
       <div className="document-detail-meta">
         <span>{document.author || '作者未登记'}</span>
         <span>解析器 {document.parser_version || '未知'}</span>
-        <span>切片策略 {document.chunking_strategy_version || '历史未记录'}</span>
-        <span>{document.source_format.toUpperCase()} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {document.chunks?.length ?? 0} 个片段</span>
-        <span>目标 {document.chunk_min_characters}–{document.chunk_max_characters} 字符 · 实际 {chunks.length ? `${chunkStats.minLength}–${chunkStats.maxLength}` : '无'} · 重叠 {chunks.length ? (chunkStats.minOverlap === chunkStats.maxOverlap ? chunkStats.maxOverlap : `${chunkStats.minOverlap}–${chunkStats.maxOverlap}`) : '无'}</span>
+        <span>切片策略 {formatChunkStrategyLabel(chunkView.profile)}</span>
+        <span>{document.source_format.toUpperCase()} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {chunkCount} 个片段</span>
+        <span>分块来源 <strong className={chunkView.profile.isPreview ? 'chunk-source-preview' : 'chunk-source-saved'}>{chunkView.profile.sourceLabel}</strong></span>
+        <span>{formatChunkTargetLabel(chunkView.profile)}</span>
         {document.text_encoding && <span>{document.text_encoding}</span>}
         <span>解析状态 <StatusTag status={document.status} label={document.status === 'parsed' ? '已解析' : undefined} /></span>
         <span>图谱状态 <StatusTag status={document.ingest_status} /></span>
@@ -4450,11 +4480,14 @@ function DocumentDetailView({
     {!isPdf && <section className="document-source-blocks">
       <div className="panel-heading"><div><h3>文档结构</h3></div><span className="toolbar-count">{sourceBlocks.length} 个来源块</span></div>
       <DataTable headers={['来源位置', '类型', '内容']}>
-        {visibleSourceBlocks.map((block) => <TableRow key={block.block_id}>
-          <TableCell><GraphEvidenceSourceMeta showTitle={false} locators={[block.locator]} fallbackLabel={`块 ${block.sequence + 1}`} /></TableCell>
-          <TableCell><Tag size="sm" variant="neutral" text={block.block_type} /></TableCell>
-          <TableCell className="source-block-text"><details><summary>{block.text.length > 260 ? `${block.text.slice(0, 260)}…` : block.text}</summary><pre>{block.text}</pre></details></TableCell>
-        </TableRow>)}
+        {visibleSourceBlocks.map((block) => {
+          const textPreview = truncateUnicode(block.text)
+          return <TableRow key={block.block_id}>
+            <TableCell><GraphEvidenceSourceMeta showTitle={false} locators={[block.locator]} fallbackLabel={`块 ${block.sequence + 1}`} /></TableCell>
+            <TableCell><Tag size="sm" variant="neutral" text={block.block_type} /></TableCell>
+            <TableCell className="source-block-text"><details><summary>{textPreview.text}</summary><pre>{block.text}</pre></details></TableCell>
+          </TableRow>
+        })}
         {!sourceBlocks.length && <EmptyRow colSpan={3}>解析器没有返回结构块。</EmptyRow>}
       </DataTable>
       {sourceBlocks.length > sourcePageSize && <div className="page-batch-controls">
@@ -4468,7 +4501,7 @@ function DocumentDetailView({
       </TabsContent>
       <TabsContent value="chunks" className="document-detail-tab-content">
     <section className="document-chunks-section">
-      <div className="panel-heading"><div><h3>分块预览</h3></div><span className="toolbar-count">{displayedChunks.length} 个片段{chunkPreview ? ' · 临时预览' : ''}</span></div>
+      <div className="panel-heading"><div><h3>分块预览</h3></div><span className="toolbar-count">{chunkCount} 个片段</span></div>
       <div className="chunk-profile-toolbar">
         <div className="chunk-profile-fields">
           <Field label="最小字符数"><Input type="number" min="0" max="32000" value={chunkProfile.chunk_min_characters} disabled={!canWrite || ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_min_characters', event.target.value)} /></Field>
@@ -4484,21 +4517,35 @@ function DocumentDetailView({
       {ingestionLocked && <p className="chunk-profile-state">图谱摄取已开始，分块配置已锁定。</p>}
       {!chunkProfileValid && <p className="chunk-profile-error">请检查字符数范围，并确保最小长度加重叠长度小于最大长度。</p>}
       {chunkProfileState.error && <Callout variant="danger" title="分块配置未完成" description={chunkProfileState.error} />}
+      <ChunkPreviewSummary
+        profile={chunkView.profile}
+        summary={chunkSummary}
+        showOnlyAnomalies={chunkOnlyAnomaliesActive}
+        onToggleOnlyAnomalies={(next) => {
+          setChunkOnlyAnomalies(next)
+          setChunkPage(0)
+        }}
+      />
       <DataTable headers={['序号', '字符数', '重叠', '来源位置', '内容']}>
-        {visibleChunks.map((chunk) => <TableRow key={chunk.chunk_id ?? chunk.sequence}>
-          <TableCell>{chunk.sequence + 1}</TableCell>
-          <TableCell>{chunk.text.length}</TableCell>
-          <TableCell>{chunk.overlap_characters ?? 0}</TableCell>
-          <TableCell><GraphEvidenceSourceMeta showTitle={false} pageStart={chunk.page_start} pageEnd={chunk.page_end} locators={chunk.source_locators} fallbackLabel="来源定位不可用" /></TableCell>
-          <TableCell className="source-block-text"><details><summary>{chunk.text.length > 260 ? `${chunk.text.slice(0, 260)}…` : chunk.text}</summary><pre>{chunk.text}</pre></details></TableCell>
-        </TableRow>)}
-        {!displayedChunks.length && <EmptyRow colSpan={5}>当前文档没有生成分块。</EmptyRow>}
+        {visibleChunkEntries.map((entry) => {
+          const { chunk } = entry
+          const textPreview = truncateUnicode(chunk.text)
+          return <TableRow key={chunk.chunk_id ?? `chunk-${chunk.sequence ?? entry.index}`}>
+            <TableCell>{Number.isInteger(chunk.sequence) ? chunk.sequence + 1 : entry.index + 1}</TableCell>
+            <TableCell><div className="chunk-length-cell"><ChunkLengthStatus entry={entry} /></div></TableCell>
+            <TableCell>{entry.overlap}</TableCell>
+            <TableCell><GraphEvidenceSourceMeta showTitle={false} pageStart={chunk.page_start} pageEnd={chunk.page_end} locators={chunk.source_locators} fallbackLabel="来源定位不可用" /></TableCell>
+            <TableCell className="source-block-text"><details><summary>{textPreview.text}</summary><pre>{chunk.text}</pre></details></TableCell>
+          </TableRow>
+        })}
+        {!chunkCount && <EmptyRow colSpan={5}>当前文档没有生成分块。</EmptyRow>}
+        {chunkCount > 0 && !listedChunkEntries.length && <EmptyRow colSpan={5}>当前筛选没有符合条件的异常分块。</EmptyRow>}
       </DataTable>
-      {displayedChunks.length > chunksPerView && <div className="page-batch-controls">
-        <span>显示第 {chunkPageStart + 1}–{Math.min(chunkPageStart + chunksPerView, displayedChunks.length)} 项，共 {displayedChunks.length} 项</span>
+      {listedChunkEntries.length > chunksPerView && <div className="page-batch-controls">
+        <span>显示第 {chunkPageView.start + 1}–{chunkPageView.end} 项，共 {listedChunkEntries.length} 项{chunkOnlyAnomaliesActive ? '（仅看异常）' : ''}</span>
         <div>
-          <IconButton icon={<ChevronLeft size={15} />} aria-label="上一组分块" title="上一组分块" variant="secondary" disabled={chunkPage === 0} onClick={() => setChunkPage((value) => value - 1)} />
-          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组分块" title="下一组分块" variant="secondary" disabled={chunkPageStart + chunksPerView >= displayedChunks.length} onClick={() => setChunkPage((value) => value + 1)} />
+          <IconButton icon={<ChevronLeft size={15} />} aria-label="上一组分块" title="上一组分块" variant="secondary" disabled={!chunkPageView.hasPrevious} onClick={() => setChunkPage(Math.max(0, chunkPageView.page - 1))} />
+          <IconButton icon={<ChevronRight size={15} />} aria-label="下一组分块" title="下一组分块" variant="secondary" disabled={!chunkPageView.hasNext} onClick={() => setChunkPage(chunkPageView.page + 1)} />
         </div>
       </div>}
     </section>
