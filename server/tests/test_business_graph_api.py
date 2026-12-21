@@ -850,6 +850,47 @@ async def test_graph_search_omits_relation_with_any_unauthorized_source(client):
 
 
 @pytest.mark.asyncio
+async def test_graph_search_omits_relation_with_conflicting_ingestion_declarations(client):
+    document, episode = make_source_fixture(
+        'document-declared',
+        'chunks:declared:0',
+        'Verified source excerpt',
+        author='Ada Lovelace',
+        source_url='https://example.test/source',
+        authorization_note='Approved for internal research',
+        usage_note='Quote with attribution',
+    )
+    episode.episode_metadata.update(
+        {
+            'author': 'Ada Lovelace',
+            'source_url': 'https://example.test/source',
+            'authorization_note': 'Approved for internal research',
+            'usage_note': 'A conflicting declaration.',
+        }
+    )
+    app.dependency_overrides[get_document_store] = lambda: MultiDocumentStore([document])
+    app.dependency_overrides[get_graphiti] = lambda: BatchFakeGraphiti(
+        nodes=[graph_node('entity-1', 'Alpha'), graph_node('entity-2', 'Beta')],
+        edges=[graph_edge('edge-conflicting', [episode.uuid], fact='Conflicting relation fact')],
+        episodes={episode.uuid: episode},
+    )
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': 'public-books-graph', 'query': 'conflicting relation'},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['relations'] == []
+    assert payload['entities'] == []
+    assert payload['unverified_source_count'] == 1
+    assert 'Conflicting relation fact' not in response.text
+    assert 'A conflicting declaration.' not in response.text
+    assert 'Verified source excerpt' not in response.text
+
+
+@pytest.mark.asyncio
 async def test_graph_search_batches_episode_lookups_preserves_order_and_caches_repeated_sources(
     client,
 ):

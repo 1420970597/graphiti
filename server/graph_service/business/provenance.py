@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -7,6 +8,39 @@ from uuid import NAMESPACE_URL, uuid5
 from business_core.documents import LEGACY_CHUNKING_STRATEGY_VERSION, EvidenceRef
 
 EVIDENCE_DECLARATION_FIELDS = ('author', 'source_url', 'authorization_note', 'usage_note')
+
+
+def _document_declarations(document: Any) -> dict[str, str]:
+    declarations: dict[str, str] = {}
+    for field in EVIDENCE_DECLARATION_FIELDS:
+        value = getattr(document, field, '')
+        declarations[field] = value if isinstance(value, str) else ''
+    return declarations
+
+
+def _matching_declaration_metadata(
+    metadata: Mapping[str, Any], document: Any
+) -> dict[str, str] | None:
+    """Return document declarations only when episode metadata declarations agree.
+
+    Episodes recorded before declarations were copied into episode metadata have no
+    declaration keys at all and keep the historical compatibility contract. Once any
+    declaration key is recorded, every recorded value must be an exact string match
+    with the registered document and omitted fields are accepted only when the
+    registered declaration is also empty. Validation never mutates episode metadata.
+    """
+    declarations = _document_declarations(document)
+    if not any(field in metadata for field in EVIDENCE_DECLARATION_FIELDS):
+        return declarations
+    for field in EVIDENCE_DECLARATION_FIELDS:
+        if field not in metadata:
+            if declarations[field] != '':
+                return None
+            continue
+        value = metadata[field]
+        if not isinstance(value, str) or value != declarations[field]:
+            return None
+    return declarations
 
 
 def _matches_document_declarations(reference: EvidenceRef, document: Any) -> bool:
@@ -71,7 +105,9 @@ def verified_episode_reference(
     allowed_corpus_ids: set[str] | None = None,
 ) -> EvidenceRef | None:
     """Resolve an episode only when it exactly matches its completed source chunk."""
-    metadata = episode.episode_metadata or {}
+    metadata = getattr(episode, 'episode_metadata', None)
+    if not isinstance(metadata, Mapping):
+        return None
     document_id = metadata.get('document_id')
     chunk_id = metadata.get('chunk_id')
     if not isinstance(document_id, str) or not isinstance(chunk_id, str):
@@ -87,6 +123,9 @@ def verified_episode_reference(
     if verified is None:
         return None
     document, chunk = verified
+    declarations = _matching_declaration_metadata(metadata, document)
+    if declarations is None:
+        return None
 
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     enrichment_model_ids = metadata.get('enrichment_model_ids')
@@ -118,10 +157,10 @@ def verified_episode_reference(
         source_id=episode.uuid,
         document_id=document.document_id,
         source_title=document.title or document.file_name,
-        author=getattr(document, 'author', '') or '',
-        source_url=getattr(document, 'source_url', '') or '',
-        authorization_note=getattr(document, 'authorization_note', '') or '',
-        usage_note=getattr(document, 'usage_note', '') or '',
+        author=declarations['author'],
+        source_url=declarations['source_url'],
+        authorization_note=declarations['authorization_note'],
+        usage_note=declarations['usage_note'],
         page_start=chunk.page_start,
         page_end=chunk.page_end,
         source_locators=chunk.source_locators,

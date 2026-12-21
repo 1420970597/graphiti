@@ -507,3 +507,229 @@ def test_document_store_defaults_missing_legacy_usage_note_on_persisted_document
     assert verified_stored_episode_reference(
         reference, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
     )
+
+
+def _stored_document_payload(store: DocumentStore) -> str:
+    row = store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', ('document',)
+    ).fetchone()
+    assert row is not None
+    return row['payload']
+
+
+def test_verified_episode_reference_accepts_matching_declaration_metadata(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata.update(DECLARATIONS)
+    metadata_before = dict(episode.episode_metadata)
+    payload_before = _stored_document_payload(store)
+
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    for field, expected in DECLARATIONS.items():
+        assert getattr(reference, field) == expected
+    assert episode.episode_metadata == metadata_before
+    assert _stored_document_payload(store) == payload_before
+    assert verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+
+@pytest.mark.parametrize('field', EVIDENCE_DECLARATION_FIELDS)
+def test_verified_episode_reference_rejects_conflicting_declaration_metadata(
+    persisted_document_factory, field
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata.update(DECLARATIONS)
+    episode.episode_metadata[field] = 'A conflicting declaration.'
+    metadata_before = dict(episode.episode_metadata)
+    payload_before = _stored_document_payload(store)
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert episode.episode_metadata == metadata_before
+    assert _stored_document_payload(store) == payload_before
+
+
+@pytest.mark.parametrize('field', EVIDENCE_DECLARATION_FIELDS)
+@pytest.mark.parametrize('value', ['', None, 1, True, ['value'], {'value': 'value'}])
+def test_verified_episode_reference_rejects_invalid_declaration_metadata_values(
+    persisted_document_factory, field, value
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata.update(DECLARATIONS)
+    episode.episode_metadata[field] = value
+    metadata_before = dict(episode.episode_metadata)
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert episode.episode_metadata == metadata_before
+
+
+@pytest.mark.parametrize('field', EVIDENCE_DECLARATION_FIELDS)
+def test_verified_episode_reference_rejects_missing_declaration_field_for_registered_value(
+    persisted_document_factory, field
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    partial_declarations = dict(DECLARATIONS)
+    partial_declarations.pop(field)
+    episode.episode_metadata.update(partial_declarations)
+    metadata_before = dict(episode.episode_metadata)
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert episode.episode_metadata == metadata_before
+    assert field not in episode.episode_metadata
+
+
+def test_verified_episode_reference_requires_exact_declaration_values(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata.update(DECLARATIONS)
+    episode.episode_metadata['author'] = f' {DECLARATIONS["author"]} '
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+
+
+def test_verified_episode_reference_rejects_empty_metadata_declarations_for_registered_values(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata.update({field: '' for field in EVIDENCE_DECLARATION_FIELDS})
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+
+
+def test_verified_episode_reference_accepts_partial_declarations_for_empty_registration(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory(author=DECLARATIONS['author'])
+    episode.episode_metadata.update({'author': DECLARATIONS['author']})
+    metadata_before = dict(episode.episode_metadata)
+
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    assert reference.author == DECLARATIONS['author']
+    for field in EVIDENCE_DECLARATION_FIELDS:
+        if field != 'author':
+            assert getattr(reference, field) == ''
+    assert episode.episode_metadata == metadata_before
+    assert all(
+        field not in episode.episode_metadata
+        for field in EVIDENCE_DECLARATION_FIELDS
+        if field != 'author'
+    )
+
+
+def test_verified_episode_reference_accepts_empty_declarations_for_empty_registration(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory()
+    episode.episode_metadata.update({field: '' for field in EVIDENCE_DECLARATION_FIELDS})
+    metadata_before = dict(episode.episode_metadata)
+
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    assert all(getattr(reference, field) == '' for field in EVIDENCE_DECLARATION_FIELDS)
+    assert episode.episode_metadata == metadata_before
+
+
+@pytest.mark.parametrize('metadata', [None, [], 'metadata', 1, ['author']])
+def test_verified_episode_reference_rejects_non_object_metadata(
+    persisted_document_factory, metadata
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    episode.episode_metadata = metadata
+
+    assert (
+        verified_episode_reference(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert episode.episode_metadata == metadata
+
+
+def test_verified_episode_reference_keeps_historical_metadata_unchanged(
+    persisted_document_factory,
+):
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
+    metadata_before = dict(episode.episode_metadata)
+    payload_before = _stored_document_payload(store)
+
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert reference is not None
+    for field, expected in DECLARATIONS.items():
+        assert getattr(reference, field) == expected
+    assert episode.episode_metadata == metadata_before
+    assert set(EVIDENCE_DECLARATION_FIELDS).isdisjoint(episode.episode_metadata)
+    assert _stored_document_payload(store) == payload_before
