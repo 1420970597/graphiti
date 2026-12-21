@@ -141,6 +141,70 @@ def test_user_updates_revoke_sessions_and_preserve_last_admin(tmp_path):
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_existing_session_immediately_uses_updated_roles_and_scopes(tmp_path):
+    database_path = str(tmp_path / 'business-auth-rbac-live.db')
+    repository = BusinessRepository(database_path)
+    user_store = BusinessUserStore(
+        database_path,
+        bootstrap_username='rbac-admin',
+        bootstrap_password='a-strong-rbac-admin-password',
+        audit_repository=repository,
+    )
+    app.dependency_overrides[get_business_user_store] = lambda: user_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    try:
+        user = user_store.create_user(
+            username='rbac-reader',
+            password='a-strong-rbac-reader-password',
+            roles=['read_only'],
+            corpus_ids={'corpus-a'},
+            graph_scopes={'graph-a'},
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            admin_login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'rbac-admin', 'password': 'a-strong-rbac-admin-password'},
+            )
+            reader_login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'rbac-reader', 'password': 'a-strong-rbac-reader-password'},
+            )
+            admin_headers = {'Authorization': f'Bearer {admin_login.json()["access_token"]}'}
+            reader_headers = {'Authorization': f'Bearer {reader_login.json()["access_token"]}'}
+
+            before_me = await client.get('/api/v1/me', headers=reader_headers)
+            before_users = await client.get('/api/v1/users', headers=reader_headers)
+            updated = await client.patch(
+                f'/api/v1/users/{user["user_id"]}',
+                headers=admin_headers,
+                json={
+                    'roles': ['system_admin'],
+                    'corpus_ids': ['corpus-b'],
+                    'graph_scopes': ['graph-b'],
+                },
+            )
+            after_me = await client.get('/api/v1/me', headers=reader_headers)
+            after_users = await client.get('/api/v1/users', headers=reader_headers)
+
+        assert admin_login.status_code == 200
+        assert reader_login.status_code == 200
+        assert before_me.status_code == 200
+        assert before_me.json()['roles'] == ['read_only']
+        assert before_users.status_code == 403
+        assert updated.status_code == 200
+        assert after_me.status_code == 200
+        assert after_me.json()['roles'] == ['system_admin']
+        assert after_me.json()['corpus_ids'] == ['corpus-b']
+        assert after_me.json()['graph_scopes'] == ['graph-b']
+        assert after_users.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        repository.close()
+        user_store.close()
+
+
 def test_password_reset_wins_against_a_login_verifying_an_old_hash(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'password-reset-race.db'))
     user = store.create_user(
