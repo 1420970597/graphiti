@@ -103,6 +103,110 @@ export function graphRelationRetrievalMeta(relation = {}, visibleIndex = -1, rol
   }
 }
 
+const GRAPH_SOURCE_FILE_SHA256 = /^[0-9a-f]{64}$/
+
+function normalizedSourceId(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  return trimmed || ''
+}
+
+function validSourceFileSha256(value) {
+  return typeof value === 'string' && GRAPH_SOURCE_FILE_SHA256.test(value) ? value : ''
+}
+
+export function graphRelationSourceSummary(relation = {}) {
+  const rawEvidence = Array.isArray(relation) ? relation : relation?.evidence
+  const evidence = Array.isArray(rawEvidence) ? rawEvidence : []
+  const fragmentIds = new Set()
+  const documentIds = new Set()
+  const fileHashes = new Set()
+  const episodeSources = new Map()
+  const documentFiles = new Map()
+  let allEpisodeIdsValid = true
+  let allDocumentIdsValid = true
+  let allFileHashesValid = true
+  let episodesConsistent = true
+  let documentsConsistent = true
+
+  for (const item of evidence) {
+    const safeItem = item && typeof item === 'object' && !Array.isArray(item) ? item : null
+    const episodeId = normalizedSourceId(safeItem?.episode_id)
+    const documentId = normalizedSourceId(safeItem?.document_id)
+    const fileSha256 = validSourceFileSha256(safeItem?.file_sha256)
+
+    if (!episodeId) {
+      allEpisodeIdsValid = false
+    } else {
+      fragmentIds.add(episodeId)
+      if (episodeSources.has(episodeId)) {
+        const prior = episodeSources.get(episodeId)
+        if (prior.documentId !== documentId || prior.fileSha256 !== fileSha256) {
+          episodesConsistent = false
+        }
+      } else {
+        episodeSources.set(episodeId, { documentId, fileSha256 })
+      }
+    }
+
+    if (!documentId) {
+      allDocumentIdsValid = false
+    } else {
+      documentIds.add(documentId)
+      if (fileSha256) {
+        if (documentFiles.has(documentId)) {
+          if (documentFiles.get(documentId) !== fileSha256) documentsConsistent = false
+        } else {
+          documentFiles.set(documentId, fileSha256)
+        }
+      }
+    }
+
+    if (!fileSha256) {
+      allFileHashesValid = false
+    } else {
+      fileHashes.add(fileSha256)
+    }
+  }
+
+  const fileCountVerified = allEpisodeIdsValid
+    && allDocumentIdsValid
+    && allFileHashesValid
+    && episodesConsistent
+    && documentsConsistent
+  const fragmentCount = fragmentIds.size
+  const documentCount = documentIds.size
+  const fileCount = fileCountVerified ? fileHashes.size : null
+
+  let label = `${evidence.length} 条来源证据`
+  if (allEpisodeIdsValid && episodesConsistent) {
+    if (fragmentCount <= 1) {
+      label = `${fragmentCount} 条来源证据`
+    } else {
+      const parts = [`${fragmentCount} 个片段`]
+      if (allDocumentIdsValid && documentCount > 0) {
+        if (fileCount !== null) {
+          if (fileCount === documentCount) {
+            parts.push(`${documentCount} 份文档`)
+          } else {
+            parts.push(`${documentCount} 次登记`, `${fileCount} 份文件`)
+          }
+        } else {
+          parts.push(`${documentCount} 份文档`)
+        }
+      }
+      label = parts.join(' · ')
+    }
+  }
+
+  return {
+    fragmentCount,
+    documentCount,
+    fileCount,
+    label,
+  }
+}
+
 export function isCurrentGraphSearchRequest({
   requestId,
   activeRequestId,

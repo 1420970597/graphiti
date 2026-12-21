@@ -10,12 +10,172 @@ import {
   graphRelationRetrievalMeta,
   graphRelationRetrievalRank,
   graphRelationRrfScore,
+  graphRelationSourceSummary,
   graphScopeOptionLabel,
   isCurrentGraphSearchRequest,
   selectGraphScope,
 } from '../src/graph-search-state.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const sourceHashA = 'a'.repeat(64)
+const sourceHashB = 'b'.repeat(64)
+
+function sourceEvidence(episodeId, documentId, fileSha256, extra = {}) {
+  return {
+    episode_id: episodeId,
+    document_id: documentId,
+    file_sha256: fileSha256,
+    ...extra,
+  }
+}
+
+test('source summary distinguishes multiple fragments in one document from multiple documents', () => {
+  const sameBook = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA, { source_title: 'Shared Manual' }),
+      sourceEvidence('ep-2', 'doc-a', sourceHashA, { source_title: 'Shared Manual' }),
+      sourceEvidence('ep-3', 'doc-a', sourceHashA, { source_title: 'Shared Manual' }),
+    ],
+  })
+  assert.equal(sameBook.label, '3 个片段 · 1 份文档')
+  assert.equal(sameBook.fragmentCount, 3)
+  assert.equal(sameBook.documentCount, 1)
+  assert.equal(sameBook.fileCount, 1)
+
+  const twoDocuments = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-2', 'doc-a', sourceHashA),
+      sourceEvidence('ep-3', 'doc-b', sourceHashB),
+    ],
+  })
+  assert.equal(twoDocuments.label, '3 个片段 · 2 份文档')
+  assert.equal(twoDocuments.fragmentCount, 3)
+  assert.equal(twoDocuments.documentCount, 2)
+  assert.equal(twoDocuments.fileCount, 2)
+})
+
+test('source summary counts duplicate file registrations once and never identifies files by title', () => {
+  const duplicateRegistration = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA, { source_title: 'Same Title' }),
+      sourceEvidence('ep-2', 'doc-b', sourceHashA, { source_title: 'Same Title' }),
+    ],
+  })
+  assert.equal(duplicateRegistration.label, '2 个片段 · 2 次登记 · 1 份文件')
+  assert.equal(duplicateRegistration.documentCount, 2)
+  assert.equal(duplicateRegistration.fileCount, 1)
+
+  const sameTitleDifferentFiles = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA, { source_title: 'Same Title' }),
+      sourceEvidence('ep-2', 'doc-b', sourceHashB, { source_title: 'Same Title' }),
+    ],
+  })
+  assert.equal(sameTitleDifferentFiles.label, '2 个片段 · 2 份文档')
+  assert.equal(sameTitleDifferentFiles.fileCount, 2)
+})
+
+test('source summary deduplicates repeated episodes and conservatively handles incomplete legacy evidence', () => {
+  const repeatedEpisode = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-2', 'doc-a', sourceHashA),
+    ],
+  })
+  assert.equal(repeatedEpisode.label, '2 个片段 · 1 份文档')
+  assert.equal(repeatedEpisode.fragmentCount, 2)
+
+  const singleRepeated = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+    ],
+  })
+  assert.equal(singleRepeated.label, '1 条来源证据')
+  assert.equal(singleRepeated.fragmentCount, 1)
+
+  const missingDocument = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      { episode_id: 'ep-2', file_sha256: sourceHashA, source_title: 'Historical' },
+    ],
+  })
+  assert.equal(missingDocument.label, '2 个片段')
+  assert.equal(missingDocument.documentCount, 1)
+  assert.equal(missingDocument.fileCount, null)
+  assert.doesNotMatch(missingDocument.label, /文档|文件|登记/)
+
+  const missingHash = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-2', 'doc-a', undefined),
+    ],
+  })
+  assert.equal(missingHash.label, '2 个片段 · 1 份文档')
+  assert.equal(missingHash.fileCount, null)
+  assert.doesNotMatch(missingHash.label, /文件/)
+
+  const invalidHash = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-2', 'doc-b', 'A'.repeat(64)),
+    ],
+  })
+  assert.equal(invalidHash.label, '2 个片段 · 2 份文档')
+  assert.equal(invalidHash.fileCount, null)
+  assert.doesNotMatch(invalidHash.label, /文件/)
+
+  const missingEpisode = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      { document_id: 'doc-a', file_sha256: sourceHashA },
+    ],
+  })
+  assert.equal(missingEpisode.label, '2 条来源证据')
+  assert.equal(missingEpisode.fileCount, null)
+  assert.doesNotMatch(missingEpisode.label, /片段|文档|文件/)
+})
+
+test('source summary falls back without claiming file counts when document or episode mappings conflict', () => {
+  const documentConflict = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-2', 'doc-a', sourceHashB),
+    ],
+  })
+  assert.equal(documentConflict.label, '2 个片段 · 1 份文档')
+  assert.equal(documentConflict.fileCount, null)
+  assert.doesNotMatch(documentConflict.label, /份文件|次登记/)
+
+  const episodeConflict = graphRelationSourceSummary({
+    evidence: [
+      sourceEvidence('ep-1', 'doc-a', sourceHashA),
+      sourceEvidence('ep-1', 'doc-b', sourceHashB),
+    ],
+  })
+  assert.equal(episodeConflict.label, '2 条来源证据')
+  assert.equal(episodeConflict.fragmentCount, 1)
+  assert.equal(episodeConflict.fileCount, null)
+})
+
+test('source summary preserves single-evidence wording and handles empty or malformed evidence safely', () => {
+  const single = graphRelationSourceSummary({
+    evidence: [sourceEvidence('ep-1', 'doc-a', sourceHashA)],
+  })
+  assert.equal(single.label, '1 条来源证据')
+  assert.equal(single.fragmentCount, 1)
+  assert.equal(single.documentCount, 1)
+  assert.equal(single.fileCount, 1)
+  assert.doesNotMatch(single.label, /文档|文件|登记/)
+
+  assert.equal(graphRelationSourceSummary({ evidence: [] }).label, '0 条来源证据')
+  assert.equal(graphRelationSourceSummary(null).label, '0 条来源证据')
+  const malformed = graphRelationSourceSummary({ evidence: [null] })
+  assert.equal(malformed.label, '1 条来源证据')
+  assert.equal(malformed.fileCount, null)
+})
 
 test('derives authorized graph scope options from account scope and ingested documents first', () => {
   const documents = [
@@ -201,11 +361,29 @@ test('relation list and detail wire rank and admin-gated score into existing hie
   assert.notEqual(documentsStart, -1)
   const documents = mainSource.slice(documentsStart, mainSource.indexOf('TabsContent value="coverage"', documentsStart))
   assert.match(documents, /graphRelationRetrievalMeta\(\s*relation,\s*relationIndex,\s*identity\?\.roles \?\? \[\],?\s*\)/)
-  assert.match(documents, /条来源证据\{retrieval\.rankLabel \? ` · \$\{retrieval\.rankLabel\}` : ''\}/)
+  assert.match(documents, /graphRelationSourceSummary\(relation\)/)
+  assert.ok(documents.includes("<small>{relationSourceSummary.label}{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>"))
   assert.match(documents, /selectedGraphRetrieval\.rankLabel/)
   assert.match(documents, /selectedGraphRetrieval\.scoreLabel/)
   assert.match(documents, /\{GRAPH_RETRIEVAL_NOTICE\}/)
   assert.match(documents, /本次授权可见结果/)
+})
+
+test('relation list and review dialog reuse the source summary while keeping individual sources and interactions', () => {
+  const documentsStart = mainSource.indexOf('function renderDocuments()')
+  assert.notEqual(documentsStart, -1)
+  const documentsEnd = mainSource.indexOf('function renderGeneration()', documentsStart)
+  assert.notEqual(documentsEnd, -1)
+  const documents = mainSource.slice(documentsStart, documentsEnd)
+  assert.match(documents, /const graphReviewDialogSourceSummary = graphRelationSourceSummary\(graphReviewDialog\)/)
+  assert.ok(documents.includes('<span>{graphReviewDialogSourceSummary.label} · {graphResults?.graph_scope}</span>'))
+  assert.doesNotMatch(documents, /graphReviewDialog\.evidence\.length\} 条来源证据/)
+  assert.match(documents, /graphReviewDialog\.evidence\.map\(\(evidence\) => <GraphReviewSourcePreview/)
+  assert.match(documents, /key=\{evidence\.episode_id\}/)
+  assert.match(documents, /onLoadPageImage=\{documentsApi\.pageImage\}/)
+  assert.match(documents, /onStateChange=/)
+  assert.match(documents, /<h3>来源片段 · \{graphReviewDialog\.evidence\.length\}<\/h3>/)
+  assert.match(documents, /selectedGraphRelation\.evidence\.map\(/)
 })
 
 test('help manual explains fusion ranking, source checks, shared entities, and correction scope', () => {
@@ -225,5 +403,10 @@ test('help manual explains fusion ranking, source checks, shared entities, and c
   assert.match(help, /归并记录/)
   assert.match(help, /仅影响当前一条关系/)
   assert.match(help, /重新复核/)
+  assert.match(help, /来源摘要/)
+  assert.match(help, /登记文档/)
+  assert.match(help, /文件摘要/)
+  assert.match(help, /同文件重复登记/)
+  assert.match(help, /不代表事实已证实/)
   assert.doesNotMatch(help, /概率|事实可信度|证据强度/)
 })

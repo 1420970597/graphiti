@@ -44,6 +44,7 @@ import {
   deriveGraphScopeOptions,
   formatGraphSearchError,
   graphRelationRetrievalMeta,
+  graphRelationSourceSummary,
   graphScopeOptionLabel,
   isCurrentGraphSearchRequest,
   selectGraphScope,
@@ -2985,6 +2986,7 @@ function App() {
       evidence: graphReviewDialog?.evidence ?? [],
       correctionStale: Boolean(graphReviewDialog && isRelationCorrectionStale(graphReviewDialog)),
     })
+    const graphReviewDialogSourceSummary = graphRelationSourceSummary(graphReviewDialog)
     return (
       <>
         <PageHeader eyebrow="资料与知识" title="文档与图谱" action={capabilities.documentWrites && <Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
@@ -3057,6 +3059,7 @@ function App() {
                           relationIndex,
                           identity?.roles ?? [],
                         )
+                        const relationSourceSummary = graphRelationSourceSummary(relation)
                         return <button
                           type="button"
                           className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
@@ -3066,7 +3069,7 @@ function App() {
                         >
                           <strong>{relation.name}</strong>
                           <span>{relation.source_name || relation.source_node_uuid} → {relation.target_name || relation.target_node_uuid}</span>
-                          <small>{relation.evidence.length} 条来源证据{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>
+                          <small>{relationSourceSummary.label}{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>
                           {relation.evidence_review && <StatusTag status={relation.evidence_review.status} />}
                           <CorrectionStatusTag relation={relation} />
                         </button>
@@ -3260,7 +3263,7 @@ function App() {
           closeDisabled={graphReviewSaving}
         >
           <form className="form-grid" onSubmit={submitGraphReview}>
-            <div className="graph-review-fact"><strong>{graphReviewDialog.name}</strong><p>{graphReviewDialog.fact}</p><span>{graphReviewDialog.evidence.length} 条来源证据 · {graphResults?.graph_scope}</span></div>
+            <div className="graph-review-fact"><strong>{graphReviewDialog.name}</strong><p>{graphReviewDialog.fact}</p><span>{graphReviewDialogSourceSummary.label} · {graphResults?.graph_scope}</span></div>
             {graphReviewEvidenceState.loading && <div className="loading-state">正在读取完整来源分块…</div>}
             {graphReviewEvidenceState.error && <Callout variant="danger" title="完整来源不可用" description={graphReviewEvidenceState.error} />}
             <div className="graph-review-evidence">
@@ -3671,6 +3674,7 @@ function App() {
           <ul>
             <li>关系结果由全文与向量检索结果按名次融合排序，只显示通过来源权限核验的关系；数据管理员或系统管理员可看到原始 RRF 排序分，排名与分数仅用于本次排序，不代替人工复核。</li>
             <li>多书共享同一实体只说明实体被复用，不等于同一事实获得多书佐证；不同书籍的独立关系需分别核对来源。</li>
+            <li>来源摘要分别统计片段、登记文档和文件摘要；同文件重复登记只算一份文件，片段或文件数量不代表事实已证实。</li>
             <li>来源片段下的「归并记录」是入图时的原始记录。管理员修订实体仅影响当前一条关系，不会替换全图，修订后须重新复核。</li>
           </ul>
         </section>
