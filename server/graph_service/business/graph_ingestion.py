@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Container
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
@@ -12,6 +13,12 @@ from graph_service.business.document_store import StoredDocument
 from graph_service.business.graph_extraction_profiles import (
     GraphExtractionProfile,
     profile_to_graphiti_arguments,
+)
+from graph_service.business.graph_resolution import (
+    GraphEndedEdge,
+    GraphEndedEdgesRecord,
+    read_business_graph_ended_edges,
+    read_business_graph_resolution,
 )
 from graph_service.zep_graphiti import ZepGraphiti
 
@@ -39,6 +46,12 @@ _PERSISTED_EDGE_QUERY = (
     'WHERE edge.group_id = $group_id AND edge.uuid IN $edge_uuids '
     'AND $episode_uuid IN edge.episodes '
     'RETURN edge.uuid AS edge_uuid'
+)
+_PERSISTED_ENDED_EDGE_QUERY = (
+    'MATCH ()-[edge:RELATES_TO]->() '
+    'WHERE edge.group_id = $group_id AND edge.uuid IN $edge_uuids '
+    'RETURN edge.uuid AS edge_uuid, edge.group_id AS edge_group_id, '
+    'edge.invalid_at AS invalid_at, edge.expired_at AS expired_at'
 )
 _DOCUMENT_REGISTRATION_METADATA_FIELDS = (
     'author',
@@ -76,6 +89,36 @@ def _record_value(record: object, key: str) -> object | None:
         return None
 
 
+def _record_contains_key(record: object, key: str) -> bool:
+    if isinstance(record, dict):
+        return key in record
+    keys = getattr(record, 'keys', None)
+    if callable(keys):
+        keys_result = keys()
+        return isinstance(keys_result, Container) and key in keys_result
+    return False
+
+
+def _graph_datetime(value: object) -> datetime | None:
+    if value is None:
+        return None
+    to_native = getattr(value, 'to_native', None)
+    if callable(to_native):
+        value = to_native()
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except (TypeError, ValueError) as error:
+            raise ValueError('invalid graph timestamp') from error
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise ValueError('invalid graph timestamp')
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError('graph timestamp has no timezone')
+    return parsed.astimezone(UTC)
+
+
 def _document_has_registration_metadata(document: StoredDocument) -> bool:
     return isinstance(document, DocumentManifest) or any(
         hasattr(document, field) for field in _DOCUMENT_REGISTRATION_METADATA_FIELDS
@@ -98,27 +141,72 @@ def _episode_name(document: StoredDocument, chunk: DocumentChunk) -> str:
     return f'{title} section {chunk.sequence + 1}'
 
 
+def _ended_edge_entries(
+    episode: EpisodicNode,
+) -> tuple[GraphEndedEdgesRecord | None, dict[str, GraphEndedEdge]]:
+    try:
+        record = read_business_graph_ended_edges(episode.episode_metadata)
+    except ValueError as error:
+        raise _ambiguous_graph_state_error(episode, 'graph end-action marker is invalid') from error
+    if record is None:
+        return None, {}
+    return record, {entry.edge_uuid: entry for entry in record.ended_edges}
+
+
+def _created_or_reused_edge_uuids(episode: EpisodicNode) -> set[str]:
+    try:
+        resolution = read_business_graph_resolution(episode.episode_metadata)
+    except ValueError as error:
+        raise _ambiguous_graph_state_error(episode, 'graph resolution record is invalid') from error
+    if resolution is None:
+        return set()
+    return {
+        relation.edge_uuid
+        for relation in resolution.relations
+        if relation.action in ('created', 'reused')
+    }
+
+
 async def _has_durable_graph_facts(graphiti: ZepGraphiti, episode: EpisodicNode) -> bool:
     """Return whether Graphiti facts prove a previous graph write must not be extracted again.
 
     Raises GraphIngestionStateAmbiguousError when the graph cannot prove whether an earlier
-    extraction committed. Neo4j writes the episode, entity facts, and MENTIONS in one managed
-    write transaction; a referenced edge that is missing therefore signals a partial or
-    otherwise ambiguous write instead of a safe retry or a successful recovery.
+    extraction committed. A created or reused edge must carry the episode in its full
+    `episodes` provenance list. An end operation is verified from its minimal marker by
+    checking the current stored edge in the same graph scope, its invalidation state, and
+    the expected end-time bounds. A missing marker keeps the strict legacy contract.
     """
     driver = getattr(graphiti, 'driver', None)
-    if episode.entity_edges:
+    ended_record, ended_entries = _ended_edge_entries(episode)
+    edge_uuids = list(dict.fromkeys(episode.entity_edges))
+
+    if ended_record is not None:
+        unknown = [edge_uuid for edge_uuid in ended_entries if edge_uuid not in edge_uuids]
+        if unknown:
+            raise _ambiguous_graph_state_error(
+                episode,
+                'graph end-action marker does not match referenced graph edges',
+            )
+        owned_edge_uuids = _created_or_reused_edge_uuids(episode)
+    else:
+        owned_edge_uuids = set()
+
+    strict_edge_uuids = [
+        edge_uuid
+        for edge_uuid in edge_uuids
+        if edge_uuid not in ended_entries or edge_uuid in owned_edge_uuids
+    ]
+    if strict_edge_uuids:
         if driver is None:
             raise _ambiguous_graph_state_error(
                 episode, 'cannot verify referenced graph edges without a graph driver'
             )
-        edge_uuids = list(dict.fromkeys(episode.entity_edges))
         try:
             records, _, _ = await driver.execute_query(
                 _PERSISTED_EDGE_QUERY,
                 group_id=episode.group_id,
                 episode_uuid=episode.uuid,
-                edge_uuids=edge_uuids,
+                edge_uuids=strict_edge_uuids,
             )
         except Exception as error:
             raise _ambiguous_graph_state_error(
@@ -129,12 +217,85 @@ async def _has_durable_graph_facts(graphiti: ZepGraphiti, episode: EpisodicNode)
             for record in records
             if isinstance((value := _record_value(record, 'edge_uuid')), str)
         }
-        missing = [edge_uuid for edge_uuid in edge_uuids if edge_uuid not in persisted]
+        missing = [edge_uuid for edge_uuid in strict_edge_uuids if edge_uuid not in persisted]
         if missing:
             raise _ambiguous_graph_state_error(
                 episode,
                 f'{len(missing)} referenced graph edge(s) are missing from the graph',
             )
+
+    if ended_record is not None:
+        if driver is None:
+            raise _ambiguous_graph_state_error(
+                episode, 'cannot verify referenced graph edges without a graph driver'
+            )
+        ended_uuids = list(ended_entries)
+        try:
+            records, _, _ = await driver.execute_query(
+                _PERSISTED_ENDED_EDGE_QUERY,
+                group_id=episode.group_id,
+                edge_uuids=ended_uuids,
+            )
+        except Exception as error:
+            raise _ambiguous_graph_state_error(
+                episode, 'could not verify ended graph edges', error
+            ) from error
+        records_by_uuid: dict[str, object] = {}
+        for record in records:
+            edge_uuid = _record_value(record, 'edge_uuid')
+            if not isinstance(edge_uuid, str) or edge_uuid not in ended_entries:
+                continue
+            if edge_uuid in records_by_uuid:
+                raise _ambiguous_graph_state_error(
+                    episode, 'ended graph edge verification returned duplicate records'
+                )
+            records_by_uuid[edge_uuid] = record
+        missing = [edge_uuid for edge_uuid in ended_uuids if edge_uuid not in records_by_uuid]
+        if missing:
+            raise _ambiguous_graph_state_error(
+                episode,
+                f'{len(missing)} ended graph edge(s) are missing from the graph',
+            )
+        for edge_uuid in ended_uuids:
+            record = records_by_uuid[edge_uuid]
+            for group_key in ('edge_group_id', 'group_id'):
+                if _record_contains_key(record, group_key):
+                    if _record_value(record, group_key) != episode.group_id:
+                        raise _ambiguous_graph_state_error(
+                            episode,
+                            'ended graph edge is not bound to this episode graph scope',
+                        )
+                    break
+            try:
+                invalid_at = _graph_datetime(_record_value(record, 'invalid_at'))
+                expired_at = _graph_datetime(_record_value(record, 'expired_at'))
+            except ValueError as error:
+                raise _ambiguous_graph_state_error(
+                    episode, 'could not verify ended graph edge timestamps', error
+                ) from error
+            if expired_at is None:
+                raise _ambiguous_graph_state_error(
+                    episode, 'ended graph edge is still active in the graph'
+                )
+            expected = ended_entries[edge_uuid]
+            if expired_at > expected.expired_at:
+                raise _ambiguous_graph_state_error(
+                    episode,
+                    'ended graph edge exceeds the expected invalidation boundary',
+                )
+            if expected.invalid_at is not None:
+                if invalid_at is None:
+                    raise _ambiguous_graph_state_error(
+                        episode, 'ended graph edge is missing its expected invalidation time'
+                    )
+                if invalid_at > expected.invalid_at:
+                    raise _ambiguous_graph_state_error(
+                        episode,
+                        'ended graph edge exceeds the expected invalidation boundary',
+                    )
+        return True
+
+    if strict_edge_uuids:
         return True
 
     if driver is None:
@@ -363,6 +524,7 @@ async def ingest_document_chunk(
         **profile_to_graphiti_arguments(extraction_profile),
         group_id=chunk.group_id,
     )
+    await _has_durable_graph_facts(graphiti, result.episode)
     result.episode.episode_metadata = {
         **(result.episode.episode_metadata or {}),
         **metadata,

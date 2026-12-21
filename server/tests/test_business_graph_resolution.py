@@ -34,7 +34,10 @@ from graph_service.business.auth import (
 )
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.graph_resolution import (
+    BUSINESS_GRAPH_ENDED_EDGES_KEY,
     BUSINESS_GRAPH_RESOLUTION_KEY,
+    GraphEndedEdgesRecord,
+    read_business_graph_ended_edges,
     read_business_graph_resolution,
     record_business_graph_resolution,
 )
@@ -342,6 +345,176 @@ async def test_before_commit_write_round_trip_is_idempotent_and_survives_final_s
     assert completion_metadata[BUSINESS_GRAPH_RESOLUTION_KEY] == first_record
 
 
+@pytest.mark.asyncio
+async def test_before_commit_write_records_minimal_internal_end_marker_only_for_unowned_ends() -> (
+    None
+):
+    episode = make_episode(metadata=business_metadata())
+    episode.entity_edges = [
+        'edge-ended',
+        'edge-ended-no-invalid',
+        'edge-created',
+        'edge-reused',
+    ]
+    invalid_at = datetime(2026, 1, 2, tzinfo=UTC)
+    expired_at = datetime(2026, 1, 3, tzinfo=UTC)
+    change_set = make_change_set(
+        episodes=[episode],
+        create_edges=[make_created_edge('edge-created', [episode.uuid])],
+        operations=[
+            EndEdge(
+                edge_uuid='edge-ended',
+                invalid_at=invalid_at,
+                expired_at=expired_at,
+                only_if_open=False,
+            ),
+            EndEdge(
+                edge_uuid='edge-ended-no-invalid',
+                invalid_at=None,
+                expired_at=expired_at,
+                only_if_open=False,
+            ),
+            EndEdge(edge_uuid='edge-created', invalid_at=invalid_at, expired_at=expired_at),
+            EndEdge(edge_uuid='edge-reused', invalid_at=invalid_at, expired_at=expired_at),
+            AddEpisodesToEdge(edge_uuid='edge-reused', episode_uuids=[episode.uuid]),
+            EndEdge(edge_uuid='edge-not-listed', invalid_at=invalid_at, expired_at=expired_at),
+        ],
+    )
+
+    updated = await record_business_graph_resolution(change_set)
+
+    metadata = updated.episodes[0].episode_metadata
+    assert metadata is not None
+    assert set(metadata) == set(business_metadata()) | {
+        BUSINESS_GRAPH_RESOLUTION_KEY,
+        BUSINESS_GRAPH_ENDED_EDGES_KEY,
+    }
+    marker = metadata[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+    assert set(marker) == {'version', 'ended_edges'}
+    assert marker['version'] == 1
+    assert [entry['edge_uuid'] for entry in marker['ended_edges']] == [
+        'edge-ended',
+        'edge-ended-no-invalid',
+    ]
+    assert all(
+        set(entry) == {'edge_uuid', 'invalid_at', 'expired_at'} for entry in marker['ended_edges']
+    )
+    parsed = read_business_graph_ended_edges(metadata)
+    assert isinstance(parsed, GraphEndedEdgesRecord)
+    assert parsed.ended_edges[0].invalid_at == invalid_at
+    assert parsed.ended_edges[0].expired_at == expired_at
+    assert parsed.ended_edges[1].invalid_at is None
+    serialized = str(marker)
+    assert SECRET not in serialized
+    assert CHUNK_TEXT not in serialized
+    assert 'entity name' not in serialized
+    assert 'relation fact' not in serialized
+    resolution = read_business_graph_resolution(metadata)
+    assert resolution is not None
+    assert [(relation.edge_uuid, relation.action) for relation in resolution.relations] == [
+        ('edge-created', 'created'),
+        ('edge-reused', 'reused'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_before_commit_write_omits_internal_end_marker_without_unowned_end() -> None:
+    expired_at = datetime(2026, 1, 3, tzinfo=UTC)
+    episode = make_episode(uuid='episode-no-end', metadata=business_metadata())
+    no_end = make_change_set(episodes=[episode])
+    unlisted_episode = make_episode(
+        uuid='episode-unlisted', metadata=business_metadata(chunk_id='chunk-unlisted')
+    )
+    unlisted = make_change_set(
+        episodes=[unlisted_episode],
+        operations=[EndEdge(edge_uuid='edge-not-listed', expired_at=expired_at)],
+    )
+    created_episode = make_episode(
+        uuid='episode-created', metadata=business_metadata(chunk_id='chunk-created')
+    )
+    created_episode.entity_edges = ['edge-created']
+    created = make_change_set(
+        episodes=[created_episode],
+        create_edges=[make_created_edge('edge-created', [created_episode.uuid])],
+        operations=[EndEdge(edge_uuid='edge-created', expired_at=expired_at)],
+    )
+    reused_episode = make_episode(
+        uuid='episode-reused', metadata=business_metadata(chunk_id='chunk-reused')
+    )
+    reused_episode.entity_edges = ['edge-reused']
+    reused = make_change_set(
+        episodes=[reused_episode],
+        operations=[
+            EndEdge(edge_uuid='edge-reused', expired_at=expired_at),
+            AddEpisodesToEdge(edge_uuid='edge-reused', episode_uuids=[reused_episode.uuid]),
+        ],
+    )
+
+    for change_set in (no_end, unlisted, created, reused):
+        updated = await record_business_graph_resolution(change_set)
+        metadata = updated.episodes[0].episode_metadata
+        assert metadata is not None
+        assert BUSINESS_GRAPH_RESOLUTION_KEY in metadata
+        assert BUSINESS_GRAPH_ENDED_EDGES_KEY not in metadata
+
+    other_episode_return = make_episode(
+        uuid='episode-other-return', metadata=business_metadata(chunk_id='chunk-other-return')
+    )
+    other_episode_return.entity_edges = ['edge-ended-other']
+    other_reused = make_change_set(
+        episodes=[other_episode_return],
+        operations=[
+            AddEpisodesToEdge(edge_uuid='edge-ended-other', episode_uuids=['another-episode']),
+            EndEdge(edge_uuid='edge-ended-other', expired_at=expired_at),
+        ],
+    )
+    updated_other = await record_business_graph_resolution(other_reused)
+    marker = (updated_other.episodes[0].episode_metadata or {})[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+    assert [entry['edge_uuid'] for entry in marker['ended_edges']] == ['edge-ended-other']
+
+
+@pytest.mark.asyncio
+async def test_before_commit_write_internal_end_marker_round_trip_is_idempotent() -> None:
+    episode = make_episode(metadata=business_metadata())
+    episode.entity_edges = ['edge-ended']
+    invalid_at = datetime(2026, 1, 2, tzinfo=UTC)
+    expired_at = datetime(2026, 1, 3, tzinfo=UTC)
+    change_set = make_change_set(
+        episodes=[episode],
+        operations=[
+            EndEdge(
+                edge_uuid='edge-ended',
+                invalid_at=invalid_at,
+                expired_at=expired_at,
+                only_if_open=False,
+            )
+        ],
+    )
+
+    first = await record_business_graph_resolution(change_set)
+    second = await record_business_graph_resolution(first)
+    first_metadata = first.episodes[0].episode_metadata
+    second_metadata = second.episodes[0].episode_metadata
+    assert first_metadata is not None
+    assert second_metadata is not None
+    assert (
+        second_metadata[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+        == first_metadata[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+    )
+    restored = ChangeSet.from_bytes(first.to_bytes())
+    restored_metadata = restored.episodes[0].episode_metadata
+    assert restored_metadata is not None
+    assert (
+        restored_metadata[BUSINESS_GRAPH_RESOLUTION_KEY]
+        == first_metadata[BUSINESS_GRAPH_RESOLUTION_KEY]
+    )
+    assert (
+        restored_metadata[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+        == first_metadata[BUSINESS_GRAPH_ENDED_EDGES_KEY]
+    )
+    assert read_business_graph_ended_edges(restored_metadata) is not None
+
+
 def _make_settings(tmp_path: Path, backend: str) -> Settings:
     return Settings.model_construct(
         embedding_model_id='embed-model',
@@ -574,6 +747,44 @@ async def test_resolution_endpoint_returns_whitelisted_record_without_source_tex
     assert graphiti.get_calls == [(EPISODE_ID, GRAPH_SCOPE)]
     assert SECRET not in response.text
     assert 'SECRET SOURCE TEXT' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_resolution_endpoint_keeps_public_contract_with_internal_end_marker(
+    api_client: AsyncClient,
+) -> None:
+    graphiti = FakeResolutionGraphiti(
+        make_verified_episode(
+            metadata_changes={
+                BUSINESS_GRAPH_ENDED_EDGES_KEY: {
+                    'version': 1,
+                    'ended_edges': [
+                        {
+                            'edge_uuid': 'SECRET-INTERNAL-END-EDGE',
+                            'invalid_at': '2026-01-02T00:00:00Z',
+                            'expired_at': '2026-01-03T00:00:00Z',
+                        }
+                    ],
+                }
+            }
+        )
+    )
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await api_client.get(
+        f'/api/v1/graph/episodes/{EPISODE_ID}/resolution',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['available'] is True
+    assert payload['relations'] == [
+        {'edge_uuid': 'edge-created', 'action': 'created'},
+        {'edge_uuid': 'edge-reused', 'action': 'reused'},
+    ]
+    assert BUSINESS_GRAPH_ENDED_EDGES_KEY not in response.text
+    assert 'SECRET-INTERNAL-END-EDGE' not in response.text
 
 
 @pytest.mark.asyncio
