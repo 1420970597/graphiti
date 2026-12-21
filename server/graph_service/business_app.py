@@ -1,6 +1,8 @@
 """Business B/S API entry point, isolated from the unauthenticated reference API."""
 
-from contextlib import asynccontextmanager
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -13,10 +15,38 @@ from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
 from graph_service.business.jobs_router import router as jobs_router
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
+from graph_service.business.source_policy import ensure_source_policy_schema
+from graph_service.business.source_policy import router as source_policy_router
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti
+
+EXPORT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+logger = logging.getLogger(__name__)
+
+
+async def _export_expiry_cleanup_loop(
+    repository: BusinessRepository, *, interval_seconds: float | None = None
+) -> None:
+    """Periodically purge expired export payloads without stopping the API on failure."""
+
+    interval = (
+        float(EXPORT_CLEANUP_INTERVAL_SECONDS)
+        if interval_seconds is None
+        else float(interval_seconds)
+    )
+    if interval <= 0:
+        raise ValueError('export cleanup interval must be positive')
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            DatasetExportRepository(repository).purge_expired()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('scheduled dataset export expiry cleanup failed')
 
 
 @asynccontextmanager
@@ -27,9 +57,17 @@ async def lifespan(_: FastAPI):
             'business user database is empty; configure bootstrap admin credentials for first start'
         )
     get_document_store()
-    DatasetExportRepository(get_business_repository()).purge_expired()
+    repository = get_business_repository()
+    ensure_source_policy_schema(repository)
+    DatasetExportRepository(repository).purge_expired()
     await initialize_graphiti(get_settings())
-    yield
+    cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
 
 
 app = FastAPI(
@@ -46,6 +84,7 @@ app.include_router(documents_router)
 app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
+app.include_router(source_policy_router)
 
 
 @app.middleware('http')
