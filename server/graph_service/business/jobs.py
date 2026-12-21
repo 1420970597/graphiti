@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,15 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 _FINAL_STAGES = frozenset({'review', 'completed'})
+_WAL_RETRY_INTERVAL_SECONDS = 0.01
+
+
+def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
+    error_code = getattr(error, 'sqlite_errorcode', None)
+    if isinstance(error_code, int):
+        return (error_code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(error).lower()
+    return 'locked' in message or 'busy' in message
 
 
 class JobStatus(StrEnum):
@@ -101,18 +111,37 @@ class SQLiteJobQueue:
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._busy_timeout_ms = busy_timeout_ms
         self._connection = sqlite3.connect(
             database_path,
             timeout=busy_timeout_ms / 1000,
             check_same_thread=False,
             isolation_level=None,
         )
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute('PRAGMA foreign_keys = ON')
-        self._connection.execute(f'PRAGMA busy_timeout = {busy_timeout_ms}')
-        if database_path != ':memory:':
-            self._connection.execute('PRAGMA journal_mode = WAL')
-        self._initialize()
+        try:
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute('PRAGMA foreign_keys = ON')
+            self._connection.execute(f'PRAGMA busy_timeout = {busy_timeout_ms}')
+            if database_path != ':memory:':
+                self._enable_wal_mode()
+            self._initialize()
+        except BaseException:
+            self._connection.close()
+            raise
+
+    def _enable_wal_mode(self) -> None:
+        deadline = time.monotonic() + self._busy_timeout_ms / 1000
+        while True:
+            try:
+                self._connection.execute('PRAGMA journal_mode = WAL')
+                return
+            except sqlite3.OperationalError as error:
+                if not _is_sqlite_lock_error(error) or self._busy_timeout_ms == 0:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(_WAL_RETRY_INTERVAL_SECONDS, remaining))
 
     def _initialize(self) -> None:
         with self._lock:
