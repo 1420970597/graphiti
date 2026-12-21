@@ -36,6 +36,9 @@ class GraphitiClients(BaseModel):
     tracer: Tracer
     llm_runtime: LLMRuntime
     max_coroutines: int | None = None
+    # When True, name similarity is only candidate retrieval and unresolved nodes require
+    # explicit model confirmation with entity context before merging.
+    require_entity_context: bool = False
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 

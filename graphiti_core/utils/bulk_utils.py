@@ -60,6 +60,11 @@ if typing.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _require_entity_context(clients: GraphitiClients) -> bool:
+    """Return True only when the client bundle explicitly enables context-gated dedup."""
+    return getattr(clients, 'require_entity_context', False) is True
+
+
 def _build_directed_uuid_map(pairs: list[tuple[str, str]]) -> dict[str, str]:
     """Collapse alias -> canonical chains while preserving direction.
 
@@ -482,6 +487,7 @@ async def dedupe_nodes_bulk(
             current_keys.add(indexed_key)
         identity_keys_by_uuid[node.uuid] = current_keys
 
+    require_entity_context = _require_entity_context(clients)
     for _, resolved_nodes in episode_resolutions:
         for node in resolved_nodes:
             # NOTE: this loop is O(n^2) in the number of nodes inside the batch because we rebuild
@@ -495,6 +501,12 @@ async def dedupe_nodes_bulk(
                 continue
 
             existing_candidates = list(canonical_nodes.values())
+            if require_entity_context and node.uuid in canonical_nodes:
+                same_uuid = canonical_nodes[node.uuid]
+                promote_resolved_node(node, same_uuid, entity_types, merge_attributes=False)
+                index_identity_keys(same_uuid)
+                continue
+
             if identity_properties:
                 # Attribute and summary hydration uses all episodes that mention an identity-typed
                 # node; name and similarity matches use the first episode (#2156).
@@ -506,14 +518,27 @@ async def dedupe_nodes_bulk(
                     identity_type=identity_type,
                 )
                 if identity_type is not None and identity_key is not None:
-                    identity_match = next(
-                        (
+                    if require_entity_context:
+                        identity_matches = [
                             candidate
                             for candidate in identity_index.get((node.group_id, identity_key), [])
-                            if can_merge_nodes(node, candidate, entity_types, identity_properties)
-                        ),
-                        None,
-                    )
+                            if candidate.uuid != node.uuid
+                            and can_merge_nodes(node, candidate, entity_types, identity_properties)
+                        ]
+                        identity_match = identity_matches[0] if len(identity_matches) == 1 else None
+                    else:
+                        identity_match = next(
+                            (
+                                candidate
+                                for candidate in identity_index.get(
+                                    (node.group_id, identity_key), []
+                                )
+                                if can_merge_nodes(
+                                    node, candidate, entity_types, identity_properties
+                                )
+                            ),
+                            None,
+                        )
                     if identity_match is not None:
                         for key, value in node.attributes.items():
                             identity_match.attributes.setdefault(key, value)
@@ -524,6 +549,11 @@ async def dedupe_nodes_bulk(
                         if identity_match.uuid != node.uuid:
                             duplicate_pairs.append((node.uuid, identity_match.uuid))
                         continue
+
+            if require_entity_context:
+                canonical_nodes[node.uuid] = node
+                index_identity_keys(node)
+                continue
 
             eligible_existing_candidates = [
                 candidate
@@ -612,15 +642,27 @@ async def dedupe_edges_bulk(
 
     dedupe_tuples: list[tuple[EpisodicNode, EntityEdge, list[EntityEdge]]] = []
     existing_edges = [edge for batch_edges in extracted_edges for edge in batch_edges]
-    existing_edges_by_pair: dict[tuple[str, str], list[EntityEdge]] = {}
+    existing_edges_by_pair: dict[tuple[str, str, str], list[EntityEdge]] = {}
     for existing_edge in existing_edges:
-        pair = (existing_edge.source_node_uuid, existing_edge.target_node_uuid)
+        pair = (
+            existing_edge.group_id,
+            existing_edge.source_node_uuid,
+            existing_edge.target_node_uuid,
+        )
         existing_edges_by_pair.setdefault(pair, []).append(existing_edge)
+
+    original_episodes: dict[str, list[str]] = {
+        edge.uuid: list(dict.fromkeys(edge.episodes)) for edge in existing_edges
+    }
 
     for i, edges_i in enumerate(extracted_edges):
         for edge in edges_i:
             candidates: list[EntityEdge] = []
-            pair = (edge.source_node_uuid, edge.target_node_uuid)
+            pair = (
+                edge.group_id,
+                edge.source_node_uuid,
+                edge.target_node_uuid,
+            )
             for existing_edge in existing_edges_by_pair.get(pair, []):
                 # Skip self-comparison
                 if edge.uuid == existing_edge.uuid:
@@ -663,10 +705,13 @@ async def dedupe_edges_bulk(
 
     # add_episode_bulk does not invalidate edges.
     duplicate_pairs: list[tuple[str, str]] = []
-    for i, (_, _, duplicates) in enumerate(bulk_edge_resolutions):
-        episode, edge, candidates = dedupe_tuples[i]
+    for i, (resolved_edge, _, duplicates) in enumerate(bulk_edge_resolutions):
+        _, edge, _ = dedupe_tuples[i]
+        if resolved_edge.uuid != edge.uuid:
+            duplicate_pairs.append((edge.uuid, resolved_edge.uuid))
         for duplicate in duplicates:
-            duplicate_pairs.append((edge.uuid, duplicate.uuid))
+            if duplicate.uuid != edge.uuid:
+                duplicate_pairs.append((edge.uuid, duplicate.uuid))
 
     # Now we compress the duplicate_map, so that 3 -> 2 and 2 -> becomes 3 -> 1 (sorted by uuid)
     compressed_map: dict[str, str] = compress_uuid_map(duplicate_pairs)
@@ -675,22 +720,43 @@ async def dedupe_edges_bulk(
         edge.uuid: edge for edges in extracted_edges for edge in edges
     }
 
-    for edges in extracted_edges:
-        for edge in edges:
-            canonical_uuid = compressed_map.get(edge.uuid, edge.uuid)
-            if canonical_uuid != edge.uuid:
-                canonical_edge = edge_uuid_map[canonical_uuid]
-                for episode_uuid in edge.episodes:
-                    if episode_uuid not in canonical_edge.episodes:
-                        canonical_edge.episodes.append(episode_uuid)
+    # Resolution mutates candidate provenance in place while running concurrently.
+    # Rebuild canonical provenance from the snapshots above to avoid cross-edge leaks
+    # and keep first-seen order stable.
+    canonical_provenance: dict[str, list[str]] = {}
+    for edge in existing_edges:
+        canonical_uuid = compressed_map.get(edge.uuid, edge.uuid)
+        if canonical_uuid == edge.uuid:
+            canonical_provenance[canonical_uuid] = list(original_episodes[edge.uuid])
+
+    for edge in existing_edges:
+        canonical_uuid = compressed_map.get(edge.uuid, edge.uuid)
+        if canonical_uuid == edge.uuid:
+            continue
+        canonical_episodes = canonical_provenance[canonical_uuid]
+        for episode_uuid in original_episodes[edge.uuid]:
+            if episode_uuid not in canonical_episodes:
+                canonical_episodes.append(episode_uuid)
+
+    for edge in existing_edges:
+        canonical_uuid = compressed_map.get(edge.uuid, edge.uuid)
+        if canonical_uuid == edge.uuid:
+            edge.episodes = canonical_provenance[canonical_uuid]
+        else:
+            edge.episodes = list(original_episodes[edge.uuid])
 
     edges_by_episode: dict[str, list[EntityEdge]] = {}
     for i, edges in enumerate(extracted_edges):
         episode = episode_tuples[i][0]
-
-        edges_by_episode[episode.uuid] = [
-            edge_uuid_map[compressed_map.get(edge.uuid, edge.uuid)] for edge in edges
-        ]
+        episode_edges: list[EntityEdge] = []
+        seen_canonical_uuids: set[str] = set()
+        for edge in edges:
+            canonical_uuid = compressed_map.get(edge.uuid, edge.uuid)
+            if canonical_uuid in seen_canonical_uuids:
+                continue
+            seen_canonical_uuids.add(canonical_uuid)
+            episode_edges.append(edge_uuid_map[canonical_uuid])
+        edges_by_episode[episode.uuid] = episode_edges
 
     return edges_by_episode
 

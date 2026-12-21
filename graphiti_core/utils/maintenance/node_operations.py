@@ -80,6 +80,30 @@ MAX_NODES = 30
 NODE_DEDUP_COSINE_MIN_SCORE = 0.6
 
 
+def _require_entity_context(clients: GraphitiClients) -> bool:
+    """Return True only when the client bundle explicitly enables context-gated dedup."""
+    return getattr(clients, 'require_entity_context', False) is True
+
+
+def _candidate_has_substantive_context(candidate: EntityNode) -> bool:
+    """Return whether a candidate has evidence beyond its bare name."""
+    if candidate.summary and candidate.summary.strip():
+        return True
+    attributes = candidate.attributes or {}
+    for value in attributes.values():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                return True
+        elif isinstance(value, (list, tuple, set, dict)):
+            if value:
+                return True
+        else:
+            return True
+    return False
+
+
 async def extract_nodes(
     clients: GraphitiClients,
     episode: EpisodicNode | list[EpisodicNode],
@@ -814,6 +838,42 @@ def _commit_resolution(
     state.duplicate_pairs.extend(duplicate_pairs)
 
 
+def _parse_node_resolutions(
+    llm_response: Any,
+    *,
+    require_entity_context: bool,
+) -> list[NodeDuplicate]:
+    """Validate model resolutions while preserving per-row isolation when context is required."""
+    if not require_entity_context:
+        return NodeResolutions(**llm_response).entity_resolutions
+    if not isinstance(llm_response, dict):
+        logger.warning('Ignoring malformed dedupe response: expected a JSON object')
+        return []
+    raw_resolutions = llm_response.get('entity_resolutions')
+    if not isinstance(raw_resolutions, list):
+        logger.warning('Ignoring malformed dedupe response: entity_resolutions is not a list')
+        return []
+    resolutions: list[NodeDuplicate] = []
+    for raw_resolution in raw_resolutions:
+        if not isinstance(raw_resolution, dict):
+            logger.warning('Ignoring malformed node resolution row: expected a JSON object')
+            continue
+        if (
+            type(raw_resolution.get('id')) is not int
+            or type(raw_resolution.get('duplicate_candidate_id')) is not int
+        ):
+            logger.warning(
+                'Ignoring node resolution row with non-integer id or duplicate_candidate_id'
+            )
+            continue
+        try:
+            resolutions.append(NodeDuplicate.model_validate(raw_resolution))
+        except ValidationError:
+            logger.warning('Ignoring invalid node resolution row')
+            continue
+    return resolutions
+
+
 async def _resolve_with_llm(
     extracted_nodes: list[EntityNode],
     indexes: DedupCandidateIndexes,
@@ -824,6 +884,7 @@ async def _resolve_with_llm(
     identity_properties: dict[str, list[str]] | None = None,
     *,
     clients: GraphitiClients,
+    candidate_uuids_by_index: dict[int, set[str]] | None = None,
 ) -> None:
     """Escalate unresolved nodes to the dedupe prompt so the LLM can select or reject duplicates.
 
@@ -834,18 +895,53 @@ async def _resolve_with_llm(
         return
 
     entity_types_dict: dict[str, type[BaseModel]] = entity_types if entity_types is not None else {}
+    require_entity_context = _require_entity_context(clients)
 
     llm_extracted_nodes = [extracted_nodes[i] for i in state.unresolved_indices]
 
-    extracted_nodes_context = [
-        {
+    # Build candidate_id -> node mapping for resolving duplicates by ID
+    candidates_by_id: dict[int, EntityNode] = {
+        i: node for i, node in enumerate(indexes.existing_nodes)
+    }
+    allowed_candidate_ids_by_relative: dict[int, set[int]] = {}
+    if require_entity_context:
+        for relative_id, original_index in enumerate(state.unresolved_indices):
+            node = extracted_nodes[original_index]
+            allowed_uuids = (
+                candidate_uuids_by_index.get(original_index)
+                if candidate_uuids_by_index is not None
+                and original_index in candidate_uuids_by_index
+                else None
+            )
+            if allowed_uuids is None:
+                allowed_uuids = {
+                    candidate.uuid
+                    for candidate in indexes.existing_nodes
+                    if can_merge_nodes(node, candidate, entity_types, identity_properties)
+                }
+            allowed_candidate_ids_by_relative[relative_id] = {
+                candidate_id
+                for candidate_id, candidate in enumerate(indexes.existing_nodes)
+                if candidate.uuid in allowed_uuids
+                and _candidate_has_substantive_context(candidate)
+                and can_merge_nodes(node, candidate, entity_types, identity_properties)
+            }
+
+    extracted_nodes_context: list[dict[str, Any]] = []
+    for i, node in enumerate(llm_extracted_nodes):
+        extracted_entry: dict[str, Any] = {
             'id': i,
             'name': node.name,
             'entity_type': node.labels,
             'entity_type_description': _get_entity_type_description(node.labels, entity_types_dict),
         }
-        for i, node in enumerate(llm_extracted_nodes)
-    ]
+        if require_entity_context:
+            extracted_entry['summary'] = node.summary
+            extracted_entry['attributes'] = node.attributes
+            extracted_entry['candidate_ids'] = sorted(
+                allowed_candidate_ids_by_relative.get(i, set())
+            )
+        extracted_nodes_context.append(extracted_entry)
 
     sent_ids = [ctx['id'] for ctx in extracted_nodes_context]
     logger.debug(
@@ -866,12 +962,7 @@ async def _resolve_with_llm(
         for i, candidate in enumerate(indexes.existing_nodes)
     ]
 
-    # Build candidate_id -> node mapping for resolving duplicates by ID
-    candidates_by_id: dict[int, EntityNode] = {
-        i: node for i, node in enumerate(indexes.existing_nodes)
-    }
-
-    context = {
+    context: dict[str, Any] = {
         'extracted_nodes': extracted_nodes_context,
         'existing_nodes': existing_nodes_context,
         'episode_content': episode.content if episode is not None else '',
@@ -887,6 +978,8 @@ async def _resolve_with_llm(
             else []
         ),
     }
+    if require_entity_context:
+        context['require_entity_context'] = True
 
     dedupe_nodes_max_tokens = min(clients.llm_client.max_tokens or 16384, 16384)
     llm_response = await generate_prompt_response(
@@ -897,7 +990,10 @@ async def _resolve_with_llm(
         max_tokens=dedupe_nodes_max_tokens,
     )
 
-    node_resolutions: list[NodeDuplicate] = NodeResolutions(**llm_response).entity_resolutions
+    node_resolutions: list[NodeDuplicate] = _parse_node_resolutions(
+        llm_response,
+        require_entity_context=require_entity_context,
+    )
 
     valid_relative_range = range(len(state.unresolved_indices))
     processed_relative_ids: set[int] = set()
@@ -948,9 +1044,21 @@ async def _resolve_with_llm(
         resolved_node: EntityNode
         if duplicate_candidate_id < 0:
             resolved_node = extracted_node
+        elif require_entity_context and duplicate_candidate_id not in (
+            allowed_candidate_ids_by_relative.get(relative_id, set())
+        ):
+            logger.warning(
+                'LLM selected candidate %d that was not offered to entity %s; '
+                'treating it as no duplicate.',
+                duplicate_candidate_id,
+                extracted_node.uuid,
+            )
+            resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
             candidate = candidates_by_id[duplicate_candidate_id]
-            if can_merge_nodes(extracted_node, candidate, entity_types, identity_properties):
+            if can_merge_nodes(extracted_node, candidate, entity_types, identity_properties) and (
+                not require_entity_context or _candidate_has_substantive_context(candidate)
+            ):
                 resolved_node = promote_resolved_node(extracted_node, candidate, entity_types)
             else:
                 logger.warning(
@@ -1032,6 +1140,7 @@ async def resolve_nodes_with_candidates(
         uuid_map={},
         unresolved_indices=[],
     )
+    require_entity_context = _require_entity_context(clients)
 
     eligible_candidates_by_idx: dict[int, list[EntityNode]] = {}
     for idx, (node, candidates) in enumerate(
@@ -1048,6 +1157,30 @@ async def resolve_nodes_with_candidates(
         if not candidates:
             continue
         eligible_candidates_by_idx[idx] = candidates
+
+        if require_entity_context:
+            identity_key = identity_key_for_node(node, identity_properties, entity_types)
+            if identity_key is not None:
+                identity_matches = [
+                    candidate
+                    for candidate in candidates
+                    if candidate.uuid != node.uuid
+                    and identity_key_for_node(candidate, identity_properties, entity_types)
+                    == identity_key
+                ]
+                if len(identity_matches) == 1:
+                    match = promote_resolved_node(node, identity_matches[0], entity_types)
+                    _commit_resolution(
+                        state,
+                        match,
+                        {node.uuid: match.uuid},
+                        [(node, match)],
+                        idx,
+                    )
+                    continue
+            if any(_candidate_has_substantive_context(c) for c in candidates):
+                state.unresolved_indices.append(idx)
+            continue
 
         indexes = build_candidate_indexes(candidates)
         local_state = DedupResolutionState(
@@ -1080,17 +1213,43 @@ async def resolve_nodes_with_candidates(
         state.unresolved_indices.append(idx)
 
     if state.unresolved_indices:
-        llm_candidate_nodes = _merge_candidate_nodes(
-            [
-                candidate
+        if require_entity_context:
+            candidate_uuids_by_index: dict[int, set[str]] | None = {
+                idx: {
+                    candidate.uuid
+                    for candidate in eligible_candidates_by_idx.get(idx, [])
+                    if _candidate_has_substantive_context(candidate)
+                }
                 for idx in state.unresolved_indices
-                for candidate in eligible_candidates_by_idx.get(idx, [])
-            ]
-        )
+            }
+            llm_candidate_nodes = _merge_candidate_nodes(
+                [
+                    candidate
+                    for idx in state.unresolved_indices
+                    for candidate in eligible_candidates_by_idx.get(idx, [])
+                    if _candidate_has_substantive_context(candidate)
+                ]
+            )
+        else:
+            candidate_uuids_by_index = None
+            llm_candidate_nodes = _merge_candidate_nodes(
+                [
+                    candidate
+                    for idx in state.unresolved_indices
+                    for candidate in eligible_candidates_by_idx.get(idx, [])
+                ]
+            )
         if trace is not None:
-            # The dedupe prompt shows the merged candidates to each unresolved node.
-            for idx in state.unresolved_indices:
-                trace.record_node_candidates(extracted_nodes[idx].uuid, llm_candidate_nodes)
+            if require_entity_context:
+                for idx in state.unresolved_indices:
+                    trace.record_node_candidates(
+                        extracted_nodes[idx].uuid,
+                        eligible_candidates_by_idx.get(idx, []),
+                    )
+            else:
+                # The dedupe prompt shows the merged candidates to each unresolved node.
+                for idx in state.unresolved_indices:
+                    trace.record_node_candidates(extracted_nodes[idx].uuid, llm_candidate_nodes)
             trace.node_llm_calls += 1
         await _resolve_with_llm(
             extracted_nodes,
@@ -1101,6 +1260,7 @@ async def resolve_nodes_with_candidates(
             entity_types,
             identity_properties,
             clients=clients,
+            candidate_uuids_by_index=candidate_uuids_by_index,
         )
 
     if not state.unresolved_indices and not any(candidate_nodes_by_extracted):

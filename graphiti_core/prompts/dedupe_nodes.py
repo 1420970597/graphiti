@@ -40,15 +40,7 @@ class NodeResolutions(BaseModel):
 
 
 def nodes(context: dict[str, Any]) -> list[Message]:
-    return [
-        Message(
-            role='system',
-            content='You are an entity deduplication assistant. '
-            'NEVER fabricate entity names or mark distinct entities as duplicates.',
-        ),
-        Message(
-            role='user',
-            content=f"""
+    content = f"""
 <PREVIOUS MESSAGES>
 {to_prompt_json(context['previous_episodes'])}
 </PREVIOUS MESSAGES>
@@ -99,7 +91,23 @@ ENTITY: "Marco's car"
 EXISTING ENTITIES: [{{"candidate_id": 0, "name": "Marco's vehicle", "entity_types": ["Entity"], "summary": "Marco drives a red sedan."}}]
 Result: duplicate_candidate_id = 0 (synonym — "car" and "vehicle" refer to the same thing, same possessor)
 </EXAMPLE>
-""",
+"""
+    if context.get('require_entity_context') is True:
+        content += """
+Additional evidence requirements:
+- Each ENTITY entry has a candidate_ids list. You may set duplicate_candidate_id only to an ID from that entity's own candidate_ids list, or -1.
+- Use only the provided current message, previous messages, entity details, summaries, attributes, and existing-entity details as evidence. Do not invent facts, summaries, or evidence.
+- A matching or similar name alone is not sufficient evidence. Select a candidate only when the provided context establishes that the current entity and the candidate refer to the same real-world entity; otherwise choose -1.
+"""
+    return [
+        Message(
+            role='system',
+            content='You are an entity deduplication assistant. '
+            'NEVER fabricate entity names or mark distinct entities as duplicates.',
+        ),
+        Message(
+            role='user',
+            content=content,
         ),
     ]
 
