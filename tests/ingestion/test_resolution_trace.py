@@ -183,6 +183,38 @@ def test_find_exact_duplicate_edge_rules():
     assert find_exact_duplicate_edge(other_fact, seen) is None
 
 
+def test_find_exact_duplicate_edge_strict_requires_same_group_direction_and_name():
+    seen: dict = {}
+    first = make_edge('e1', 'a', 'b', 'Ana works at Acme')
+    first.group_id = 'g1'
+    first.name = 'WORKS_AT'
+    assert find_exact_duplicate_edge(first, seen, require_entity_context=True) is None
+    same = make_edge('e2', 'a', 'b', ' ana works at  ACME ')
+    same.group_id = 'g1'
+    same.name = 'WORKS_AT'
+    assert find_exact_duplicate_edge(same, seen, require_entity_context=True) is first
+
+    other_name = make_edge('e3', 'a', 'b', 'Ana works at Acme')
+    other_name.group_id = 'g1'
+    other_name.name = 'EMPLOYS'
+    assert find_exact_duplicate_edge(other_name, seen, require_entity_context=True) is None
+
+    reverse_same_name = make_edge('e4', 'b', 'a', 'Ana works at Acme')
+    reverse_same_name.group_id = 'g1'
+    reverse_same_name.name = 'WORKS_AT'
+    assert find_exact_duplicate_edge(reverse_same_name, seen, require_entity_context=True) is None
+
+    other_group = make_edge('e5', 'a', 'b', 'Ana works at Acme')
+    other_group.group_id = 'g2'
+    other_group.name = 'WORKS_AT'
+    assert find_exact_duplicate_edge(other_group, seen, require_entity_context=True) is None
+
+    other_fact = make_edge('e6', 'a', 'b', 'Ana left Acme')
+    other_fact.group_id = 'g1'
+    other_fact.name = 'WORKS_AT'
+    assert find_exact_duplicate_edge(other_fact, seen, require_entity_context=True) is None
+
+
 async def run_node_resolution(monkeypatch, trace: ResolutionTrace | None):
     stored = EntityNode(uuid='stored', name='Ana Lopez', group_id='g', labels=['Entity'])
     other = EntityNode(uuid='other', name='Bolt', group_id='g', labels=['Entity'])

@@ -20,7 +20,8 @@ class _StubEmbedder:
 
 
 class _StubLLM:
-    def __init__(self) -> None:
+    def __init__(self, response: dict[str, object] | None = None) -> None:
+        self.response = response or {'duplicate_facts': [], 'contradicted_facts': []}
         self.calls: list[tuple[object, object]] = []
 
     async def generate_response(
@@ -29,11 +30,15 @@ class _StubLLM:
         **kwargs: object,
     ) -> dict[str, object]:
         self.calls.append((kwargs.get('prompt_name'), messages))
-        return {'duplicate_facts': [], 'contradicted_facts': []}
+        return dict(self.response)
 
 
-def _make_clients() -> tuple[GraphitiClients, _StubLLM]:
-    llm = _StubLLM()
+def _make_clients(
+    *,
+    require_entity_context: bool = False,
+    llm_response: dict[str, object] | None = None,
+) -> tuple[GraphitiClients, _StubLLM]:
+    llm = _StubLLM(llm_response)
     clients = GraphitiClients.model_construct(
         driver=MagicMock(),
         embedder=_StubEmbedder(),
@@ -41,6 +46,7 @@ def _make_clients() -> tuple[GraphitiClients, _StubLLM]:
         tracer=MagicMock(),
         llm_runtime=make_llm_runtime(llm),
     )
+    clients.require_entity_context = require_entity_context
     return clients, llm
 
 
@@ -305,6 +311,110 @@ async def test_reverse_direction_same_fact_edges_remain_separate():
         episodes=[episode_two.uuid],
         source='acme',
         target='alice',
+    )
+
+    edges_by_episode = await bulk_utils.dedupe_edges_bulk(
+        clients,
+        [[forward], [reverse]],
+        [(episode_one, []), (episode_two, [])],
+        {},
+    )
+
+    assert edges_by_episode[episode_one.uuid] == [forward]
+    assert edges_by_episode[episode_two.uuid] == [reverse]
+    assert forward is not reverse
+    assert forward.episodes == [episode_one.uuid]
+    assert reverse.episodes == [episode_two.uuid]
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_strict_exact_duplicates_merge_all_episodes_and_keep_canonical_uuid():
+    clients, llm = _make_clients(require_entity_context=True)
+    episode_one = _make_episode('ep-1')
+    episode_two = _make_episode('ep-2')
+    edge_one = _make_edge('edge-a', episodes=[episode_one.uuid])
+    edge_two = _make_edge(
+        'edge-b',
+        episodes=[episode_two.uuid],
+        fact='  ALICE   works at acme  ',
+    )
+
+    edges_by_episode = await bulk_utils.dedupe_edges_bulk(
+        clients,
+        [[edge_one], [edge_two]],
+        [(episode_one, []), (episode_two, [])],
+        {},
+    )
+
+    canonical = edges_by_episode[episode_one.uuid][0]
+    assert canonical is edges_by_episode[episode_two.uuid][0]
+    assert canonical.uuid == 'edge-a'
+    assert canonical.episodes == [episode_one.uuid, episode_two.uuid]
+    assert edge_two.episodes == [episode_two.uuid]
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('duplicate_index', [0, False, 0.0, '0'])
+async def test_strict_bulk_keeps_different_name_edges_separate_and_rejects_model_duplicate(
+    duplicate_index,
+):
+    clients, llm = _make_clients(
+        require_entity_context=True,
+        llm_response={'duplicate_facts': [duplicate_index], 'contradicted_facts': []},
+    )
+    episode_one = _make_episode('ep-1')
+    episode_two = _make_episode('ep-2')
+    edge_one = _make_edge(
+        'edge-a',
+        episodes=[episode_one.uuid],
+        name='WORKS_AT',
+    )
+    edge_two = _make_edge(
+        'edge-b',
+        episodes=[episode_two.uuid],
+        name='EMPLOYS',
+    )
+
+    edges_by_episode = await bulk_utils.dedupe_edges_bulk(
+        clients,
+        [[edge_one], [edge_two]],
+        [(episode_one, []), (episode_two, [])],
+        {},
+    )
+
+    assert edges_by_episode[episode_one.uuid] == [edge_one]
+    assert edges_by_episode[episode_two.uuid] == [edge_two]
+    assert edge_one is not edge_two
+    assert edge_one.uuid == 'edge-a'
+    assert edge_two.uuid == 'edge-b'
+    assert edge_one.episodes == [episode_one.uuid]
+    assert edge_two.episodes == [episode_two.uuid]
+    assert [prompt_name for prompt_name, _ in llm.calls] == [
+        'dedupe_edges.resolve_edge',
+        'dedupe_edges.resolve_edge',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_strict_reverse_direction_same_fact_edges_remain_independent():
+    clients, llm = _make_clients(require_entity_context=True)
+    episode_one = _make_episode('ep-1')
+    episode_two = _make_episode('ep-2')
+    forward = _make_edge(
+        'edge-forward',
+        episodes=[episode_one.uuid],
+        source='alice',
+        target='acme',
+        name='WORKS_AT',
+    )
+    reverse = _make_edge(
+        'edge-reverse',
+        episodes=[episode_two.uuid],
+        source='acme',
+        target='alice',
+        name='WORKS_AT',
     )
 
     edges_by_episode = await bulk_utils.dedupe_edges_bulk(

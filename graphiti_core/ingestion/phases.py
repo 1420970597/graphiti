@@ -79,6 +79,7 @@ from graphiti_core.utils.bulk_utils import (
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
 from graphiti_core.utils.maintenance.dedup_helpers import can_merge_nodes, promote_resolved_node
 from graphiti_core.utils.maintenance.edge_operations import (
+    _require_entity_context,
     apply_temporal_invalidation,
     build_episodic_edges,
     decide_edge_against_candidates,
@@ -1101,7 +1102,12 @@ async def _repair_nodes(
     report['repair.c3.node_merged'] = len(merged)
 
 
-def _remap_edges(final: ChangeSet, report: dict[str, float]) -> None:
+def _remap_edges(
+    final: ChangeSet,
+    report: dict[str, float],
+    *,
+    require_entity_context: bool = False,
+) -> None:
     """Steps C4 and C4a: apply the UUID map to all edges, then remove exact duplicates."""
     if not final.uuid_map:
         return
@@ -1114,11 +1120,13 @@ def _remap_edges(final: ChangeSet, report: dict[str, float]) -> None:
 
     # A node merge can give two created edges the same endpoints. This is the rule of
     # serial ingestion for the edges of one episode, with no model call.
-    seen: dict[tuple[str, str, str], EntityEdge] = {}
+    seen: dict[tuple[str, ...], EntityEdge] = {}
     survivors: list[EntityEdge] = []
     replaced: dict[str, str] = {}
     for edge in final.create_edges:
-        earlier = find_exact_duplicate_edge(edge, seen)
+        earlier = find_exact_duplicate_edge(
+            edge, seen, require_entity_context=require_entity_context
+        )
         if earlier is None:
             survivors.append(edge)
             continue
@@ -1303,7 +1311,7 @@ async def rebase_change_set(
     await _repair_nodes(
         clients, reader, final, delta, unit, entity_types, identity_properties, report
     )
-    _remap_edges(final, report)
+    _remap_edges(final, report, require_entity_context=_require_entity_context(clients))
     await _repair_edges(clients, reader, final, delta, unit, report)
 
     report['node.merged'] = report['repair.c3.node_merged']

@@ -76,6 +76,68 @@ logger = logging.getLogger(__name__)
 DEFAULT_EDGE_NAME = 'RELATES_TO'
 
 
+def _require_entity_context(clients: GraphitiClients) -> bool:
+    """Return True only when the client bundle explicitly enables context-gated dedup."""
+    return getattr(clients, 'require_entity_context', False) is True
+
+
+def _edges_share_merge_scope(first: EntityEdge, second: EntityEdge) -> bool:
+    """Return whether strict mode permits two edges to represent the same fact."""
+    return (
+        first.group_id == second.group_id
+        and first.source_node_uuid == second.source_node_uuid
+        and first.target_node_uuid == second.target_node_uuid
+        and first.name == second.name
+    )
+
+
+def _strict_model_indices(value: Any, *, field_name: str, limit: int) -> list[int]:
+    """Return unique real-integer model indices within the continuous candidate range."""
+    if not isinstance(value, list):
+        logger.warning('LLM returned non-list %s value; ignoring', field_name)
+        return []
+    indices: list[int] = []
+    seen: set[int] = set()
+    for raw_index in value:
+        if type(raw_index) is not int:
+            logger.warning('LLM returned non-integer %s idx; ignoring', field_name)
+            continue
+        if raw_index < 0 or raw_index >= limit:
+            logger.warning(
+                'LLM returned invalid %s idx values [%d] (valid range: 0-%d)',
+                field_name,
+                raw_index,
+                limit - 1,
+            )
+            continue
+        if raw_index in seen:
+            continue
+        seen.add(raw_index)
+        indices.append(raw_index)
+    return indices
+
+
+def _strict_edge_decision_indices(
+    llm_response: Any, *, related_count: int, invalidation_count: int
+) -> tuple[list[int], list[int]]:
+    """Validate model edge decisions before Pydantic can coerce indices."""
+    if not isinstance(llm_response, dict):
+        logger.warning('Ignoring malformed edge dedupe response: expected a JSON object')
+        return [], []
+    return (
+        _strict_model_indices(
+            llm_response.get('duplicate_facts', []),
+            field_name='duplicate_facts',
+            limit=related_count,
+        ),
+        _strict_model_indices(
+            llm_response.get('contradicted_facts', []),
+            field_name='contradicted_facts',
+            limit=related_count + invalidation_count,
+        ),
+    )
+
+
 class _RawExtractedEdges(BaseModel):
     """Top-level response container that validates edges one row at a time."""
 
@@ -586,12 +648,15 @@ async def resolve_extracted_edges(
             edge_types_lst.append(matching_types)
 
     # Fast path: deduplicate same-direction and same-type reverse-direction matches
-    seen: dict[tuple[str, str, str], EntityEdge] = {}
+    seen: dict[tuple[str, ...], EntityEdge] = {}
     deduplicated_edges: list[EntityEdge] = []
     deduplicated_edge_types: list[dict[str, type[BaseModel]]] = []
+    require_entity_context = _require_entity_context(clients)
 
     for edge, matching_edge_types in zip(extracted_edges, edge_types_lst, strict=True):
-        duplicate_edge = find_exact_duplicate_edge(edge, seen)
+        duplicate_edge = find_exact_duplicate_edge(
+            edge, seen, require_entity_context=require_entity_context
+        )
         if duplicate_edge is not None:
             _merge_episode_provenance(duplicate_edge, edge.episodes)
             continue
@@ -696,18 +761,39 @@ async def resolve_extracted_edges(
 
 
 def find_exact_duplicate_edge(
-    edge: EntityEdge, seen: dict[tuple[str, str, str], EntityEdge]
+    edge: EntityEdge,
+    seen: dict[tuple[str, ...], EntityEdge],
+    *,
+    require_entity_context: bool = False,
 ) -> EntityEdge | None:
     """Return the earlier edge that `edge` duplicates, or add `edge` to `seen`.
 
     An edge is a duplicate of an earlier edge when the two have the same source, the
     same target, and the same normalized fact. It is also a duplicate when the two
-    have opposite directions, the same normalized fact, and the same name.
+    have opposite directions, the same normalized fact, and the same name. With
+    ``require_entity_context``, only the same group, direction, name, and normalized
+    fact are a duplicate; the reverse-direction and different-name rules are legacy
+    behavior of the default mode.
     """
+    normalized_fact = normalize_string_exact(edge.fact)
+    if require_entity_context:
+        key = (
+            edge.group_id,
+            edge.source_node_uuid,
+            edge.target_node_uuid,
+            edge.name,
+            normalized_fact,
+        )
+        existing = seen.get(key)
+        if existing is not None:
+            return existing
+        seen[key] = edge
+        return None
+
     key = (
         edge.source_node_uuid,
         edge.target_node_uuid,
-        normalize_string_exact(edge.fact),
+        normalized_fact,
     )
     if key in seen:
         return seen[key]
@@ -715,7 +801,7 @@ def find_exact_duplicate_edge(
     reverse_key = (
         edge.target_node_uuid,
         edge.source_node_uuid,
-        normalize_string_exact(edge.fact),
+        normalized_fact,
     )
     reverse_edge = seen.get(reverse_key)
     if reverse_edge is not None and reverse_edge.name == edge.name:
@@ -970,6 +1056,14 @@ async def decide_edge_against_candidates(
     candidates. The function extracts no attributes and no timestamps, and it changes
     no edge.
     """
+    require_entity_context = _require_entity_context(clients)
+
+    if require_entity_context:
+        related_edges = [edge for edge in related_edges if edge.group_id == extracted_edge.group_id]
+        existing_edges = [
+            edge for edge in existing_edges if edge.group_id == extracted_edge.group_id
+        ]
+
     # Fast path: if the fact text and endpoints already exist verbatim, reuse the matching edge.
     normalized_fact = normalize_string_exact(extracted_edge.fact)
     for edge in related_edges:
@@ -977,8 +1071,12 @@ async def decide_edge_against_candidates(
             edge.source_node_uuid == extracted_edge.source_node_uuid
             and edge.target_node_uuid == extracted_edge.target_node_uuid
             and normalize_string_exact(edge.fact) == normalized_fact
+            and (not require_entity_context or _edges_share_merge_scope(extracted_edge, edge))
         ):
             return EdgeDecision(exact_match=edge)
+
+    if require_entity_context and not related_edges and not existing_edges:
+        return EdgeDecision()
 
     start = time()
 
@@ -1016,8 +1114,16 @@ async def decide_edge_against_candidates(
         response_model=EdgeDuplicate,
         model_size=ModelSize.small,
     )
-    response_object = EdgeDuplicate(**llm_response)
-    duplicate_facts = response_object.duplicate_facts
+    if require_entity_context:
+        duplicate_facts, contradicted_facts = _strict_edge_decision_indices(
+            llm_response,
+            related_count=len(related_edges),
+            invalidation_count=len(existing_edges),
+        )
+    else:
+        response_object = EdgeDuplicate(**llm_response)
+        duplicate_facts = response_object.duplicate_facts
+        contradicted_facts = response_object.contradicted_facts
 
     # Validate duplicate_facts are in valid range for EXISTING FACTS
     invalid_duplicates = [i for i in duplicate_facts if i < 0 or i >= len(related_edges)]
@@ -1029,9 +1135,22 @@ async def decide_edge_against_candidates(
         )
 
     duplicate_fact_ids: list[int] = [i for i in duplicate_facts if 0 <= i < len(related_edges)]
+    if require_entity_context:
+        scoped_duplicate_ids: list[int] = []
+        for idx in duplicate_fact_ids:
+            candidate = related_edges[idx]
+            if _edges_share_merge_scope(extracted_edge, candidate):
+                scoped_duplicate_ids.append(idx)
+            else:
+                logger.warning(
+                    'LLM selected duplicate candidate %s outside the merge scope of edge %s; '
+                    'ignoring',
+                    idx,
+                    extracted_edge.uuid,
+                )
+        duplicate_fact_ids = scoped_duplicate_ids
 
     # Process contradicted facts (continuous indexing across both lists)
-    contradicted_facts: list[int] = response_object.contradicted_facts
     invalidation_candidates: list[EntityEdge] = []
 
     # Only process contradictions if there are edges to check against

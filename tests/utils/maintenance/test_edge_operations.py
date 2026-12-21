@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -5,6 +6,7 @@ import pytest
 from pydantic import BaseModel, create_model
 
 from graphiti_core.edges import EntityEdge
+from graphiti_core.ingestion.change_set import ResolutionTrace
 from graphiti_core.nodes import EntityNode, EpisodicNode
 from graphiti_core.prompts import (
     ChatPrompt,
@@ -20,6 +22,7 @@ from graphiti_core.search.search_config import SearchResults
 from graphiti_core.utils.maintenance import edge_operations as edge_ops
 from graphiti_core.utils.maintenance import edge_type_hierarchy
 from graphiti_core.utils.maintenance.edge_operations import (
+    decide_edge_against_candidates,
     extract_edges,
     pair_search_filter,
     resolve_extracted_edge,
@@ -2676,3 +2679,930 @@ async def test_resolve_extracted_edges_keeps_single_episode_fallback_provenance(
     assert resolved[0].episodes == ['stored-episode', 'single-episode']
     assert invalidated == []
     assert new_edges == []
+
+
+def _clients_for_strict(llm_client):
+    clients = _clients_for(llm_client)
+    clients.require_entity_context = True
+    return clients
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        'candidate_source',
+        'candidate_target',
+        'candidate_name',
+        'candidate_group',
+        'expected_llm_call',
+    ),
+    [
+        ('source_uuid', 'target_uuid', 'different_edge', 'group_1', True),
+        ('target_uuid', 'source_uuid', 'test_edge', 'group_1', True),
+        ('source_uuid', 'target_uuid', 'test_edge', 'group_2', False),
+    ],
+    ids=['different-name', 'reverse-direction', 'different-group'],
+)
+async def test_strict_resolve_extracted_edge_rejects_out_of_scope_exact_and_model_duplicate(
+    candidate_source,
+    candidate_target,
+    candidate_name,
+    candidate_group,
+    expected_llm_call,
+):
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': []}
+    )
+    now = datetime.now(UTC)
+    episode = EpisodicNode(
+        uuid='current-episode',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='test',
+        content='Episode content',
+        valid_at=now,
+    )
+    extracted = EntityEdge(
+        uuid='extracted-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='test_edge',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=['current-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    candidate = EntityEdge(
+        uuid='candidate-edge',
+        source_node_uuid=candidate_source,
+        target_node_uuid=candidate_target,
+        name=candidate_name,
+        group_id=candidate_group,
+        fact='  user LIKES yoga ',
+        episodes=['stored-episode'],
+        created_at=now - timedelta(days=1),
+        valid_at=now - timedelta(days=1),
+    )
+
+    resolved, invalidated, duplicates = await resolve_extracted_edge(
+        _clients_for_strict(llm_client),
+        extracted,
+        [candidate],
+        [],
+        episode,
+    )
+
+    assert resolved is extracted
+    assert duplicates == []
+    assert invalidated == []
+    assert candidate.episodes == ['stored-episode']
+    assert extracted.episodes == ['current-episode']
+    if expected_llm_call:
+        llm_client.generate_response.assert_awaited_once()
+    else:
+        llm_client.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_resolve_extracted_edge_merges_compatible_exact_fact_without_llm():
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock()
+    now = datetime.now(UTC)
+    episode = EpisodicNode(
+        uuid='current-episode',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='test',
+        content='Episode content',
+        valid_at=now,
+    )
+    extracted = EntityEdge(
+        uuid='extracted-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='test_edge',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=['current-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    candidate = EntityEdge(
+        uuid='candidate-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='test_edge',
+        group_id='group_1',
+        fact='  user LIKES yoga ',
+        episodes=['stored-episode'],
+        created_at=now - timedelta(days=1),
+        valid_at=now - timedelta(days=1),
+    )
+
+    resolved, invalidated, duplicates = await resolve_extracted_edge(
+        _clients_for_strict(llm_client),
+        extracted,
+        [candidate],
+        [],
+        episode,
+    )
+
+    assert resolved is candidate
+    assert resolved.episodes == ['stored-episode', 'current-episode']
+    assert duplicates == []
+    assert invalidated == []
+    llm_client.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_resolve_extracted_edge_model_duplicate_within_scope_merges_provenance():
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': []}
+    )
+    now = datetime.now(UTC)
+    episode = EpisodicNode(
+        uuid='current-episode',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='test',
+        content='Episode content',
+        valid_at=now,
+    )
+    extracted = EntityEdge(
+        uuid='extracted-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='test_edge',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=['current-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    candidate = EntityEdge(
+        uuid='candidate-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='test_edge',
+        group_id='group_1',
+        fact='User enjoys yoga',
+        episodes=['stored-episode'],
+        created_at=now - timedelta(days=1),
+        valid_at=now - timedelta(days=1),
+    )
+
+    resolved, invalidated, duplicates = await resolve_extracted_edge(
+        _clients_for_strict(llm_client),
+        extracted,
+        [candidate],
+        [],
+        episode,
+    )
+
+    assert resolved is candidate
+    assert resolved.episodes == ['stored-episode', 'current-episode']
+    assert duplicates == [candidate]
+    assert invalidated == []
+    llm_client.generate_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raw_index', [True, False, 0.0, '0'])
+async def test_strict_decide_rejects_non_integer_duplicate_indices(raw_index):
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [raw_index], 'contradicted_facts': []}
+    )
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='g',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    candidate = EntityEdge(
+        uuid='candidate',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='g',
+        fact='Old fact',
+        episodes=['stored'],
+        created_at=now,
+        valid_at=now,
+    )
+
+    decision = await decide_edge_against_candidates(
+        extracted, [candidate], [], clients=_clients_for_strict(llm_client)
+    )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == []
+    assert decision.contradicted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raw_index', [True, False, 1.0, 0.0, '1', '0'])
+async def test_strict_decide_rejects_non_integer_contradiction_indices(raw_index):
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [], 'contradicted_facts': [raw_index]}
+    )
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='g',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    candidates = [
+        EntityEdge(
+            uuid=f'candidate-{index}',
+            source_node_uuid='c',
+            target_node_uuid='d',
+            name='RELATES',
+            group_id='g',
+            fact=f'Old fact {index}',
+            created_at=now,
+            valid_at=now,
+        )
+        for index in range(2)
+    ]
+
+    decision = await decide_edge_against_candidates(
+        extracted, [], candidates, clients=_clients_for_strict(llm_client)
+    )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == []
+    assert decision.contradicted == []
+
+
+@pytest.mark.asyncio
+async def test_strict_decide_uses_real_unique_indices_in_original_continuous_numbering():
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={
+            'duplicate_facts': [0, 0, 1, True, '0', 4],
+            'contradicted_facts': [2, 2, 1, 1.0, False, 5],
+        }
+    )
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='g',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    compatible = EntityEdge(
+        uuid='compatible',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='g',
+        fact='Old compatible',
+        created_at=now,
+        valid_at=now,
+    )
+    other_name = EntityEdge(
+        uuid='other-name',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='OTHER',
+        group_id='g',
+        fact='Old other name',
+        created_at=now,
+        valid_at=now,
+    )
+    existing = EntityEdge(
+        uuid='existing',
+        source_node_uuid='c',
+        target_node_uuid='d',
+        name='RELATES',
+        group_id='g',
+        fact='Old contradiction',
+        created_at=now,
+        valid_at=now,
+    )
+
+    decision = await decide_edge_against_candidates(
+        extracted,
+        [compatible, other_name],
+        [existing],
+        clients=_clients_for_strict(llm_client),
+    )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == [compatible]
+    assert decision.contradicted == [existing, other_name]
+
+
+@pytest.mark.asyncio
+async def test_resolve_extracted_edges_fast_path_strict_keeps_out_of_scope_edges_separate(
+    monkeypatch,
+):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    resolved_uuids: list[str] = []
+
+    async def keep_edge(
+        extracted_edge,
+        related_edges,
+        existing_edges,
+        episode,
+        edge_type_candidates=None,
+        *,
+        clients,
+    ):
+        resolved_uuids.append(extracted_edge.uuid)
+        return extracted_edge, [], None
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
+    monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', keep_edge)
+
+    source_node = EntityNode(
+        uuid='source_uuid', name='Assistant', group_id='group_1', labels=['Entity']
+    )
+    target_node = EntityNode(uuid='target_uuid', name='User', group_id='group_1', labels=['Entity'])
+    now = datetime.now(UTC)
+    edges = [
+        EntityEdge(
+            uuid='edge-1',
+            source_node_uuid='source_uuid',
+            target_node_uuid='target_uuid',
+            name='recommends',
+            group_id='group_1',
+            fact='assistant recommends yoga poses',
+            episodes=['ep-1'],
+            created_at=now,
+        ),
+        EntityEdge(
+            uuid='edge-2',
+            source_node_uuid='source_uuid',
+            target_node_uuid='target_uuid',
+            name='recommended_by',
+            group_id='group_1',
+            fact='Assistant Recommends YOGA Poses',
+            episodes=['ep-2'],
+            created_at=now,
+        ),
+        EntityEdge(
+            uuid='edge-3',
+            source_node_uuid='target_uuid',
+            target_node_uuid='source_uuid',
+            name='recommends',
+            group_id='group_1',
+            fact='assistant recommends yoga poses',
+            episodes=['ep-3'],
+            created_at=now,
+        ),
+        EntityEdge(
+            uuid='edge-4',
+            source_node_uuid='source_uuid',
+            target_node_uuid='target_uuid',
+            name='recommends',
+            group_id='group_2',
+            fact='assistant recommends yoga poses',
+            episodes=['ep-4'],
+            created_at=now,
+        ),
+    ]
+    episode = EpisodicNode(
+        uuid='episode_uuid',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='desc',
+        content='Episode content',
+        valid_at=now,
+    )
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        _clients_for_strict(MagicMock()),
+        edges,
+        episode,
+        [source_node, target_node],
+        {},
+        {},
+    )
+
+    assert [edge.uuid for edge in resolved] == ['edge-1', 'edge-2', 'edge-3', 'edge-4']
+    assert resolved_uuids == ['edge-1', 'edge-2', 'edge-3', 'edge-4']
+    assert [edge.episodes for edge in resolved] == [['ep-1'], ['ep-2'], ['ep-3'], ['ep-4']]
+    assert invalidated == []
+    assert new_edges == resolved
+
+
+@pytest.mark.asyncio
+async def test_resolve_extracted_edges_fast_path_strict_merges_compatible_duplicate(monkeypatch):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    resolved_uuids: list[str] = []
+
+    async def keep_edge(
+        extracted_edge,
+        related_edges,
+        existing_edges,
+        episode,
+        edge_type_candidates=None,
+        *,
+        clients,
+    ):
+        resolved_uuids.append(extracted_edge.uuid)
+        return extracted_edge, [], None
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
+    monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', keep_edge)
+
+    source_node = EntityNode(
+        uuid='source_uuid', name='Assistant', group_id='group_1', labels=['Entity']
+    )
+    target_node = EntityNode(uuid='target_uuid', name='User', group_id='group_1', labels=['Entity'])
+    now = datetime.now(UTC)
+    first = EntityEdge(
+        uuid='edge-1',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='recommends',
+        group_id='group_1',
+        fact='assistant recommends yoga poses',
+        episodes=['ep-1'],
+        created_at=now,
+    )
+    second = EntityEdge(
+        uuid='edge-2',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='recommends',
+        group_id='group_1',
+        fact='  Assistant Recommends YOGA Poses  ',
+        episodes=['ep-2'],
+        created_at=now,
+    )
+    episode = EpisodicNode(
+        uuid='episode_uuid',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='desc',
+        content='Episode content',
+        valid_at=now,
+    )
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        _clients_for_strict(MagicMock()),
+        [first, second],
+        episode,
+        [source_node, target_node],
+        {},
+        {},
+    )
+
+    assert resolved == [first]
+    assert resolved[0].uuid == 'edge-1'
+    assert resolved[0].episodes == ['ep-1', 'ep-2']
+    assert second.episodes == ['ep-2']
+    assert resolved_uuids == ['edge-1']
+    assert invalidated == []
+    assert new_edges == resolved
+
+
+@pytest.mark.asyncio
+async def test_strict_decide_filters_out_of_group_candidates_before_context_and_offsets(
+    monkeypatch,
+):
+    out_of_group_related_fact = 'Out of group duplicate fact'
+    out_of_group_invalidation_fact = 'Out of group contradiction fact'
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': [1]}
+    )
+    captured_context: dict = {}
+    original_generate = edge_ops.generate_prompt_response
+
+    async def capture_prompt(clients, prompt_name, context, **kwargs):
+        captured_context.update(context)
+        return await original_generate(clients, prompt_name, context, **kwargs)
+
+    monkeypatch.setattr(edge_ops, 'generate_prompt_response', capture_prompt)
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_1',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    out_of_group_related = EntityEdge(
+        uuid='out-of-group-related',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_2',
+        fact=out_of_group_related_fact,
+        episodes=['other-group-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    same_group_related = EntityEdge(
+        uuid='same-group-related',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_1',
+        fact='Same group duplicate fact',
+        episodes=['same-group-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    out_of_group_existing = EntityEdge(
+        uuid='out-of-group-existing',
+        source_node_uuid='c',
+        target_node_uuid='d',
+        name='RELATES',
+        group_id='group_2',
+        fact=out_of_group_invalidation_fact,
+        episodes=['other-group-episode-2'],
+        created_at=now,
+        valid_at=now,
+    )
+    same_group_existing = EntityEdge(
+        uuid='same-group-existing',
+        source_node_uuid='c',
+        target_node_uuid='e',
+        name='RELATES',
+        group_id='group_1',
+        fact='Same group contradiction fact',
+        episodes=['same-group-episode-2'],
+        created_at=now,
+        valid_at=now,
+    )
+
+    decision = await decide_edge_against_candidates(
+        extracted,
+        [out_of_group_related, same_group_related],
+        [out_of_group_existing, same_group_existing],
+        clients=_clients_for_strict(llm_client),
+    )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == [same_group_related]
+    assert decision.contradicted == [same_group_existing]
+    assert captured_context['new_edge'] == 'New fact'
+    assert captured_context['existing_edges'] == [{'idx': 0, 'fact': 'Same group duplicate fact'}]
+    assert captured_context['edge_invalidation_candidates'] == [
+        {'idx': 1, 'fact': 'Same group contradiction fact'}
+    ]
+    assert out_of_group_related_fact not in str(captured_context)
+    assert out_of_group_invalidation_fact not in str(captured_context)
+    llm_client.generate_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('include_related', 'include_existing'),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_strict_decide_skips_model_when_filtered_candidates_are_empty(
+    include_related, include_existing
+):
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': [0]}
+    )
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_1',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    related = [
+        EntityEdge(
+            uuid='related',
+            source_node_uuid='a',
+            target_node_uuid='b',
+            name='RELATES',
+            group_id='group_2',
+            fact='New fact',
+            episodes=['other-group-episode'],
+            created_at=now,
+            valid_at=now,
+        )
+    ]
+    existing = [
+        EntityEdge(
+            uuid='existing',
+            source_node_uuid='c',
+            target_node_uuid='d',
+            name='RELATES',
+            group_id='group_2',
+            fact='Old other group fact',
+            episodes=['other-group-episode-2'],
+            created_at=now,
+            valid_at=now,
+        )
+    ]
+
+    decision = await decide_edge_against_candidates(
+        extracted,
+        related if include_related else [],
+        existing if include_existing else [],
+        clients=_clients_for_strict(llm_client),
+    )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == []
+    assert decision.contradicted == []
+    llm_client.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_resolve_extracted_edges_never_invalidates_out_of_group_candidate(
+    monkeypatch,
+):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    now = datetime.now(UTC)
+    older = now - timedelta(days=1)
+    out_of_group_related = EntityEdge(
+        uuid='out-of-group-related',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='WORKS_AT',
+        group_id='group_2',
+        fact='Out of group related fact',
+        episodes=['other-group-episode'],
+        created_at=older,
+        valid_at=older,
+    )
+    same_group_related = EntityEdge(
+        uuid='same-group-related',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='WORKS_AT',
+        group_id='group_1',
+        fact='Ana is employed at Bolt',
+        episodes=['stored-episode'],
+        created_at=older,
+        valid_at=older,
+    )
+    out_of_group_existing = EntityEdge(
+        uuid='out-of-group-existing',
+        source_node_uuid='a',
+        target_node_uuid='c',
+        name='WORKS_AT',
+        group_id='group_2',
+        fact='Out of group contradiction fact',
+        episodes=['other-group-episode-2'],
+        created_at=older,
+        valid_at=older,
+    )
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='WORKS_AT',
+        group_id='group_1',
+        fact='Ana works at Bolt',
+        episodes=['current-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    episode = EpisodicNode(
+        uuid='current-episode',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='test',
+        content='Episode content',
+        valid_at=now,
+    )
+    nodes = [EntityNode(uuid=uuid, name=uuid, group_id='group_1') for uuid in ('a', 'b', 'c')]
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [], 'contradicted_facts': [2]}
+    )
+    monkeypatch.setattr(
+        edge_ops,
+        'search',
+        AsyncMock(
+            side_effect=[
+                SearchResults(edges=[out_of_group_related, same_group_related]),
+                SearchResults(edges=[out_of_group_existing]),
+            ]
+        ),
+    )
+    trace = ResolutionTrace()
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        _clients_for_strict(llm_client),
+        [extracted],
+        episode,
+        nodes,
+        {},
+        {},
+        trace=trace,
+    )
+
+    assert resolved == [extracted]
+    assert invalidated == []
+    assert new_edges == [extracted]
+    assert out_of_group_related.invalid_at is None
+    assert out_of_group_related.expired_at is None
+    assert out_of_group_existing.invalid_at is None
+    assert out_of_group_existing.expired_at is None
+    assert same_group_related.invalid_at is None
+    assert same_group_related.expired_at is None
+    assert trace.operations == []
+    llm_client.generate_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('llm_response', 'expected_warning'),
+    [
+        (
+            {
+                'duplicate_facts': 'RAW_MODEL_TEXT_DO_NOT_LOG',
+                'contradicted_facts': [
+                    'RAW_MODEL_TEXT_DO_NOT_LOG',
+                    {'text': 'RAW_MODEL_TEXT_DO_NOT_LOG'},
+                ],
+            },
+            'non-list duplicate_facts value',
+        ),
+        (
+            {
+                'duplicate_facts': [
+                    'RAW_MODEL_TEXT_DO_NOT_LOG',
+                    {'text': 'RAW_MODEL_TEXT_DO_NOT_LOG'},
+                ],
+                'contradicted_facts': 'RAW_MODEL_TEXT_DO_NOT_LOG',
+            },
+            'non-list contradicted_facts value',
+        ),
+    ],
+    ids=['non-list-duplicates', 'non-list-contradictions'],
+)
+async def test_strict_model_index_warnings_do_not_log_raw_model_text(
+    caplog, llm_response, expected_warning
+):
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(return_value=llm_response)
+    now = datetime.now(UTC)
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_1',
+        fact='New fact',
+        created_at=now,
+        valid_at=now,
+    )
+    candidate = EntityEdge(
+        uuid='candidate',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='RELATES',
+        group_id='group_1',
+        fact='Old fact',
+        episodes=['stored-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+
+    with caplog.at_level(logging.WARNING, logger='graphiti_core.utils.maintenance.edge_operations'):
+        decision = await decide_edge_against_candidates(
+            extracted,
+            [candidate],
+            [],
+            clients=_clients_for_strict(llm_client),
+        )
+
+    assert decision.exact_match is None
+    assert decision.duplicates == []
+    assert decision.contradicted == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(expected_warning in message for message in messages)
+    assert any('non-integer' in message and 'idx' in message for message in messages)
+    assert 'RAW_MODEL_TEXT_DO_NOT_LOG' not in caplog.text
+    assert all('RAW_MODEL_TEXT_DO_NOT_LOG' not in message for message in messages)
+
+
+class _ViewedEdge(BaseModel):
+    note: str | None = None
+
+
+@pytest.mark.asyncio
+async def test_strict_resolve_extracted_edge_still_extracts_attributes_and_timestamps(
+    monkeypatch,
+):
+    extract_attributes = AsyncMock(return_value=None)
+    extract_timestamps = AsyncMock(return_value=None)
+    monkeypatch.setattr(edge_ops, '_extract_edge_attributes', extract_attributes)
+    monkeypatch.setattr(edge_ops, '_extract_edge_timestamps', extract_timestamps)
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': [0]}
+    )
+    now = datetime.now(UTC)
+    episode = EpisodicNode(
+        uuid='current-episode',
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='test',
+        content='Episode content',
+        valid_at=now,
+    )
+    extracted = EntityEdge(
+        uuid='extracted',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='VIEWED',
+        group_id='group_1',
+        fact='Viewed item',
+        episodes=['current-episode'],
+        created_at=now,
+        valid_at=None,
+    )
+    related_out_of_group = EntityEdge(
+        uuid='related-out-of-group',
+        source_node_uuid='a',
+        target_node_uuid='b',
+        name='VIEWED',
+        group_id='group_2',
+        fact='Viewed item elsewhere',
+        episodes=['other-group-episode'],
+        created_at=now,
+        valid_at=now,
+    )
+    existing_out_of_group = EntityEdge(
+        uuid='existing-out-of-group',
+        source_node_uuid='c',
+        target_node_uuid='d',
+        name='VIEWED',
+        group_id='group_2',
+        fact='Other group fact',
+        episodes=['other-group-episode-2'],
+        created_at=now,
+        valid_at=now,
+    )
+
+    resolved, invalidated, duplicates = await resolve_extracted_edge(
+        _clients_for_strict(llm_client),
+        extracted,
+        [related_out_of_group],
+        [existing_out_of_group],
+        episode,
+        edge_type_candidates={'VIEWED': _ViewedEdge},
+    )
+
+    assert resolved is extracted
+    assert invalidated == []
+    assert duplicates == []
+    assert resolved.attributes == {}
+    extract_attributes.assert_awaited_once()
+    assert extract_attributes.await_args.args[0] is extracted
+    extract_timestamps.assert_awaited_once()
+    assert extract_timestamps.await_args.args[0] is extracted
+    llm_client.generate_response.assert_not_awaited()

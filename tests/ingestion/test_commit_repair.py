@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from graphiti_core.errors import NodeNotFoundError, UnitExpiredError
+from graphiti_core.ingestion import phases
 from graphiti_core.ingestion.change_set import (
     AddEpisodesToEdge,
     ChangeSet,
@@ -590,6 +591,78 @@ async def test_c4a_removes_a_duplicate_between_created_edges_with_no_model_call(
     h.llm.assert_not_awaited()
 
 
+async def test_c4a_strict_remap_only_merges_same_group_direction_and_name():
+    transform = {
+        'a2': 'a1',
+        'a3': 'a1',
+    }
+    final = ChangeSet(
+        group_id=GROUP,
+        unit_id='u1',
+        seq=0,
+        snapshot_seq=0,
+        analysis_started_at=0.0,
+        uuid_map=transform,
+        create_edges=[
+            make_edge('e2', 'a2', 'b2', 'Acme hired Bo', name='HIRED', episodes=['ep-2']),
+            make_edge('e3', 'a3', 'b2', 'acme  hired bo', name='EMPLOYS', episodes=['ep-3']),
+            make_edge('e4', 'b2', 'a3', 'Acme hired Bo', name='HIRED', episodes=['ep-4']),
+            make_edge('e5', 'a2', 'b2', 'Acme hired Bo', name='HIRED', episodes=['ep-5']),
+        ],
+    )
+    report = phases.new_report()
+
+    phases._remap_edges(final, report, require_entity_context=True)
+
+    assert [edge.uuid for edge in final.create_edges] == ['e2', 'e3', 'e4']
+    assert final.create_edges[0].episodes == ['ep-2', 'ep-5']
+    assert final.create_edges[1].episodes == ['ep-3']
+    assert final.create_edges[2].episodes == ['ep-4']
+    assert final.create_edges[0].source_node_uuid == 'a1'
+    assert final.create_edges[0].target_node_uuid == 'b2'
+    assert final.create_edges[1].source_node_uuid == 'a1'
+    assert final.create_edges[2].source_node_uuid == 'b2'
+    assert final.create_edges[2].target_node_uuid == 'a1'
+    assert report['repair.c4a.edge_removed'] == 1
+
+
+async def test_c4a_strict_merges_same_scope_edges_and_keeps_original_uuid(monkeypatch):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    _, (_, result_2) = await commit_two(
+        h,
+        {'create_nodes': [make_node('a1', 'Acme')]},
+        {
+            'create_nodes': [
+                make_node('a2', 'Acme'),
+                make_node('a3', 'ACME'),
+                make_node('b2', 'Bo', Y),
+            ],
+            'create_edges': [
+                make_edge('e2', 'a2', 'b2', 'Acme hired Bo', Z, name='HIRED'),
+                make_edge(
+                    'e3',
+                    'a3',
+                    'b2',
+                    'acme  hired bo',
+                    Z,
+                    name='HIRED',
+                    episodes=['ep-other'],
+                ),
+            ],
+            'uuid_map': {'a2': 'a1', 'a3': 'a1'},
+        },
+    )
+
+    final = result_2.change_set
+    assert [edge.uuid for edge in final.create_edges] == ['e2']
+    assert final.create_edges[0].episodes == ['ep-u2', 'ep-other']
+    assert final.episodes[0].entity_edges == ['e2']
+    assert result_2.report['repair.c4a.edge_removed'] == 1
+    assert set(h.graph.edges) == {'e2'}
+    h.llm.assert_not_awaited()
+
+
 # --- C5 to C7 --------------------------------------------------------------------
 
 
@@ -634,6 +707,140 @@ async def test_c5_model_decides_a_duplicate_with_a_different_fact_text(monkeypat
     assert h.graph.edges['e1'].episodes == ['ep-u1', 'ep-u2']
     assert result_2.report['repair.llm_calls'] == 1
     assert h.llm.await_count == 1
+
+
+async def test_c5_strict_exact_fact_merges_same_scope_and_keeps_trace(monkeypatch):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    stored_people(h)
+    _, (_, result_2) = await commit_two(
+        h,
+        {'create_edges': [make_edge('e1', 'ana', 'acme', 'Ana works at Acme')]},
+        {'create_edges': [make_edge('e2', 'ana', 'acme', 'ana works at  ACME')]},
+    )
+
+    final = result_2.change_set
+    assert final.create_edges == []
+    assert final.episodes[0].entity_edges == ['e1']
+    assert AddEpisodesToEdge(edge_uuid='e1', episode_uuids=['ep-u2']) in final.operations
+    assert set(h.graph.edges) == {'e1'}
+    assert h.graph.edges['e1'].episodes == ['ep-u1', 'ep-u2']
+    assert result_2.report['repair.c5.edge_merged'] == 1
+    h.llm.assert_not_awaited()
+
+
+async def test_c5_strict_model_duplicate_within_scope_merges_provenance(monkeypatch):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    stored_people(h)
+    use_llm(h, {'duplicate_facts': [0], 'contradicted_facts': []})
+    _, (_, result_2) = await commit_two(
+        h,
+        {'create_edges': [make_edge('e1', 'ana', 'acme', 'Ana works at Acme', valid_at=T0)]},
+        {'create_edges': [make_edge('e2', 'ana', 'acme', 'Ana is employed by Acme', valid_at=T1)]},
+    )
+
+    final = result_2.change_set
+    assert final.create_edges == []
+    assert final.episodes[0].entity_edges == ['e1']
+    assert AddEpisodesToEdge(edge_uuid='e1', episode_uuids=['ep-u2']) in final.operations
+    assert set(h.graph.edges) == {'e1'}
+    assert h.graph.edges['e1'].episodes == ['ep-u1', 'ep-u2']
+    assert h.graph.edges['e1'].invalid_at is None
+    assert result_2.report['repair.c5.edge_merged'] == 1
+    assert h.llm.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ('stored_source', 'stored_target', 'stored_name', 'stored_group'),
+    [
+        ('acme', 'ana', 'RELATES', GROUP),
+        ('ana', 'acme', 'EMPLOYS', GROUP),
+        ('ana', 'acme', 'RELATES', 'other-group'),
+    ],
+    ids=['reverse-direction', 'different-name', 'different-group'],
+)
+async def test_c5_strict_rejects_model_duplicate_outside_merge_scope(
+    monkeypatch, stored_source, stored_target, stored_name, stored_group
+):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    stored_people(h)
+    stored = make_edge(
+        'e1',
+        stored_source,
+        stored_target,
+        'Ana works at Acme',
+        valid_at=T0,
+        name=stored_name,
+        episodes=['stored-episode'],
+    )
+    stored.group_id = stored_group
+    h.graph.add(stored)
+    use_llm(h, {'duplicate_facts': [0], 'contradicted_facts': []})
+    _, result = await h.run(
+        'u1',
+        create_edges=[make_edge('e2', 'ana', 'acme', 'Ana is employed by Acme')],
+    )
+
+    assert set(h.graph.edges) == {'e1', 'e2'}
+    assert h.graph.edges['e1'].episodes == ['stored-episode']
+    assert h.graph.edges['e2'].episodes == ['ep-u1']
+    assert [edge.uuid for edge in result.change_set.create_edges] == ['e2']
+    assert result.change_set.episodes[0].entity_edges == ['e2']
+    assert result.change_set.operations == []
+    assert result.report['repair.c5.edge_merged'] == 0
+    if stored_group != GROUP:
+        h.llm.assert_not_awaited()
+        assert h.graph.edges['e1'].invalid_at is None
+        assert h.graph.edges['e1'].expired_at is None
+    else:
+        assert h.llm.await_count == 1
+
+
+async def test_c5_strict_rejects_coerced_duplicate_and_contradiction_indices(monkeypatch):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    stored_people(h)
+    h.graph.add(
+        make_edge('e1', 'ana', 'acme', 'Ana works at Acme', valid_at=T0, episodes=['ep-old']),
+        make_edge('e0', 'ana', 'bolt', 'Ana works at Bolt', valid_at=T0, episodes=['ep-old']),
+    )
+    use_llm(h, {'duplicate_facts': [False], 'contradicted_facts': [True]})
+    _, result = await h.run(
+        'u1',
+        create_edges=[make_edge('e2', 'ana', 'acme', 'Ana is employed by Acme', valid_at=T1)],
+    )
+
+    assert set(h.graph.edges) == {'e0', 'e1', 'e2'}
+    assert h.graph.edges['e0'].invalid_at is None
+    assert h.graph.edges['e0'].expired_at is None
+    assert h.graph.edges['e0'].episodes == ['ep-old']
+    assert h.graph.edges['e1'].episodes == ['ep-old']
+    assert h.graph.edges['e2'].episodes == ['ep-u1']
+    assert result.report['repair.c5.edge_merged'] == 0
+    assert result.report['repair.c6.edge_ended'] == 0
+    assert result.change_set.operations == []
+    assert h.llm.await_count == 1
+
+
+async def test_c6_strict_keeps_valid_temporal_contradiction(monkeypatch):
+    h = Harness(monkeypatch)
+    h.clients.require_entity_context = True
+    stored_people(h)
+    use_llm(h, {'duplicate_facts': [], 'contradicted_facts': [0]})
+    _, (_, result_2) = await commit_two(
+        h,
+        {'create_edges': [make_edge('e1', 'ana', 'acme', 'Ana works at Acme', valid_at=T0)]},
+        {'create_edges': [make_edge('e2', 'ana', 'bolt', 'Ana works at Bolt', valid_at=T1)]},
+    )
+
+    assert h.graph.edges['e1'].invalid_at == T1
+    assert h.graph.edges['e1'].expired_at is not None
+    assert h.graph.edges['e2'].invalid_at is None
+    assert h.graph.edges['e2'].expired_at is None
+    assert [type(operation) for operation in result_2.change_set.operations] == [EndEdge]
+    assert result_2.report['repair.c6.edge_ended'] == 1
 
 
 async def test_c6_new_fact_ends_a_contradicted_fact_of_an_earlier_unit(monkeypatch):
