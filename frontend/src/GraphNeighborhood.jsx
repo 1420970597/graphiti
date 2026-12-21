@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Maximize2, RotateCcw } from 'lucide-react'
+import { ArrowDownToLine, Maximize2, RotateCcw } from 'lucide-react'
 import { Button } from '@openuidev/react-ui/Button'
 import { Tag } from '@openuidev/react-ui/Tag'
 import {
@@ -12,6 +12,76 @@ import {
 import './GraphNeighborhood.css'
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
+const MAX_NODE_TEXT_WIDTH = 160
+const MIN_NODE_TEXT_WIDTH = 56
+const NODE_LINE_HEIGHT = 16
+
+function graphCharacterWidth(character) {
+  return /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/u.test(character) ? 12 : 7
+}
+
+export function estimateGraphNodeBox(label) {
+  const paragraphs = String(label ?? '').split('\n')
+  let maxLineWidth = MIN_NODE_TEXT_WIDTH
+  let lineCount = 0
+  for (const paragraph of paragraphs) {
+    let currentWidth = 0
+    let paragraphLines = 1
+    for (const character of Array.from(paragraph)) {
+      const width = graphCharacterWidth(character)
+      if (currentWidth > 0 && currentWidth + width > MAX_NODE_TEXT_WIDTH) {
+        paragraphLines += 1
+        currentWidth = 0
+      }
+      currentWidth += width
+      maxLineWidth = Math.max(maxLineWidth, currentWidth)
+    }
+    lineCount += paragraphLines
+  }
+  return {
+    width: Math.min(MAX_NODE_TEXT_WIDTH, Math.ceil(maxLineWidth)),
+    height: Math.max(1, lineCount) * NODE_LINE_HEIGHT,
+  }
+}
+
+export function syncSelectedRelationEdge(graph, selectedRelationId) {
+  if (!graph) return
+  graph.elements('edge').unselect()
+  if (!selectedRelationId) return
+  const edge = graph.getElementById(`relation:${selectedRelationId}`)
+  if (edge.length) edge.select()
+}
+
+export function fitExplicitSelection(graph, model, entityUuid, documentKey = '') {
+  if (!graph || !entityUuid) return false
+  const highlight = selectionGraphState(model, entityUuid, documentKey)
+  const relationIds = new Set(highlight.relationIds)
+  if (!relationIds.size) return false
+  const matchingEdges = graph.edges().filter(
+    (edge) => relationIds.has(edge.data('relationId')),
+  )
+  if (!matchingEdges.length) return false
+  const focusedElements = matchingEdges.union(matchingEdges.connectedNodes())
+  graph.fit(focusedElements, 56)
+  return true
+}
+
+export function revealRelationEvidence(selectedRelationId, environment = {}) {
+  const relationId = typeof selectedRelationId === 'string' ? selectedRelationId.trim() : ''
+  if (!relationId) return false
+  const doc = environment.document ?? globalThis.document
+  const view = environment.window ?? globalThis.window
+  const target = doc?.getElementById?.(`graph-relation-${relationId}`)
+  if (!target) return false
+  target.setAttribute?.('tabindex', '-1')
+  target.focus?.({ preventScroll: true })
+  const reducedMotion = view?.matchMedia?.(REDUCED_MOTION_QUERY)?.matches ?? false
+  target.scrollIntoView?.({
+    behavior: reducedMotion ? 'auto' : 'smooth',
+    block: 'start',
+  })
+  return true
+}
 
 function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRelation }) {
   const containerRef = useRef(null)
@@ -37,6 +107,9 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
     () => relatedRelationsForSelection(model, activeEntityUuid, activeDocumentKey),
     [activeDocumentKey, activeEntityUuid, model],
   )
+  const selectedRelation = selectedRelationId
+    ? model.relationByUuid[selectedRelationId] ?? null
+    : null
 
   onSelectRelationRef.current = onSelectRelation
 
@@ -105,6 +178,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
             label: node.graphLabel,
             kind: 'entity',
             shared: node.isShared ? 'yes' : 'no',
+            ...estimateGraphNodeBox(node.graphLabel),
           },
           classes: node.isShared ? 'shared-node' : '',
         })),
@@ -146,8 +220,8 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
               'font-weight': 600,
               'text-wrap': 'wrap',
               'text-max-width': 160,
-              width: 'label',
-              height: 'label',
+              'width': 'data(width)',
+              'height': 'data(height)',
               padding: '12px',
               shape: 'round-rectangle',
               'text-valign': 'center',
@@ -237,7 +311,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
       graphRef.current = graph
       setGraphReady(true)
     }).catch(() => {
-      if (active) setGraphError('关联视图加载失败，请使用下方关系列表查看证据。')
+      if (active) setGraphError('关联视图加载失败，请用关系列表查看证据。')
     })
     return () => {
       active = false
@@ -277,19 +351,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
   useEffect(() => {
     const graph = graphRef.current
     if (!graphReady || !graph) return
-    graph.elements('edge').unselect()
-    if (!selectedRelationId) return
-    const edge = graph.getElementById(`relation:${selectedRelationId}`)
-    if (edge.length) {
-      edge.select()
-      graph.center(edge)
-      window.requestAnimationFrame(() => {
-        document.getElementById(`graph-relation-${selectedRelationId}`)?.scrollIntoView({
-          block: 'nearest',
-          behavior: window.matchMedia(REDUCED_MOTION_QUERY).matches ? 'auto' : 'smooth',
-        })
-      })
-    }
+    syncSelectedRelationEdge(graph, selectedRelationId)
   }, [graphReady, model, selectedRelationId])
 
   useEffect(() => {
@@ -304,25 +366,23 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
       entityUuid: activeEntityUuid,
       documentKey: activeDocumentKey,
     }
-    if (!activeEntityUuid) return
-    const highlight = selectionGraphState(model, activeEntityUuid, activeDocumentKey)
-    const relationIds = new Set(highlight.relationIds)
-    if (!relationIds.size) return
-    const matchingEdges = graph.edges().filter(
-      (edge) => relationIds.has(edge.data('relationId')),
-    )
-    if (!matchingEdges.length) return
-    const focusedElements = matchingEdges.union(matchingEdges.connectedNodes())
-    graph.fit(focusedElements, 56)
+    fitExplicitSelection(graph, model, activeEntityUuid, activeDocumentKey)
   }, [activeDocumentKey, activeEntityUuid, graphReady, model])
 
   return <div className="graph-neighborhood">
     <div className="graph-neighborhood-toolbar">
       <div className="graph-neighborhood-legend">
-        <Tag size="sm" variant="success" text="跨文档共享节点" />
-        <span>按当前检索结果的关系端点 UUID 汇总来源文档</span>
+        <span>本次 {model.nodes.length} 实体 · {model.relations.length} 关系</span>
       </div>
       <div className="graph-neighborhood-actions">
+        {selectedRelation && <Button
+          variant="secondary"
+          size="small"
+          type="button"
+          iconLeft={<ArrowDownToLine size={14} />}
+          aria-controls={`graph-relation-${selectedRelationId}`}
+          onClick={() => revealRelationEvidence(selectedRelationId)}
+        >查看关系证据</Button>}
         <Button
           variant="secondary"
           size="small"
@@ -345,11 +405,19 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
           className="graph-canvas graph-neighborhood-canvas"
           ref={containerRef}
           role="img"
-          aria-label={`${model.nodes.length} 个实体与 ${model.relations.length} 条关系的关联视图；仅展示当前检索结果，可在共享实体列表中键盘选择来源`}
+          aria-label={`${model.nodes.length} 个实体、${model.relations.length} 条关系的关联视图；仅本次检索结果`}
           aria-describedby={caveatId}
         />
         {graphError && <p className="error-note">{graphError}</p>}
-        <p className="graph-neighborhood-caveat" id={caveatId}>{GRAPH_NEIGHBORHOOD_CAVEAT}</p>
+        <p className="graph-neighborhood-notice" id={caveatId} role="note">
+          {GRAPH_NEIGHBORHOOD_CAVEAT}
+        </p>
+        <details className="graph-neighborhood-help">
+          <summary>规则说明</summary>
+          <p>
+            统计规则：按关系两端汇总来源；单书多页只计一份文档；同名实体或文档以短 UUID 区分展示。
+          </p>
+        </details>
       </div>
       <aside className="graph-neighborhood-panel" aria-label="跨文档共享实体与来源文档">
         <section className="graph-neighborhood-block">
@@ -361,10 +429,6 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
               text={`${model.sharedNodes.length} 个`}
             />
           </div>
-          <p className="graph-neighborhood-hint">
-            仅基于本次检索返回的 {model.nodes.length} 个实体、{model.relations.length} 条关系，不代表全图覆盖。
-            同名实体按 UUID 分别展示；单书多页只计一份文档。
-          </p>
           {model.sharedNodes.length > 0 ? <div
             className="graph-neighborhood-entity-list"
             role="group"
@@ -390,18 +454,16 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
             })}
           </div> : <p className="graph-neighborhood-empty">当前检索结果中没有跨文档共享节点。</p>}
         </section>
-        {selectedNode ? <section className="graph-neighborhood-block">
+        {selectedNode && <section className="graph-neighborhood-block">
           <div className="graph-neighborhood-block-heading">
-            <h3>{selectedNode.name} 的来源文档</h3>
+            <h3>{selectedNode.displayName} 的来源文档</h3>
             <Tag
               size="sm"
               variant={selectedNode.isShared ? 'success' : 'neutral'}
               text={selectedNode.isShared ? `${selectedNode.documentCount} 份文档` : '单文档'}
             />
           </div>
-          <p className="graph-neighborhood-hint">
-            UUID {selectedNode.uuid}。按该实体 UUID 汇总关联关系的来源；点击书名可定位该文档下相关边。
-          </p>
+          <p className="graph-neighborhood-uuid">UUID {selectedNode.uuid}</p>
           {selectedNode.documents.length > 0 ? <div
             className="graph-neighborhood-document-list"
             role="group"
@@ -424,19 +486,19 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
                   {document.pageLabel} · {document.relationIds.length} 条相关关系
                 </span>
                 {document.documentId && <span className="graph-neighborhood-document-id">
-                  文档 {shortGraphId(document.documentId)} · {document.evidenceCount} 条来源记录
+                  文档 {shortGraphId(document.documentId)} · {document.evidenceCount} 条来源
                 </span>}
               </Button>
             })}
-          </div> : <p className="graph-neighborhood-empty">该实体在当前结果的关系中没有来源文档记录。</p>}
+          </div> : <p className="graph-neighborhood-empty">该实体在当前结果中没有来源文档记录。</p>}
           <div className="graph-neighborhood-related-heading">
-            <h4>{activeDocumentKey ? '当前文档相关边' : '相关关系边'}</h4>
+            <h4>{activeDocumentKey ? '当前文档相关边' : '相关边'}</h4>
             <span>{relatedRelations.length} 条</span>
           </div>
           {relatedRelations.length > 0 ? <div
             className="graph-neighborhood-related-list"
             role="group"
-            aria-label="相关关系边"
+            aria-label="相关边"
           >
             {relatedRelations.map((relation) => {
               const selected = relation.uuid === selectedRelationId
@@ -454,13 +516,11 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
               >
                 <strong>{relation.name}</strong>
                 <span>{relation.source_name} → {relation.target_name}</span>
-                <small>本条关系来源：{sourceDocuments}</small>
+                <small>来源：{sourceDocuments}</small>
               </Button>
             })}
-          </div> : <p className="graph-neighborhood-empty">该实体在此文档下没有关联关系边。</p>}
-        </section> : <p className="graph-neighborhood-hint">
-          选择共享实体后，可按来源文档逐书定位相关边，并联动关系详情与证据。
-        </p>}
+          </div> : <p className="graph-neighborhood-empty">该文档下没有相关边。</p>}
+        </section>}
       </aside>
     </div>
   </div>

@@ -3,9 +3,14 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import { buildGraphNeighborhoodModel } from '../src/graph-neighborhood-model.js'
 
 let vite
 let GraphNeighborhood
+let estimateGraphNodeBox
+let fitExplicitSelection
+let revealRelationEvidence
+let syncSelectedRelationEdge
 
 before(async () => {
   vite = await createServer({
@@ -16,7 +21,13 @@ before(async () => {
     server: { middlewareMode: true, watch: null, hmr: false },
     ssr: { noExternal: ['@openuidev/react-ui'] },
   })
-  ;({ GraphNeighborhood } = await vite.ssrLoadModule('/src/GraphNeighborhood.jsx'))
+  ;({
+    GraphNeighborhood,
+    estimateGraphNodeBox,
+    fitExplicitSelection,
+    revealRelationEvidence,
+    syncSelectedRelationEdge,
+  } = await vite.ssrLoadModule('/src/GraphNeighborhood.jsx'))
 })
 
 after(async () => {
@@ -72,7 +83,7 @@ const relations = [
   },
 ]
 
-test('renders keyboard-selectable shared entities, canvas controls, and caveat copy', () => {
+test('renders keyboard-selectable shared entities, canvas controls, and one prominent caveat notice', () => {
   const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
     entities,
     relations,
@@ -86,9 +97,197 @@ test('renders keyboard-selectable shared entities, canvas controls, and caveat c
   assert.match(markup, /aria-pressed="false"/)
   assert.match(markup, /适应画布/)
   assert.match(markup, /重置视图/)
-  assert.match(markup, /不代表同一事实已被多书证实/)
-  assert.match(markup, /不代表已覆盖全图/)
+  assert.match(markup, /class="graph-neighborhood-notice"[^>]*>共享并不表示同一事实获多书证实；仅本次检索结果，不代表覆盖全图。<\/p>/)
+  assert.match(markup, /本次 3 实体 · 4 关系/)
+  assert.match(markup, /2 份文档 · UUID 11111111/)
+  assert.equal((markup.match(/多书证实/g) || []).length, 1)
   assert.doesNotMatch(markup, /谢菲尔德|海军作战指南|舰队与近岸战斗/)
+})
+
+test('compresses visible explanations while keeping long rules in expandable help', () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: 'relation-one',
+    onSelectRelation: () => {},
+  }))
+  const visibleMarkup = markup.replace(/<details[\s\S]*?<\/details>/g, '')
+
+  assert.match(
+    markup,
+    /<details[^>]*class="graph-neighborhood-help"[^>]*>[\s\S]*?<summary>规则说明<\/summary>[\s\S]*?单书多页只计一份文档[\s\S]*?<\/details>/,
+  )
+  assert.match(visibleMarkup, /本次 3 实体 · 4 关系/)
+  assert.match(visibleMarkup, /UUID 11111111/)
+  assert.doesNotMatch(visibleMarkup, /按当前检索结果的关系端点 UUID/)
+  assert.doesNotMatch(visibleMarkup, /选择共享实体后，可按来源文档逐书定位相关边/)
+  assert.doesNotMatch(visibleMarkup, /点击书名可定位该文档下相关边/)
+  assert.doesNotMatch(visibleMarkup, /同名实体按 UUID 分别展示/)
+  assert.doesNotMatch(visibleMarkup, /单书多页只计一份文档/)
+  assert.doesNotMatch(visibleMarkup, /选择共享实体后/)
+})
+
+test('renders a keyboard-operable explicit evidence jump only when a relation is selected', () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: 'relation-one',
+    onSelectRelation: () => {},
+  }))
+  assert.match(
+    markup,
+    /<button(?=[^>]*type="button")[^>]*aria-controls="graph-relation-relation-one"[^>]*>[\s\S]*?查看关系证据[\s\S]*?<\/button>/,
+  )
+
+  const noSelectionMarkup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: '',
+    onSelectRelation: () => {},
+  }))
+  assert.doesNotMatch(noSelectionMarkup, /查看关系证据/)
+})
+
+test('selected relation sync only updates edge highlight without moving canvas or page', () => {
+  assert.equal(typeof syncSelectedRelationEdge, 'function')
+  const calls = []
+  const edge = {
+    length: 1,
+    select: () => calls.push('select'),
+  }
+  const graph = {
+    elements: (selector) => {
+      calls.push(`elements:${selector}`)
+      return { unselect: () => calls.push('unselect') }
+    },
+    getElementById: (id) => {
+      calls.push(`getElementById:${id}`)
+      return edge
+    },
+    center: () => calls.push('center'),
+    fit: () => calls.push('fit'),
+  }
+
+  syncSelectedRelationEdge(graph, 'relation-one')
+  assert.deepEqual(calls, [
+    'elements:edge',
+    'unselect',
+    'getElementById:relation:relation-one',
+    'select',
+  ])
+
+  calls.length = 0
+  syncSelectedRelationEdge(graph, '')
+  assert.deepEqual(calls, ['elements:edge', 'unselect'])
+})
+
+test('explicit entity and document filters still fit only their focused relations locally', () => {
+  assert.equal(typeof fitExplicitSelection, 'function')
+  const model = buildGraphNeighborhoodModel(entities, relations)
+  const edges = model.relations.map((relation) => ({
+    relationId: relation.uuid,
+    data: (key) => (key === 'relationId' ? relation.uuid : undefined),
+  }))
+  const fitCalls = []
+  const graph = {
+    edges: () => ({
+      filter: (predicate) => {
+        const matched = edges.filter((edge) => predicate(edge))
+        const collection = {
+          length: matched.length,
+          connectedNodes: () => matched.map((edge) => `nodes:${edge.relationId}`),
+          union: (nodes) => ({ edges: matched, nodes }),
+        }
+        return collection
+      },
+    }),
+    fit: (elements, padding) => fitCalls.push([elements, padding]),
+  }
+
+  assert.equal(fitExplicitSelection(graph, model, '', ''), false)
+  assert.equal(fitCalls.length, 0)
+
+  assert.equal(fitExplicitSelection(graph, model, entities[0].uuid, ''), true)
+  assert.equal(fitCalls.length, 1)
+  assert.equal(fitCalls[0][1], 56)
+  assert.deepEqual(
+    fitCalls[0][0].edges.map((edge) => edge.relationId),
+    ['relation-one', 'relation-two'],
+  )
+
+  const documentKey = model.nodeByUuid[entities[0].uuid].documents
+    .find((document) => document.documentId === 'doc-one').key
+  assert.equal(fitExplicitSelection(graph, model, entities[0].uuid, documentKey), true)
+  assert.equal(fitCalls.length, 2)
+  assert.deepEqual(
+    fitCalls[1][0].edges.map((edge) => edge.relationId),
+    ['relation-one'],
+  )
+})
+
+test('explicit evidence jump focuses the relation detail and honors reduced motion', () => {
+  assert.equal(typeof revealRelationEvidence, 'function')
+  const calls = []
+  const target = {
+    setAttribute: (name, value) => calls.push(['setAttribute', name, value]),
+    focus: (options) => calls.push(['focus', options]),
+    scrollIntoView: (options) => calls.push(['scrollIntoView', options]),
+  }
+  const fakeDocument = {
+    getElementById: (id) => {
+      calls.push(['getElementById', id])
+      return target
+    },
+  }
+
+  assert.equal(revealRelationEvidence('relation-one', {
+    document: fakeDocument,
+    window: {
+      matchMedia: (query) => {
+        calls.push(['matchMedia', query])
+        return { matches: true }
+      },
+    },
+  }), true)
+  assert.deepEqual(calls, [
+    ['getElementById', 'graph-relation-relation-one'],
+    ['setAttribute', 'tabindex', '-1'],
+    ['focus', { preventScroll: true }],
+    ['matchMedia', '(prefers-reduced-motion: reduce)'],
+    ['scrollIntoView', { behavior: 'auto', block: 'start' }],
+  ])
+
+  calls.length = 0
+  assert.equal(revealRelationEvidence('relation-two', {
+    document: fakeDocument,
+    window: { matchMedia: () => ({ matches: false }) },
+  }), true)
+  assert.deepEqual(calls, [
+    ['getElementById', 'graph-relation-relation-two'],
+    ['setAttribute', 'tabindex', '-1'],
+    ['focus', { preventScroll: true }],
+    ['scrollIntoView', { behavior: 'smooth', block: 'start' }],
+  ])
+
+  calls.length = 0
+  assert.equal(revealRelationEvidence('relation-missing', {
+    document: { getElementById: () => null },
+    window: { matchMedia: () => ({ matches: false }) },
+  }), false)
+  assert.deepEqual(calls, [])
+})
+
+test('node boxes keep long and shared labels readable without deprecated label sizing', () => {
+  assert.equal(typeof estimateGraphNodeBox, 'function')
+  const shortBox = estimateGraphNodeBox('Synthetic Beta')
+  const sharedBox = estimateGraphNodeBox('Synthetic Alpha（11111111）\n跨文档来源 2 份')
+  const longBox = estimateGraphNodeBox('Synthetic Alpha（11111111）')
+
+  assert.ok(shortBox.width >= 56 && shortBox.width <= 160)
+  assert.ok(shortBox.height >= 16)
+  assert.ok(sharedBox.height > shortBox.height)
+  assert.ok(longBox.width <= 160)
+  assert.ok(longBox.height >= shortBox.height)
 })
 
 test('does not claim shared nodes when the current result has none', () => {

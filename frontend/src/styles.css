@@ -330,7 +330,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-relation-option strong, .graph-relation-option span { min-width: 0; overflow-wrap: anywhere; }
 .graph-relation-option strong { color: #086c65; font-size: 12px; }
 .graph-relation-option span, .graph-relation-option small { color: #4f5e61; font-size: 11px; line-height: 1.45; }
-.graph-relation-detail { min-width: 0; padding: 4px 0; scroll-margin-top: 16px; }
+.graph-relation-detail { min-width: 0; padding: 4px 0; scroll-margin-top: 69px; }
 .graph-relation-detail > p { margin: 7px 0 0; color: #59676a; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .graph-relation-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: #425154; font-size: 12px; }
 .graph-relation-heading svg { color: #748183; }
@@ -498,6 +498,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .graph-search-toolbar .field-control { min-width: 100%; }
   .graph-entity-list { grid-template-columns: 1fr; }
   .graph-relation-workspace { grid-template-columns: minmax(0, 1fr); }
+  .graph-relation-detail { scroll-margin-top: 116px; }
   .graph-relation-list { max-height: 230px; border-right: 0; border-bottom: 1px solid var(--line); }
   .graph-canvas { height: 300px; }
   .form-submit-row { align-items: flex-start; flex-direction: column; }
@@ -527,6 +528,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel-heading { align-items: flex-start; }
   .topbar { padding: 0 11px; }
+  .graph-relation-detail { scroll-margin-top: 172px; }
   .page-content { padding-right: 10px; padding-left: 10px; }
   .page-selector-list { max-height: 190px; }
   .document-detail-content { gap: 13px; }

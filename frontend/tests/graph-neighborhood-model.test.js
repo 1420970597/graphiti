@@ -126,8 +126,10 @@ test('keeps relation evidence scoped to that relation instead of merging endpoin
     firstRelation.documents.some((document) => document.documentId === 'doc-two'),
     false,
   )
-  assert.match(GRAPH_NEIGHBORHOOD_CAVEAT, /不代表同一事实已被多书证实/)
-  assert.match(GRAPH_NEIGHBORHOOD_CAVEAT, /不代表已覆盖全图/)
+  assert.match(GRAPH_NEIGHBORHOOD_CAVEAT, /共享并不表示同一事实获多书证实/)
+  assert.match(GRAPH_NEIGHBORHOOD_CAVEAT, /仅本次检索结果/)
+  assert.match(GRAPH_NEIGHBORHOOD_CAVEAT, /不代表覆盖全图/)
+  assert.ok(GRAPH_NEIGHBORHOOD_CAVEAT.length <= 36)
 })
 
 test('locates related edges for a keyboard-selected entity and per-book document filter', () => {

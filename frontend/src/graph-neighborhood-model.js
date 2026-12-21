@@ -1,6 +1,6 @@
 export const UNATTRIBUTED_DOCUMENT_TITLE = '未关联文档'
 export const GRAPH_NEIGHBORHOOD_CAVEAT =
-  '共享节点仅表示该端点 UUID 在当前检索结果中关联了多份文档的来源，不代表同一事实已被多书证实，也不代表已覆盖全图。'
+  '共享并不表示同一事实获多书证实；仅本次检索结果，不代表覆盖全图。'
 
 export function shortGraphId(value, length = 8) {
   const text = String(value ?? '').trim()
