@@ -246,3 +246,26 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
     )
   }
 })
+
+test('unresolved-page ingest confirmation and queue toast describe extracted-text coverage', () => {
+  const start = mainSource.indexOf('async function ingestDocument')
+  const end = mainSource.indexOf('async function refreshGenerationTasks', start)
+  assert.ok(start > 0 && end > start)
+  const block = mainSource.slice(start, end)
+
+  assert.match(
+    block,
+    /这些待识别页中已提取的文字也会写入图谱，尚未识别的内容不纳入。是否仅用已提取的文本继续？/,
+  )
+  assert.match(block, /allowUnresolved = window\.confirm\(/)
+  assert.ok(
+    block.indexOf('if (!allowUnresolved) return') < block.indexOf('documentsApi.ingest('),
+    'cancelling confirmation should return before submitting the ingest request',
+  )
+  assert.match(block, /documentsApi\.ingest\(\s*document\.document_id,\s*allowUnresolved,/)
+  assert.match(
+    block,
+    /setToast\(allowUnresolved \? '入图任务已排队，仅使用已提取的文本' : '文档图谱入库任务已排队'\)/,
+  )
+  assert.doesNotMatch(block, /未识别页面不会进入图谱|确认显式跳过这些页面/)
+})

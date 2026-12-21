@@ -2019,7 +2019,7 @@ function App() {
     if (unresolved.length) {
       allowUnresolved = window.confirm(
         `该 PDF 仍有 ${unresolved.length} 页未完成 OCR 或图像识别（页码 ${unresolved.join(', ')}）。\n\n` +
-        '继续写入只会使用已提取的文本，未识别页面不会进入图谱。确认显式跳过这些页面？',
+        '这些待识别页中已提取的文字也会写入图谱，尚未识别的内容不纳入。是否仅用已提取的文本继续？',
       )
       if (!allowUnresolved) return
     }
@@ -2033,7 +2033,7 @@ function App() {
       )
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       trackJob(accepted, { document_title: document.title || document.file_name })
-      setToast(allowUnresolved ? '已按确认范围提交图谱入库任务，未识别页面将跳过' : '文档图谱入库任务已排队')
+      setToast(allowUnresolved ? '入图任务已排队，仅使用已提取的文本' : '文档图谱入库任务已排队')
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setToast(`图谱入库失败：${error.message}`)
