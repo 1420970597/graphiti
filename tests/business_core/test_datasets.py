@@ -1,3 +1,4 @@
+import copy
 import json
 
 import pytest
@@ -9,6 +10,7 @@ from business_core.datasets import (
     DatasetValidationError,
     DpoExporter,
     GenerationProvenance,
+    GenerationStageProvenance,
     GrpoExporter,
     RewardScore,
     Rubric,
@@ -52,26 +54,103 @@ def _sample(**overrides: object) -> DatasetSample:
             generator_version='generator-1',
             schema_version='sample.v1',
             generation_stages={
-                'question': {
-                    'model_id': 'question-model',
-                    'prompt_version': 'question.v1',
-                    'parameters': {'temperature': 0.2},
-                },
-                'think': {
-                    'model_id': 'think-model',
-                    'prompt_version': 'think.v2.sha256',
-                    'parameters': {'temperature': 0.1},
-                },
-                'answer': {
-                    'model_id': 'answer-model',
-                    'prompt_version': 'answer.v3.sha256',
-                    'parameters': {'temperature': 0.3},
-                },
+                'question': GenerationStageProvenance(
+                    model_id='question-model',
+                    prompt_version='question.v1',
+                    parameters={'temperature': 0.2},
+                ),
+                'think': GenerationStageProvenance(
+                    model_id='think-model',
+                    prompt_version='think.v2.sha256',
+                    parameters={'temperature': 0.1},
+                ),
+                'answer': GenerationStageProvenance(
+                    model_id='answer-model',
+                    prompt_version='answer.v3.sha256',
+                    parameters={'temperature': 0.3},
+                ),
             },
         ),
         **overrides,
     }
     return DatasetSample.model_validate(values)
+
+
+def _grpo_sample(**overrides: object) -> DatasetSample:
+    values: dict[str, object] = {
+        'rubric': Rubric(
+            version='rubric-v1',
+            dimensions={'quality': 'Answer quality'},
+            weights={'quality': 1.0},
+            minimum_score=0.7,
+        ),
+        'completions': [
+            CandidateCompletion(
+                completion_id='completion-a',
+                answer='candidate A',
+                think='reasoning A',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'quality': 0.9},
+                    rationale='Strong source support',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+            CandidateCompletion(
+                completion_id='completion-b',
+                answer='candidate B',
+                think='reasoning B',
+                reward=RewardScore(
+                    total=0.3,
+                    dimensions={'quality': 0.3},
+                    rationale='Incomplete source support',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+        ],
+        **overrides,
+    }
+    return _sample(**values)
+
+
+def _dpo_sample(**overrides: object) -> DatasetSample:
+    metadata = {
+        'preference_source': 'teacher_scored_candidates_human_selected',
+        'chosen_completion_id': 'completion-a',
+        'rejected_completion_id': 'completion-b',
+        'preference_reviewer': 'reviewer-1',
+        'preference_decided_at': '2026-12-18T09:00:00+00:00',
+        'preference_reason': 'Candidate A has stronger evidence support.',
+        'teacher_scoring': {
+            'actor': 'reviewer-1',
+            'model_id': 'teacher-v1',
+            'prompt_version': 'teacher-score.v1',
+            'rubric_version': 'rubric-v1',
+            'evidence_sha256': 'a' * 64,
+            'scored_at': '2026-12-18T08:00:00+00:00',
+        },
+    }
+    values: dict[str, object] = {
+        'chosen': 'candidate A',
+        'rejected': 'candidate B',
+        'review_reason': 'Approved after comparing both candidates.',
+        'metadata': metadata,
+        **overrides,
+    }
+    return _grpo_sample(**values)
+
+
+def _jsonl(record: dict[str, object]) -> bytes:
+    return json.dumps(record, ensure_ascii=False).encode('utf-8')
+
+
+def _parquet_with_rows(rows: list[dict[str, object]]) -> bytes:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    table = pa.Table.from_pylist(rows, schema=GrpoExporter.arrow_schema(pa))
+    sink = pa.BufferOutputStream()
+    parquet.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
 
 
 def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
@@ -214,14 +293,21 @@ def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
 def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> None:
     from io import BytesIO
 
+    pa = pytest.importorskip('pyarrow')
     parquet = pytest.importorskip('pyarrow.parquet')
 
     sample = _sample(
+        review_reason='Approved after checking source usage and review evidence.',
         evidence=[
             EvidenceRef(
                 kind='graph_edge',
                 source_id='edge-1',
                 document_id='book',
+                source_title='Public book',
+                author='Source Author',
+                source_url='https://sources.example/book',
+                authorization_note='Authorized for offline training.',
+                usage_note='Training and evaluation only.',
                 page_start=2,
                 page_end=2,
                 source_locators=(
@@ -233,6 +319,10 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
                         page_end=2,
                         char_start=0,
                         char_end=12,
+                        section_path=('Chapter 1', 'Section 2'),
+                        table_index=1,
+                        row_index=2,
+                        enrichment_model_ids=('vision-v1',),
                     ),
                 ),
                 file_sha256='a' * 64,
@@ -242,6 +332,9 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
                 chunking_strategy_version='recursive-boundaries-v2',
                 enrichment_model_ids=('vision-v1',),
                 episode_source_ids=('episode-1', 'episode-2'),
+                relation_name='RELATES_TO',
+                source_node_uuid='node-source',
+                target_node_uuid='node-target',
             )
         ],
         rubric=Rubric(
@@ -272,6 +365,10 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert completion['reward']['total'] == 0.9
     assert completion['reward']['dimensions'] == [('evidence', 0.9)]
     assert evidence['document_id'] == 'book'
+    assert evidence['author'] == 'Source Author'
+    assert evidence['source_url'] == 'https://sources.example/book'
+    assert evidence['authorization_note'] == 'Authorized for offline training.'
+    assert evidence['usage_note'] == 'Training and evaluation only.'
     assert evidence['file_sha256'] == 'a' * 64
     assert evidence['chunk_id'] == 'book:chunk:2'
     assert evidence['chunk_sha256'] == 'b' * 64
@@ -279,8 +376,28 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert evidence['chunking_strategy_version'] == 'recursive-boundaries-v2'
     assert evidence['enrichment_model_ids'] == ['vision-v1']
     assert evidence['episode_source_ids'] == ['episode-1', 'episode-2']
-    exported_locators = json.loads(evidence['source_locators_json'])
-    assert exported_locators[0]['page_start'] == 2
+    assert evidence['relation_name'] == 'RELATES_TO'
+    assert evidence['source_node_uuid'] == 'node-source'
+    assert evidence['target_node_uuid'] == 'node-target'
+    assert 'source_locators_json' not in evidence
+    locator = evidence['source_locators'][0]
+    assert locator['kind'] == 'pdf_page'
+    assert locator['block_start'] == 3
+    assert locator['block_end'] == 3
+    assert locator['char_start'] == 0
+    assert locator['char_end'] == 12
+    assert locator['page_start'] == 2
+    assert locator['page_end'] == 2
+    assert locator['section_path'] == ['Chapter 1', 'Section 2']
+    assert locator['table_index'] == 1
+    assert locator['row_index'] == 2
+    assert locator['enrichment_model_ids'] == ['vision-v1']
+    locator_type = table.schema.field('evidence_refs').type.value_type.field('source_locators').type
+    assert pa.types.is_list(locator_type)
+    assert pa.types.is_struct(locator_type.value_type)
+    assert locator_type.value_type.field('kind').type == pa.string()
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+    assert table.column('review_reason')[0].as_py() == sample.review_reason
     provenance = table.column('provenance')[0].as_py()
     exported_stages = json.loads(provenance['generation_stages_json'])
     assert exported_stages['question']['model_id'] == 'question-model'
@@ -291,6 +408,9 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
 
     rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([sample]))
     assert rows[0]['sample_id'] == sample.sample_id
+    assert rows[0]['evidence_refs'][0]['source_locators'][0]['page_start'] == 2
+    assert rows[0]['evidence_refs'][0]['usage_note'] == 'Training and evaluation only.'
+    assert rows[0]['review_reason'] == sample.review_reason
     validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
 
 
@@ -325,12 +445,18 @@ def test_grpo_reader_rejects_unknown_schema_version() -> None:
     pa = pytest.importorskip('pyarrow')
     parquet = pytest.importorskip('pyarrow.parquet')
     sample = _sample(
-        rubric=Rubric(version='rubric-version', dimensions={'quality': 'quality'}),
+        rubric=Rubric(
+            version='rubric-version',
+            dimensions={'quality': 'quality'},
+            weights={'quality': 1.0},
+        ),
         completions=[
             CandidateCompletion(
                 completion_id='completion-1',
                 answer='candidate',
-                reward=RewardScore(total=0.8, reward_model_version='teacher-v1'),
+                reward=RewardScore(
+                    total=0.8, dimensions={'quality': 0.8}, reward_model_version='teacher-v1'
+                ),
             )
         ],
     )
@@ -364,32 +490,24 @@ def test_grpo_requires_rubric_and_rewarded_completion() -> None:
         GrpoExporter.to_rows([_sample()])
 
 
+def test_grpo_and_dpo_exporters_support_explicit_think_policy() -> None:
+    grpo_with_think = GrpoExporter.to_rows([_grpo_sample()], include_think=True)[0]
+    grpo_without_think = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
+
+    assert grpo_with_think['completions'][0]['text'] == ('<think>reasoning A</think>\ncandidate A')
+    assert grpo_without_think['completions'][0]['text'] == 'candidate A'
+
+    dpo_without_think = DpoExporter.to_records([_dpo_sample()], include_think=False)[0]
+
+    assert dpo_without_think['chosen'] == 'candidate A'
+    assert dpo_without_think['rejected'] == 'candidate B'
+
+
 def test_dpo_requires_and_exports_preference_pair() -> None:
-    sample = _sample(
-        chosen='preferred',
-        rejected='less preferred',
-        rubric=Rubric(version='rubric-dpo', dimensions={'quality': 'quality'}),
-        completions=[
-            CandidateCompletion(
-                completion_id='preferred-id',
-                answer='preferred',
-                reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
-            ),
-            CandidateCompletion(
-                completion_id='rejected-id',
-                answer='less preferred',
-                reward=RewardScore(total=0.2, reward_model_version='teacher-v1'),
-            ),
-        ],
-        metadata={
-            'preference_source': 'teacher_scored_candidates_human_selected',
-            'chosen_completion_id': 'preferred-id',
-            'rejected_completion_id': 'rejected-id',
-        },
-    )
+    sample = _dpo_sample()
     record = DpoExporter.to_records([sample])[0]
-    assert record['chosen'] == 'preferred'
-    assert record['rejected'] == 'less preferred'
+    assert record['chosen'] == '<think>reasoning A</think>\ncandidate A'
+    assert record['rejected'] == '<think>reasoning B</think>\ncandidate B'
 
     with pytest.raises(DatasetValidationError, match='chosen and rejected are required'):
         DpoExporter.to_records([_sample()])
@@ -397,37 +515,439 @@ def test_dpo_requires_and_exports_preference_pair() -> None:
     mismatched = sample.model_copy(
         update={'metadata': {**sample.metadata, 'chosen_completion_id': 'other-candidate'}}
     )
-    with pytest.raises(DatasetValidationError, match='identifiers are inconsistent'):
+    with pytest.raises(DatasetValidationError, match='completion identifiers'):
         DpoExporter.to_records([mismatched])
 
 
 def test_dpo_reader_round_trip_and_rejects_equal_preferences() -> None:
-    sample = _sample(
-        chosen='preferred',
-        rejected='less preferred',
-        rubric=Rubric(version='rubric-reader', dimensions={'quality': 'quality'}),
-        completions=[
-            CandidateCompletion(
-                completion_id='preferred-id',
-                answer='preferred',
-                reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
-            ),
-            CandidateCompletion(
-                completion_id='rejected-id',
-                answer='less preferred',
-                reward=RewardScore(total=0.2, reward_model_version='teacher-v1'),
-            ),
-        ],
-        metadata={
-            'preference_source': 'teacher_scored_candidates_human_selected',
-            'chosen_completion_id': 'preferred-id',
-            'rejected_completion_id': 'rejected-id',
-        },
-    )
-    content = DpoExporter.to_jsonl([sample]).encode('utf-8')
-    assert read_dpo_jsonl(content)[0]['chosen'] == 'preferred'
+    content = DpoExporter.to_jsonl([_dpo_sample()]).encode('utf-8')
+    assert read_dpo_jsonl(content)[0]['chosen'].endswith('candidate A')
     validate_export_content('dpo', content)
 
-    invalid = content.replace(b'less preferred', b'preferred')
+    record = json.loads(content)
+    record['chosen'] = record['rejected']
     with pytest.raises(DatasetValidationError, match='chosen and rejected must differ'):
-        read_dpo_jsonl(invalid)
+        read_dpo_jsonl(_jsonl(record))
+
+
+def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> None:
+    secret_metadata = {
+        'think': 'SECRET_THINK',
+        'chosen_think': 'SECRET_CHOSEN_THINK',
+        'rejected_think': 'SECRET_REJECTED_THINK',
+        'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        'include_think': True,
+    }
+    sample = _sample(metadata=secret_metadata)
+
+    alpaca_with_think = SftAlpacaExporter.to_records([sample], include_think=True)[0]
+    alpaca_without_think = SftAlpacaExporter.to_records([sample], include_think=False)[0]
+    sharegpt_without_think = SftShareGptExporter.to_records([sample], include_think=False)[0]
+
+    assert alpaca_with_think['output'].startswith('<think>')
+    assert alpaca_without_think['output'] == sample.answer
+    assert sharegpt_without_think['conversations'][-1]['value'] == sample.answer
+    for record in (alpaca_without_think, sharegpt_without_think):
+        metadata = record['metadata']
+        assert metadata['include_think'] is False
+        assert metadata['nested'] == {'keep': 'kept'}
+        serialized = json.dumps(metadata, ensure_ascii=False)
+        assert 'SECRET_THINK' not in serialized
+        assert 'SECRET_CHOSEN_THINK' not in serialized
+        assert 'SECRET_REJECTED_THINK' not in serialized
+        assert 'SECRET_NESTED_THINK' not in serialized
+
+    grpo_without_think = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
+    assert [item['text'] for item in grpo_without_think['completions']] == [
+        'candidate A',
+        'candidate B',
+    ]
+    pytest.importorskip('pyarrow')
+    grpo_rows = read_grpo_parquet(
+        GrpoExporter.to_parquet_bytes([_grpo_sample()], include_think=False)
+    )
+    assert grpo_rows[0]['completions'][0]['text'] == 'candidate A'
+
+    dpo_metadata = {**_dpo_sample().metadata, **secret_metadata}
+    dpo_without_think = DpoExporter.to_records(
+        [_dpo_sample(metadata=dpo_metadata)], include_think=False
+    )[0]
+    assert dpo_without_think['chosen'] == 'candidate A'
+    assert dpo_without_think['rejected'] == 'candidate B'
+    metadata = dpo_without_think['metadata']
+    assert metadata['include_think'] is False
+    assert metadata['status'] == DatasetStatus.APPROVED.value
+    assert metadata['preference_source'] == 'teacher_scored_candidates_human_selected'
+    assert metadata['chosen_completion_id'] == 'completion-a'
+    assert metadata['rejected_completion_id'] == 'completion-b'
+    assert metadata['teacher_scoring']['model_id'] == 'teacher-v1'
+    assert metadata['rubric']['version'] == 'rubric-v1'
+    assert len(metadata['rewards']) == 2
+    assert metadata['review_reason'] == 'Approved after comparing both candidates.'
+    serialized = json.dumps(dpo_without_think, ensure_ascii=False)
+    assert 'SECRET_THINK' not in serialized
+    assert 'SECRET_NESTED_THINK' not in serialized
+
+
+def test_json_exports_retain_usage_declarations_and_review_provenance() -> None:
+    usage_evidence = EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:usage',
+        document_id='book',
+        source_title='Public book',
+        author='Source Author',
+        source_url='https://sources.example/book',
+        authorization_note='Authorized for offline training.',
+        usage_note='Training and evaluation only.',
+        page_start=3,
+        page_end=3,
+    )
+    sample = _sample(
+        evidence=[usage_evidence],
+        review_reason='Reviewed source usage and evidence.',
+    )
+    records = [
+        SftAlpacaExporter.to_records([sample])[0],
+        SftShareGptExporter.to_records([sample])[0],
+    ]
+    dpo_sample = _dpo_sample(evidence=[usage_evidence])
+    records.append(DpoExporter.to_records([dpo_sample])[0])
+    for record in records:
+        metadata = record['metadata']
+        assert metadata['status'] == DatasetStatus.APPROVED.value
+        assert metadata['review_reason'] == (
+            'Approved after comparing both candidates.'
+            if 'chosen' in record
+            else 'Reviewed source usage and evidence.'
+        )
+        exported_ref = metadata['evidence_refs'][0]
+        assert exported_ref['author'] == 'Source Author'
+        assert exported_ref['source_url'] == 'https://sources.example/book'
+        assert exported_ref['authorization_note'] == 'Authorized for offline training.'
+        assert exported_ref['usage_note'] == 'Training and evaluation only.'
+    dpo_metadata = records[-1]['metadata']
+    assert dpo_metadata['teacher_scoring']['prompt_version'] == 'teacher-score.v1'
+    assert dpo_metadata['teacher_scoring']['actor'] == 'reviewer-1'
+    assert dpo_metadata['preference_reviewer'] == 'reviewer-1'
+    assert dpo_metadata['preference_decided_at'] == '2026-12-18T09:00:00+00:00'
+    assert dpo_metadata['preference_reason'] == 'Candidate A has stronger evidence support.'
+
+
+def test_grpo_parquet_rejects_invalid_typed_locators() -> None:
+    pytest.importorskip('pyarrow')
+    sample = _grpo_sample(
+        evidence=[
+            EvidenceRef(
+                kind='graph_edge',
+                source_id='edge-1',
+                document_id='book',
+                page_start=2,
+                page_end=2,
+                source_locators=(
+                    SourceLocator(
+                        kind='pdf_page',
+                        block_start=3,
+                        block_end=3,
+                        page_start=2,
+                        page_end=2,
+                    ),
+                ),
+            )
+        ]
+    )
+    base_row = GrpoExporter.to_rows([sample])[0]
+    mutations = [
+        {'kind': 'unknown'},
+        {'page_start': 0},
+        {'page_end': 1},
+        {'block_end': 2},
+        {'char_start': 1, 'char_end': None},
+        {'section_path': ['Chapter', ' ']},
+        {'table_index': -1},
+        {'row_index': -1},
+        {'enrichment_model_ids': ['']},
+    ]
+    for mutation in mutations:
+        row = copy.deepcopy(base_row)
+        row['evidence_refs'][0]['source_locators'][0].update(mutation)
+        with pytest.raises(DatasetValidationError, match='source_locators'):
+            read_grpo_parquet(_parquet_with_rows([row]))
+
+
+def test_grpo_parquet_accepts_valid_structural_locator_without_pages() -> None:
+    pytest.importorskip('pyarrow')
+    sample = _grpo_sample(
+        evidence=[
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='chunk-1',
+                document_id='book',
+                source_locators=(
+                    SourceLocator(
+                        kind='paragraph',
+                        block_start=4,
+                        block_end=5,
+                        char_start=0,
+                        char_end=20,
+                        section_path=('Chapter 1',),
+                    ),
+                ),
+            )
+        ]
+    )
+    rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([sample]))
+    locator = rows[0]['evidence_refs'][0]['source_locators'][0]
+    assert locator['kind'] == 'paragraph'
+    assert locator['block_start'] == 4
+    assert locator['block_end'] == 5
+    assert locator['section_path'] == ['Chapter 1']
+
+
+def test_rubric_and_reward_scoring_requires_finite_exact_dimensions() -> None:
+    sample = _grpo_sample()
+    completion = sample.completions[0]
+    assert sample.rubric is not None
+
+    missing_weights = sample.model_copy(
+        update={'rubric': sample.rubric.model_copy(update={'weights': {}})}
+    )
+    with pytest.raises(DatasetValidationError, match='explicit weights'):
+        GrpoExporter.to_rows([missing_weights])
+
+    mismatched_weights = sample.model_copy(
+        update={
+            'rubric': sample.rubric.model_copy(update={'weights': {'quality': 1.0, 'other': 0.5}})
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='weights must match'):
+        GrpoExporter.to_rows([mismatched_weights])
+
+    nonfinite_weights = sample.model_copy(
+        update={
+            'rubric': Rubric.model_construct(
+                version='rubric-v1',
+                dimensions={'quality': 'Answer quality'},
+                weights={'quality': float('nan')},
+                minimum_score=None,
+            )
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='finite'):
+        GrpoExporter.to_rows([nonfinite_weights])
+
+    nonfinite_threshold = sample.model_copy(
+        update={
+            'rubric': Rubric.model_construct(
+                version='rubric-v1',
+                dimensions={'quality': 'Answer quality'},
+                weights={'quality': 1.0},
+                minimum_score=float('inf'),
+            )
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='minimum_score'):
+        GrpoExporter.to_rows([nonfinite_threshold])
+
+    missing_dimension = sample.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(
+                    update={
+                        'reward': completion.reward.model_copy(
+                            update={'dimensions': {'quality': 0.9, 'extra': 0.5}}
+                        )
+                    }
+                )
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='dimensions must match'):
+        GrpoExporter.to_rows([missing_dimension])
+
+    nonfinite_total = sample.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(
+                    update={'reward': completion.reward.model_copy(update={'total': float('nan')})}
+                )
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='finite'):
+        GrpoExporter.to_rows([nonfinite_total])
+
+    nonfinite_dimension = sample.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(
+                    update={
+                        'reward': completion.reward.model_copy(
+                            update={'dimensions': {'quality': float('inf')}}
+                        )
+                    }
+                )
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='finite'):
+        GrpoExporter.to_rows([nonfinite_dimension])
+
+    with pytest.raises(ValueError, match='finite and between 0 and 1'):
+        RewardScore(total=True, reward_model_version='teacher-v1')
+    with pytest.raises(ValueError, match='finite and between 0 and 1'):
+        RewardScore(
+            total=0.5,
+            dimensions={'quality': True},
+            reward_model_version='teacher-v1',
+        )
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        Rubric(
+            version='rubric-v1',
+            dimensions={'quality': 'Quality'},
+            weights={'quality': True},
+        )
+    with pytest.raises(ValueError, match='between 0 and 1'):
+        Rubric(
+            version='rubric-v1',
+            dimensions={'quality': 'Quality'},
+            weights={'quality': 1.0},
+            minimum_score=True,
+        )
+
+
+def test_dpo_rejects_duplicate_ids_and_inconsistent_preferences() -> None:
+    sample = _dpo_sample()
+    duplicate_ids = sample.model_copy(
+        update={
+            'completions': [
+                sample.completions[0],
+                sample.completions[1].model_copy(
+                    update={'completion_id': sample.completions[0].completion_id}
+                ),
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='unique'):
+        DpoExporter.to_records([duplicate_ids])
+
+    same_preference_id = sample.model_copy(
+        update={
+            'metadata': {
+                **sample.metadata,
+                'chosen_completion_id': 'completion-a',
+                'rejected_completion_id': 'completion-a',
+            }
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='distinct'):
+        DpoExporter.to_records([same_preference_id])
+
+    swapped_ids = sample.model_copy(
+        update={
+            'metadata': {
+                **sample.metadata,
+                'chosen_completion_id': 'completion-b',
+                'rejected_completion_id': 'completion-a',
+            }
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='inconsistent'):
+        DpoExporter.to_records([swapped_ids])
+
+    record = json.loads(DpoExporter.to_jsonl([sample]))
+    record['metadata']['rewards'][1]['completion_id'] = 'completion-a'
+    with pytest.raises(DatasetValidationError, match='unique'):
+        read_dpo_jsonl(_jsonl(record))
+
+    record = json.loads(DpoExporter.to_jsonl([sample]))
+    record['metadata']['chosen_completion_id'] = 'missing-completion'
+    with pytest.raises(DatasetValidationError, match='scored rewards'):
+        read_dpo_jsonl(_jsonl(record))
+
+    record = json.loads(DpoExporter.to_jsonl([sample]))
+    record['metadata'].pop('preference_reviewer')
+    with pytest.raises(DatasetValidationError, match='preference_reviewer'):
+        read_dpo_jsonl(_jsonl(record))
+
+    record = json.loads(DpoExporter.to_jsonl([sample]))
+    record['metadata']['teacher_scoring'].pop('actor')
+    with pytest.raises(DatasetValidationError, match='actor'):
+        read_dpo_jsonl(_jsonl(record))
+
+    record = json.loads(DpoExporter.to_jsonl([sample]))
+    record['metadata']['rewards'][0]['total'] = float('nan')
+    with pytest.raises(DatasetValidationError, match='finite'):
+        read_dpo_jsonl(_jsonl(record))
+
+
+def test_generation_provenance_accepts_two_stages_or_empty_and_rejects_other_sets() -> None:
+    base = _sample().provenance.model_dump(mode='json')
+    question_stage = {'model_id': 'question-model', 'prompt_version': 'question.v1'}
+    answer_stage = {'model_id': 'answer-model', 'prompt_version': 'answer.v1'}
+    think_stage = {'model_id': 'think-model', 'prompt_version': 'think.v1'}
+
+    two_stages = GenerationProvenance.model_validate(
+        {**base, 'generation_stages': {'question': question_stage, 'answer': answer_stage}}
+    )
+    assert set(two_stages.generation_stages) == {'question', 'answer'}
+
+    empty_stages = GenerationProvenance.model_validate({**base, 'generation_stages': {}})
+    assert empty_stages.generation_stages == {}
+
+    for stages in (
+        {'question': question_stage},
+        {'answer': answer_stage},
+        {'think': think_stage},
+        {'question': question_stage, 'think': think_stage},
+        {'think': think_stage, 'answer': answer_stage},
+    ):
+        with pytest.raises(ValueError, match='question and answer'):
+            GenerationProvenance.model_validate({**base, 'generation_stages': stages})
+
+
+def test_grpo_parquet_readback_accepts_two_stage_or_empty_and_rejects_other_sets() -> None:
+    pytest.importorskip('pyarrow')
+    base_provenance = _sample().provenance.model_dump(mode='json')
+    question_stage = {'model_id': 'question-model', 'prompt_version': 'question.v1'}
+    answer_stage = {'model_id': 'answer-model', 'prompt_version': 'answer.v1'}
+    think_stage = {'model_id': 'think-model', 'prompt_version': 'think.v1'}
+
+    two_stage_sample = _grpo_sample(
+        think=None,
+        provenance=GenerationProvenance.model_validate(
+            {
+                **base_provenance,
+                'generation_stages': {
+                    'question': question_stage,
+                    'answer': answer_stage,
+                },
+            }
+        ),
+    )
+    two_stage_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([two_stage_sample]))
+    stages = json.loads(two_stage_rows[0]['provenance']['generation_stages_json'])
+    assert set(stages) == {'question', 'answer'}
+
+    empty_stage_sample = _grpo_sample(
+        provenance=GenerationProvenance.model_validate({**base_provenance, 'generation_stages': {}})
+    )
+    empty_stage_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([empty_stage_sample]))
+    assert json.loads(empty_stage_rows[0]['provenance']['generation_stages_json']) == {}
+
+    base_row = GrpoExporter.to_rows([_grpo_sample()])[0]
+    for stages in (
+        {'question': question_stage},
+        {'answer': answer_stage},
+        {'think': think_stage},
+        {'question': question_stage, 'think': think_stage},
+        {'think': think_stage, 'answer': answer_stage},
+        {
+            'question': question_stage,
+            'answer': answer_stage,
+            'extra': question_stage,
+        },
+    ):
+        row = copy.deepcopy(base_row)
+        row['provenance']['generation_stages_json'] = json.dumps(stages)
+        with pytest.raises(DatasetValidationError, match='generation_stages'):
+            read_grpo_parquet(_parquet_with_rows([row]))

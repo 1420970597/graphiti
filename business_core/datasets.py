@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -44,19 +44,437 @@ def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any
     return records
 
 
-def _require_schema_metadata(record: dict[str, Any], *, schema_version: str, index: int) -> None:
+def _is_nonblank(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _mapping_from(value: Any, *, label: str) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, (list, tuple)):
+        result: dict[str, Any] = {}
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise DatasetValidationError(f'{label} must be a key/value mapping')
+            key, item_value = item
+            if not isinstance(key, str):
+                raise DatasetValidationError(f'{label} keys must be strings')
+            if key in result:
+                raise DatasetValidationError(f'{label} must not contain duplicate keys')
+            result[key] = item_value
+        return result
+    raise DatasetValidationError(f'{label} must be a key/value mapping')
+
+
+def _validate_unit_score(value: Any, *, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not 0 <= float(value) <= 1
+    ):
+        raise DatasetValidationError(f'{label} must be finite and between 0 and 1')
+    return float(value)
+
+
+def _validate_rubric_mapping(payload: Any, *, context: str) -> set[str]:
+    if not isinstance(payload, Mapping):
+        raise DatasetValidationError(f'{context}: rubric must be an object')
+    if not _is_nonblank(payload.get('version')):
+        raise DatasetValidationError(f'{context}: rubric version must not be blank')
+    dimensions = _mapping_from(payload.get('dimensions'), label=f'{context}: rubric dimensions')
+    if not dimensions:
+        raise DatasetValidationError(f'{context}: rubric dimensions must not be empty')
+    for name, description in dimensions.items():
+        if not _is_nonblank(name) or not _is_nonblank(description):
+            raise DatasetValidationError(
+                f'{context}: rubric dimensions must have nonblank names and definitions'
+            )
+    weights_payload = payload.get('weights')
+    weights = (
+        {}
+        if weights_payload is None
+        else _mapping_from(weights_payload, label=f'{context}: rubric weights')
+    )
+    if not weights:
+        raise DatasetValidationError(
+            f'{context}: rubric must include explicit weights for every dimension'
+        )
+    if set(weights) != set(dimensions):
+        raise DatasetValidationError(f'{context}: rubric weights must match all rubric dimensions')
+    for weight in weights.values():
+        if (
+            isinstance(weight, bool)
+            or not isinstance(weight, (int, float))
+            or not math.isfinite(float(weight))
+            or float(weight) < 0
+        ):
+            raise DatasetValidationError(
+                f'{context}: rubric weights must be finite and non-negative'
+            )
+    if sum(float(weight) for weight in weights.values()) <= 0:
+        raise DatasetValidationError(f'{context}: rubric weights must have a positive total')
+    minimum_score = payload.get('minimum_score')
+    if minimum_score is not None and (
+        isinstance(minimum_score, bool)
+        or not isinstance(minimum_score, (int, float))
+        or not math.isfinite(float(minimum_score))
+        or not 0 <= float(minimum_score) <= 1
+    ):
+        raise DatasetValidationError(f'{context}: rubric minimum_score must be between 0 and 1')
+    return set(dimensions)
+
+
+def _validate_rubric_model(rubric: Rubric, *, sample_id: str) -> None:
+    _validate_rubric_mapping(rubric.model_dump(mode='json'), context=sample_id)
+
+
+def _validate_reward_mapping(
+    payload: Any,
+    *,
+    expected_dimensions: set[str],
+    context: str,
+) -> None:
+    if not isinstance(payload, Mapping):
+        raise DatasetValidationError(f'{context}: reward must be an object')
+    _validate_unit_score(payload.get('total'), label=f'{context}: reward total')
+    dimensions = _mapping_from(payload.get('dimensions'), label=f'{context}: reward dimensions')
+    if set(dimensions) != expected_dimensions:
+        raise DatasetValidationError(f'{context}: reward dimensions must match rubric dimensions')
+    for name, score in dimensions.items():
+        _validate_unit_score(score, label=f'{context}: reward dimension {name}')
+    if not _is_nonblank(payload.get('reward_model_version')):
+        raise DatasetValidationError(f'{context}: reward_model_version must not be blank')
+
+
+def _validate_completion_ids(completions: Iterable[CandidateCompletion], *, sample_id: str) -> None:
+    seen: set[str] = set()
+    for completion in completions:
+        completion_id = completion.completion_id
+        if not _is_nonblank(completion_id):
+            raise DatasetValidationError(f'{sample_id}: completion_id values must not be blank')
+        if completion_id in seen:
+            raise DatasetValidationError(f'{sample_id}: completion_id values must be unique')
+        seen.add(completion_id)
+
+
+def _validate_completion_reward(
+    sample: DatasetSample,
+    completion: CandidateCompletion,
+    *,
+    context: str,
+) -> None:
+    if sample.rubric is None:
+        raise DatasetValidationError(f'{context}: rubric is required')
+    _validate_reward_mapping(
+        {
+            'total': completion.reward.total,
+            'dimensions': completion.reward.dimensions,
+            'reward_model_version': completion.reward.reward_model_version,
+        },
+        expected_dimensions=set(sample.rubric.dimensions),
+        context=context,
+    )
+
+
+SOURCE_LOCATOR_KINDS = frozenset(
+    {'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'}
+)
+GENERATION_STAGE_SETS = (
+    frozenset({'question', 'answer'}),
+    frozenset({'question', 'think', 'answer'}),
+)
+
+
+def _valid_generation_stage_names(stages: Mapping[Any, Any]) -> bool:
+    return not stages or frozenset(stages) in GENERATION_STAGE_SETS
+
+
+def _locator_value(locator: Any, field: str) -> Any:
+    if isinstance(locator, Mapping):
+        return locator.get(field)
+    return getattr(locator, field, None)
+
+
+def _valid_optional_nonnegative_int(value: Any) -> bool:
+    return value is None or (not isinstance(value, bool) and isinstance(value, int) and value >= 0)
+
+
+def _valid_nonblank_string_list(value: Any) -> bool:
+    return isinstance(value, tuple | list) and all(_is_nonblank(item) for item in value)
+
+
+def _valid_structural_locator(locator: Any) -> bool:
+    kind = _locator_value(locator, 'kind')
+    if kind not in SOURCE_LOCATOR_KINDS:
+        return False
+    for start_field, end_field, minimum in (
+        ('block_start', 'block_end', 0),
+        ('char_start', 'char_end', 0),
+        ('page_start', 'page_end', 1),
+    ):
+        start = _locator_value(locator, start_field)
+        end = _locator_value(locator, end_field)
+        if (start is None) != (end is None):
+            return False
+        if start is not None and (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < minimum
+            or end < start
+        ):
+            return False
+    if not _valid_optional_nonnegative_int(_locator_value(locator, 'table_index')):
+        return False
+    if not _valid_optional_nonnegative_int(_locator_value(locator, 'row_index')):
+        return False
+    section_path = _locator_value(locator, 'section_path')
+    if section_path is not None and not _valid_nonblank_string_list(section_path):
+        return False
+    enrichment_model_ids = _locator_value(locator, 'enrichment_model_ids')
+    if enrichment_model_ids is not None and not _valid_nonblank_string_list(enrichment_model_ids):
+        return False
+    return (
+        _locator_value(locator, 'block_start') is not None
+        or _locator_value(locator, 'page_start') is not None
+    )
+
+
+def _has_evidence_provenance(
+    *,
+    kind: Any,
+    document_id: Any,
+    page_start: Any,
+    page_end: Any,
+    field_path: Any,
+    locators: Any,
+) -> bool:
+    if kind == 'scenario_field' and _is_nonblank(field_path):
+        return True
+    if not _is_nonblank(document_id):
+        return False
+    if (page_start is None) != (page_end is None):
+        return False
+    if page_start is not None and (
+        isinstance(page_start, bool)
+        or isinstance(page_end, bool)
+        or not isinstance(page_start, int)
+        or not isinstance(page_end, int)
+        or page_start < 1
+        or page_end < page_start
+    ):
+        return False
+    if locators is not None:
+        if not isinstance(locators, tuple | list):
+            return False
+        if locators and not all(_valid_structural_locator(locator) for locator in locators):
+            return False
+    if page_start is not None and page_end is not None:
+        return True
+    return isinstance(locators, tuple | list) and bool(locators)
+
+
+def _validate_evidence_reference_payload(reference: Any, *, context: str) -> None:
+    if not isinstance(reference, Mapping):
+        raise DatasetValidationError(f'{context}: evidence reference must be an object')
+    if not _is_nonblank(reference.get('kind')) or not _is_nonblank(reference.get('source_id')):
+        raise DatasetValidationError(f'{context}: evidence reference requires kind and source_id')
+    locators: Any = reference.get('source_locators')
+    if locators is None:
+        locators = []
+    if not isinstance(locators, tuple | list):
+        raise DatasetValidationError(
+            f'{context}: evidence source_locators must be a list of typed locator objects'
+        )
+    if 'source_locators_json' in reference:
+        locators_json = reference.get('source_locators_json')
+        if not isinstance(locators_json, str):
+            raise DatasetValidationError(f'{context}: evidence source_locators_json is required')
+        try:
+            json_locators = json.loads(locators_json)
+        except json.JSONDecodeError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json is not valid JSON'
+            ) from exc
+        if not isinstance(json_locators, list):
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json must encode a list'
+            )
+        if not locators:
+            locators = json_locators
+    if locators and not all(_valid_structural_locator(locator) for locator in locators):
+        raise DatasetValidationError(
+            f'{context}: evidence source_locators contain an invalid typed locator'
+        )
+    relation_fields = (
+        reference.get('relation_name'),
+        reference.get('source_node_uuid'),
+        reference.get('target_node_uuid'),
+    )
+    if any(field is not None for field in relation_fields) and not all(
+        _is_nonblank(field) for field in relation_fields
+    ):
+        raise DatasetValidationError(
+            f'{context}: graph edge references must include complete relation identity'
+        )
+    if not _has_evidence_provenance(
+        kind=reference.get('kind'),
+        document_id=reference.get('document_id'),
+        page_start=reference.get('page_start'),
+        page_end=reference.get('page_end'),
+        field_path=reference.get('field_path'),
+        locators=locators,
+    ):
+        raise DatasetValidationError(
+            f'{context}: every evidence reference must identify a document page or scenario field'
+        )
+
+
+def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+    if not isinstance(payload, Mapping):
+        raise DatasetValidationError(f'{context}: provenance must be an object')
+    for field in (
+        'graph_version',
+        'scenario_snapshot_id',
+        'model_id',
+        'prompt_version',
+        'generator_version',
+        'schema_version',
+    ):
+        if not _is_nonblank(payload.get(field)):
+            raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
+    stages_json = payload.get('generation_stages_json')
+    if not isinstance(stages_json, str):
+        raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
+    try:
+        stages = json.loads(stages_json)
+    except json.JSONDecodeError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json is not valid JSON'
+        ) from exc
+    if not isinstance(stages, dict):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json must encode an object'
+        )
+    if not _valid_generation_stage_names(stages):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages must include question and answer'
+        )
+    for stage in stages.values():
+        if (
+            not isinstance(stage, Mapping)
+            or not _is_nonblank(stage.get('model_id'))
+            or not _is_nonblank(stage.get('prompt_version'))
+        ):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stages require model_id and prompt_version'
+            )
+
+
+def _validate_export_status(value: Any, *, require_approved: bool, context: str) -> DatasetStatus:
+    valid_statuses = {status.value for status in DatasetStatus}
+    if value not in valid_statuses:
+        raise DatasetValidationError(f'{context} has invalid status {value!r}')
+    status = DatasetStatus(value)
+    if require_approved and status is not DatasetStatus.APPROVED:
+        raise DatasetValidationError(f'{context} must have approved status, got {status.value}')
+    return status
+
+
+def _validate_record_sample_id(
+    metadata: Mapping[str, Any],
+    *,
+    context: str,
+    seen_sample_ids: set[str],
+) -> str:
+    sample_id = metadata.get('sample_id')
+    if not _is_nonblank(sample_id):
+        raise DatasetValidationError(f'{context} metadata.sample_id must not be blank')
+    if sample_id in seen_sample_ids:
+        raise DatasetValidationError(f'{context}: sample_id values must be unique within an export')
+    seen_sample_ids.add(sample_id)
+    return sample_id
+
+
+DPO_PREFERENCE_SOURCE = 'teacher_scored_candidates_human_selected'
+DPO_REVIEW_METADATA_KEYS = (
+    'preference_source',
+    'chosen_completion_id',
+    'rejected_completion_id',
+    'preference_reviewer',
+    'preference_decided_at',
+    'preference_reason',
+)
+
+
+def _validate_dpo_review_metadata(metadata: Mapping[str, Any], *, context: str) -> tuple[str, str]:
+    missing = [key for key in DPO_REVIEW_METADATA_KEYS if not _is_nonblank(metadata.get(key))]
+    if missing:
+        raise DatasetValidationError(
+            f'{context}: DPO human review metadata requires {", ".join(missing)}'
+        )
+    if metadata['preference_source'] != DPO_PREFERENCE_SOURCE:
+        raise DatasetValidationError(
+            f'{context}: DPO preference_source must be {DPO_PREFERENCE_SOURCE}; '
+            'preference review provenance is required'
+        )
+    chosen_id = metadata['chosen_completion_id']
+    rejected_id = metadata['rejected_completion_id']
+    if chosen_id == rejected_id:
+        raise DatasetValidationError(
+            f'{context}: DPO chosen and rejected completion identifiers must be distinct'
+        )
+    return chosen_id, rejected_id
+
+
+def _validate_teacher_scoring_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    rubric_version: str,
+    context: str,
+) -> None:
+    teacher_scoring = metadata.get('teacher_scoring')
+    if not isinstance(teacher_scoring, Mapping):
+        raise DatasetValidationError(f'{context}: DPO teacher_scoring metadata is required')
+    for field in (
+        'actor',
+        'model_id',
+        'prompt_version',
+        'rubric_version',
+        'evidence_sha256',
+        'scored_at',
+    ):
+        if not _is_nonblank(teacher_scoring.get(field)):
+            raise DatasetValidationError(
+                f'{context}: DPO teacher_scoring metadata requires {field}'
+            )
+    if teacher_scoring.get('rubric_version') != rubric_version:
+        raise DatasetValidationError(
+            f'{context}: DPO teacher_scoring rubric_version must match the sample rubric'
+        )
+
+
+def _require_schema_metadata(
+    record: dict[str, Any], *, schema_version: str, index: int
+) -> dict[str, Any]:
     metadata = record.get('metadata')
     if not isinstance(metadata, dict) or metadata.get('schema_version') != schema_version:
         raise DatasetValidationError(
             f'record {index} metadata.schema_version must be {schema_version}'
         )
+    return metadata
 
 
-def read_alpaca_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+def read_alpaca_jsonl(
+    content: bytes | str, *, require_approved: bool = True
+) -> list[dict[str, Any]]:
     """Read and validate Alpaca single-turn JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='Alpaca')
     required = {'instruction', 'input', 'output', 'metadata'}
+    seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
         if not required <= record.keys():
             raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
@@ -64,16 +482,27 @@ def read_alpaca_jsonl(content: bytes | str) -> list[dict[str, Any]]:
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
-        _require_schema_metadata(
+        metadata = _require_schema_metadata(
             record, schema_version=SftAlpacaExporter.schema_version, index=index
+        )
+        _validate_export_status(
+            metadata.get('status'),
+            require_approved=require_approved,
+            context=f'Alpaca record {index}',
+        )
+        _validate_record_sample_id(
+            metadata, context=f'Alpaca record {index}', seen_sample_ids=seen_sample_ids
         )
     return records
 
 
-def read_sharegpt_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+def read_sharegpt_jsonl(
+    content: bytes | str, *, require_approved: bool = True
+) -> list[dict[str, Any]]:
     """Read and validate ShareGPT single-turn JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='ShareGPT')
+    seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
         conversations = record.get('conversations')
         if not isinstance(conversations, list) or len(conversations) not in (2, 3):
@@ -92,18 +521,28 @@ def read_sharegpt_jsonl(content: bytes | str) -> list[dict[str, Any]]:
             raise DatasetValidationError(
                 f'ShareGPT record {index} turns must be {expected}, got {actual}'
             )
-        _require_schema_metadata(
+        metadata = _require_schema_metadata(
             record, schema_version=SftShareGptExporter.schema_version, index=index
+        )
+        _validate_export_status(
+            metadata.get('status'),
+            require_approved=require_approved,
+            context=f'ShareGPT record {index}',
+        )
+        _validate_record_sample_id(
+            metadata, context=f'ShareGPT record {index}', seen_sample_ids=seen_sample_ids
         )
     return records
 
 
-def read_dpo_jsonl(content: bytes | str) -> list[dict[str, Any]]:
+def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> list[dict[str, Any]]:
     """Read and validate DPO preference JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='DPO')
     required = {'prompt', 'chosen', 'rejected', 'metadata'}
+    seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
+        context = f'DPO record {index}'
         if not required <= record.keys():
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
         text_fields = required - {'metadata'}
@@ -115,16 +554,116 @@ def read_dpo_jsonl(content: bytes | str) -> list[dict[str, Any]]:
             )
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
-        _require_schema_metadata(record, schema_version=DpoExporter.schema_version, index=index)
+        metadata = _require_schema_metadata(
+            record, schema_version=DpoExporter.schema_version, index=index
+        )
+        _validate_export_status(
+            metadata.get('status'), require_approved=require_approved, context=context
+        )
+        _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
+        chosen_id, rejected_id = _validate_dpo_review_metadata(metadata, context=context)
+        rubric_payload = metadata.get('rubric')
+        if not isinstance(rubric_payload, Mapping):
+            raise DatasetValidationError(f'{context} metadata.rubric is required')
+        dimensions = _validate_rubric_mapping(rubric_payload, context=context)
+        _validate_teacher_scoring_metadata(
+            metadata,
+            rubric_version=rubric_payload['version'],
+            context=context,
+        )
+        reward_entries = metadata.get('rewards')
+        if not isinstance(reward_entries, list) or not reward_entries:
+            raise DatasetValidationError(f'{context} metadata.rewards are required')
+        reward_ids: set[str] = set()
+        for entry in reward_entries:
+            if not isinstance(entry, Mapping):
+                raise DatasetValidationError(f'{context} metadata.rewards entries must be objects')
+            completion_id = entry.get('completion_id')
+            if not _is_nonblank(completion_id):
+                raise DatasetValidationError(f'{context}: completion_id values must not be blank')
+            if completion_id in reward_ids:
+                raise DatasetValidationError(f'{context}: completion_id values must be unique')
+            reward_ids.add(completion_id)
+            _validate_reward_mapping(
+                {
+                    'total': entry.get('total'),
+                    'dimensions': entry.get('dimensions'),
+                    'reward_model_version': entry.get('reward_model_version'),
+                },
+                expected_dimensions=dimensions,
+                context=f'{context} completion {completion_id}',
+            )
+        if chosen_id not in reward_ids or rejected_id not in reward_ids:
+            raise DatasetValidationError(
+                f'{context}: DPO preference completion identifiers must identify scored rewards'
+            )
     return records
 
 
-def read_grpo_parquet(content: bytes) -> list[dict[str, Any]]:
+def _validate_grpo_row(
+    row: Mapping[str, Any],
+    *,
+    index: int,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    context = f'GRPO record {index}'
+    _validate_export_status(row.get('status'), require_approved=require_approved, context=context)
+    review_reason = row.get('review_reason')
+    if review_reason is not None and not _is_nonblank(review_reason):
+        raise DatasetValidationError(f'{context} review_reason must not be blank')
+    sample_id = row.get('sample_id')
+    if not _is_nonblank(sample_id):
+        raise DatasetValidationError(f'{context} sample_id must not be blank')
+    if sample_id in seen_sample_ids:
+        raise DatasetValidationError(f'{context}: sample_id values must be unique within an export')
+    seen_sample_ids.add(sample_id)
+    if not _is_nonblank(row.get('prompt')):
+        raise DatasetValidationError(f'{context} prompt must not be blank')
+    for field in ('scenario_id', 'scenario_version'):
+        if not _is_nonblank(row.get(field)):
+            raise DatasetValidationError(f'{context} {field} must not be blank')
+    rubric_payload = row.get('rubric')
+    if not isinstance(rubric_payload, Mapping):
+        raise DatasetValidationError(f'{context} requires rubric')
+    dimensions = _validate_rubric_mapping(rubric_payload, context=context)
+    completions = row.get('completions')
+    if not isinstance(completions, list) or not completions:
+        raise DatasetValidationError(f'{context} requires completions')
+    seen_completion_ids: set[str] = set()
+    for completion in completions:
+        if not isinstance(completion, Mapping):
+            raise DatasetValidationError(f'{context} completions must be objects')
+        completion_id = completion.get('completion_id')
+        if not _is_nonblank(completion_id):
+            raise DatasetValidationError(f'{context}: completion_id values must not be blank')
+        if completion_id in seen_completion_ids:
+            raise DatasetValidationError(f'{context}: completion_id values must be unique')
+        seen_completion_ids.add(completion_id)
+        if not _is_nonblank(completion.get('text')):
+            raise DatasetValidationError(f'{context} completion text must not be blank')
+        reward_payload = completion.get('reward')
+        if not isinstance(reward_payload, Mapping):
+            raise DatasetValidationError(f'{context} completion reward is required')
+        _validate_reward_mapping(
+            reward_payload,
+            expected_dimensions=dimensions,
+            context=f'{context} completion {completion_id}',
+        )
+    evidence_refs = row.get('evidence_refs')
+    if not isinstance(evidence_refs, list) or not evidence_refs:
+        raise DatasetValidationError(f'{context} requires at least one evidence reference')
+    for reference in evidence_refs:
+        _validate_evidence_reference_payload(reference, context=context)
+    _validate_provenance_mapping(row.get('provenance'), context=context)
+
+
+def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[dict[str, Any]]:
     """Read and validate the typed GRPO Parquet export."""
 
     try:
-        import pyarrow as pa
-        import pyarrow.parquet as parquet
+        import pyarrow as pa  # pyright: ignore[reportMissingImports]
+        import pyarrow.parquet as parquet  # pyright: ignore[reportMissingImports]
     except ImportError as exc:
         raise RuntimeError(
             'GRPO Parquet validation requires the optional pyarrow dependency'
@@ -144,13 +683,14 @@ def read_grpo_parquet(content: bytes) -> list[dict[str, Any]]:
     rows = table.to_pylist()
     if not rows:
         raise DatasetValidationError('GRPO export must contain at least one record')
+    seen_sample_ids: set[str] = set()
     for index, row in enumerate(rows, start=1):
-        if row.get('status') != DatasetStatus.APPROVED.value:
-            raise DatasetValidationError(f'GRPO record {index} must have approved status')
-        if not row.get('sample_id') or not row.get('prompt'):
-            raise DatasetValidationError(f'GRPO record {index} requires sample_id and prompt')
-        if not row.get('rubric') or not row.get('completions'):
-            raise DatasetValidationError(f'GRPO record {index} requires rubric and completions')
+        _validate_grpo_row(
+            row,
+            index=index,
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
+        )
     return rows
 
 
@@ -202,8 +742,10 @@ class GenerationProvenance(BaseModel):
     def validate_generation_stages(
         cls, value: dict[Literal['question', 'think', 'answer'], GenerationStageProvenance]
     ) -> dict[Literal['question', 'think', 'answer'], GenerationStageProvenance]:
-        if value and set(value) != {'question', 'think', 'answer'}:
-            raise ValueError('generation_stages must include question, think and answer')
+        if not _valid_generation_stage_names(value):
+            raise ValueError(
+                'generation_stages must include question and answer, with think optional'
+            )
         return value
 
 
@@ -215,6 +757,42 @@ class RewardScore(BaseModel):
     rationale: str = ''
     reward_model_version: str = Field(min_length=1)
 
+    @field_validator('total', mode='before')
+    @classmethod
+    def reject_bool_total(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError('reward total must be finite and between 0 and 1')
+        return value
+
+    @field_validator('total')
+    @classmethod
+    def validate_total(cls, value: float) -> float:
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError('reward total must be finite and between 0 and 1')
+        return value
+
+    @field_validator('dimensions', mode='before')
+    @classmethod
+    def reject_bool_dimensions(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and any(isinstance(score, bool) for score in value.values()):
+            raise ValueError('reward dimensions must be finite and between 0 and 1')
+        return value
+
+    @field_validator('dimensions')
+    @classmethod
+    def validate_dimensions(cls, value: dict[str, float]) -> dict[str, float]:
+        for name, score in value.items():
+            if not name.strip() or not math.isfinite(score) or not 0 <= score <= 1:
+                raise ValueError('reward dimensions must be finite and between 0 and 1')
+        return value
+
+    @field_validator('reward_model_version')
+    @classmethod
+    def validate_reward_model_version(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('reward_model_version must not be blank')
+        return value
+
 
 class CandidateCompletion(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -223,6 +801,20 @@ class CandidateCompletion(BaseModel):
     answer: str = Field(min_length=1)
     think: str | None = None
     reward: RewardScore
+
+    @field_validator('completion_id')
+    @classmethod
+    def validate_completion_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('completion_id must not be blank')
+        return value
+
+    @field_validator('answer')
+    @classmethod
+    def validate_answer(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('candidate answer must not be blank')
+        return value
 
 
 class Rubric(BaseModel):
@@ -233,11 +825,43 @@ class Rubric(BaseModel):
     weights: dict[str, float] = Field(default_factory=dict)
     minimum_score: float | None = None
 
+    @field_validator('version')
+    @classmethod
+    def validate_version(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('rubric version must not be blank')
+        return value
+
+    @field_validator('dimensions')
+    @classmethod
+    def validate_dimensions(cls, value: dict[str, str]) -> dict[str, str]:
+        if any(not name.strip() or not description.strip() for name, description in value.items()):
+            raise ValueError('rubric dimensions must have nonblank names and definitions')
+        return value
+
+    @field_validator('weights', mode='before')
+    @classmethod
+    def reject_bool_weights(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and any(
+            isinstance(weight, bool) for weight in value.values()
+        ):
+            raise ValueError('rubric weights must be finite and non-negative')
+        return value
+
     @field_validator('weights')
     @classmethod
     def validate_weights(cls, value: dict[str, float]) -> dict[str, float]:
+        if any(not name.strip() for name in value):
+            raise ValueError('rubric weight dimensions must not be blank')
         if any(not math.isfinite(weight) or weight < 0 for weight in value.values()):
             raise ValueError('rubric weights must be finite and non-negative')
+        return value
+
+    @field_validator('minimum_score', mode='before')
+    @classmethod
+    def reject_bool_minimum_score(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError('rubric minimum_score must be between 0 and 1')
         return value
 
     @field_validator('minimum_score')
@@ -281,6 +905,13 @@ class DatasetSample(BaseModel):
     review_reason: str | None = Field(default=None, max_length=2_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator('sample_id', 'task_id', 'scenario_id', 'scenario_version')
+    @classmethod
+    def validate_identifiers(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('dataset sample identifiers must not be blank')
+        return value
+
     @model_validator(mode='after')
     def validate_preference_pair(self) -> DatasetSample:
         if (self.chosen is None) != (self.rejected is None):
@@ -300,19 +931,22 @@ def validate_sample(
     failures: list[str] = []
     if require_approved and sample.status is not DatasetStatus.APPROVED:
         failures.append(f'status must be approved, got {sample.status.value}')
+    for field_name in ('sample_id', 'task_id', 'scenario_id', 'scenario_version'):
+        value = getattr(sample, field_name)
+        if not _is_nonblank(value):
+            failures.append(f'{field_name} must not be blank')
     if require_evidence and not sample.evidence:
         failures.append('at least one evidence reference is required')
     if require_evidence and sample.evidence:
         for reference in sample.evidence:
-            has_document_page = (
-                reference.document_id is not None
-                and reference.page_start is not None
-                and reference.page_end is not None
-            )
-            has_scenario_field = (
-                reference.kind == 'scenario_field' and reference.field_path is not None
-            )
-            if not (has_document_page or has_scenario_field):
+            if not _has_evidence_provenance(
+                kind=reference.kind,
+                document_id=reference.document_id,
+                page_start=reference.page_start,
+                page_end=reference.page_end,
+                field_path=reference.field_path,
+                locators=reference.source_locators,
+            ):
                 failures.append(
                     'every evidence reference must identify a document page or scenario field'
                 )
@@ -321,46 +955,64 @@ def validate_sample(
         failures.append('answer must not be empty')
     if not sample.question.strip():
         failures.append('question must not be empty')
+    seen_completion_ids: set[str] = set()
+    for completion in sample.completions:
+        if not _is_nonblank(completion.completion_id):
+            failures.append('completion_id values must not be blank')
+            break
+        if completion.completion_id in seen_completion_ids:
+            failures.append('completion_id values must be unique')
+            break
+        seen_completion_ids.add(completion.completion_id)
     if failures:
         raise DatasetValidationError('; '.join(failures))
+
+
+def _resolve_dpo_preference(
+    sample: DatasetSample,
+) -> tuple[CandidateCompletion, CandidateCompletion, Rubric]:
+    context = sample.sample_id or 'DPO sample'
+    if not _is_nonblank(sample.chosen) or not _is_nonblank(sample.rejected):
+        raise DatasetValidationError(f'{context}: chosen and rejected are required for DPO')
+    if sample.chosen == sample.rejected:
+        raise DatasetValidationError(f'{context}: DPO preferences must be different')
+    rubric = sample.rubric
+    if rubric is None or not sample.completions:
+        raise DatasetValidationError(
+            f'{context}: DPO preferences must come from teacher-scored candidates'
+        )
+    _validate_rubric_model(rubric, sample_id=context)
+    _validate_completion_ids(sample.completions, sample_id=context)
+    for completion in sample.completions:
+        _validate_completion_reward(
+            sample,
+            completion,
+            context=f'{context} completion {completion.completion_id}',
+        )
+    chosen_id, rejected_id = _validate_dpo_review_metadata(sample.metadata, context=context)
+    _validate_teacher_scoring_metadata(
+        sample.metadata, rubric_version=rubric.version, context=context
+    )
+    by_id = {completion.completion_id: completion for completion in sample.completions}
+    chosen = by_id.get(chosen_id)
+    rejected = by_id.get(rejected_id)
+    if chosen is None or rejected is None or chosen.completion_id == rejected.completion_id:
+        raise DatasetValidationError(
+            f'{context}: DPO preference completion identifiers must identify distinct '
+            'scored completions'
+        )
+    if chosen.answer != sample.chosen or rejected.answer != sample.rejected:
+        raise DatasetValidationError(
+            f'{context}: DPO preference completion identifiers are inconsistent '
+            'with chosen and rejected'
+        )
+    return chosen, rejected, rubric
 
 
 def validate_dpo_preference(sample: DatasetSample) -> None:
     """Require a human-selected pair of distinct, teacher-scored completions."""
 
-    if not sample.chosen or not sample.rejected:
-        raise DatasetValidationError(
-            f'{sample.sample_id}: chosen and rejected are required for DPO'
-        )
-    if sample.chosen == sample.rejected:
-        raise DatasetValidationError(f'{sample.sample_id}: DPO preferences must be different')
-    if sample.rubric is None or not sample.completions:
-        raise DatasetValidationError(
-            f'{sample.sample_id}: DPO preferences must come from teacher-scored candidates'
-        )
-    candidates = [
-        item for item in sample.completions if item.answer in {sample.chosen, sample.rejected}
-    ]
-    if len(candidates) != 2 or {item.answer for item in candidates} != {
-        sample.chosen,
-        sample.rejected,
-    }:
-        raise DatasetValidationError(
-            f'{sample.sample_id}: DPO preferences must match distinct scored completions'
-        )
-    if sample.metadata.get('preference_source') != 'teacher_scored_candidates_human_selected':
-        raise DatasetValidationError(
-            f'{sample.sample_id}: DPO preference review provenance is required'
-        )
-    chosen = next(item for item in candidates if item.answer == sample.chosen)
-    rejected = next(item for item in candidates if item.answer == sample.rejected)
-    if (
-        sample.metadata.get('chosen_completion_id') != chosen.completion_id
-        or sample.metadata.get('rejected_completion_id') != rejected.completion_id
-    ):
-        raise DatasetValidationError(
-            f'{sample.sample_id}: DPO preference completion identifiers are inconsistent'
-        )
+    _resolve_dpo_preference(sample)
 
 
 def _checked_samples(
@@ -369,8 +1021,12 @@ def _checked_samples(
     require_approved: bool,
 ) -> list[DatasetSample]:
     checked = list(samples)
+    seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
+        if sample.sample_id in seen_sample_ids:
+            raise DatasetValidationError('sample_id values must be unique within an export')
+        seen_sample_ids.add(sample.sample_id)
     return checked
 
 
@@ -380,8 +1036,8 @@ def _render_output(sample: DatasetSample, include_think: bool) -> str:
     return sample.answer
 
 
-def _render_candidate(completion: CandidateCompletion) -> str:
-    if completion.think:
+def _render_candidate(completion: CandidateCompletion, include_think: bool) -> str:
+    if include_think and completion.think:
         return f'<think>{completion.think}</think>\n{completion.answer}'
     return completion.answer
 
@@ -403,7 +1059,7 @@ class SftAlpacaExporter:
                 'instruction': sample.instruction or '请依据给定证据和场景信息生成规范回答。',
                 'input': _join_input(sample),
                 'output': _render_output(sample, include_think),
-                'metadata': _metadata(sample, cls.schema_version),
+                'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
             for sample in records
         ]
@@ -436,7 +1092,7 @@ class SftShareGptExporter:
                 ]
                 + [{'from': 'human', 'value': _join_input(sample)}]
                 + [{'from': 'gpt', 'value': _render_output(sample, include_think)}],
-                'metadata': _metadata(sample, cls.schema_version),
+                'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
             for sample in records
         ]
@@ -449,7 +1105,7 @@ class SftShareGptExporter:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v6'
+    schema_version = 'grpo.parquet.v7'
 
     @classmethod
     def arrow_schema(cls, pa: Any) -> Any:
@@ -476,6 +1132,21 @@ class GrpoExporter:
                 ('reward', reward_type),
             ]
         )
+        locator_type = pa.struct(
+            [
+                ('kind', pa.string()),
+                ('block_start', pa.int64()),
+                ('block_end', pa.int64()),
+                ('char_start', pa.int64()),
+                ('char_end', pa.int64()),
+                ('page_start', pa.int64()),
+                ('page_end', pa.int64()),
+                ('section_path', pa.list_(pa.string())),
+                ('table_index', pa.int64()),
+                ('row_index', pa.int64()),
+                ('enrichment_model_ids', pa.list_(pa.string())),
+            ]
+        )
         evidence_type = pa.struct(
             [
                 ('kind', pa.string()),
@@ -484,7 +1155,7 @@ class GrpoExporter:
                 ('source_title', pa.string()),
                 ('page_start', pa.int64()),
                 ('page_end', pa.int64()),
-                ('source_locators_json', pa.string()),
+                ('source_locators', pa.list_(locator_type)),
                 ('field_path', pa.string()),
                 ('excerpt', pa.string()),
                 ('file_sha256', pa.string()),
@@ -494,6 +1165,13 @@ class GrpoExporter:
                 ('chunking_strategy_version', pa.string()),
                 ('enrichment_model_ids', pa.list_(pa.string())),
                 ('episode_source_ids', pa.list_(pa.string())),
+                ('relation_name', pa.string()),
+                ('source_node_uuid', pa.string()),
+                ('target_node_uuid', pa.string()),
+                ('author', pa.string()),
+                ('source_url', pa.string()),
+                ('authorization_note', pa.string()),
+                ('usage_note', pa.string()),
             ]
         )
         provenance_type = pa.struct(
@@ -518,6 +1196,7 @@ class GrpoExporter:
                 ('evidence_refs', pa.list_(evidence_type)),
                 ('provenance', provenance_type),
                 ('status', pa.string()),
+                ('review_reason', pa.string()),
             ],
             metadata={b'schema_version': cls.schema_version.encode('ascii')},
         )
@@ -527,6 +1206,7 @@ class GrpoExporter:
         cls,
         samples: Iterable[DatasetSample],
         *,
+        include_think: bool = True,
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
@@ -538,10 +1218,18 @@ class GrpoExporter:
                 raise DatasetValidationError(
                     f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
                 )
+            _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
+            _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
+            for completion in sample.completions:
+                _validate_completion_reward(
+                    sample,
+                    completion,
+                    context=f'{sample.sample_id} completion {completion.completion_id}',
+                )
             completions = [
                 {
                     'completion_id': completion.completion_id,
-                    'text': _render_candidate(completion),
+                    'text': _render_candidate(completion, include_think),
                     'reward': completion.reward.model_dump(mode='json'),
                 }
                 for completion in sample.completions
@@ -562,37 +1250,38 @@ class GrpoExporter:
                     'evidence_refs': [
                         {
                             **ref.model_dump(mode='json', exclude={'source_locators'}),
-                            'source_locators_json': json.dumps(
-                                [
-                                    locator.model_dump(mode='json')
-                                    for locator in ref.source_locators
-                                ],
-                                ensure_ascii=False,
-                                sort_keys=True,
-                                separators=(',', ':'),
-                            ),
+                            'source_locators': [
+                                locator.model_dump(mode='json') for locator in ref.source_locators
+                            ],
                         }
                         for ref in sample.evidence
                     ],
                     'provenance': provenance,
                     'status': sample.status.value,
+                    'review_reason': sample.review_reason,
                 }
             )
         return rows
 
     @classmethod
-    def to_parquet_bytes(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> bytes:
+    def to_parquet_bytes(
+        cls,
+        samples: Iterable[DatasetSample],
+        *,
+        include_think: bool = True,
+        require_approved: bool = True,
+    ) -> bytes:
         """Serialize GRPO rows to Parquet with a stable, typed nested schema."""
 
         try:
-            import pyarrow as pa
-            import pyarrow.parquet as parquet
+            import pyarrow as pa  # pyright: ignore[reportMissingImports]
+            import pyarrow.parquet as parquet  # pyright: ignore[reportMissingImports]
         except ImportError as exc:
             raise RuntimeError(
                 'GRPO Parquet export requires the optional pyarrow dependency'
             ) from exc
 
-        rows = cls.to_rows(samples, **kwargs)
+        rows = cls.to_rows(samples, include_think=include_think, require_approved=require_approved)
         schema = cls.arrow_schema(pa)
         table = pa.Table.from_pylist(rows, schema=schema)
         sink = pa.BufferOutputStream()
@@ -608,19 +1297,32 @@ class DpoExporter:
         cls,
         samples: Iterable[DatasetSample],
         *,
+        include_think: bool = True,
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
         result: list[dict[str, Any]] = []
         for sample in records:
-            validate_dpo_preference(sample)
+            chosen, rejected, rubric = _resolve_dpo_preference(sample)
+            metadata = _metadata(sample, cls.schema_version, include_think=include_think)
+            metadata['rubric'] = rubric.model_dump(mode='json')
+            metadata['rewards'] = [
+                {
+                    'completion_id': completion.completion_id,
+                    'total': completion.reward.total,
+                    'dimensions': dict(completion.reward.dimensions),
+                    'rationale': completion.reward.rationale,
+                    'reward_model_version': completion.reward.reward_model_version,
+                }
+                for completion in sample.completions
+            ]
             result.append(
                 {
                     'prompt': _join_input(sample),
-                    'chosen': sample.chosen,
-                    'rejected': sample.rejected,
+                    'chosen': _render_candidate(chosen, include_think),
+                    'rejected': _render_candidate(rejected, include_think),
                     'system': sample.instruction or None,
-                    'metadata': _metadata(sample, cls.schema_version),
+                    'metadata': metadata,
                 }
             )
         return result
@@ -638,15 +1340,42 @@ def _join_input(sample: DatasetSample) -> str:
     return sample.question
 
 
-def _metadata(sample: DatasetSample, schema_version: str) -> dict[str, Any]:
-    return {
-        **sample.metadata,
-        'sample_id': sample.sample_id,
-        'task_id': sample.task_id,
-        'scenario_id': sample.scenario_id,
-        'scenario_version': sample.scenario_version,
-        'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
-        'coverage_units': sample.coverage_units,
-        'provenance': sample.provenance.model_dump(mode='json'),
-        'schema_version': schema_version,
-    }
+THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})
+
+
+def _scrub_think_metadata(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _scrub_think_metadata(item)
+            for key, item in value.items()
+            if key not in THINK_METADATA_KEYS
+        }
+    if isinstance(value, list):
+        return [_scrub_think_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_think_metadata(item) for item in value)
+    return value
+
+
+def _metadata(
+    sample: DatasetSample, schema_version: str, *, include_think: bool = True
+) -> dict[str, Any]:
+    base_metadata: dict[str, Any] = (
+        {**sample.metadata} if include_think else _scrub_think_metadata(sample.metadata)
+    )
+    base_metadata.update(
+        {
+            'sample_id': sample.sample_id,
+            'task_id': sample.task_id,
+            'scenario_id': sample.scenario_id,
+            'scenario_version': sample.scenario_version,
+            'status': sample.status.value,
+            'include_think': include_think,
+            'review_reason': sample.review_reason,
+            'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
+            'coverage_units': sample.coverage_units,
+            'provenance': sample.provenance.model_dump(mode='json'),
+            'schema_version': schema_version,
+        }
+    )
+    return base_metadata
