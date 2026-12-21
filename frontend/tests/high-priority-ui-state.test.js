@@ -1,0 +1,365 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+
+let vite
+let buildDatasetExportRequest
+let buildDocumentUploadMetadata
+let buildSampleReviewUpdate
+let canSubmitGraphReview
+let canApproveSampleReview
+let clearSessionBrowserData
+let createEmptyPreferenceSelection
+let deriveExportFilterOptions
+let filterApprovedExportSamples
+let filterScopedDocuments
+let generationSnapshotPanelState
+let generationTemplatePanelState
+let getWorkspaceCapabilities
+let GraphReviewSourcePreview
+let isSelectedSampleDetailReady
+let pageNumbersForEvidence
+let selectCurrentExportPreview
+let shouldRenderGraphReviewDialog
+
+before(async () => {
+  vite = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    appType: 'custom',
+    logLevel: 'error',
+    plugins: [{
+      name: 'high-priority-ui-test-entrypoint',
+      enforce: 'pre',
+      transform(code, id) {
+        return id.endsWith('/src/main.jsx')
+          ? code.replace("createRoot(document.getElementById('app')).render(<App />)", '')
+          : undefined
+      },
+    }],
+    server: { middlewareMode: true, watch: null },
+    ssr: { noExternal: ['@openuidev/react-ui'] },
+  })
+  const main = await vite.ssrLoadModule('/src/main.jsx')
+  ;({
+    buildDatasetExportRequest,
+    buildDocumentUploadMetadata,
+    buildSampleReviewUpdate,
+    canSubmitGraphReview,
+    clearSessionBrowserData,
+    createEmptyPreferenceSelection,
+    deriveExportFilterOptions,
+    filterApprovedExportSamples,
+    filterScopedDocuments,
+    generationSnapshotPanelState,
+    generationTemplatePanelState,
+    getWorkspaceCapabilities,
+    GraphReviewSourcePreview,
+    isSelectedSampleDetailReady,
+    pageNumbersForEvidence,
+    selectCurrentExportPreview,
+    shouldRenderGraphReviewDialog,
+  } = main)
+})
+
+after(async () => {
+  await vite?.close()
+})
+
+test('role capabilities exactly match document, scoring, review, and export routes', () => {
+  assert.equal(typeof getWorkspaceCapabilities, 'function')
+  const readOnly = getWorkspaceCapabilities(['read_only'])
+  assert.deepEqual(readOnly, {
+    documentWrites: false,
+    teacherScoring: false,
+    sampleReview: false,
+    graphReview: false,
+    graphProfileWrites: false,
+    exportPreview: false,
+    exportDownload: false,
+    exportRevoke: false,
+  })
+
+  const reviewer = getWorkspaceCapabilities(['reviewer'])
+  assert.equal(reviewer.sampleReview, true)
+  assert.equal(reviewer.graphReview, true)
+  assert.equal(reviewer.documentWrites, false)
+  assert.equal(reviewer.teacherScoring, false)
+  assert.equal(reviewer.exportPreview, false)
+  assert.equal(reviewer.exportDownload, false)
+
+  for (const role of ['data_preparer']) {
+    const capabilities = getWorkspaceCapabilities([role])
+    assert.equal(capabilities.documentWrites, true)
+    assert.equal(capabilities.teacherScoring, true)
+    assert.equal(capabilities.exportPreview, true)
+    assert.equal(capabilities.exportDownload, true)
+    assert.equal(capabilities.sampleReview, false)
+    assert.equal(capabilities.graphReview, false)
+    assert.equal(capabilities.graphProfileWrites, false)
+    assert.equal(capabilities.exportRevoke, false)
+  }
+
+  for (const role of ['data_admin', 'system_admin']) {
+    const capabilities = getWorkspaceCapabilities([role])
+    assert.equal(capabilities.documentWrites, true)
+    assert.equal(capabilities.teacherScoring, true)
+    assert.equal(capabilities.exportPreview, true)
+    assert.equal(capabilities.exportDownload, true)
+    assert.equal(capabilities.exportRevoke, true)
+    assert.equal(capabilities.sampleReview, true)
+    assert.equal(capabilities.graphReview, true)
+    assert.equal(capabilities.graphProfileWrites, true)
+  }
+
+  const combined = getWorkspaceCapabilities(['read_only', 'reviewer', 'data_preparer'])
+  assert.equal(combined.sampleReview, true)
+  assert.equal(combined.documentWrites, true)
+  assert.equal(combined.exportRevoke, false)
+})
+
+test('new sample details default both DPO selectors to no selection', () => {
+  assert.equal(typeof createEmptyPreferenceSelection, 'function')
+  assert.deepEqual(createEmptyPreferenceSelection(), { chosen: '', rejected: '' })
+})
+
+test('approval defaults to no DPO pair and only submits an explicit distinct choice with reason', () => {
+  assert.equal(typeof buildSampleReviewUpdate, 'function')
+  const completions = [
+    { completion_id: 'candidate-a', answer: 'answer A' },
+    { completion_id: 'candidate-b', answer: 'answer B' },
+    { completion_id: 'candidate-c', answer: 'answer A' },
+  ]
+
+  assert.deepEqual(buildSampleReviewUpdate({
+    status: 'approved', reason: '', chosen: '', rejected: '', completions,
+  }), { status: 'approved' })
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved', reason: '', chosen: 'candidate-a', rejected: '', completions,
+  }), /chosen.*rejected|两个|两个不同/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved', reason: '', chosen: 'candidate-a', rejected: 'candidate-a', completions,
+  }), /不同/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved', reason: '', chosen: 'candidate-a', rejected: 'candidate-c', completions,
+  }), /不同/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved', reason: '', chosen: 'missing', rejected: 'candidate-b', completions,
+  }), /已评分候选/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved', reason: ' ', chosen: 'candidate-b', rejected: 'candidate-a', completions,
+  }), /原因/)
+  assert.deepEqual(buildSampleReviewUpdate({
+    status: 'approved',
+    reason: '  答案 B 更完整  ',
+    chosen: 'candidate-b',
+    rejected: 'candidate-a',
+    completions,
+  }), {
+    status: 'approved',
+    reason: '答案 B 更完整',
+    chosen: 'answer B',
+    rejected: 'answer A',
+  })
+})
+
+test('rejection keeps its reason and never inherits an incomplete preference pair', () => {
+  assert.equal(typeof buildSampleReviewUpdate, 'function')
+  assert.deepEqual(buildSampleReviewUpdate({
+    status: 'rejected',
+    reason: '  evidence is insufficient  ',
+    chosen: 'candidate-a',
+    rejected: '',
+    completions: [{ completion_id: 'candidate-a', answer: 'answer A' }],
+  }), { status: 'rejected', reason: 'evidence is insufficient' })
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'rejected', reason: ' ', chosen: '', rejected: '', completions: [],
+  }), /原因/)
+})
+
+test('stale sample details are unusable during selection changes, loading, and failures', () => {
+  assert.equal(typeof isSelectedSampleDetailReady, 'function')
+  const oldSample = { sample_id: 'sample-old' }
+  assert.equal(isSelectedSampleDetailReady(oldSample, 'sample-new', { loading: false, error: '' }), false)
+  assert.equal(isSelectedSampleDetailReady(oldSample, 'sample-old', { loading: true, error: '' }), false)
+  assert.equal(isSelectedSampleDetailReady(oldSample, 'sample-old', { loading: false, error: 'failed' }), false)
+  assert.equal(isSelectedSampleDetailReady(null, 'sample-old', { loading: false, error: '' }), false)
+  assert.equal(isSelectedSampleDetailReady(oldSample, 'sample-old', { loading: false, error: '' }), true)
+})
+
+test('graph evidence dialog belongs to documents and source previews gate verdict submission', () => {
+  assert.equal(typeof shouldRenderGraphReviewDialog, 'function')
+  assert.equal(typeof canSubmitGraphReview, 'function')
+  const relation = { uuid: 'edge-1' }
+  assert.equal(shouldRenderGraphReviewDialog('documents', relation), true)
+  assert.equal(shouldRenderGraphReviewDialog('exports', relation), false)
+  assert.equal(shouldRenderGraphReviewDialog('documents', null), false)
+
+  const evidence = [{ episode_id: 'episode-1', document_id: 'doc-1', page_start: 4, page_end: 5 }]
+  assert.equal(canSubmitGraphReview({
+    saving: false,
+    evidenceState: { loading: false, error: '' },
+    sourceStates: { 'episode-1': { loading: true, error: '' } },
+    evidence,
+  }), false)
+  assert.equal(canSubmitGraphReview({
+    saving: false,
+    evidenceState: { loading: false, error: '' },
+    sourceStates: { 'episode-1': { loading: false, error: 'image unavailable' } },
+    evidence,
+  }), false)
+  assert.equal(canSubmitGraphReview({
+    saving: false,
+    evidenceState: { loading: false, error: '' },
+    sourceStates: { 'episode-1': { loading: false, error: '' } },
+    evidence,
+  }), true)
+  assert.equal(canSubmitGraphReview({
+    saving: true,
+    evidenceState: { loading: false, error: '' },
+    sourceStates: { 'episode-1': { loading: false, error: '' } },
+    evidence,
+  }), false)
+})
+
+test('PDF source pages and locators render inline in the evidence dialog component', () => {
+  assert.equal(typeof GraphReviewSourcePreview, 'function')
+  assert.equal(typeof pageNumbersForEvidence, 'function')
+  const evidence = {
+    episode_id: 'episode-1',
+    document_id: 'doc-1',
+    source_title: 'Field manual',
+    page_start: 4,
+    page_end: 6,
+    source_locators: [{ block_start: 8, block_end: 9 }],
+    usage_note: 'Internal evaluation only.',
+    excerpt: 'source excerpt',
+  }
+  assert.deepEqual(pageNumbersForEvidence(evidence), [4, 5, 6])
+  assert.deepEqual(pageNumbersForEvidence({ episode_id: 'episode-2', document_id: 'doc-2' }), [])
+
+  const html = renderToStaticMarkup(React.createElement(GraphReviewSourcePreview, {
+    evidence,
+    onLoadPageImage: async () => { throw new Error('not run during SSR') },
+    onStateChange: () => {},
+  }))
+  assert.match(html, /原始页面核对/)
+  assert.match(html, /第 4 页/)
+  assert.match(html, /块 9-10/)
+  assert.match(html, /source excerpt/)
+  assert.match(html, /用途说明：Internal evaluation only\./)
+  assert.match(html, /复核保存前请对照原始页面与来源定位/)
+})
+
+test('template failures are errors with retry state rather than empty or loading results', () => {
+  assert.equal(typeof generationTemplatePanelState, 'function')
+  assert.equal(generationTemplatePanelState({ loading: true, error: '' }, []), 'loading')
+  assert.equal(generationTemplatePanelState({ loading: false, error: 'network down' }, []), 'error')
+  assert.equal(generationTemplatePanelState({ loading: false, error: '' }, []), 'empty')
+  assert.equal(generationTemplatePanelState({ loading: false, error: '' }, [{}]), 'ready')
+})
+
+test('snapshot failures have their own error state instead of a perpetual loading placeholder', () => {
+  assert.equal(typeof generationSnapshotPanelState, 'function')
+  const result = { task_id: 'task-1', snapshot: null }
+  assert.equal(generationSnapshotPanelState(result, { loading: true, error: '' }), 'loading')
+  assert.equal(generationSnapshotPanelState(result, { loading: false, error: 'snapshot denied' }), 'error')
+  assert.equal(generationSnapshotPanelState(result, { loading: false, error: '' }), 'idle')
+  assert.equal(generationSnapshotPanelState({ ...result, snapshot: { snapshot_version: 3 } }, { loading: false, error: '' }), 'ready')
+})
+
+test('export filters include graph_scopes and invalidate previews when scopes change', () => {
+  const samples = [
+    {
+      sample_id: 'sample-a', task_id: 'task-a', scenario_id: 'scenario-a', scenario_version: '1',
+      status: 'approved', coverage_units: [], evidence: [],
+      metadata: { graph_scope: 'scope-a' },
+    },
+    {
+      sample_id: 'sample-b', task_id: 'task-a', scenario_id: 'scenario-a', scenario_version: '1',
+      status: 'approved', coverage_units: [], evidence: [],
+      metadata: { graph_scope: 'scope-b' },
+    },
+  ]
+  const documents = [
+    { document_id: 'doc-a', corpus_id: 'corpus-a', group_id: 'scope-a' },
+    { document_id: 'doc-c', corpus_id: 'corpus-c', group_id: 'scope-c' },
+  ]
+  assert.deepEqual(
+    deriveExportFilterOptions(samples, documents, ['scope-a', 'scope-b']).graphScopes,
+    ['scope-a', 'scope-b', 'scope-c'],
+  )
+
+  const baseFilters = {
+    format: 'alpaca', includeThink: true, taskId: '', sampleIds: [],
+    scenarioSnapshotKey: '', coverageUnits: [], corpusIds: [], graphScopes: ['scope-a'],
+  }
+  const baseRequest = buildDatasetExportRequest(baseFilters)
+  assert.deepEqual(baseRequest.graph_scopes, ['scope-a'])
+  const preview = { requestKey: JSON.stringify(baseRequest), eligible_sample_count: 1 }
+  const changedRequest = buildDatasetExportRequest({ ...baseFilters, graphScopes: ['scope-b'] })
+  assert.notEqual(JSON.stringify(changedRequest), JSON.stringify(baseRequest))
+  assert.equal(selectCurrentExportPreview(preview, changedRequest), null)
+  assert.deepEqual(filterApprovedExportSamples(samples, baseRequest, documents), [samples[0]])
+  assert.deepEqual(filterApprovedExportSamples(samples, changedRequest, documents), [samples[1]])
+})
+
+test('session browser cleanup removes both tracked tasks and the bearer token', () => {
+  assert.equal(typeof clearSessionBrowserData, 'function')
+  const values = new Map([
+    ['graphitiBusinessJobs', '[{"job_id":"private-job"}]'],
+    ['graphitiBusinessToken', 'private-token'],
+    ['unrelatedPreference', 'keep'],
+  ])
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    removeItem: (key) => values.delete(key),
+  }
+  clearSessionBrowserData(storage, storage)
+  assert.equal(values.has('graphitiBusinessJobs'), false)
+  assert.equal(values.has('graphitiBusinessToken'), false)
+  assert.equal(values.get('unrelatedPreference'), 'keep')
+})
+
+test('document upload metadata includes optional usage_note and trims provided values', () => {
+  assert.equal(typeof buildDocumentUploadMetadata, 'function')
+  const values = new Map([
+    ['title', '  Field manual  '],
+    ['author', ' Staff college '],
+    ['source_url', ' https://sources.example/book '],
+    ['authorization_note', ' Authorized for offline training. '],
+    ['usage_note', ' Evaluation only. '],
+    ['corpus_id', ' books '],
+    ['group_id', ' books-graph '],
+    ['chunk_min_characters', '800'],
+    ['chunk_max_characters', '4000'],
+    ['chunk_overlap_characters', '400'],
+  ])
+  const metadata = buildDocumentUploadMetadata({ get: (key) => values.get(key) ?? null })
+  assert.equal(metadata.usage_note, 'Evaluation only.')
+  assert.equal(metadata.authorization_note, 'Authorized for offline training.')
+  assert.equal(metadata.title, 'Field manual')
+  assert.equal(buildDocumentUploadMetadata({ get: () => null }).usage_note, '')
+})
+
+test('filters documents to the selected corpus and assigned workspace scopes', () => {
+  assert.equal(typeof filterScopedDocuments, 'function')
+  const documents = [
+    { document_id: 'doc-a', corpus_id: 'corpus-a', group_id: 'graph-a' },
+    { document_id: 'doc-b', corpus_id: 'corpus-b', group_id: 'graph-a' },
+    { document_id: 'doc-c', corpus_id: 'corpus-a', group_id: 'graph-c' },
+  ]
+  const preparer = {
+    roles: ['data_preparer'],
+    corpus_ids: ['corpus-a'],
+    graph_scopes: ['graph-a'],
+  }
+  assert.deepEqual(filterScopedDocuments(documents, preparer), [documents[0]])
+  assert.deepEqual(filterScopedDocuments(documents, preparer, 'corpus-b'), [])
+  assert.deepEqual(
+    filterScopedDocuments(documents, { roles: ['data_admin'], corpus_ids: null, graph_scopes: null }),
+    documents,
+  )
+  assert.deepEqual(filterScopedDocuments(documents, null, 'corpus-a'), [documents[0], documents[2]])
+})

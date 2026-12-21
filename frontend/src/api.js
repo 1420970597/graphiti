@@ -94,6 +94,9 @@ export const scenariosApi = {
   getSnapshot(scenarioId, version) {
     return request(`/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${version}`)
   },
+  getInstantiation(scenarioId, version) {
+    return request(`/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${version}/instantiation`)
+  },
 }
 
 export const generationApi = {
@@ -272,6 +275,18 @@ export const documentsApi = {
   },
   get(documentId) {
     return request(`/documents/${encodeURIComponent(documentId)}`)
+  },
+  getExportPolicy(documentId) {
+    return request(`/documents/${encodeURIComponent(documentId)}/export-policy`)
+  },
+  updateExportPolicy(documentId, values) {
+    return request(`/documents/${encodeURIComponent(documentId)}/export-policy`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        export_enabled: values.export_enabled,
+        reason: values.reason,
+      }),
+    })
   },
   getChunks(documentId, chunkIds) {
     return request(`/documents/${encodeURIComponent(documentId)}/chunks/lookup`, {

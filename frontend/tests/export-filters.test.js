@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { createServer } from 'vite'
+
+let vite
+let buildDatasetExportRequest
+let deriveExportFilterOptions
+let filterApprovedExportSamples
+let makeExportScenarioSnapshotKey
+let selectCurrentExportPreview
+
+before(async () => {
+  vite = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    appType: 'custom',
+    logLevel: 'error',
+    plugins: [{
+      name: 'export-filter-test-entrypoint',
+      enforce: 'pre',
+      transform(code, id) {
+        return id.endsWith('/src/main.jsx')
+          ? code.replace("createRoot(document.getElementById('app')).render(<App />)", '')
+          : undefined
+      },
+    }],
+    server: { middlewareMode: true, watch: null },
+    ssr: { noExternal: ['@openuidev/react-ui'] },
+  })
+  const main = await vite.ssrLoadModule('/src/main.jsx')
+  ;({
+    buildDatasetExportRequest,
+    deriveExportFilterOptions,
+    filterApprovedExportSamples,
+    makeExportScenarioSnapshotKey,
+    selectCurrentExportPreview,
+  } = main)
+})
+
+after(async () => {
+  await vite?.close()
+})
+
+const samples = [
+  {
+    sample_id: 'sample-b', task_id: 'task-b', scenario_id: 'scenario-b',
+    scenario_version: '2', status: 'approved', coverage_units: ['entity', 'shared'],
+    evidence: [{ kind: 'episode', document_id: 'doc-b' }],
+  },
+  {
+    sample_id: 'sample-a', task_id: 'task-a', scenario_id: 'scenario-a',
+    scenario_version: '1', status: 'approved', coverage_units: ['shared'],
+    evidence: [{ kind: 'episode', document_id: 'doc-a' }],
+  },
+  {
+    sample_id: 'sample-draft', task_id: 'task-draft', scenario_id: 'scenario-draft',
+    scenario_version: '4', status: 'draft', coverage_units: ['draft-only'],
+    evidence: [{ kind: 'episode', document_id: 'doc-b' }],
+  },
+]
+
+const documents = [
+  { document_id: 'doc-a', corpus_id: 'corpus-a' },
+  { document_id: 'doc-b', corpus_id: 'corpus-b' },
+]
+
+test('derives task, sample, scenario snapshot, and coverage options only from approved records', () => {
+  assert.equal(typeof deriveExportFilterOptions, 'function')
+  assert.deepEqual(deriveExportFilterOptions(samples, documents), {
+    tasks: ['task-a', 'task-b'],
+    sampleIds: ['sample-a', 'sample-b'],
+    scenarioSnapshots: [
+      { value: JSON.stringify(['scenario-a', '1']), label: 'scenario-a · v1' },
+      { value: JSON.stringify(['scenario-b', '2']), label: 'scenario-b · v2' },
+    ],
+    coverageUnits: ['entity', 'shared'],
+    corpusIds: ['corpus-a', 'corpus-b'],
+  })
+})
+
+test('maps every export control to the server request without adding a status override', () => {
+  const scenarioSnapshotKey = JSON.stringify(['scenario:compound', '7'])
+  const request = buildDatasetExportRequest({
+    format: 'alpaca',
+    includeThink: false,
+    taskId: 'task-a',
+    sampleIds: ['sample-b', 'sample-a'],
+    scenarioSnapshotKey,
+    coverageUnits: ['shared'],
+    corpusIds: ['corpus-a', 'corpus-b'],
+  })
+
+  assert.deepEqual(request, {
+    format: 'alpaca',
+    task_id: 'task-a',
+    include_think: false,
+    sample_ids: ['sample-b', 'sample-a'],
+    scenario_id: 'scenario:compound',
+    scenario_snapshot_version: 7,
+    coverage_units: ['shared'],
+    corpus_ids: ['corpus-a', 'corpus-b'],
+  })
+  assert.equal('status' in request, false)
+  assert.equal(makeExportScenarioSnapshotKey('scenario:compound', '7'), scenarioSnapshotKey)
+})
+
+test('counts only approved samples that match all filters including evidence corpus', () => {
+  const request = {
+    format: 'alpaca',
+    task_id: 'task-a',
+    include_think: true,
+    sample_ids: ['sample-a'],
+    scenario_id: 'scenario-a',
+    scenario_snapshot_version: 1,
+    coverage_units: ['shared'],
+    corpus_ids: ['corpus-a'],
+  }
+
+  assert.deepEqual(filterApprovedExportSamples(samples, request, documents), [samples[1]])
+  assert.deepEqual(filterApprovedExportSamples(samples, {
+    ...request,
+    task_id: 'task-draft', sample_ids: ['sample-draft'], scenario_id: 'scenario-draft',
+    scenario_snapshot_version: 4, coverage_units: ['draft-only'], corpus_ids: ['corpus-b'],
+  }, documents), [])
+})
+
+test('selects a whole mixed-corpus sample when any evidence belongs to the selected corpus', () => {
+  const mixedSample = {
+    sample_id: 'sample-mixed', task_id: 'task-a', scenario_id: 'scenario-a',
+    scenario_version: '1', status: 'approved', coverage_units: ['shared'],
+    evidence: [
+      { kind: 'episode', document_id: 'doc-a' },
+      { kind: 'graph_edge', document_id: 'doc-b', source_id: 'edge-b' },
+    ],
+  }
+  const request = buildDatasetExportRequest({
+    format: 'alpaca', includeThink: true, taskId: '', sampleIds: [],
+    scenarioSnapshotKey: '', coverageUnits: [], corpusIds: ['corpus-b'],
+  })
+  const selected = filterApprovedExportSamples([mixedSample], request, documents)
+  assert.deepEqual(selected, [mixedSample])
+  assert.equal(selected[0].evidence.length, 2)
+})
+
+test('invalidates a completed preflight for every filter change', () => {
+  const filters = {
+    format: 'alpaca', includeThink: true, taskId: '', sampleIds: [],
+    scenarioSnapshotKey: '', coverageUnits: [], corpusIds: [],
+  }
+  const baseRequest = buildDatasetExportRequest(filters)
+  const preview = { requestKey: JSON.stringify(baseRequest), eligible_sample_count: 1 }
+
+  assert.equal(selectCurrentExportPreview(preview, baseRequest), preview)
+  for (const change of [
+    { format: 'grpo' },
+    { includeThink: false },
+    { taskId: 'task-a' },
+    { sampleIds: ['sample-a'] },
+    { scenarioSnapshotKey: JSON.stringify(['scenario-a', '1']) },
+    { coverageUnits: ['shared'] },
+    { corpusIds: ['corpus-a'] },
+  ]) {
+    const changedRequest = buildDatasetExportRequest({ ...filters, ...change })
+    assert.notEqual(JSON.stringify(changedRequest), JSON.stringify(baseRequest))
+    assert.equal(selectCurrentExportPreview(preview, changedRequest), null)
+  }
+})
+
+test('rejects malformed scenario snapshot controls instead of widening the export', () => {
+  assert.throws(() => buildDatasetExportRequest({
+    format: 'alpaca', includeThink: true, taskId: '', sampleIds: [],
+    scenarioSnapshotKey: 'not-json', coverageUnits: [], corpusIds: [],
+  }), SyntaxError)
+})

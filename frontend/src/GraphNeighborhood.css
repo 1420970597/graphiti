@@ -1,0 +1,57 @@
+.graph-neighborhood { display: grid; min-width: 0; gap: 10px; }
+.graph-neighborhood-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.graph-neighborhood-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; color: #586669; font-size: 11px; line-height: 1.45; }
+.graph-neighborhood-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.graph-neighborhood-workspace { display: grid; min-width: 0; grid-template-columns: minmax(0, 1.55fr) minmax(270px, .85fr); align-items: start; gap: 12px; }
+.graph-neighborhood-canvas-column { display: grid; min-width: 0; gap: 6px; }
+.graph-neighborhood-canvas { width: 100%; min-width: 0; height: clamp(320px, 48vh, 500px); }
+.graph-neighborhood-caveat { margin: 0; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.graph-neighborhood-panel { display: grid; min-width: 0; gap: 10px; }
+.graph-neighborhood-block { display: grid; min-width: 0; gap: 7px; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfb; }
+.graph-neighborhood-block-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; }
+.graph-neighborhood-block-heading h3 { margin: 0; font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.graph-neighborhood-hint, .graph-neighborhood-empty { margin: 0; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.graph-neighborhood-empty { padding: 4px 0; }
+.graph-neighborhood-entity-list, .graph-neighborhood-document-list, .graph-neighborhood-related-list { display: grid; min-width: 0; gap: 5px; overflow: auto; overscroll-behavior: contain; padding-right: 2px; }
+.graph-neighborhood-entity-list, .graph-neighborhood-document-list { max-height: 230px; }
+.graph-neighborhood-related-list { max-height: 260px; }
+.graph-neighborhood .graph-neighborhood-entity-button,
+.graph-neighborhood .graph-neighborhood-document-button,
+.graph-neighborhood .graph-neighborhood-relation-button { display: grid; width: 100%; min-width: 0; height: auto; justify-items: start; gap: 3px; padding: 8px 9px; border-color: var(--line); border-radius: 5px; background: #fff; color: var(--ink); font: inherit; line-height: 1.4; text-align: left; white-space: normal; box-shadow: none; }
+.graph-neighborhood .graph-neighborhood-entity-button:hover,
+.graph-neighborhood .graph-neighborhood-document-button:hover,
+.graph-neighborhood .graph-neighborhood-relation-button:hover { border-color: #90b9ac; background: #f5f9f7; box-shadow: none; }
+.graph-neighborhood .graph-neighborhood-entity-button.is-selected,
+.graph-neighborhood .graph-neighborhood-document-button.is-selected,
+.graph-neighborhood .graph-neighborhood-relation-button.is-selected { border-color: var(--teal); background: #e6f2ed; box-shadow: inset 3px 0 var(--teal); }
+.graph-neighborhood .graph-neighborhood-entity-button:focus-visible,
+.graph-neighborhood .graph-neighborhood-document-button:focus-visible,
+.graph-neighborhood .graph-neighborhood-relation-button:focus-visible,
+.graph-neighborhood-actions button:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.graph-neighborhood-entity-name, .graph-neighborhood-document-title { color: #24423f; font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.graph-neighborhood-entity-meta, .graph-neighborhood-document-meta, .graph-neighborhood-document-id { color: #586669; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-neighborhood-document-id { color: #6b7b7d; font-size: 10px; }
+.graph-neighborhood-related-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 3px; padding-top: 8px; border-top: 1px solid var(--line); }
+.graph-neighborhood-related-heading h4 { margin: 0; color: #3f5254; font-size: 11px; font-weight: 650; }
+.graph-neighborhood-related-heading span { color: #586669; font-size: 11px; }
+.graph-neighborhood-relation-button strong { color: #086c65; font-size: 11px; overflow-wrap: anywhere; }
+.graph-neighborhood-relation-button span, .graph-neighborhood-relation-button small { color: #4f5e61; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-neighborhood-relation-button small { color: #667477; }
+
+@media (max-width: 900px) {
+  .graph-neighborhood-workspace { grid-template-columns: minmax(0, 1fr); }
+  .graph-neighborhood-canvas { height: 320px; }
+  .graph-neighborhood-entity-list, .graph-neighborhood-document-list, .graph-neighborhood-related-list { max-height: 210px; }
+}
+
+@media (max-width: 520px) {
+  .graph-neighborhood-toolbar { align-items: stretch; }
+  .graph-neighborhood-legend { width: 100%; }
+  .graph-neighborhood-actions { width: 100%; }
+  .graph-neighborhood-actions > button { flex: 1 1 0; justify-content: center; }
+  .graph-neighborhood-canvas { height: 260px; }
+  .graph-neighborhood-block { padding: 8px; }
+  .graph-neighborhood .graph-neighborhood-entity-button,
+  .graph-neighborhood .graph-neighborhood-document-button,
+  .graph-neighborhood .graph-neighborhood-relation-button { padding: 8px; }
+}
