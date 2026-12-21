@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -657,6 +659,36 @@ def compare_pdf_directory(
     )
 
 
+@contextmanager
+def _isolated_cli_output() -> Iterator[None]:
+    """Discard parser diagnostics so CLI stdout contains only sanitized JSON."""
+
+    try:
+        import pymupdf
+    except ImportError:
+        pymupdf_module: Any = None
+    else:
+        pymupdf_module = pymupdf
+    saved_streams: list[tuple[str, Any]] = []
+    if pymupdf_module is not None:
+        for attribute in ('_g_out_message', '_g_out_log'):
+            if hasattr(pymupdf_module, attribute):
+                saved_streams.append((attribute, getattr(pymupdf_module, attribute)))
+    with open(os.devnull, 'w', encoding='utf-8') as sink:
+        try:
+            if pymupdf_module is not None:
+                for setter_name in ('set_messages', 'set_log'):
+                    setter = getattr(pymupdf_module, setter_name, None)
+                    if callable(setter):
+                        setter(stream=sink)
+            with redirect_stdout(sink), redirect_stderr(sink):
+                yield
+        finally:
+            if pymupdf_module is not None:
+                for attribute, previous in saved_streams:
+                    setattr(pymupdf_module, attribute, previous)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pdf_directory', type=Path)
@@ -667,13 +699,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        report = compare_pdf_directory(
-            args.pdf_directory,
-            min_characters=args.min_characters,
-            max_characters=args.max_characters,
-            overlap_characters=args.overlap_characters,
-            parser_version=DEFAULT_PARSER_VERSION,
-        )
+        with _isolated_cli_output():
+            report = compare_pdf_directory(
+                args.pdf_directory,
+                min_characters=args.min_characters,
+                max_characters=args.max_characters,
+                overlap_characters=args.overlap_characters,
+                parser_version=DEFAULT_PARSER_VERSION,
+            )
     except Exception as error:  # noqa: BLE001 - never print paths or error messages
         print(f'compare_chunk_profiles: {type(error).__name__}', file=sys.stderr)
         return 2

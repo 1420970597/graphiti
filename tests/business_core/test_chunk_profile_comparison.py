@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -1091,3 +1092,167 @@ def test_cli_sanitizes_read_failure_and_continues_other_pdfs(
     assert 'b-good' not in captured.out
     assert '/secret/body' not in captured.out
     assert str(tmp_path) not in captured.out
+
+
+def test_cli_discards_parser_stdout_and_stderr_on_success(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf_path = tmp_path / 'private-success-book.pdf'
+    pdf_path.write_bytes(b'%PDF-chatty-success')
+    stdout_marker = 'PARSER_STDOUT_SECRET /private/success/path'
+    stderr_marker = 'PARSER_STDERR_SECRET original-success-text'
+
+    class ChattyParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            del pdf_bytes
+            print(stdout_marker)
+            print(stderr_marker, file=sys.stderr)
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='正文。',
+                    image_status='not_applicable',
+                )
+            ]
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            del pdf_bytes
+            print(stdout_marker)
+            print(stderr_marker, file=sys.stderr)
+            return 1
+
+    stdout_before = sys.stdout
+    stderr_before = sys.stderr
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', ChattyParser)
+    exit_code = comparison.main([str(tmp_path)])
+
+    assert sys.stdout is stdout_before
+    assert sys.stderr is stderr_before
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert captured.err == ''
+    report = json.loads(captured.out)
+    assert report['report_kind'] == comparison.REPORT_KIND
+    assert report['document_count'] == 1
+    assert report['documents'][0]['status'] == 'ok'
+    assert stdout_marker not in captured.out
+    assert stderr_marker not in captured.out
+    assert captured.out.startswith('{')
+
+
+def test_cli_discards_parser_stdout_and_stderr_before_reporting_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf_path = tmp_path / 'private-failure-book.pdf'
+    pdf_bytes = b'%PDF-chatty-failure'
+    pdf_path.write_bytes(pdf_bytes)
+    stdout_marker = 'PARSER_STDOUT_SECRET /private/failure/path'
+    stderr_marker = 'PARSER_STDERR_SECRET original-failure-text'
+
+    class FailingChattyParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            del pdf_bytes, document_id
+            print(stdout_marker)
+            print(stderr_marker, file=sys.stderr)
+            raise ValueError(f'{pdf_path} {stdout_marker}')
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            del pdf_bytes
+            return 1
+
+    stdout_before = sys.stdout
+    stderr_before = sys.stderr
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', FailingChattyParser)
+    exit_code = comparison.main([str(tmp_path)])
+
+    assert sys.stdout is stdout_before
+    assert sys.stderr is stderr_before
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.err == ''
+    report = json.loads(captured.out)
+    assert report['documents'][0] == {
+        'status': 'failed',
+        'file_sha256': sha256_bytes(pdf_bytes),
+        'error_type': 'ValueError',
+    }
+    assert report['totals']['failed_document_count'] == 1
+    assert stdout_marker not in captured.out
+    assert stderr_marker not in captured.out
+    assert str(tmp_path) not in captured.out
+    assert captured.out.startswith('{')
+
+
+def test_cli_isolates_pymupdf_messages_and_restores_destinations(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pymupdf = pytest.importorskip('pymupdf')
+    (tmp_path / 'private-layers.pdf').write_bytes(b'%PDF-layer-test')
+    message_marker = 'MUPDF_MESSAGE_SECRET /private/layers.pdf'
+    log_marker = 'MUPDF_LOG_SECRET original-layer-text'
+    captured_stdout = sys.stdout
+    monkeypatch.setattr(pymupdf, '_g_out_message', captured_stdout)
+    monkeypatch.setattr(pymupdf, '_g_out_log', captured_stdout)
+
+    class PymupdfChattyParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            del pdf_bytes
+            pymupdf.message(message_marker)
+            pymupdf.log(log_marker)
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='正文。',
+                    image_status='not_applicable',
+                )
+            ]
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            del pdf_bytes
+            return 1
+
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', PymupdfChattyParser)
+    exit_code = comparison.main([str(tmp_path)])
+
+    assert exit_code == 0
+    assert pymupdf._g_out_message is captured_stdout
+    assert pymupdf._g_out_log is captured_stdout
+    captured = capsys.readouterr()
+    assert captured.err == ''
+    report = json.loads(captured.out)
+    assert report['documents'][0]['status'] == 'ok'
+    assert message_marker not in captured.out
+    assert log_marker not in captured.out
+    assert captured.out.startswith('{')
+
+
+def test_cli_restores_streams_when_comparison_raises(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pymupdf = pytest.importorskip('pymupdf')
+    (tmp_path / 'private-init-failure.pdf').write_bytes(b'%PDF-init-failure')
+    captured_stdout = sys.stdout
+    monkeypatch.setattr(pymupdf, '_g_out_message', captured_stdout)
+    monkeypatch.setattr(pymupdf, '_g_out_log', captured_stdout)
+
+    class FailingInitParser:
+        def __init__(self) -> None:
+            print('PARSER_INIT_STDOUT_SECRET /private/init')
+            print('PARSER_INIT_STDERR_SECRET', file=sys.stderr)
+            raise RuntimeError(f'{tmp_path} /private/init')
+
+    stdout_before = sys.stdout
+    stderr_before = sys.stderr
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', FailingInitParser)
+    exit_code = comparison.main([str(tmp_path)])
+
+    assert sys.stdout is stdout_before
+    assert sys.stderr is stderr_before
+    assert pymupdf._g_out_message is captured_stdout
+    assert pymupdf._g_out_log is captured_stdout
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.out == ''
+    assert captured.err == 'compare_chunk_profiles: RuntimeError\n'
