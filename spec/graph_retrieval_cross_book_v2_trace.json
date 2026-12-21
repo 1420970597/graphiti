@@ -1,0 +1,280 @@
+{
+  "schema_version": "1",
+  "trace_id": "cross-book-v2-trace-1221",
+  "evaluation_type": "offline_structural_evidence_baseline_without_gold_labels",
+  "source_verification": {
+    "report_kind": "isolated_real_two_book_verification",
+    "task": "cross-book-final-1221",
+    "status": "passed",
+    "checks_total": 20,
+    "checks_passed": 20,
+    "business_code_failures": 0,
+    "failed_checks": 0,
+    "failures": 0
+  },
+  "query": {
+    "sha256": "062989794f4fb61a0926c2e7e192c97f5caac64e6450c6a2eaede4ee8c904b34"
+  },
+  "old_trace": {
+    "path": "spec/graph_retrieval_cross_book_trace.json",
+    "file_sha256": "70c6d9887b940831a80d3a4e9f916e3aa69c92b513a9e8de04e380b7d52c9784",
+    "query_sha256": "062989794f4fb61a0926c2e7e192c97f5caac64e6450c6a2eaede4ee8c904b34",
+    "reference_only": true,
+    "used_for_evaluation": false
+  },
+  "sources": {
+    "fleet": {
+      "document_id": "8830a8ac-1b6a-4231-bcab-4bc6b8f50c4d",
+      "corpus_id": "public-books-real-final-1221",
+      "group_id": "cross-book-real-final-1221",
+      "excerpt_sha256": "a46b6c62df6b283fffb23e35c38feec37587ddb3810dab643fec3d15e7c7d6f4",
+      "page_count": 2,
+      "page_text_chars_total": 1223,
+      "pages": [
+        {
+          "page_number": 1,
+          "text_chars": 600,
+          "ocr_status": "not_required",
+          "image_status": "not_applicable"
+        },
+        {
+          "page_number": 2,
+          "text_chars": 623,
+          "ocr_status": "not_required",
+          "image_status": "not_applicable"
+        }
+      ],
+      "chunks": [
+        {
+          "sequence": 0,
+          "chunk_id": "public-books-real-final-1221:8830a8ac-1b6a-4231-bcab-4bc6b8f50c4d:0",
+          "page_start": 1,
+          "page_end": 2,
+          "text_sha256": "336871a61fff2205f5cc9c8971cd17a4da90eec51df3b05dc5a47e4e7afee066",
+          "text_chars": 1223,
+          "source_locator_count": 61,
+          "parser_version": "pymupdf-structure-v3",
+          "chunking_strategy_version": "recursive-boundaries-v2",
+          "episode_uuid": "74b7b24e-19b4-5324-9b05-5ad61a0ec1ca"
+        }
+      ]
+    },
+    "guide": {
+      "document_id": "ef465b2c-eb8c-41c3-bc5e-5f877b3c1b60",
+      "corpus_id": "public-books-real-final-1221",
+      "group_id": "cross-book-real-final-1221",
+      "excerpt_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+      "page_count": 2,
+      "page_text_chars_total": 3892,
+      "pages": [
+        {
+          "page_number": 1,
+          "text_chars": 2013,
+          "ocr_status": "completed",
+          "image_status": "completed"
+        },
+        {
+          "page_number": 2,
+          "text_chars": 1879,
+          "ocr_status": "completed",
+          "image_status": "completed"
+        }
+      ],
+      "chunks": [
+        {
+          "sequence": 0,
+          "chunk_id": "public-books-real-final-1221:ef465b2c-eb8c-41c3-bc5e-5f877b3c1b60:0",
+          "page_start": 1,
+          "page_end": 2,
+          "text_sha256": "03e3e2213718e2416add42e2125de0698fb826d6feef6001570fe47686788d1a",
+          "text_chars": 3545,
+          "source_locator_count": 131,
+          "parser_version": "pymupdf-structure-v3",
+          "chunking_strategy_version": "recursive-boundaries-v2",
+          "episode_uuid": "3382d743-c33d-5ad0-aefd-f0657781aa0d"
+        },
+        {
+          "sequence": 1,
+          "chunk_id": "public-books-real-final-1221:ef465b2c-eb8c-41c3-bc5e-5f877b3c1b60:1",
+          "page_start": 2,
+          "page_end": 2,
+          "text_sha256": "7187907705feb696701d079a1b10485ef23204d2f53ec87f746b1dc917e32f95",
+          "text_chars": 1136,
+          "source_locator_count": 34,
+          "parser_version": "pymupdf-structure-v3",
+          "chunking_strategy_version": "recursive-boundaries-v2",
+          "episode_uuid": "5212d491-c7a7-5c7f-8eb8-da0f44dad121"
+        }
+      ]
+    }
+  },
+  "slice_diff_vs_old_trace": {
+    "old_annotated_episode_count": 2,
+    "new_chunk_count": 3,
+    "old_episode_uuids": [
+      "43aa56d2-87a1-555c-9973-76bc74220baf",
+      "ebeaa1eb-f0e5-53d6-bfa0-49c82c0e684d"
+    ],
+    "old_episode_pages_by_source": {
+      "fleet": [1, 2],
+      "guide": [1, 2]
+    },
+    "new_chunk_page_ranges_by_source": {
+      "fleet": [[1, 2]],
+      "guide": [[1, 2], [2, 2]]
+    },
+    "old_shared_entity_uuid": "5a567c03-9141-4b0c-b7fa-3355b870f6e3",
+    "new_shared_entity_uuid": "9bc553e1-5acf-4908-a314-c10921c3adc2",
+    "old_episode_uuids_reused": false,
+    "old_ranked_uuids_overlap_new": false,
+    "new_shared_entity_predicates": {
+      "guide": "PARTICIPATED_IN",
+      "fleet": "SANK"
+    },
+    "comparison_note": "new relation UUIDs, endpoints, and source episodes differ from old trace edges; matching predicate text is not treated as a gold hit"
+  },
+  "shared_entity": {
+    "uuid": "9bc553e1-5acf-4908-a314-c10921c3adc2",
+    "mentioned_by_both_sources": true,
+    "mention_episode_counts": {
+      "fleet": 1,
+      "guide": 1
+    },
+    "relations": {
+      "guide": {
+        "uuid": "c35328af-10a7-4c83-a252-a30d2781b083",
+        "rank": 1,
+        "predicate": "PARTICIPATED_IN",
+        "source_node_uuid": "9bc553e1-5acf-4908-a314-c10921c3adc2",
+        "target_node_uuid": "58d1e0fa-1ef8-4a31-87c5-1916d77efac9",
+        "shared_entity_role": "source",
+        "other_node_uuid": "58d1e0fa-1ef8-4a31-87c5-1916d77efac9",
+        "source_documents": ["guide"],
+        "provenance": {
+          "document_key": "guide",
+          "document_id": "ef465b2c-eb8c-41c3-bc5e-5f877b3c1b60",
+          "file_sha256": "4dcfb1407a7edd73e44dfe6209c0196dd00be08204b4dd4fd6382c273c659c0a",
+          "chunk_id": "public-books-real-final-1221:ef465b2c-eb8c-41c3-bc5e-5f877b3c1b60:0",
+          "chunk_sha256": "03e3e2213718e2416add42e2125de0698fb826d6feef6001570fe47686788d1a",
+          "episode_uuid": "3382d743-c33d-5ad0-aefd-f0657781aa0d",
+          "page_start": 1,
+          "page_end": 2,
+          "episode_pages": [1, 2],
+          "source_locator_count": 131,
+          "evidence_count": 1,
+          "evidence_valid": true,
+          "evidence_review_present": false
+        }
+      },
+      "fleet": {
+        "uuid": "d6c705e5-5a68-4b8a-8d4e-f8e6076c26c7",
+        "rank": 2,
+        "predicate": "SANK",
+        "source_node_uuid": "45498eb1-c8f7-4bce-8788-7bfa9b99597d",
+        "target_node_uuid": "9bc553e1-5acf-4908-a314-c10921c3adc2",
+        "shared_entity_role": "target",
+        "other_node_uuid": "45498eb1-c8f7-4bce-8788-7bfa9b99597d",
+        "source_documents": ["fleet"],
+        "provenance": {
+          "document_key": "fleet",
+          "document_id": "8830a8ac-1b6a-4231-bcab-4bc6b8f50c4d",
+          "file_sha256": "a46b6c62df6b283fffb23e35c38feec37587ddb3810dab643fec3d15e7c7d6f4",
+          "chunk_id": "public-books-real-final-1221:8830a8ac-1b6a-4231-bcab-4bc6b8f50c4d:0",
+          "chunk_sha256": "336871a61fff2205f5cc9c8971cd17a4da90eec51df3b05dc5a47e4e7afee066",
+          "episode_uuid": "74b7b24e-19b4-5324-9b05-5ad61a0ec1ca",
+          "page_start": 1,
+          "page_end": 2,
+          "episode_pages": [1, 2],
+          "source_locator_count": 61,
+          "evidence_count": 1,
+          "evidence_valid": true,
+          "evidence_review_present": false
+        }
+      }
+    }
+  },
+  "retrieval": {
+    "query_count": 1,
+    "result_count": 10,
+    "candidate_limit": 40,
+    "candidate_limit_reached": false,
+    "manual_review_count": 0,
+    "rankings": {
+      "first": {
+        "ranked_edge_uuids": [
+          "c35328af-10a7-4c83-a252-a30d2781b083",
+          "d6c705e5-5a68-4b8a-8d4e-f8e6076c26c7",
+          "c704af09-9018-43f4-b084-16e40e66749a",
+          "5b698842-3fa7-4435-a149-563517a10aa5",
+          "7cb6b45c-f4aa-406d-be67-be31fcdc1627",
+          "1949c65b-865c-478f-bb16-c77c6dde1a81",
+          "2123d8e6-3e73-479f-a827-a00db65a1056",
+          "3ca09ecf-31a5-4f78-a06b-f79405cc3f38",
+          "c756e96f-c556-486d-b74b-f4f58029e1da",
+          "5fa84681-0110-4a91-b2cc-be3bab3bbfba"
+        ],
+        "evidence_total": 10,
+        "evidence_valid_count": 10,
+        "evidence_invalid_count": 0,
+        "verified_source_count": 10,
+        "evidence_review_present_count": 0,
+        "unverified_source_count": 0
+      },
+      "repeat": {
+        "ranked_edge_uuids": [
+          "c35328af-10a7-4c83-a252-a30d2781b083",
+          "d6c705e5-5a68-4b8a-8d4e-f8e6076c26c7",
+          "c704af09-9018-43f4-b084-16e40e66749a",
+          "5b698842-3fa7-4435-a149-563517a10aa5",
+          "7cb6b45c-f4aa-406d-be67-be31fcdc1627",
+          "1949c65b-865c-478f-bb16-c77c6dde1a81",
+          "2123d8e6-3e73-479f-a827-a00db65a1056",
+          "3ca09ecf-31a5-4f78-a06b-f79405cc3f38",
+          "c756e96f-c556-486d-b74b-f4f58029e1da",
+          "5fa84681-0110-4a91-b2cc-be3bab3bbfba"
+        ],
+        "evidence_total": 10,
+        "evidence_valid_count": 10,
+        "evidence_invalid_count": 0,
+        "verified_source_count": 10,
+        "evidence_review_present_count": 0,
+        "unverified_source_count": 0
+      }
+    }
+  },
+  "graph_replay": {
+    "replay_unchanged": true,
+    "before": {
+      "counts": {
+        "entities": 25,
+        "episodes": 3,
+        "mentions": 34,
+        "relationships": 34
+      },
+      "uuid_set_sha256": {
+        "entities": "603dd117d9b67c4aa7180d8ec2a31c1f4da727da19656fae25ec500820cb5347",
+        "episodes": "5bd177aa701489121caaeaf262ba384e0d02ed4d0e5f0ce41a9d9fdc4f9b8196",
+        "relationships": "b30aa82792644d7a915be676c645a8755c9e3c6a770348e13bc96c8b71e95489"
+      }
+    },
+    "after": {
+      "counts": {
+        "entities": 25,
+        "episodes": 3,
+        "mentions": 34,
+        "relationships": 34
+      },
+      "uuid_set_sha256": {
+        "entities": "603dd117d9b67c4aa7180d8ec2a31c1f4da727da19656fae25ec500820cb5347",
+        "episodes": "5bd177aa701489121caaeaf262ba384e0d02ed4d0e5f0ce41a9d9fdc4f9b8196",
+        "relationships": "b30aa82792644d7a915be676c645a8755c9e3c6a770348e13bc96c8b71e95489"
+      }
+    }
+  },
+  "semantic_scope": {
+    "gold_labels_generated": false,
+    "accuracy_computed": false,
+    "semantic_support_claimed": false,
+    "observational_only": true
+  }
+}
