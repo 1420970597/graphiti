@@ -82,3 +82,144 @@ test('recent generation jobs fall back to task type and still expose task identi
   assert.equal(describeJobStageLabel({ status: 'queued' }), '等待工作进程领取')
   assert.equal(describeJobStageLabel({ status: 'cancelled', stage: 'cancelled' }), '已取消')
 })
+
+test('succeeded generation jobs with failed zero-sample results show diagnostic fallback instead of completed success', () => {
+  const job = {
+    job_id: 'job-6',
+    task_id: 'task-6',
+    job_type: 'dataset_generation',
+    status: 'succeeded',
+    ok: true,
+    progress: 35,
+    stage: 'completed',
+    result: {
+      status: 'failed',
+      sample_ids: [],
+      stop_reason: 'no_verified_graph_evidence',
+    },
+  }
+  const display = describeRecentJob(job, documents)
+
+  assert.equal(display.title, '样本生成')
+  assert.equal(display.stageLabel, '已返回诊断，未生成样本')
+  assert.equal(display.subtitle, '已返回诊断，未生成样本')
+  assert.equal(display.status, 'failed')
+  assert.equal(display.statusLabel, '未生成样本')
+  assert.equal(describeJobStageLabel(job), '已返回诊断，未生成样本')
+  assert.match(display.tooltip, /未生成样本/)
+  assert.doesNotMatch(`${display.subtitle} ${display.tooltip}`, /已完成/)
+  assert.match(display.idText, /task-6/)
+  assert.match(display.idText, /job-6/)
+  assert.equal(job.status, 'succeeded')
+  assert.equal(job.progress, 35)
+  assert.equal(job.result.status, 'failed')
+
+  const legacy = describeRecentJob({
+    job_id: 'job-7',
+    task_id: 'task-7',
+    job_type: 'dataset_generation',
+    status: 'succeeded',
+    stage: 'review',
+    result: {
+      result: {
+        status: 'failed',
+        sample_ids: [],
+        stop_reason: 'no_usable_questions',
+      },
+    },
+  }, documents)
+  assert.equal(legacy.stageLabel, '已返回诊断，未生成样本')
+  assert.equal(legacy.subtitle, '已返回诊断，未生成样本')
+  assert.equal(legacy.status, 'failed')
+  assert.equal(legacy.statusLabel, '未生成样本')
+  assert.match(legacy.tooltip, /未生成样本/)
+})
+
+test('diagnostic fallback stays scoped to successful dataset generation jobs with empty failed results', () => {
+  const normalCases = [
+    {
+      job: {
+        job_id: 'job-8',
+        task_id: 'task-8',
+        job_type: 'dataset_generation',
+        status: 'succeeded',
+        stage: 'review',
+        result: { status: 'review', sample_ids: ['sample-a'] },
+      },
+      stageLabel: '待审核',
+    },
+    {
+      job: {
+        job_id: 'job-9',
+        task_id: 'task-9',
+        job_type: 'dataset_generation',
+        status: 'succeeded',
+        stage: 'completed',
+        result: { status: 'failed', sample_ids: ['sample-a'] },
+      },
+      stageLabel: '已完成',
+    },
+    {
+      job: {
+        job_id: 'job-10',
+        task_id: 'task-10',
+        job_type: 'dataset_generation',
+        status: 'succeeded',
+        stage: 'completed',
+        result: { status: 'failed' },
+      },
+      stageLabel: '已完成',
+    },
+    {
+      job: {
+        job_id: 'job-11',
+        task_id: 'task-11',
+        job_type: 'dataset_generation',
+        status: 'succeeded',
+        stage: 'completed',
+        result: { status: 'failed', sample_ids: null },
+      },
+      stageLabel: '已完成',
+    },
+    {
+      job: {
+        job_id: 'job-12',
+        document_id: 'doc-title',
+        job_type: 'document_ingest',
+        status: 'succeeded',
+        stage: 'completed',
+        result: { status: 'failed', sample_ids: [] },
+      },
+      stageLabel: '已完成',
+    },
+    {
+      job: {
+        job_id: 'job-13',
+        task_id: 'task-13',
+        job_type: 'dataset_generation',
+        status: 'failed',
+        stage: 'answer_generation',
+        result: { status: 'failed', sample_ids: [] },
+      },
+      stageLabel: '生成答案失败',
+    },
+    {
+      job: {
+        job_id: 'job-14',
+        task_id: 'task-14',
+        job_type: 'dataset_generation',
+        status: 'running',
+        stage: 'answer_generation',
+        result: { status: 'failed', sample_ids: [] },
+      },
+      stageLabel: '生成答案',
+    },
+  ]
+  for (const { job, stageLabel } of normalCases) {
+    const display = describeRecentJob(job, documents)
+    assert.equal(display.stageLabel, stageLabel)
+    assert.equal(display.status, job.status)
+    assert.equal(display.statusLabel, '')
+    assert.doesNotMatch(display.subtitle, /未生成样本/)
+  }
+})

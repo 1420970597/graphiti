@@ -106,11 +106,15 @@ import {
 import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
 import {
   buildGenerationTaskRequest,
+  describeGenerationCandidateQuestionCount,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
+  describeGenerationFailureReason,
   describeGenerationInstantiation,
   describeGenerationMetric,
   describeGenerationStopReason,
+  describeGenerationStoredSampleCount,
+  describeGenerationUncoveredCoverageUnits,
   describeGenerationUncoveredGoals,
   generationThinkTemplateControlProps,
   resolveGenerationRestoreAction,
@@ -2790,7 +2794,7 @@ function App() {
                 : `${recentJob.title}，${recentJob.subtitle}`
               return <li key={job.job_id} title={recentJob.tooltip} aria-label={accessibleLabel}>
                 <div><strong>{recentJob.title}</strong><span>{recentJob.subtitle}</span></div>
-                <StatusTag status={job.status} />
+                <StatusTag status={recentJob.status} label={recentJob.statusLabel || undefined} />
               </li>
             })}</ul> : <div className="empty-state">暂无后台任务</div>}
           </section>
@@ -3297,6 +3301,9 @@ function App() {
     const snapshotPanelState = generationResult
       ? generationSnapshotPanelState(generationResult, generationSnapshotState)
       : 'idle'
+    const generationFailureReason = generationResult
+      ? describeGenerationFailureReason(generationResult)
+      : ''
     const activeGenerationJobs = jobs.filter((job) => job.job_type === 'dataset_generation' && isActiveJob(job))
     return <>
       <PageHeader eyebrow="训练样本" title="数据生成" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button></>} />
@@ -3354,7 +3361,7 @@ function App() {
         <TabsContent value="results" forceMount>
         {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{describeGenerationMetric(generationResult.question_count)}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{describeGenerationMetric(Array.isArray(generationResult.sample_ids) ? generationResult.sample_ids.length : null)}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
         {snapshotPanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景快照读取失败" description={generationSnapshotState.error || '服务端未返回场景快照'} /><Button variant="secondary" size="small" onClick={() => loadGenerationSnapshot(generationResult)}>重试读取快照</Button></div>}
         {snapshotPanelState === 'idle' && <p className="secondary-text">任务未返回场景快照，无法展示固定的模板版本。</p>}
         {snapshotPanelState === 'ready' && <details className="generation-coverage-details">
@@ -3364,6 +3371,7 @@ function App() {
           {generationResult.snapshot?.has_instantiation === true && !generationInstantiationState.loading && !generationInstantiationState.error && !generationResult.instantiation && <p className="secondary-text">尚未读取到已保存的实例差异。</p>}
           {generationResult.snapshot?.has_instantiation !== true && <p className="secondary-text">历史快照未记录实例差异。</p>}
         </details>}
+        {generationFailureReason && <p className="provenance-line">未生成样本原因：{generationFailureReason}</p>}
         <details className="generation-coverage-details">
           <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
@@ -3371,10 +3379,9 @@ function App() {
           <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
           {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <div className="coverage-uncovered">
             <h3>未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</h3>
-            <ul>{generationResult.uncovered_coverage_unit_ids.map((unitId) => {
-              const unit = generationResult.candidate_coverage_units?.find((candidate) => candidate.unit_id === unitId)
-              return <li key={unitId}><span>{unit?.label || unitId}</span><code>{unitId}</code></li>
-            })}</ul>
+            <ul>{describeGenerationUncoveredCoverageUnits(generationResult).map((unit) => (
+              <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
+            ))}</ul>
           </div>}
           <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>

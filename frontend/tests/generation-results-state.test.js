@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   buildGenerationTaskRequest,
+  describeGenerationCandidateQuestionCount,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
+  describeGenerationFailureReason,
   describeGenerationInstantiation,
   describeGenerationMetric,
   describeGenerationStopReason,
+  describeGenerationStoredSampleCount,
+  describeGenerationUncoveredCoverageUnits,
   describeGenerationUncoveredGoals,
   generationThinkTemplateControlProps,
   resolveGenerationRestoreAction,
   shouldLoadGenerationInstantiation,
 } from '../src/generation-results-state.js'
+
+const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 test('only reloads snapshots missing an explicit instantiation flag and never requests legacy diffs', () => {
   assert.equal(resolveGenerationRestoreAction(null), 'reload-snapshot')
@@ -77,6 +84,8 @@ test('legacy generation summaries report unavailable metrics and coverage instea
     uncovered_coverage_unit_ids: null,
   }
   assert.equal(describeGenerationMetric(legacyResult.question_count), '1')
+  assert.equal(describeGenerationStoredSampleCount(legacyResult), '1')
+  assert.equal(describeGenerationCandidateQuestionCount(legacyResult), '不可用')
   assert.equal(describeGenerationMetric(legacyResult.retrieved_evidence_count), '不可用')
   assert.equal(describeGenerationMetric(legacyResult.duplicate_question_count), '不可用')
   assert.equal(describeGenerationMetric(legacyResult.unsupported_question_count), '不可用')
@@ -84,7 +93,7 @@ test('legacy generation summaries report unavailable metrics and coverage instea
   assert.equal(describeGenerationCoverageSummary(legacyResult), '不可用')
   assert.equal(describeGenerationUncoveredGoals(legacyResult), '不可用')
   assert.equal(describeGenerationStopReason(legacyResult.stop_reason), '原始生成结果不可用')
-  assert.equal(describeGenerationStopReason('coverage_goals_unresolved'), 'coverage_goals_unresolved')
+  assert.equal(describeGenerationStopReason('coverage_goals_unresolved'), '部分配置目标未覆盖')
   assert.equal(describeGenerationCoverageTableEmpty(legacyResult), '覆盖目标结果不可用（历史结果未保存）。')
 
   const emptyResult = {
@@ -101,6 +110,180 @@ test('legacy generation summaries report unavailable metrics and coverage instea
   )
   assert.equal(describeGenerationUncoveredGoals(emptyResult), '无')
   assert.equal(describeGenerationCoverageTableEmpty(emptyResult), '服务端未返回覆盖目标结果。')
+})
+
+test('candidate question counts sum every coverage goal and stay unavailable when coverage is incomplete', () => {
+  assert.equal(describeGenerationCandidateQuestionCount({
+    coverage: [
+      { goal: 'goal-a', generated_question_count: 2, supported_sample_count: 2, status: 'covered' },
+      { goal: 'goal-b', generated_question_count: 0, supported_sample_count: 0, status: 'no_evidence' },
+    ],
+  }), '2')
+  assert.equal(describeGenerationCandidateQuestionCount({
+    coverage: [
+      { goal: 'goal-a', generated_question_count: 2, supported_sample_count: 0, status: 'no_supported_samples' },
+      { goal: 'goal-b', generated_question_count: 1, supported_sample_count: 1, status: 'covered' },
+    ],
+  }), '3')
+  assert.equal(describeGenerationCandidateQuestionCount({
+    coverage: [
+      { goal: 'goal-a', generated_question_count: 0, status: 'no_questions' },
+      { goal: 'goal-b', generated_question_count: 0, status: 'no_evidence' },
+    ],
+  }), '0')
+  assert.equal(describeGenerationCandidateQuestionCount({ coverage: [] }), '0')
+  assert.equal(describeGenerationCandidateQuestionCount({}), '不可用')
+  assert.equal(describeGenerationCandidateQuestionCount({ coverage: null }), '不可用')
+  assert.equal(describeGenerationCandidateQuestionCount({ coverage: {} }), '不可用')
+  for (const invalidCoverage of [
+    [{ goal: 'goal-a', generated_question_count: null }],
+    [{ goal: 'goal-a' }],
+    [{ goal: 'goal-a', generated_question_count: '2' }],
+    [{ goal: 'goal-a', generated_question_count: -1 }],
+    [{ goal: 'goal-a', generated_question_count: 1.5 }],
+    [{ goal: 'goal-a', generated_question_count: Number.NaN }],
+    [{ goal: 'goal-a', generated_question_count: Number.POSITIVE_INFINITY }],
+    [null],
+    [{ goal: 'goal-a', generated_question_count: 1 }, { goal: 'goal-b', generated_question_count: ' ' }],
+  ]) {
+    assert.equal(describeGenerationCandidateQuestionCount({ coverage: invalidCoverage }), '不可用')
+  }
+})
+
+test('stored sample counts report persisted samples and tolerate legacy shapes', () => {
+  assert.equal(describeGenerationStoredSampleCount({
+    question_count: 2,
+    sample_ids: ['sample-a', 'sample-b'],
+  }), '2')
+  assert.equal(describeGenerationStoredSampleCount({
+    question_count: 0,
+    sample_ids: [],
+  }), '0')
+  assert.equal(describeGenerationStoredSampleCount({ question_count: 0 }), '0')
+  assert.equal(describeGenerationStoredSampleCount({ question_count: 1 }), '1')
+  assert.equal(describeGenerationStoredSampleCount({ sample_ids: [] }), '0')
+  assert.equal(describeGenerationStoredSampleCount({
+    question_count: null,
+    sample_ids: ['sample-a'],
+  }), '1')
+  assert.equal(describeGenerationStoredSampleCount({}), '不可用')
+  assert.equal(describeGenerationStoredSampleCount(null), '不可用')
+  for (const invalidQuestionCount of [null, undefined, '', '  ', '2', -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(
+      describeGenerationStoredSampleCount({ question_count: invalidQuestionCount }),
+      '不可用',
+    )
+  }
+})
+
+test('stop reasons map to concise Chinese and preserve unknown fallbacks', () => {
+  assert.equal(describeGenerationStopReason('no_verified_graph_evidence'), '未检索到已验证图谱证据')
+  assert.equal(describeGenerationStopReason('no_usable_questions'), '未生成可用问题')
+  assert.equal(describeGenerationStopReason('no_supported_samples'), '候选题均无可检索支持证据')
+  assert.equal(describeGenerationStopReason('coverage_goals_unresolved'), '部分配置目标未覆盖')
+  assert.equal(describeGenerationStopReason('question_budget_exhausted'), '问题预算已用尽')
+  assert.equal(describeGenerationStopReason('evidence_or_quality_filters'), '部分候选题被证据或质量过滤')
+  assert.equal(describeGenerationStopReason('model_returned_fewer_questions'), '模型返回问题数不足')
+  assert.equal(describeGenerationStopReason('original_result_unavailable'), '原始生成结果不可用')
+  assert.equal(describeGenerationStopReason('  future_stop_reason  '), 'future_stop_reason')
+  assert.equal(describeGenerationStopReason(''), '服务端未返回')
+  assert.equal(describeGenerationStopReason('   '), '服务端未返回')
+  assert.equal(describeGenerationStopReason(null), '服务端未返回')
+  assert.equal(describeGenerationStopReason(undefined), '服务端未返回')
+})
+
+test('failed zero-sample results expose one mapped reason before coverage details', () => {
+  const failedNoSupported = {
+    status: 'failed',
+    question_count: 0,
+    sample_ids: [],
+    retrieved_evidence_count: 0,
+    duplicate_question_count: 1,
+    unsupported_question_count: 2,
+    stop_reason: 'no_supported_samples',
+    coverage: [
+      {
+        goal: 'goal-a',
+        matched: true,
+        evidence_count: 2,
+        generated_question_count: 2,
+        duplicate_question_count: 1,
+        unsupported_question_count: 2,
+        supported_sample_count: 0,
+        status: 'no_supported_samples',
+      },
+    ],
+  }
+  assert.equal(describeGenerationCandidateQuestionCount(failedNoSupported), '2')
+  assert.equal(describeGenerationStoredSampleCount(failedNoSupported), '0')
+  assert.equal(describeGenerationFailureReason(failedNoSupported), '候选题均无可检索支持证据')
+  assert.equal(describeGenerationFailureReason({
+    status: 'failed',
+    sample_ids: [],
+    stop_reason: 'no_usable_questions',
+  }), '未生成可用问题')
+  assert.equal(describeGenerationFailureReason({
+    status: 'failed',
+    question_count: 0,
+    sample_ids: [],
+    stop_reason: 'original_result_unavailable',
+  }), '原始生成结果不可用')
+  assert.equal(describeGenerationFailureReason({
+    status: 'failed',
+    sample_ids: [],
+    stop_reason: 'future_stop_reason',
+  }), 'future_stop_reason')
+  assert.equal(describeGenerationFailureReason({
+    status: 'failed',
+    sample_ids: [],
+    stop_reason: '   ',
+  }), '服务端未返回')
+  assert.equal(describeGenerationFailureReason({
+    status: 'failed',
+    question_count: 1,
+    sample_ids: ['sample-a'],
+    stop_reason: 'no_supported_samples',
+  }), '')
+  assert.equal(describeGenerationFailureReason({
+    status: 'review',
+    question_count: 0,
+    sample_ids: [],
+    stop_reason: 'no_supported_samples',
+  }), '')
+  assert.equal(describeGenerationFailureReason({
+    status: 'succeeded',
+    question_count: 2,
+    sample_ids: ['sample-a', 'sample-b'],
+    stop_reason: 'question_budget_exhausted',
+  }), '')
+  assert.equal(describeGenerationFailureReason({ status: 'failed', sample_ids: ['sample-a'] }), '')
+  assert.equal(describeGenerationFailureReason({ status: 'failed' }), '')
+  assert.equal(describeGenerationFailureReason(null), '')
+})
+
+test('uncovered coverage units render a missing label as one unit id and keep available labels', () => {
+  assert.deepEqual(describeGenerationUncoveredCoverageUnits({
+    uncovered_coverage_unit_ids: ['graph_edge:edge-1', 'graph_edge:edge-2', 'graph_edge:edge-3'],
+    candidate_coverage_units: [
+      { unit_id: 'graph_edge:edge-1', label: '' },
+      { unit_id: 'graph_edge:edge-2', label: '  海军指南摘录  ' },
+      { unit_id: 'graph_edge:edge-3', label: '   ' },
+    ],
+  }), [
+    { unitId: 'graph_edge:edge-1', label: '' },
+    { unitId: 'graph_edge:edge-2', label: '海军指南摘录' },
+    { unitId: 'graph_edge:edge-3', label: '' },
+  ])
+  assert.deepEqual(describeGenerationUncoveredCoverageUnits({
+    uncovered_coverage_unit_ids: ['graph_edge:missing'],
+    candidate_coverage_units: null,
+  }), [{ unitId: 'graph_edge:missing', label: '' }])
+  assert.deepEqual(describeGenerationUncoveredCoverageUnits({}), [])
+  assert.deepEqual(describeGenerationUncoveredCoverageUnits(null), [])
+
+  assert.match(mainSource, /describeGenerationUncoveredCoverageUnits\(generationResult\)/)
+  assert.match(mainSource, /<span>\{unit\.label\}<\/span><code>\{unit\.unitId\}<\/code>/)
+  assert.doesNotMatch(mainSource, /unit\?\.label \|\| unitId/)
 })
 
 test('generation payload omits think template fields when think is disabled and validates enabled fields', () => {

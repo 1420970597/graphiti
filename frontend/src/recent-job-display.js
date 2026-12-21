@@ -34,12 +34,24 @@ function stageLabelFor(stage) {
   return JOB_STAGE_LABELS[key] ?? ''
 }
 
-export function describeJobStageLabel(job = {}) {
+export function hasFailedGenerationResultWithoutSamples(job = {}) {
+  if (job?.job_type !== 'dataset_generation') return false
+  if (String(job?.status ?? '').trim() !== 'succeeded') return false
+  const result = job?.result?.result ?? job?.result
+  return String(result?.status ?? '').trim() === 'failed'
+    && Array.isArray(result?.sample_ids)
+    && result.sample_ids.length === 0
+}
+
+function describeJobStageLabelWith(job, failedGenerationResult) {
   const status = String(job?.status ?? '').trim()
   const rawStage = String(job?.stage ?? '').trim()
   const stageLabel = stageLabelFor(rawStage)
 
-  if (status === 'succeeded') return rawStage === 'review' ? '待审核' : '已完成'
+  if (status === 'succeeded') {
+    if (failedGenerationResult) return '已返回诊断，未生成样本'
+    return rawStage === 'review' ? '待审核' : '已完成'
+  }
   if (status === 'failed') {
     if (stageLabel && !TERMINAL_STAGE_LABELS.has(stageLabel)) {
       return stageLabel.endsWith('失败') ? stageLabel : `${stageLabel}失败`
@@ -56,6 +68,10 @@ export function describeJobStageLabel(job = {}) {
   return stageLabel || '状态待确认'
 }
 
+export function describeJobStageLabel(job = {}) {
+  return describeJobStageLabelWith(job, hasFailedGenerationResultWithoutSamples(job))
+}
+
 function documentLabel(document) {
   if (!document) return ''
   const title = String(document.title ?? '').trim()
@@ -70,7 +86,10 @@ export function describeRecentJob(job = {}, documents = []) {
     ? (Array.isArray(documents) ? documents : []).find((item) => item?.document_id === documentId)
     : null
   const typeLabel = JOB_TYPE_LABELS[job?.job_type] ?? '后台任务'
-  const stageLabel = describeJobStageLabel(job)
+  const failedGenerationResult = hasFailedGenerationResultWithoutSamples(job)
+  const stageLabel = describeJobStageLabelWith(job, failedGenerationResult)
+  const status = failedGenerationResult ? 'failed' : job?.status ?? ''
+  const statusLabel = failedGenerationResult ? '未生成样本' : ''
   const isDocumentJob = Boolean(documentId)
     || job?.job_type === 'document_ingest'
     || job?.job_type === 'page_enrichment'
@@ -94,6 +113,8 @@ export function describeRecentJob(job = {}, documents = []) {
     typeLabel,
     stageLabel,
     subtitle,
+    status,
+    statusLabel,
     idText,
     tooltip,
     documentId,
