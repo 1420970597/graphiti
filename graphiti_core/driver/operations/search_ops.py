@@ -55,6 +55,13 @@ if TYPE_CHECKING:
     from graphiti_core.driver.driver import GraphDriver
 
 
+def _score_order_by(provider: GraphProvider, uuid_variable: str) -> str:
+    """Keep Neo4j score ordering deterministic without changing other providers."""
+    if provider == GraphProvider.NEO4J:
+        return f'ORDER BY score DESC, {uuid_variable}.uuid ASC'
+    return 'ORDER BY score DESC'
+
+
 class SearchOperations:
     async def node_fulltext_search(
         self,
@@ -115,13 +122,14 @@ class SearchOperations:
             else:
                 return []
         else:
+            score_order_by = _score_order_by(driver.provider, 'n')
             query = (
                 get_nodes_query('node_name_and_summary', '$query', provider=driver.provider)
                 + yield_query
                 + filter_query
-                + """
+                + f"""
             WITH n, score
-            ORDER BY score DESC
+            {score_order_by}
             LIMIT $limit
             RETURN
             """
@@ -215,6 +223,7 @@ class SearchOperations:
             else:
                 return []
         else:
+            score_order_by = _score_order_by(driver.provider, 'n')
             query = (
                 """
                                                                                                                                     MATCH (n:Entity)
@@ -230,8 +239,8 @@ class SearchOperations:
             RETURN
             """
                 + get_entity_node_return_query(driver.provider)
-                + """
-            ORDER BY score DESC
+                + f"""
+            {score_order_by}
             LIMIT $limit
             """
             )
@@ -322,6 +331,7 @@ class SearchOperations:
         if fuzzy_query == '':
             return []
 
+        is_neo4j = driver.provider == GraphProvider.NEO4J
         match_query = """
     YIELD relationship AS rel, score
     MATCH (n:Entity)-[e:RELATES_TO {uuid: rel.uuid}]->(m:Entity)
@@ -337,6 +347,13 @@ class SearchOperations:
         WHERE n:Entity AND m:Entity
         WITH e, score, n, m
         """
+        elif is_neo4j:
+            # Use the indexed relationship and its endpoints directly; no UUID
+            # re-match is needed. Preserve the Entity label constraint on both ends.
+            match_query = """
+    YIELD relationship AS e, score
+    WITH e, score, startNode(e) AS n, endNode(e) AS m
+    """
         filter_queries, filter_params = edge_search_filter_query_constructor(
             search_filter,
         )
@@ -344,6 +361,9 @@ class SearchOperations:
         if group_ids is not None:
             filter_queries.append('e.group_id IN $group_ids')
             filter_params['group_ids'] = group_ids
+
+        if is_neo4j:
+            filter_queries = ['n:Entity', 'm:Entity', *filter_queries]
 
         filter_query = ''
         if filter_queries:
@@ -384,20 +404,35 @@ class SearchOperations:
             else:
                 return []
         else:
-            query = (
-                get_relationships_query('edge_name_and_fact', provider=driver.provider)
-                + match_query
-                + filter_query
-                + """
+            score_order_by = _score_order_by(driver.provider, 'e')
+            if is_neo4j:
+                query = (
+                    get_relationships_query('edge_name_and_fact', provider=driver.provider)
+                    + match_query
+                    + filter_query
+                    + f"""
+            WITH e, score
+            {score_order_by}
+            LIMIT $limit
+            RETURN
+            """
+                    + get_entity_edge_return_query(driver.provider)
+                )
+            else:
+                query = (
+                    get_relationships_query('edge_name_and_fact', provider=driver.provider)
+                    + match_query
+                    + filter_query
+                    + """
             WITH e, score, n, m
             RETURN
             """
-                + get_entity_edge_return_query(driver.provider)
-                + """
-            ORDER BY score DESC
+                    + get_entity_edge_return_query(driver.provider)
+                    + f"""
+            {score_order_by}
             LIMIT $limit
             """
-            )
+                )
 
             records, _, _ = await driver.execute_query(
                 query,
@@ -496,6 +531,7 @@ class SearchOperations:
             else:
                 return []
         else:
+            score_order_by = _score_order_by(driver.provider, 'e')
             query = (
                 match_query
                 + filter_query
@@ -509,8 +545,8 @@ class SearchOperations:
             RETURN
             """
                 + get_entity_edge_return_query(driver.provider)
-                + """
-            ORDER BY score DESC
+                + f"""
+            {score_order_by}
             LIMIT $limit
             """
             )
@@ -658,7 +694,28 @@ class SearchOperations:
                 )
             else:
                 return []
+        elif driver.provider == GraphProvider.NEO4J:
+            where_clause = 'e:Episodic'
+            if group_ids is not None:
+                where_clause += ' AND e.group_id IN $group_ids'
+            query = (
+                get_nodes_query('episode_content', '$query', provider=driver.provider)
+                + f"""
+            YIELD node AS e, score
+            WHERE {where_clause}
+            WITH e, score
+            ORDER BY score DESC, e.uuid ASC
+            LIMIT $limit
+            RETURN
+            """
+                + EPISODIC_NODE_RETURN
+            )
+
+            records, _, _ = await driver.execute_query(
+                query, query=fuzzy_query, limit=limit, routing_='r', **filter_params
+            )
         else:
+            score_order_by = _score_order_by(driver.provider, 'e')
             query = (
                 get_nodes_query('episode_content', '$query', provider=driver.provider)
                 + """
@@ -671,8 +728,8 @@ class SearchOperations:
             RETURN
             """
                 + EPISODIC_NODE_RETURN
-                + """
-            ORDER BY score DESC
+                + f"""
+            {score_order_by}
             LIMIT $limit
             """
             )
@@ -742,22 +799,39 @@ class SearchOperations:
             else:
                 return []
         else:
-            query = (
-                get_nodes_query('community_name', '$query', provider=driver.provider)
-                + yield_query
-                + """
+            score_order_by = _score_order_by(driver.provider, 'c')
+            if driver.provider == GraphProvider.NEO4J:
+                query = (
+                    get_nodes_query('community_name', '$query', provider=driver.provider)
+                    + yield_query
+                    + """
             WITH c, score
             """
-                + group_filter_query
-                + """
+                    + group_filter_query
+                    + f"""
+            {score_order_by}
+            LIMIT $limit
             RETURN
             """
-                + COMMUNITY_NODE_RETURN
-                + """
-            ORDER BY score DESC
+                    + COMMUNITY_NODE_RETURN
+                )
+            else:
+                query = (
+                    get_nodes_query('community_name', '$query', provider=driver.provider)
+                    + yield_query
+                    + """
+            WITH c, score
+            """
+                    + group_filter_query
+                    + """
+            RETURN
+            """
+                    + COMMUNITY_NODE_RETURN
+                    + f"""
+            {score_order_by}
             LIMIT $limit
             """
-            )
+                )
 
             records, _, _ = await driver.execute_query(
                 query, query=fuzzy_query, limit=limit, routing_='r', **filter_params
@@ -836,6 +910,7 @@ class SearchOperations:
                 return []
         else:
             search_vector_var = '$search_vector'
+            score_order_by = _score_order_by(driver.provider, 'c')
 
             query = (
                 """
@@ -853,8 +928,8 @@ class SearchOperations:
             RETURN
             """
                 + COMMUNITY_NODE_RETURN
-                + """
-            ORDER BY score DESC
+                + f"""
+            {score_order_by}
             LIMIT $limit
             """
             )

@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import logging
+import math
 from collections import defaultdict
 from time import time
 
@@ -216,21 +217,21 @@ def rrf(
 ) -> tuple[list[str], list[float]]:
     """Combine ranked UUID lists with reciprocal rank fusion.
 
-    The default rank constant, ``k``, is 1.
+    The default rank constant, ``k``, is 1. Results are ordered by descending
+    fused score with ties broken by ascending UUID. Each score is the correctly
+    rounded sum of its contributions, so equal rank multisets stay tied
+    regardless of the order in which result lists are supplied.
     """
-    scores: dict[str, float] = defaultdict(float)
+    contributions: dict[str, list[float]] = defaultdict(list)
     for result in results:
         for i, uuid in enumerate(result):
-            scores[uuid] += 1 / (i + rank_const)
+            contributions[uuid].append(1 / (i + rank_const))
 
-    scored_uuids = [term for term in scores.items()]
-    scored_uuids.sort(reverse=True, key=lambda term: term[1])
+    scores = {uuid: math.fsum(parts) for uuid, parts in contributions.items()}
+    sorted_uuids = sorted(scores, key=lambda uuid: (-scores[uuid], uuid))
 
-    sorted_uuids = [term[0] for term in scored_uuids]
-
-    return [uuid for uuid in sorted_uuids if scores[uuid] >= min_score], [
-        scores[uuid] for uuid in sorted_uuids if scores[uuid] >= min_score
-    ]
+    filtered = [(uuid, scores[uuid]) for uuid in sorted_uuids if scores[uuid] >= min_score]
+    return [uuid for uuid, _ in filtered], [score for _, score in filtered]
 
 
 async def node_distance_reranker(

@@ -113,6 +113,10 @@ def get_nodes_query(name: str, query: str, provider: GraphProvider) -> str:
         return f"CALL db.idx.fulltext.queryNodes('{label}', {query})"
     if provider == GraphProvider.RELATE:
         return f'CALL db.index.fulltext.queryNodes("{name}", {query})\n'
+    if provider == GraphProvider.NEO4J:
+        # Apply group/search filters and the final LIMIT after ordering in Cypher.
+        # An index-level limit would truncate tied hits before filtering/sorting.
+        return f'CALL db.index.fulltext.queryNodes("{name}", {query})'
 
     return f'CALL db.index.fulltext.queryNodes("{name}", {query}, {{limit: $limit}})'
 
@@ -131,5 +135,9 @@ def get_relationships_query(name: str, provider: GraphProvider) -> str:
         return f"CALL db.idx.fulltext.queryRelationships('{label}', $query)"
     if provider == GraphProvider.RELATE:
         return f'CALL db.index.fulltext.queryRelationships("{name}", $query)\n'
+    if provider == GraphProvider.NEO4J:
+        # Apply group/search filters and the final LIMIT after ordering in Cypher.
+        # An index-level limit would truncate tied hits before filtering/sorting.
+        return f'CALL db.index.fulltext.queryRelationships("{name}", $query)'
 
     return f'CALL db.index.fulltext.queryRelationships("{name}", $query, {{limit: $limit}})'
