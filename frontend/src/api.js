@@ -244,11 +244,9 @@ export const authApi = {
     return request('/me')
   },
   async logout() {
-    try {
-      await request('/auth/logout', { method: 'POST' })
-    } finally {
-      sessionStorage.removeItem('graphitiBusinessToken')
-    }
+    const pending = request('/auth/logout', { method: 'POST' })
+    sessionStorage.removeItem('graphitiBusinessToken')
+    await pending
   },
 }
 

@@ -51,6 +51,13 @@ import {
 } from './graph-search-state.js'
 import { describeRecentJob } from './recent-job-display.js'
 import {
+  clearLegacyJobStorage,
+  clearSessionBrowserData,
+  isCurrentSessionEpoch,
+  isCurrentSessionRequest,
+  reconcileAuthorizedJobs,
+} from './job-session-state.js'
+import {
   EMPTY_EXTRACTION_PROFILE,
   isCurrentExtractionProfileRequest,
   normalizeExtractionProfileResponse,
@@ -121,6 +128,8 @@ import {
   shouldLoadGenerationInstantiation,
 } from './generation-results-state.js'
 
+export { clearSessionBrowserData }
+
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
   { id: 'scenarios', label: '场景库', icon: MapIcon },
@@ -167,7 +176,6 @@ const statusAppearance = {
   not_applicable: ['无图像内容', 'neutral'],
 }
 
-const JOB_STORAGE_KEY = 'graphitiBusinessJobs'
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
 const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
@@ -296,11 +304,6 @@ export function generationSnapshotPanelState(result, snapshotState = {}) {
   if (snapshotState.loading) return 'loading'
   if (snapshotState.error) return 'error'
   return 'idle'
-}
-
-export function clearSessionBrowserData(localStore, sessionStore) {
-  localStore.removeItem(JOB_STORAGE_KEY)
-  sessionStore.removeItem(SESSION_TOKEN_KEY)
 }
 
 function sortedUniqueValues(values) {
@@ -453,15 +456,6 @@ export function buildDocumentUploadMetadata(formData) {
 
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
-}
-
-function readStoredJobs() {
-  try {
-    const value = JSON.parse(localStorage.getItem(JOB_STORAGE_KEY) ?? '[]')
-    return Array.isArray(value) ? value.filter((job) => job && typeof job.job_id === 'string') : []
-  } catch {
-    return []
-  }
 }
 
 function isActiveJob(job) {
@@ -720,10 +714,7 @@ function App() {
   const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
-  const sessionTokenInitiallyPresent = Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY))
-  const [jobs, setJobs] = useState(() => (
-    sessionTokenInitiallyPresent ? readStoredJobs() : []
-  ))
+  const [jobs, setJobs] = useState([])
   const jobsRef = React.useRef(jobs)
   const handledJobsRef = React.useRef(new Set())
   const [sampleFilter, setSampleFilter] = useState('')
@@ -762,6 +753,7 @@ function App() {
   const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
   const sessionEpoch = React.useRef(0)
+  const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
   const sampleScoreRequest = React.useRef(0)
   const exportPreviewRequest = React.useRef(0)
@@ -776,6 +768,7 @@ function App() {
   )
 
   jobsRef.current = jobs
+  generationResultRef.current = generationResult
 
   useEffect(() => {
     setScenarioInstanceFormState((current) => syncScenarioInstanceFormState(current, selectedGenerationTemplateKey))
@@ -813,18 +806,10 @@ function App() {
     setGraphScope(nextScope)
   }, [documentState.loading, graphScope, graphScopeOptions, tokenPresent])
 
-  useEffect(() => {
-    if (!tokenPresent) return
-    try {
-      localStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs.slice(-40)))
-    } catch {
-      // Job tracking remains available for this tab when browser storage is unavailable.
-    }
-  }, [jobs, tokenPresent])
-
   const currentNav = navigation.find((item) => item.id === page)
 
   useEffect(() => {
+    clearLegacyJobStorage()
     const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
     if (!savedToken) return undefined
     let active = true
@@ -833,7 +818,7 @@ function App() {
       if (active && sessionEpoch.current === epoch) setIdentity(result)
     }).catch(() => {
       if (!active || sessionEpoch.current !== epoch) return
-      clearSessionBrowserData(localStorage, sessionStorage)
+      clearSessionBrowserData(undefined, sessionStorage)
       resetPrivateWorkspaceState()
       setTokenPresent(false)
       setLoginOpen(true)
@@ -842,30 +827,25 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (!tokenPresent) return undefined
+    if (!tokenPresent || !identity) return undefined
     let active = true
+    const epoch = sessionEpoch.current
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
-      if (!active || !Array.isArray(remoteJobs)) return
-      const current = jobsRef.current
-      const localById = new Map(current.map((job) => [job.job_id, job]))
-      const merged = remoteJobs.map((job) => ({ ...localById.get(job.job_id), ...job }))
-      for (const job of current) {
-        if (!merged.some((item) => item.job_id === job.job_id)) merged.push(job)
-      }
-      setJobs(merged.slice(0, 100))
-      if (!generationResult) {
-        const completedGeneration = merged.find((job) => (
-          job.job_type === 'dataset_generation'
-          && job.status === 'succeeded'
-          && hasGenerationResult(job)
-        ))
-        if (completedGeneration) restoreGenerationResult(completedGeneration)
-      }
+      if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
+      if (!Array.isArray(remoteJobs)) return
+      const { jobs: mergedJobs, generationJob } = reconcileAuthorizedJobs(
+        jobsRef.current,
+        remoteJobs,
+        { hasGenerationResult: Boolean(generationResultRef.current) },
+      )
+      setJobs(mergedJobs)
+      if (generationJob) restoreGenerationResult(generationJob)
     }).catch(() => {
-      // Local records still support polling when the recovery endpoint is unavailable.
+      if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
+      // In-memory tracked jobs still support polling when the recovery endpoint is unavailable.
     })
     return () => { active = false }
-  }, [tokenPresent])
+  }, [tokenPresent, identityKey])
 
   const activeJobKey = jobs.filter(isActiveJob).map((job) => job.job_id).join(',')
 
@@ -873,26 +853,31 @@ function App() {
     if (!tokenPresent || !activeJobKey) return undefined
     let active = true
     let polling = false
+    const epoch = sessionEpoch.current
+    const isCurrent = () => isCurrentSessionRequest(active, epoch, sessionEpoch.current)
 
     async function pollJobs() {
-      if (polling) return
+      if (polling || !isCurrent()) return
       polling = true
-      const pending = jobsRef.current.filter(isActiveJob)
-      await Promise.all(pending.map(async (tracked) => {
-        try {
-          const latest = await jobsApi.get(tracked.job_id)
-          if (!active) return
-          const updated = { ...tracked, ...latest, pollError: '' }
-          setJobs((current) => current.map((job) => job.job_id === updated.job_id ? updated : job))
-          if (!isActiveJob(updated)) handleTerminalJob(updated)
-        } catch (error) {
-          if (!active) return
-          setJobs((current) => current.map((job) => job.job_id === tracked.job_id
-            ? { ...job, pollError: error.message }
-            : job))
-        }
-      }))
-      polling = false
+      try {
+        const pending = jobsRef.current.filter(isActiveJob)
+        await Promise.all(pending.map(async (tracked) => {
+          try {
+            const latest = await jobsApi.get(tracked.job_id)
+            if (!isCurrent()) return
+            const updated = { ...tracked, ...latest, pollError: '' }
+            setJobs((current) => current.map((job) => job.job_id === updated.job_id ? updated : job))
+            if (!isActiveJob(updated)) handleTerminalJob(updated)
+          } catch (error) {
+            if (!isCurrent()) return
+            setJobs((current) => current.map((job) => job.job_id === tracked.job_id
+              ? { ...job, pollError: error.message }
+              : job))
+          }
+        }))
+      } finally {
+        polling = false
+      }
     }
 
     pollJobs()
@@ -1179,11 +1164,6 @@ function App() {
     }
   }
 
-  function hasGenerationResult(job) {
-    const result = job.result?.result ?? job.result
-    return Boolean(result?.task_id && Array.isArray(result.sample_ids))
-  }
-
   async function loadGenerationInstantiation(result, task = null, snapshot = result?.snapshot) {
     if (!result?.task_id) return
     if (!shouldLoadGenerationInstantiation(snapshot)) {
@@ -1319,15 +1299,18 @@ function App() {
       setToast('当前账号无取消任务权限。')
       return
     }
+    const epoch = sessionEpoch.current
     setJobs((current) => current.map((item) => item.job_id === job.job_id
       ? { ...item, cancellationSaving: true, pollError: '' }
       : item))
     try {
       const latest = await jobsApi.cancel(job.job_id)
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       const updated = { ...job, ...latest, cancellationSaving: false, pollError: '' }
       setJobs((current) => current.map((item) => item.job_id === job.job_id ? updated : item))
       if (!isActiveJob(updated)) handleTerminalJob(updated)
     } catch (error) {
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setJobs((current) => current.map((item) => item.job_id === job.job_id
         ? { ...item, cancellationSaving: false, pollError: `取消请求失败：${error.message}` }
         : item))
@@ -1972,17 +1955,21 @@ function App() {
     if (!window.confirm(
       `确认将「${document.title || document.file_name}」的 ${orderedPages.length} 页文本和页面图像发送到服务端配置的视觉模型进行 OCR / 图像识别？`,
     )) return null
+    const epoch = sessionEpoch.current
     try {
       let lastAccepted = null
       for (let offset = 0; offset < orderedPages.length; offset += MAX_PAGE_ENRICHMENT_BATCH) {
+        if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
         const batch = orderedPages.slice(offset, offset + MAX_PAGE_ENRICHMENT_BATCH)
         const accepted = await documentsApi.enrichPages(documentId, batch)
+        if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
         trackJob(accepted, { page_numbers: batch })
         lastAccepted = accepted
       }
       setToast(`已提交 ${orderedPages.length} 页视觉识别任务`)
       return lastAccepted
     } catch (error) {
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
       setToast(`页面视觉识别任务提交失败：${error.message}`)
       throw error
     }
@@ -2003,6 +1990,7 @@ function App() {
       )
       if (!allowUnresolved) return
     }
+    const epoch = sessionEpoch.current
     setIngestSubmittingIds((current) => new Set(current).add(document.document_id))
     try {
       const accepted = await documentsApi.ingest(
@@ -2010,17 +1998,21 @@ function App() {
         allowUnresolved,
         makeIdempotencyKey(`ingest-${document.document_id}`),
       )
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       trackJob(accepted, { document_title: document.title || document.file_name })
       setToast(allowUnresolved ? '已按确认范围提交图谱入库任务，未识别页面将跳过' : '文档图谱入库任务已排队')
     } catch (error) {
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setToast(`图谱入库失败：${error.message}`)
       reloadDocuments()
     } finally {
-      setIngestSubmittingIds((current) => {
-        const next = new Set(current)
-        next.delete(document.document_id)
-        return next
-      })
+      if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
+        setIngestSubmittingIds((current) => {
+          const next = new Set(current)
+          next.delete(document.document_id)
+          return next
+        })
+      }
     }
   }
 
@@ -2144,6 +2136,7 @@ function App() {
       '\n\n请确认所选场景和图谱范围正确。',
     )) return
 
+    const epoch = sessionEpoch.current
     setGenerationSaving(true)
     setGenerationError('')
     setGenerationResult(null)
@@ -2154,6 +2147,7 @@ function App() {
     let task
     try {
       const snapshot = await generationApi.createScenarioSnapshot(scenarioInstanceRequest)
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       task = await generationApi.createTask({
         task_type: 'dataset_generation',
         scenario_id: snapshot.scenario_id,
@@ -2161,21 +2155,24 @@ function App() {
         graph_scope: graphScope,
         idempotency_key: globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}`,
       })
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
       const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         ...generationRequest,
       }, makeIdempotencyKey(`generation-${task.task_id}`))
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       trackJob(accepted, { snapshot, graphScope })
       setToast('生成任务已排队，可在任务状态中查看进度')
     } catch (error) {
+      if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationError(task
         ? `任务 ${task.task_id} 已创建，但生成未完成：${error.message}。可刷新任务列表查看服务端状态。`
         : `创建场景快照或任务失败：${error.message}`)
       if (task) await refreshGenerationTasks()
     } finally {
-      setGenerationSaving(false)
+      if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) setGenerationSaving(false)
     }
   }
 
@@ -2493,7 +2490,6 @@ function App() {
     setLoginError('')
     try {
       const result = await authApi.login(username, password)
-      localStorage.removeItem(JOB_STORAGE_KEY)
       resetPrivateWorkspaceState()
       setIdentity(result)
       setTokenPresent(true)
@@ -2601,9 +2597,11 @@ function App() {
     generationInstantiationRequest.current += 1
     handledJobsRef.current = new Set()
     jobsRef.current = []
+    generationResultRef.current = null
   }
 
   function resetPrivateWorkspaceState() {
+    clearLegacyJobStorage()
     invalidateSessionRequests()
     setJobs([])
     setIdentity(null)
@@ -2722,7 +2720,7 @@ function App() {
 
   function logout() {
     authApi.logout().catch(() => {})
-    clearSessionBrowserData(localStorage, sessionStorage)
+    clearSessionBrowserData(undefined, sessionStorage)
     resetPrivateWorkspaceState()
     setTokenPresent(false)
     setLoginOpen(true)
@@ -4680,4 +4678,5 @@ function PlaceholderPanel({ title, description }) {
   return <section className="panel placeholder-panel"><AlertCircle size={20} /><div><h2>{title}</h2><p>{description}</p></div></section>
 }
 
+clearLegacyJobStorage()
 createRoot(document.getElementById('app')).render(<App />)
