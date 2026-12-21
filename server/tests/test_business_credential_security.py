@@ -7,7 +7,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from business_core.documents import PageContent, sha256_bytes
+from business_core.documents import DocumentChunk, PageContent, SourceLocator, sha256_bytes
 from fastapi import HTTPException
 from pydantic import SecretStr
 
@@ -287,11 +287,32 @@ async def test_page_enrichment_job_snapshot_does_not_persist_credentials() -> No
 async def test_ingestion_job_snapshot_does_not_persist_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    chunk_text = 'Public source text for credential snapshot test.'
+    chunk = DocumentChunk(
+        chunk_id='books:book-1:0',
+        document_id='book-1',
+        corpus_id='books',
+        group_id='books-graph',
+        text=chunk_text,
+        source_locators=(SourceLocator(kind='paragraph', block_start=0, block_end=0),),
+        sequence=0,
+        text_sha256=sha256_bytes(chunk_text.encode()),
+        parser_version='parser-v1',
+    )
     document = SimpleNamespace(
         document_id='book-1',
         corpus_id='books',
         group_id='books-graph',
-        chunks=[object()],
+        file_sha256='a' * 64,
+        parser_version='parser-v1',
+        chunking_strategy_version='recursive-boundaries-v2',
+        chunk_min_characters=0,
+        chunk_max_characters=4_000,
+        chunk_overlap_characters=400,
+        page_count=0,
+        pages=[],
+        source_blocks=[],
+        chunks=[chunk],
     )
     extraction_snapshot = {'version': None, 'sha256': 'profile-hash', 'profile': None}
     repository = SimpleNamespace(

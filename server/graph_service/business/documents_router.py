@@ -65,10 +65,18 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.document_integrity import (
+    CHUNK_INTEGRITY_ERROR,
+    MISSING_SOURCE_SNAPSHOT,
+    DocumentIntegrityError,
+    validate_document_source,
+    verify_document_chunk,
+)
 from graph_service.business.document_store import (
     DocumentChunkProfilePreconditionError,
     DocumentIdentityMismatchError,
     DocumentIngestionPreconditionError,
+    DocumentResponse,
     DocumentStore,
     StoredDocument,
     page_needs_enrichment,
@@ -484,17 +492,24 @@ async def list_documents(
     return [_summary(document) for document in documents]
 
 
-@router.get('/documents/{document_id}', response_model=StoredDocument)
+@router.get('/documents/{document_id}', response_model=DocumentResponse)
 async def get_document(
     document_id: str, repository: DocumentStoreDep, principal: BusinessPrincipalDep
-) -> StoredDocument:
+) -> DocumentResponse:
     document = repository.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
-    _ensure_matching_document_id(document, document_id, require_source_blocks=True)
-    return document
+    try:
+        validate_document_source(
+            document,
+            requested_document_id=document_id,
+            compute_snapshot=False,
+        )
+    except DocumentIntegrityError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return DocumentResponse.from_stored(document)
 
 
 @router.post('/documents/{document_id}/chunks/lookup', response_model=list[DocumentChunk])
@@ -520,24 +535,14 @@ async def get_document_chunks(
             raise HTTPException(status_code=404, detail='one or more document chunks not found')
         matches.append(candidates)
     chunks: list[DocumentChunk] = []
-    integrity_detail = 'stored document chunks failed source integrity validation'
     for candidates in matches:
         if len(candidates) != 1:
-            raise HTTPException(status_code=409, detail=integrity_detail)
+            raise HTTPException(status_code=409, detail=CHUNK_INTEGRITY_ERROR)
         chunk = candidates[0]
-        if (
-            chunk.document_id != document.document_id
-            or chunk.corpus_id != document.corpus_id
-            or chunk.group_id != document.group_id
-            or not chunk.text.strip()
-        ):
-            raise HTTPException(status_code=409, detail=integrity_detail)
         try:
-            text_digest = sha256_bytes(chunk.text.encode('utf-8'))
-        except UnicodeEncodeError as error:
-            raise HTTPException(status_code=409, detail=integrity_detail) from error
-        if text_digest != chunk.text_sha256:
-            raise HTTPException(status_code=409, detail=integrity_detail)
+            verify_document_chunk(document, chunk)
+        except DocumentIntegrityError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         chunks.append(chunk)
     return chunks
 
@@ -606,7 +611,7 @@ async def preview_document_chunks(
 
 @router.put(
     '/documents/{document_id}/chunk-profile',
-    response_model=StoredDocument,
+    response_model=DocumentResponse,
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def adopt_document_chunk_profile(
@@ -614,7 +619,7 @@ async def adopt_document_chunk_profile(
     request: AdoptChunkProfileRequest,
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-) -> StoredDocument:
+) -> DocumentResponse:
     """Adopt a previewed profile only if its exact source snapshot is still current."""
     document = repository.get(document_id)
     if document is None:
@@ -623,7 +628,7 @@ async def adopt_document_chunk_profile(
     require_graph_scope(principal, document.group_id)
     _ensure_matching_document_id(document, document_id, require_source_blocks=True)
     try:
-        return await run_in_threadpool(
+        adopted = await run_in_threadpool(
             repository.adopt_chunk_profile,
             document_id,
             chunk_min_characters=request.chunk_min_characters,
@@ -639,6 +644,7 @@ async def adopt_document_chunk_profile(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    return DocumentResponse.from_stored(adopted)
 
 
 @router.get('/documents/{document_id}/pages/{page_number}/image')
@@ -1047,6 +1053,7 @@ async def ingest_document(
         raise HTTPException(status_code=404, detail='document not found')
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
+    _ensure_matching_document_id(document, document_id, require_source_blocks=True)
     if not document.chunks:
         raise HTTPException(status_code=422, detail='document has no extractable text chunks')
     integrity_report = _summary(document).integrity_report
@@ -1068,6 +1075,14 @@ async def ingest_document(
                 'explicitly set allow_unresolved_pages=true to ingest extracted text only'
             ),
         )
+    try:
+        source_snapshot_sha256 = validate_document_source(
+            document,
+            requested_document_id=document_id,
+        )
+    except DocumentIntegrityError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    assert source_snapshot_sha256 is not None
     extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
         document.group_id
     )
@@ -1085,6 +1100,7 @@ async def ingest_document(
         'graph_scope': document.group_id,
         'corpus_id': document.corpus_id,
         'actor': principal.subject,
+        'source_snapshot_sha256': source_snapshot_sha256,
         'embedding_profile_id': sha256(
             (
                 f'{settings.embedding_base_url or "fastembed-local"}\n'
@@ -1122,6 +1138,7 @@ async def ingest_document_work(
     allow_unresolved_pages: bool,
     expected_embedding_profile_id: str | None = None,
     expected_graph_extraction_profile: dict[str, Any] | None = None,
+    expected_source_snapshot_sha256: object = MISSING_SOURCE_SNAPSHOT,
     ingestion_job_id: str | None = None,
     ingestion_lease_token: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
@@ -1130,6 +1147,15 @@ async def ingest_document_work(
     document = repository.get(document_id)
     if document is None:
         raise HTTPException(status_code=404, detail='document not found')
+    try:
+        validate_document_source(
+            document,
+            requested_document_id=document_id,
+            expected_source_snapshot_sha256=expected_source_snapshot_sha256,
+            compute_snapshot=expected_source_snapshot_sha256 is not MISSING_SOURCE_SNAPSHOT,
+        )
+    except DocumentIntegrityError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     if document.ingest_status == 'completed':
         return DocumentIngestionResult(
             **_summary(document).model_dump(),
@@ -1209,6 +1235,7 @@ async def ingest_document_work(
             allow_unresolved_pages=allow_unresolved_pages,
             job_id=ingestion_job_id,
             lease_token=ingestion_lease_token,
+            expected_source_snapshot_sha256=expected_source_snapshot_sha256,
         )
     except DocumentIngestionPreconditionError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error

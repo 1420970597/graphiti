@@ -24,8 +24,14 @@ from business_core.documents import (
     source_blocks_from_pages,
     source_blocks_sha256,
 )
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
+from graph_service.business.document_integrity import (
+    MISSING_SOURCE_SNAPSHOT,
+    DocumentIntegrityError,
+    validate_document_pages,
+    validate_document_source,
+)
 from graph_service.business.graph_extraction_profiles import (
     DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH,
     GraphExtractionProfile,
@@ -55,10 +61,13 @@ def resolve_chunking_strategy_version(
     raise ValueError(f'stored chunking_strategy_version is not supported: {current!r}')
 
 
-class StoredDocument(DocumentManifest):
+class DocumentResponse(DocumentManifest):
+    """Public document DTO shared by storage and API responses."""
+
+    model_config = ConfigDict(frozen=True)
+
     corpus_id: str
     group_id: str
-    storage_key: str
     pages: list[PageContent]
     source_blocks: list[DocumentSourceBlock] = Field(default_factory=list)
     chunks: list[DocumentChunk]
@@ -66,6 +75,14 @@ class StoredDocument(DocumentManifest):
     ingest_status: Literal['not_started', 'processing', 'completed', 'failed'] = 'not_started'
     ingest_error: str | None = None
     ingest_job_id: str | None = None
+
+    @classmethod
+    def from_stored(cls, document: StoredDocument) -> DocumentResponse:
+        return cls.model_validate({name: getattr(document, name) for name in cls.model_fields})
+
+
+class StoredDocument(DocumentResponse):
+    storage_key: str
     ingest_lease_token: str | None = None
 
 
@@ -298,7 +315,8 @@ class DocumentStore:
                     require_matching_document_identity(
                         document, document_id, require_source_blocks=True
                     )
-                except DocumentIdentityMismatchError as error:
+                    validate_document_pages(document, requested_document_id=document_id)
+                except (DocumentIdentityMismatchError, DocumentIntegrityError) as error:
                     raise DocumentChunkProfilePreconditionError(str(error)) from error
                 if document.ingest_status != 'not_started':
                     raise DocumentChunkProfilePreconditionError(
@@ -979,6 +997,7 @@ class DocumentStore:
         allow_unresolved_pages: bool,
         job_id: str | None = None,
         lease_token: str | None = None,
+        expected_source_snapshot_sha256: object = MISSING_SOURCE_SNAPSHOT,
     ) -> StoredDocument | None:
         """Atomically fence page writes and return the current ingestion snapshot."""
 
@@ -1010,6 +1029,19 @@ class DocumentStore:
                         or job['lease_expires_at'] <= now
                     ):
                         raise LeaseLostError('job execution lease was lost before ingestion claim')
+                try:
+                    validate_document_source(
+                        document,
+                        requested_document_id=document_id,
+                        expected_source_snapshot_sha256=expected_source_snapshot_sha256,
+                        compute_snapshot=expected_source_snapshot_sha256
+                        is not MISSING_SOURCE_SNAPSHOT,
+                    )
+                except DocumentIntegrityError as error:
+                    raise DocumentIngestionPreconditionError(
+                        str(error),
+                        status_code=409,
+                    ) from error
                 if document.ingest_status == 'completed':
                     self._connection.commit()
                     return document
@@ -1056,6 +1088,84 @@ class DocumentStore:
                 )
                 self._connection.commit()
                 return claimed
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def reconcile_failed_ingestion(
+        self,
+        job_id: str,
+        *,
+        error: str,
+    ) -> StoredDocument | None:
+        """Release a processing document only when this failed job still owns it."""
+
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                job = self._connection.execute(
+                    'SELECT job_type, status, payload FROM business_jobs WHERE job_id = ?',
+                    (job_id,),
+                ).fetchone()
+                if job is None or job['job_type'] != 'document_ingest' or job['status'] != 'failed':
+                    self._connection.commit()
+                    return None
+                try:
+                    payload = json.loads(job['payload'])
+                except (TypeError, ValueError):
+                    self._connection.commit()
+                    return None
+                if not isinstance(payload, dict):
+                    self._connection.commit()
+                    return None
+                document_id = payload.get('document_id')
+                graph_scope = payload.get('graph_scope')
+                corpus_id = payload.get('corpus_id')
+                if (
+                    not isinstance(document_id, str)
+                    or not document_id
+                    or not isinstance(graph_scope, str)
+                    or not graph_scope
+                    or not isinstance(corpus_id, str)
+                    or not corpus_id
+                ):
+                    self._connection.commit()
+                    return None
+                row = self._connection.execute(
+                    'SELECT payload FROM business_documents WHERE document_id = ?',
+                    (document_id,),
+                ).fetchone()
+                if row is None:
+                    self._connection.commit()
+                    return None
+                try:
+                    document = StoredDocument.model_validate_json(row['payload'])
+                except ValueError:
+                    self._connection.commit()
+                    return None
+                if (
+                    document.document_id != document_id
+                    or document.group_id != graph_scope
+                    or document.corpus_id != corpus_id
+                    or document.ingest_status != 'processing'
+                    or document.ingest_job_id != job_id
+                ):
+                    self._connection.commit()
+                    return None
+                updated = document.model_copy(
+                    update={
+                        'ingest_status': 'failed',
+                        'ingest_error': error,
+                        'ingest_job_id': None,
+                        'ingest_lease_token': None,
+                    }
+                )
+                self._connection.execute(
+                    'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+                    (updated.model_dump_json(), document_id),
+                )
+                self._connection.commit()
+                return updated
             except BaseException:
                 self._connection.rollback()
                 raise

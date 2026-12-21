@@ -17,6 +17,10 @@ import httpx
 from fastapi import HTTPException
 
 from graph_service.business import jobs as jobs_module
+from graph_service.business.document_integrity import (
+    DocumentIntegrityError,
+    validate_document_source,
+)
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import (
     enrich_document_pages_work,
@@ -458,13 +462,26 @@ class BusinessJobWorker:
 
     async def _ingest(self, job: Job, cancelled: Event) -> dict[str, Any]:
         payload = job.payload
-        document = self.document_store.get(payload['document_id'])
+        requested_document_id = payload['document_id']
+        document = self.document_store.get(requested_document_id)
         if (
             document is None
+            or document.document_id != requested_document_id
             or document.group_id != payload['graph_scope']
             or document.corpus_id != payload['corpus_id']
         ):
             raise ValueError('job document or scope is invalid')
+        snapshot_present = 'source_snapshot_sha256' in payload
+        expected_snapshot = payload.get('source_snapshot_sha256')
+        if snapshot_present:
+            try:
+                validate_document_source(
+                    document,
+                    requested_document_id=requested_document_id,
+                    expected_source_snapshot_sha256=expected_snapshot,
+                )
+            except DocumentIntegrityError as error:
+                raise ValueError(str(error)) from error
         graphiti = _create_graphiti_client(self.settings)
         clients = getattr(graphiti, 'clients', None)
         if clients is not None:
@@ -482,17 +499,22 @@ class BusinessJobWorker:
                     detail=detail,
                 )
 
+            work_kwargs: dict[str, Any] = {
+                'allow_unresolved_pages': bool(payload.get('allow_unresolved_pages')),
+                'expected_embedding_profile_id': payload.get('embedding_profile_id'),
+                'expected_graph_extraction_profile': payload.get('graph_extraction_profile'),
+                'ingestion_job_id': str(job.job_id),
+                'ingestion_lease_token': self._token(job),
+                'check_cancelled': check_cancelled,
+                'on_progress': progress,
+            }
+            if snapshot_present:
+                work_kwargs['expected_source_snapshot_sha256'] = expected_snapshot
             summary = await ingest_document_work(
-                document.document_id,
+                requested_document_id,
                 self.document_store,
                 graphiti,
-                allow_unresolved_pages=bool(payload.get('allow_unresolved_pages')),
-                expected_embedding_profile_id=payload.get('embedding_profile_id'),
-                expected_graph_extraction_profile=payload.get('graph_extraction_profile'),
-                ingestion_job_id=str(job.job_id),
-                ingestion_lease_token=self._token(job),
-                check_cancelled=check_cancelled,
-                on_progress=progress,
+                **work_kwargs,
             )
             return summary.model_dump(mode='json')
         finally:
@@ -500,9 +522,11 @@ class BusinessJobWorker:
 
     async def _enrich_pages(self, job: Job, cancelled: Event) -> dict[str, Any]:
         payload = job.payload
-        document = self.document_store.get(payload['document_id'])
+        requested_document_id = payload['document_id']
+        document = self.document_store.get(requested_document_id)
         if (
             document is None
+            or document.document_id != requested_document_id
             or document.group_id != payload['graph_scope']
             or document.corpus_id != payload['corpus_id']
         ):
@@ -523,7 +547,7 @@ class BusinessJobWorker:
             )
 
         return await enrich_document_pages_work(
-            document.document_id,
+            requested_document_id,
             payload['page_numbers'],
             self.document_store,
             model_id=model_id,
@@ -591,12 +615,7 @@ class BusinessJobWorker:
                 job.error or 'Document ingestion failed',
                 _configured_model_credentials(self.settings),
             )
-            self.document_store.set_ingest_status(
-                job.payload['document_id'],
-                'failed',
-                error,
-                only_if_unclaimed=True,
-            )
+            self.document_store.reconcile_failed_ingestion(str(job.job_id), error=error)
 
     def _record_cancellation(self, job: Job) -> None:
         if job.job_type == 'dataset_generation':

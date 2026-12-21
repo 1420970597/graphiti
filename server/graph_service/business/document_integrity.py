@@ -1,0 +1,259 @@
+"""Pure helpers for validating stored document source integrity and snapshots.
+
+These helpers intentionally perform no I/O.  They are shared by document read,
+chunk-profile adoption, ingestion queueing/claiming, and worker validation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from business_core.documents import DocumentChunk, DocumentSourceBlock, PageContent, sha256_bytes
+
+SOURCE_SNAPSHOT_VERSION = 'document-source-snapshot-v1'
+MISSING_SOURCE_SNAPSHOT = object()
+
+DOCUMENT_IDENTITY_ERROR = 'stored document identity does not match the requested document'
+SOURCE_BLOCK_IDENTITY_ERROR = 'stored document source blocks do not match the requested document'
+PAGE_IDENTITY_ERROR = 'stored document pages do not match the requested document'
+DOCUMENT_INTEGRITY_ERROR = 'stored document failed source integrity validation'
+CHUNK_INTEGRITY_ERROR = 'stored document chunks failed source integrity validation'
+SNAPSHOT_MISMATCH_ERROR = (
+    'document source snapshot changed after this job was queued; create a new ingestion job'
+)
+SNAPSHOT_FORMAT_ERROR = 'document ingestion source snapshot is invalid; create a new ingestion job'
+
+
+class DocumentIntegrityError(ValueError):
+    """Stored document content failed source integrity validation."""
+
+
+class DocumentSourceSnapshotMismatchError(DocumentIntegrityError):
+    """The queued ingestion job no longer matches the stored document source."""
+
+
+class DocumentSourceSnapshotFormatError(DocumentIntegrityError):
+    """An explicitly supplied source snapshot is empty or malformed."""
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in '0123456789abcdef' for character in value)
+    )
+
+
+def validate_source_snapshot_value(value: object) -> str:
+    if not isinstance(value, str) or not _is_sha256_hex(value):
+        raise DocumentSourceSnapshotFormatError(SNAPSHOT_FORMAT_ERROR)
+    return value
+
+
+def resolve_expected_source_snapshot(value: object) -> str | None:
+    if value is MISSING_SOURCE_SNAPSHOT:
+        return None
+    return validate_source_snapshot_value(value)
+
+
+def _utf8_sha256(text: object, *, message: str = DOCUMENT_INTEGRITY_ERROR) -> str:
+    if not isinstance(text, str):
+        raise DocumentIntegrityError(message)
+    try:
+        return sha256_bytes(text.encode('utf-8'))
+    except UnicodeEncodeError as error:
+        raise DocumentIntegrityError(message) from error
+
+
+def verify_document_chunk(document: Any, chunk: DocumentChunk) -> None:
+    """Verify one chunk's document/scope identity, non-empty body, and UTF-8 digest."""
+    if (
+        chunk.document_id != document.document_id
+        or chunk.corpus_id != document.corpus_id
+        or chunk.group_id != document.group_id
+    ):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    text = getattr(chunk, 'text', None)
+    if not isinstance(text, str) or not text.strip():
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if _utf8_sha256(text, message=CHUNK_INTEGRITY_ERROR) != chunk.text_sha256:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
+def validate_document_pages(document: Any, *, requested_document_id: str | None = None) -> set[int]:
+    """Ensure every stored page belongs to the document and return page numbers once."""
+    document_id = (
+        requested_document_id if requested_document_id is not None else document.document_id
+    )
+    if document.document_id != document_id:
+        raise DocumentIntegrityError(DOCUMENT_IDENTITY_ERROR)
+    page_numbers: set[int] = set()
+    for page in getattr(document, 'pages', ()) or ():
+        if page.document_id != document_id:
+            raise DocumentIntegrityError(PAGE_IDENTITY_ERROR)
+        page_numbers.add(page.page_number)
+    return page_numbers
+
+
+def _validate_page_range(
+    document: Any,
+    page_start: int,
+    page_end: int,
+    page_numbers: set[int],
+) -> None:
+    if not isinstance(page_start, int) or not isinstance(page_end, int):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if page_start < 1 or page_end < page_start:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    page_count = getattr(document, 'page_count', 0)
+    if page_numbers:
+        if any(page_number not in page_numbers for page_number in range(page_start, page_end + 1)):
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        if isinstance(page_count, int) and page_count > 0 and page_end > page_count:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        return
+    if not isinstance(page_count, int) or page_count < 1 or page_end > page_count:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
+def _validate_chunk_source_attribution(
+    document: Any,
+    chunk: DocumentChunk,
+    source_blocks_by_sequence: dict[int, DocumentSourceBlock],
+    page_numbers: set[int],
+) -> None:
+    if (chunk.page_start is None) != (chunk.page_end is None):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if chunk.page_start is not None and chunk.page_end is not None:
+        _validate_page_range(document, chunk.page_start, chunk.page_end, page_numbers)
+    if chunk.page_start is None and not chunk.source_locators:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    for locator in chunk.source_locators:
+        if locator.block_start is not None and locator.block_end is not None:
+            if source_blocks_by_sequence and (
+                locator.block_start not in source_blocks_by_sequence
+                or locator.block_end not in source_blocks_by_sequence
+            ):
+                raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        elif locator.block_start is not None or locator.block_end is not None:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        if locator.page_start is not None and locator.page_end is not None:
+            _validate_page_range(document, locator.page_start, locator.page_end, page_numbers)
+        elif locator.page_start is not None or locator.page_end is not None:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        if locator.block_start is None and locator.page_start is None:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
+def _update_snapshot_hash(hasher: Any, value: object) -> None:
+    try:
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+            allow_nan=False,
+        ).encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError) as error:
+        raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR) from error
+    hasher.update(len(encoded).to_bytes(8, 'big'))
+    hasher.update(encoded)
+
+
+def _page_snapshot_payload(page: PageContent) -> dict[str, object]:
+    payload = page.model_dump(mode='json', exclude={'text', 'image_description'})
+    payload['text_sha256'] = _utf8_sha256(page.text)
+    payload['image_description_sha256'] = _utf8_sha256(page.image_description)
+    return payload
+
+
+def _block_snapshot_payload(block: DocumentSourceBlock) -> dict[str, object]:
+    payload = block.model_dump(mode='json', exclude={'text'})
+    payload['text_sha256'] = _utf8_sha256(block.text)
+    return payload
+
+
+def _snapshot_hasher(document: Any) -> Any:
+    hasher = hashlib.sha256()
+    _update_snapshot_hash(
+        hasher,
+        {
+            'snapshot_version': SOURCE_SNAPSHOT_VERSION,
+            'document_id': document.document_id,
+            'corpus_id': document.corpus_id,
+            'group_id': document.group_id,
+            'file_sha256': document.file_sha256,
+            'parser_version': document.parser_version,
+            'chunking_strategy_version': document.chunking_strategy_version,
+            'chunk_min_characters': document.chunk_min_characters,
+            'chunk_max_characters': document.chunk_max_characters,
+            'chunk_overlap_characters': document.chunk_overlap_characters,
+            'page_count': document.page_count,
+        },
+    )
+    return hasher
+
+
+def validate_document_source(
+    document: Any,
+    *,
+    requested_document_id: str | None = None,
+    expected_source_snapshot_sha256: object = MISSING_SOURCE_SNAPSHOT,
+    compute_snapshot: bool = True,
+) -> str | None:
+    """Validate a stored document once and optionally compute its stable source snapshot.
+
+    The snapshot hashes metadata, pages, ordered source blocks, and ordered chunk
+    models with body text replaced by its verified UTF-8 SHA-256.  It never
+    returns or stores document body text, paths, credentials, status, or leases.
+    """
+    expected = resolve_expected_source_snapshot(expected_source_snapshot_sha256)
+    document_id = (
+        requested_document_id
+        if requested_document_id is not None
+        else getattr(document, 'document_id', None)
+    )
+    if not isinstance(document_id, str) or document.document_id != document_id:
+        raise DocumentIntegrityError(DOCUMENT_IDENTITY_ERROR)
+    page_numbers = validate_document_pages(document, requested_document_id=document_id)
+
+    should_hash = compute_snapshot or expected is not None
+    hasher = _snapshot_hasher(document) if should_hash else None
+    if hasher is not None:
+        for page in getattr(document, 'pages', ()) or ():
+            _update_snapshot_hash(hasher, _page_snapshot_payload(page))
+
+    source_blocks_by_sequence: dict[int, DocumentSourceBlock] = {}
+    for block in getattr(document, 'source_blocks', ()) or ():
+        if block.document_id != document_id:
+            raise DocumentIntegrityError(SOURCE_BLOCK_IDENTITY_ERROR)
+        if block.sequence in source_blocks_by_sequence:
+            raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR)
+        source_blocks_by_sequence[block.sequence] = block
+        if hasher is not None:
+            _update_snapshot_hash(hasher, _block_snapshot_payload(block))
+
+    seen_chunk_ids: set[str] = set()
+    for chunk in getattr(document, 'chunks', ()) or ():
+        chunk_id = getattr(chunk, 'chunk_id', None)
+        if not isinstance(chunk_id, str) or not chunk_id or chunk_id in seen_chunk_ids:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        seen_chunk_ids.add(chunk_id)
+        verify_document_chunk(document, chunk)
+        _validate_chunk_source_attribution(
+            document,
+            chunk,
+            source_blocks_by_sequence,
+            page_numbers,
+        )
+        if hasher is not None:
+            _update_snapshot_hash(hasher, chunk.model_dump(mode='json', exclude={'text'}))
+
+    if hasher is None:
+        return None
+    snapshot = hasher.hexdigest()
+    if expected is not None and snapshot != expected:
+        raise DocumentSourceSnapshotMismatchError(SNAPSHOT_MISMATCH_ERROR)
+    return snapshot
