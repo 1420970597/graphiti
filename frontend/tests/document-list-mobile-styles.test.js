@@ -37,6 +37,54 @@ function ruleBody(css, selector) {
   return bodies.join(' ')
 }
 
+function declarationValue(body, property) {
+  const match = body.match(new RegExp(`(?:^|[;\\s])${property}:\\s*([^;]+);`))
+  assert.ok(match, `missing ${property} declaration`)
+  return match[1].trim()
+}
+
+function splitArguments(value) {
+  const args = []
+  let depth = 0
+  let start = 0
+  for (let index = 0; index < value.length; index += 1) {
+    if (value[index] === '(') depth += 1
+    if (value[index] === ')') depth -= 1
+    if (value[index] === ',' && depth === 0) {
+      args.push(value.slice(start, index).trim())
+      start = index + 1
+    }
+  }
+  args.push(value.slice(start).trim())
+  return args
+}
+
+function evaluateLength(expression, viewportWidth) {
+  const value = expression.trim()
+  const pixel = value.match(/^(\d+(?:\.\d+)?)px$/)
+  if (pixel) return Number(pixel[1])
+  const viewport = value.match(/^(\d+(?:\.\d+)?)vw$/)
+  if (viewport) return (Number(viewport[1]) * viewportWidth) / 100
+  const mathFunction = value.match(/^(min|max|clamp)\((.*)\)$/)
+  if (mathFunction) {
+    const args = splitArguments(mathFunction[2]).map((arg) => evaluateLength(arg, viewportWidth))
+    if (mathFunction[1] === 'min') return Math.min(...args)
+    if (mathFunction[1] === 'max') return Math.max(...args)
+    return Math.max(args[0], Math.min(args[1], args[2]))
+  }
+  const calc = value.match(/^calc\((.*)\)$/)
+  if (calc) {
+    const parts = calc[1].split(/\s+([+-])\s+/)
+    let total = evaluateLength(parts[0], viewportWidth)
+    for (let index = 1; index < parts.length; index += 2) {
+      const operand = evaluateLength(parts[index + 1], viewportWidth)
+      total = parts[index] === '-' ? total - operand : total + operand
+    }
+    return total
+  }
+  throw new Error(`unsupported length expression: ${value}`)
+}
+
 test('mobile document list cancels sticky first column and wraps long document names', () => {
   assert.equal(
     (mainSource.match(/className="document-name"/g) ?? []).length,
@@ -71,4 +119,39 @@ test('mobile document list cancels sticky first column and wraps long document n
   )
   assert.match(ruleBody(stylesSource, '.table-wrap'), /overflow-x:\s*auto;/)
   assert.match(ruleBody(mobile, '.ops-table'), /min-width:\s*680px;/)
+})
+
+test('mobile document list reserves readable column and title widths', () => {
+  const mobile = mediaBlock('(max-width: 760px)')
+  const headRule = ruleBody(mobile, documentHeadSelector)
+  const cellRule = ruleBody(mobile, documentCellSelector)
+  const nameRule = ruleBody(mobile, `${documentNameSelector} .document-name`)
+  const strongRule = ruleBody(mobile, `${documentNameSelector} .document-name strong`)
+
+  const headMinWidth = declarationValue(headRule, 'min-width')
+  const cellMinWidth = declarationValue(cellRule, 'min-width')
+  const nameWidth = declarationValue(nameRule, 'width')
+
+  for (const viewportWidth of [320, 390, 760]) {
+    const headMinimum = evaluateLength(headMinWidth, viewportWidth)
+    const cellMinimum = evaluateLength(cellMinWidth, viewportWidth)
+    assert.ok(
+      cellMinimum >= 220 && cellMinimum <= 240,
+      `document first column minimum width should stay between 220px and 240px at ${viewportWidth}px, got ${cellMinimum}px`,
+    )
+    assert.ok(
+      Math.abs(headMinimum - cellMinimum) < 0.01,
+      `document header minimum width should match the body column at ${viewportWidth}px`,
+    )
+    const titleWidth = evaluateLength(nameWidth, viewportWidth) - 16 - 8
+    assert.ok(
+      titleWidth >= 170 && titleWidth <= 200,
+      `document title should retain 170px to 200px of horizontal space at ${viewportWidth}px, got ${titleWidth}px`,
+    )
+  }
+
+  assert.doesNotMatch(cellRule, /overflow(-x)?:\s*(hidden|clip)/)
+  assert.doesNotMatch(nameRule, /overflow(-x)?:\s*(hidden|clip)/)
+  assert.doesNotMatch(nameRule, /(?:^|[;\s])(?:display:\s*none|visibility:\s*hidden|height:\s*)/)
+  assert.doesNotMatch(strongRule, /overflow(-x)?:\s*(hidden|clip)|text-overflow:\s*ellipsis|font-size:/)
 })
