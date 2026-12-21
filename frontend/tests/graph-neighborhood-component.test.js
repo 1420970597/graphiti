@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -307,4 +308,92 @@ test('does not claim shared nodes when the current result has none', () => {
 
   assert.match(markup, /当前检索结果中没有跨文档共享节点/)
   assert.doesNotMatch(markup, /Synthetic Gamma（/)
+})
+
+test('renders one compact selected relation row next to the canvas with visible names only', () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: 'relation-one',
+    onSelectRelation: () => {},
+  }))
+
+  const rows = markup.match(/<p class="graph-neighborhood-selected-relation"[^>]*>[\s\S]*?<\/p>/g) || []
+  assert.equal(rows.length, 1)
+  const rowText = rows[0].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  assert.match(rowText, /Synthetic Alpha（11111111）\s*→\s*LINKS_TO\s*→\s*Synthetic Beta/)
+  assert.doesNotMatch(rows[0], /relation-one|11111111-aaaa|Synthetic fact|doc-one/)
+  const canvasIndex = markup.indexOf('graph-neighborhood-canvas')
+  const rowIndex = markup.indexOf('graph-neighborhood-selected-relation')
+  const noticeIndex = markup.indexOf('graph-neighborhood-notice')
+  assert.ok(canvasIndex !== -1 && rowIndex > canvasIndex && rowIndex < noticeIndex)
+
+  const unselectedMarkup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: '',
+    onSelectRelation: () => {},
+  }))
+  assert.doesNotMatch(unselectedMarkup, /graph-neighborhood-selected-relation/)
+
+  const unknownMarkup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: 'relation-not-in-model',
+    onSelectRelation: () => {},
+  }))
+  assert.doesNotMatch(unknownMarkup, /graph-neighborhood-selected-relation/)
+})
+
+test('renders small OpenUI lucide zoom controls with exact labels beside existing controls', () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: 'relation-one',
+    onSelectRelation: () => {},
+  }))
+  const buttons = [...markup.matchAll(/<button\b[\s\S]*?<\/button>/g)].map((match) => match[0])
+  const zoomIn = buttons.find((button) => button.includes('aria-label="放大关联视图"'))
+  const zoomOut = buttons.find((button) => button.includes('aria-label="缩小关联视图"'))
+  assert.ok(zoomIn)
+  assert.ok(zoomOut)
+  for (const button of [zoomIn, zoomOut]) {
+    const openingTag = button.match(/^<button\b[^>]*>/)[0]
+    assert.match(openingTag, /class="[^"]*openui-icon-button-small[^"]*"/)
+    assert.match(openingTag, /type="button"/)
+  }
+  assert.match(zoomIn, /lucide[^"]*zoom-in/)
+  assert.match(zoomOut, /lucide[^"]*zoom-out/)
+
+  const statusStart = markup.indexOf('graph-neighborhood-status')
+  const actionsStart = markup.indexOf('graph-neighborhood-actions')
+  assert.ok(statusStart !== -1 && actionsStart > statusStart)
+  const statusMarkup = markup.slice(statusStart, actionsStart)
+  assert.match(statusMarkup, /aria-label="放大关联视图"/)
+  assert.match(statusMarkup, /aria-label="缩小关联视图"/)
+  const actionsMarkup = markup.slice(actionsStart)
+  assert.match(actionsMarkup, /查看关系证据/)
+  assert.match(actionsMarkup, /适应画布/)
+  assert.match(actionsMarkup, /重置视图/)
+
+  const noSelectionMarkup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities,
+    relations,
+    selectedRelationId: '',
+    onSelectRelation: () => {},
+  }))
+  assert.match(noSelectionMarkup, /aria-label="放大关联视图"/)
+  assert.match(noSelectionMarkup, /aria-label="缩小关联视图"/)
+  assert.doesNotMatch(noSelectionMarkup, /查看关系证据/)
+})
+
+test('selected relation row keeps readable 14px wrapping text and visible zoom focus styling', () => {
+  const css = readFileSync(new URL('../src/GraphNeighborhood.css', import.meta.url), 'utf8')
+  const selectedRule = css.match(/\.graph-neighborhood-selected-relation\s*\{([^}]*)\}/)
+  assert.ok(selectedRule)
+  const fontSize = selectedRule[1].match(/font-size:\s*([0-9.]+)px/)
+  assert.ok(fontSize && Number(fontSize[1]) >= 14)
+  assert.match(selectedRule[1], /overflow-wrap:\s*anywhere/)
+  assert.doesNotMatch(selectedRule[1], /white-space:\s*nowrap|overflow:\s*hidden|text-overflow/)
+  assert.match(css, /\.graph-neighborhood-zoom button:focus-visible/)
 })

@@ -1,11 +1,16 @@
 .graph-neighborhood { display: grid; min-width: 0; gap: 10px; }
 .graph-relation-detail:focus { outline: 2px solid var(--teal); outline-offset: 4px; border-radius: 4px; }
 .graph-neighborhood-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.graph-neighborhood-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
 .graph-neighborhood-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; color: #586669; font-size: 11px; line-height: 1.45; }
+.graph-neighborhood-zoom { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; }
 .graph-neighborhood-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .graph-neighborhood-workspace { display: grid; min-width: 0; grid-template-columns: minmax(0, 1.55fr) minmax(270px, .85fr); align-items: start; gap: 12px; }
 .graph-neighborhood-canvas-column { display: grid; min-width: 0; gap: 6px; }
 .graph-neighborhood-canvas { width: 100%; min-width: 0; height: clamp(320px, 48vh, 500px); }
+.graph-neighborhood-selected-relation { min-width: 0; margin: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 5px; background: #f8fbf9; color: #263f3d; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-neighborhood-selected-relation-type { color: #086c65; font-weight: 700; }
+.graph-neighborhood-selected-relation-arrow { color: #586669; }
 .graph-neighborhood-notice { margin: 0; padding: 6px 9px; border-left: 3px solid var(--amber); border-radius: 4px; background: #fff6e8; color: #6b3f0c; font-size: 11px; font-weight: 650; line-height: 1.5; overflow-wrap: anywhere; }
 .graph-neighborhood-help, .graph-neighborhood-uuid, .graph-neighborhood-empty { margin: 0; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .graph-neighborhood-help summary { width: fit-content; color: #3d5f59; cursor: pointer; font-weight: 600; }
@@ -32,7 +37,8 @@
 .graph-neighborhood .graph-neighborhood-entity-button:focus-visible,
 .graph-neighborhood .graph-neighborhood-document-button:focus-visible,
 .graph-neighborhood .graph-neighborhood-relation-button:focus-visible,
-.graph-neighborhood-actions button:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.graph-neighborhood-actions button:focus-visible,
+.graph-neighborhood-zoom button:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
 .graph-neighborhood-entity-name, .graph-neighborhood-document-title { color: #24423f; font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
 .graph-neighborhood-entity-meta, .graph-neighborhood-document-meta, .graph-neighborhood-document-id { color: #586669; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .graph-neighborhood-document-id { color: #6b7b7d; font-size: 10px; }
@@ -51,7 +57,9 @@
 
 @media (max-width: 520px) {
   .graph-neighborhood-toolbar { align-items: stretch; }
-  .graph-neighborhood-legend { width: 100%; }
+  .graph-neighborhood-status { width: 100%; flex-wrap: nowrap; justify-content: space-between; }
+  .graph-neighborhood-legend { min-width: 0; flex: 1 1 auto; }
+  .graph-neighborhood-zoom .openui-icon-button { width: 36px; height: 36px; }
   .graph-neighborhood-actions { width: 100%; }
   .graph-neighborhood-actions > button { flex: 1 1 0; justify-content: center; }
   .graph-neighborhood-canvas { height: 260px; }

@@ -254,3 +254,95 @@ export function fitGraphToContent(graph, padding = GRAPH_FIT_PADDING) {
   graph.fit(elements, padding)
   return true
 }
+
+export const GRAPH_READABLE_ZOOM = 1.2
+export const GRAPH_ZOOM_STEP = 0.25
+
+export function nextGraphZoom(currentZoom, direction, bounds = {}) {
+  const current = finiteOr(currentZoom, 1)
+  const minZoom = finiteOr(bounds.minZoom, 0.35)
+  const maxZoom = finiteOr(bounds.maxZoom, 2)
+  const lower = Math.min(minZoom, maxZoom)
+  const upper = Math.max(minZoom, maxZoom)
+  let target
+  if (direction === 'in') {
+    target = current < 1
+      ? Math.max(GRAPH_READABLE_ZOOM, current + GRAPH_ZOOM_STEP)
+      : current + GRAPH_ZOOM_STEP
+  } else if (direction === 'out') {
+    target = current - GRAPH_ZOOM_STEP
+  } else {
+    target = current
+  }
+  return Math.min(upper, Math.max(lower, target))
+}
+
+function graphNodePoint(graph, id) {
+  if (!id || typeof graph.getElementById !== 'function') return null
+  const node = graph.getElementById(id)
+  if (!node || node.length === 0) return null
+  const position = typeof node.position === 'function' ? node.position() : null
+  if (
+    !position
+    || !Number.isFinite(position.x)
+    || !Number.isFinite(position.y)
+  ) {
+    return null
+  }
+  return { x: position.x, y: position.y }
+}
+
+export function zoomGraphAroundSelection(graph, model, options = {}) {
+  if (!graph || typeof graph.zoom !== 'function') return null
+  const currentZoom = Number(graph.zoom())
+  if (!Number.isFinite(currentZoom) || currentZoom <= 0) return null
+  const minZoom = typeof graph.minZoom === 'function' ? Number(graph.minZoom()) : 0.35
+  const maxZoom = typeof graph.maxZoom === 'function' ? Number(graph.maxZoom()) : 2
+  const nextZoom = nextGraphZoom(currentZoom, options.direction, { minZoom, maxZoom })
+  if (!Number.isFinite(nextZoom) || Math.abs(nextZoom - currentZoom) < EPSILON) {
+    return null
+  }
+  const width = typeof graph.width === 'function' ? Number(graph.width()) : 0
+  const height = typeof graph.height === 'function' ? Number(graph.height()) : 0
+  if (!(width > 0) || !(height > 0)) return null
+  const pan = typeof graph.pan === 'function' ? graph.pan() : null
+  if (!pan || !Number.isFinite(pan.x) || !Number.isFinite(pan.y)) return null
+
+  let focus = null
+  const entityUuid = typeof options.entityUuid === 'string' ? options.entityUuid : ''
+  if (entityUuid && model?.nodeByUuid?.[entityUuid]) {
+    focus = graphNodePoint(graph, entityUuid)
+  }
+  if (!focus) {
+    const relationId = typeof options.relationId === 'string' ? options.relationId : ''
+    const relation = relationId ? model?.relationByUuid?.[relationId] : null
+    if (relation) {
+      const source = graphNodePoint(graph, relation.source_node_uuid)
+      const target = graphNodePoint(graph, relation.target_node_uuid)
+      if (source && target) {
+        focus = {
+          x: (source.x + target.x) / 2,
+          y: (source.y + target.y) / 2,
+        }
+      }
+    }
+  }
+  if (!focus) {
+    focus = {
+      x: (width / 2 - pan.x) / currentZoom,
+      y: (height / 2 - pan.y) / currentZoom,
+    }
+  }
+  if (!Number.isFinite(focus.x) || !Number.isFinite(focus.y)) return null
+  const nextPan = {
+    x: width / 2 - focus.x * nextZoom,
+    y: height / 2 - focus.y * nextZoom,
+  }
+  if (typeof graph.viewport === 'function') {
+    graph.viewport({ zoom: nextZoom, pan: nextPan })
+  } else {
+    graph.zoom(nextZoom)
+    if (typeof graph.pan === 'function') graph.pan(nextPan)
+  }
+  return { zoom: nextZoom, pan: nextPan, focus }
+}

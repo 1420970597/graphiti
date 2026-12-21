@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, Maximize2, RotateCcw } from 'lucide-react'
+import { ArrowDownToLine, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
 import { Button } from '@openuidev/react-ui/Button'
+import { IconButton } from '@openuidev/react-ui/IconButton'
 import { Tag } from '@openuidev/react-ui/Tag'
 import {
   GRAPH_NEIGHBORHOOD_CAVEAT,
@@ -12,6 +13,7 @@ import {
 import {
   applyGraphNodeOverlapResolution,
   fitGraphToContent,
+  zoomGraphAroundSelection,
 } from './graph-neighborhood-layout.js'
 import './GraphNeighborhood.css'
 
@@ -46,6 +48,11 @@ export function estimateGraphNodeBox(label) {
     width: Math.min(MAX_NODE_TEXT_WIDTH, Math.ceil(maxLineWidth)),
     height: Math.max(1, lineCount) * NODE_LINE_HEIGHT,
   }
+}
+
+function relationVisibleName(model, nodeUuid, fallbackName) {
+  const node = model?.nodeByUuid?.[nodeUuid]
+  return node?.displayName || fallbackName || ''
 }
 
 export function syncSelectedRelationEdge(graph, selectedRelationId) {
@@ -114,6 +121,12 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
   const selectedRelation = selectedRelationId
     ? model.relationByUuid[selectedRelationId] ?? null
     : null
+  const selectedRelationSourceName = selectedRelation
+    ? relationVisibleName(model, selectedRelation.source_node_uuid, selectedRelation.source_name)
+    : ''
+  const selectedRelationTargetName = selectedRelation
+    ? relationVisibleName(model, selectedRelation.target_node_uuid, selectedRelation.target_name)
+    : ''
 
   onSelectRelationRef.current = onSelectRelation
 
@@ -126,6 +139,16 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
     const graph = graphRef.current
     if (!graph) return
     fitGraphToContent(graph)
+  }
+
+  function zoomGraph(direction) {
+    const graph = graphRef.current
+    if (!graph || !graphReady) return
+    zoomGraphAroundSelection(graph, model, {
+      direction,
+      entityUuid: activeEntityUuid,
+      relationId: selectedRelation?.uuid ?? '',
+    })
   }
 
   function selectEntity(uuid) {
@@ -256,6 +279,7 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
               label: 'data(label)',
               color: '#445552',
               'font-size': 10,
+              'min-zoomed-font-size': 8,
               'text-background-color': '#fff',
               'text-background-opacity': 0.92,
               'text-background-padding': 2,
@@ -382,8 +406,30 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
 
   return <div className="graph-neighborhood">
     <div className="graph-neighborhood-toolbar">
-      <div className="graph-neighborhood-legend">
-        <span>本次 {model.nodes.length} 实体 · {model.relations.length} 关系</span>
+      <div className="graph-neighborhood-status">
+        <div className="graph-neighborhood-legend">
+          <span>本次 {model.nodes.length} 实体 · {model.relations.length} 关系</span>
+        </div>
+        <div className="graph-neighborhood-zoom" role="group" aria-label="关联视图缩放">
+          <IconButton
+            variant="secondary"
+            size="small"
+            type="button"
+            icon={<ZoomOut size={16} />}
+            aria-label="缩小关联视图"
+            title="缩小关联视图"
+            onClick={() => zoomGraph('out')}
+          />
+          <IconButton
+            variant="secondary"
+            size="small"
+            type="button"
+            icon={<ZoomIn size={16} />}
+            aria-label="放大关联视图"
+            title="放大关联视图"
+            onClick={() => zoomGraph('in')}
+          />
+        </div>
       </div>
       <div className="graph-neighborhood-actions">
         {selectedRelation && <Button
@@ -419,6 +465,13 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
           aria-label={`${model.nodes.length} 个实体、${model.relations.length} 条关系的关联视图；仅本次检索结果`}
           aria-describedby={caveatId}
         />
+        {selectedRelation && <p className="graph-neighborhood-selected-relation">
+          <span>{selectedRelationSourceName}</span>
+          <span className="graph-neighborhood-selected-relation-arrow">{' → '}</span>
+          <strong className="graph-neighborhood-selected-relation-type">{selectedRelation.name}</strong>
+          <span className="graph-neighborhood-selected-relation-arrow">{' → '}</span>
+          <span>{selectedRelationTargetName}</span>
+        </p>}
         {graphError && <p className="error-note">{graphError}</p>}
         <p className="graph-neighborhood-notice" id={caveatId} role="note">
           {GRAPH_NEIGHBORHOOD_CAVEAT}

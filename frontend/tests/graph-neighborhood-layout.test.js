@@ -4,11 +4,14 @@ import cytoscape from 'cytoscape'
 import {
   GRAPH_FIT_PADDING,
   GRAPH_OVERLAP_GAP,
+  GRAPH_READABLE_ZOOM,
   applyGraphNodeOverlapResolution,
   findOverlappingNodePairs,
   fitGraphToContent,
+  nextGraphZoom,
   readGraphNodeLayout,
   resolveGraphNodeOverlaps,
+  zoomGraphAroundSelection,
 } from '../src/graph-neighborhood-layout.js'
 
 function centeredEntry(id, x, y, width, height) {
@@ -413,4 +416,198 @@ test('headless Cytoscape COSE layout is de-overlapped after layout and before fi
   assert.ok(result.remainingPairs.length === 0)
   assert.deepEqual(findOverlappingNodePairs(after, GRAPH_OVERLAP_GAP), [])
   graph.destroy()
+})
+
+function createViewportGraph({
+  zoom = 0.8,
+  minZoom = 0.2,
+  maxZoom = 2,
+  pan = { x: 0, y: 0 },
+  width = 300,
+  height = 200,
+  nodes = {},
+} = {}) {
+  const viewports = []
+  let currentZoom = zoom
+  let currentPan = { ...pan }
+  let currentMinZoom = minZoom
+  let currentMaxZoom = maxZoom
+  const graph = {
+    viewports,
+    zoom: (value) => {
+      if (value === undefined) return currentZoom
+      currentZoom = value
+      return graph
+    },
+    minZoom: (value) => {
+      if (value === undefined) return currentMinZoom
+      currentMinZoom = value
+      return graph
+    },
+    maxZoom: (value) => {
+      if (value === undefined) return currentMaxZoom
+      currentMaxZoom = value
+      return graph
+    },
+    pan: (value) => {
+      if (value === undefined) return { ...currentPan }
+      currentPan = { ...value }
+      return graph
+    },
+    width: () => width,
+    height: () => height,
+    getElementById: (id) => {
+      const position = nodes[id]
+      return position
+        ? { length: 1, position: () => ({ ...position }) }
+        : { length: 0 }
+    },
+    viewport: (next) => {
+      viewports.push(next)
+      currentZoom = next.zoom
+      currentPan = { ...next.pan }
+      return graph
+    },
+  }
+  return graph
+}
+
+const zoomModel = {
+  nodeByUuid: {
+    'entity-a': { uuid: 'entity-a' },
+    'entity-b': { uuid: 'entity-b' },
+  },
+  relationByUuid: {
+    'relation-one': {
+      uuid: 'relation-one',
+      source_node_uuid: 'entity-a',
+      target_node_uuid: 'entity-b',
+    },
+  },
+}
+
+test('zoom controls jump to readable 1.2 on first zoom-in and stay stepwise within bounds', () => {
+  for (const current of [0.05, 0.4, 0.777, 0.95]) {
+    const next = nextGraphZoom(current, 'in', { minZoom: 0.02, maxZoom: 2 })
+    assert.ok(next >= GRAPH_READABLE_ZOOM)
+    assert.equal(next, GRAPH_READABLE_ZOOM)
+  }
+  assert.equal(nextGraphZoom(0.05, 'in', { minZoom: 0.02, maxZoom: 1.1 }), 1.1)
+
+  let zoomIn = GRAPH_READABLE_ZOOM
+  for (let step = 0; step < 8; step += 1) {
+    const next = nextGraphZoom(zoomIn, 'in', { minZoom: 0.35, maxZoom: 2 })
+    assert.ok(next >= zoomIn && next <= 2)
+    zoomIn = next
+  }
+  assert.equal(zoomIn, 2)
+
+  let zoomOut = 2
+  for (let step = 0; step < 12; step += 1) {
+    const next = nextGraphZoom(zoomOut, 'out', { minZoom: 0.35, maxZoom: 2 })
+    assert.ok(next <= zoomOut && next >= 0.35)
+    zoomOut = next
+  }
+  assert.equal(zoomOut, 0.35)
+})
+
+test('zoomGraphAroundSelection centers the explicit selected entity around its model position', () => {
+  const graph = createViewportGraph({
+    zoom: 0.5,
+    pan: { x: 12, y: 18 },
+    nodes: {
+      'entity-a': { x: 100, y: 40 },
+      'entity-b': { x: -50, y: 80 },
+    },
+  })
+  const result = zoomGraphAroundSelection(graph, zoomModel, {
+    direction: 'in',
+    entityUuid: 'entity-a',
+    relationId: 'relation-one',
+  })
+
+  assert.ok(result)
+  assert.equal(result.zoom, GRAPH_READABLE_ZOOM)
+  assert.deepEqual(result.focus, { x: 100, y: 40 })
+  assert.deepEqual(result.pan, { x: 30, y: 52 })
+  assert.deepEqual(graph.viewports, [{ zoom: GRAPH_READABLE_ZOOM, pan: { x: 30, y: 52 } }])
+})
+
+test('zoomGraphAroundSelection centers selected edge midpoint when no entity is selected', () => {
+  const graph = createViewportGraph({
+    zoom: 0.4,
+    nodes: {
+      'entity-a': { x: 0, y: 20 },
+      'entity-b': { x: 100, y: 60 },
+    },
+  })
+  const result = zoomGraphAroundSelection(graph, zoomModel, {
+    direction: 'in',
+    relationId: 'relation-one',
+  })
+
+  assert.ok(result)
+  assert.equal(result.zoom, GRAPH_READABLE_ZOOM)
+  assert.deepEqual(result.focus, { x: 50, y: 40 })
+  assert.deepEqual(result.pan, { x: 90, y: 52 })
+})
+
+test('zoomGraphAroundSelection falls back to viewport center and keeps that point centered', () => {
+  const graph = createViewportGraph({
+    zoom: 0.8,
+    pan: { x: 10, y: 20 },
+  })
+  const result = zoomGraphAroundSelection(graph, zoomModel, {
+    direction: 'in',
+    relationId: 'relation-not-in-model',
+  })
+
+  assert.ok(result)
+  assert.equal(result.zoom, GRAPH_READABLE_ZOOM)
+  assert.deepEqual(result.focus, { x: 175, y: 100 })
+  assert.deepEqual(result.pan, { x: -60, y: -20 })
+  assert.equal((150 - result.pan.x) / result.zoom, result.focus.x)
+  assert.equal((100 - result.pan.y) / result.zoom, result.focus.y)
+})
+
+test('zoomGraphAroundSelection steps outward around selection and no-ops at zoom bounds', () => {
+  const graph = createViewportGraph({
+    zoom: GRAPH_READABLE_ZOOM,
+    pan: { x: 30, y: 52 },
+    nodes: { 'entity-a': { x: 100, y: 40 } },
+  })
+  const result = zoomGraphAroundSelection(graph, zoomModel, {
+    direction: 'out',
+    entityUuid: 'entity-a',
+  })
+
+  assert.ok(result)
+  assert.ok(result.zoom < GRAPH_READABLE_ZOOM && result.zoom >= graph.minZoom())
+  assert.deepEqual(result.focus, { x: 100, y: 40 })
+  assert.deepEqual(result.pan, {
+    x: 150 - 100 * result.zoom,
+    y: 100 - 40 * result.zoom,
+  })
+
+  const atMax = createViewportGraph({
+    zoom: 2,
+    minZoom: 0.35,
+    maxZoom: 2,
+    nodes: { 'entity-a': { x: 100, y: 40 } },
+  })
+  assert.equal(zoomGraphAroundSelection(atMax, zoomModel, {
+    direction: 'in',
+    entityUuid: 'entity-a',
+  }), null)
+  assert.deepEqual(atMax.viewports, [])
+
+  const atMin = createViewportGraph({
+    zoom: 0.35,
+    minZoom: 0.35,
+    maxZoom: 2,
+  })
+  assert.equal(zoomGraphAroundSelection(atMin, zoomModel, {
+    direction: 'out',
+  }), null)
+  assert.deepEqual(atMin.viewports, [])
 })
