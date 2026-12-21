@@ -77,7 +77,10 @@ def _validate_unit_score(value: Any, *, label: str) -> float:
     return float(value)
 
 
-def _validate_rubric_mapping(payload: Any, *, context: str) -> set[str]:
+_REWARD_TOTAL_TOLERANCE = 1e-9
+
+
+def _validate_rubric_mapping(payload: Any, *, context: str) -> tuple[set[str], dict[str, float]]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: rubric must be an object')
     if not _is_nonblank(payload.get('version')):
@@ -112,8 +115,9 @@ def _validate_rubric_mapping(payload: Any, *, context: str) -> set[str]:
             raise DatasetValidationError(
                 f'{context}: rubric weights must be finite and non-negative'
             )
-    if sum(float(weight) for weight in weights.values()) <= 0:
-        raise DatasetValidationError(f'{context}: rubric weights must have a positive total')
+    total_weight = sum(float(weight) for weight in weights.values())
+    if not math.isfinite(total_weight) or total_weight <= 0:
+        raise DatasetValidationError(f'{context}: rubric weights must have a finite positive total')
     minimum_score = payload.get('minimum_score')
     if minimum_score is not None and (
         isinstance(minimum_score, bool)
@@ -122,29 +126,46 @@ def _validate_rubric_mapping(payload: Any, *, context: str) -> set[str]:
         or not 0 <= float(minimum_score) <= 1
     ):
         raise DatasetValidationError(f'{context}: rubric minimum_score must be between 0 and 1')
-    return set(dimensions)
+    normalized_weights = {name: float(weights[name]) / total_weight for name in dimensions}
+    return set(dimensions), normalized_weights
 
 
-def _validate_rubric_model(rubric: Rubric, *, sample_id: str) -> None:
-    _validate_rubric_mapping(rubric.model_dump(mode='json'), context=sample_id)
+def _validate_rubric_model(rubric: Rubric, *, sample_id: str) -> dict[str, float]:
+    _, normalized_weights = _validate_rubric_mapping(
+        rubric.model_dump(mode='json'), context=sample_id
+    )
+    return normalized_weights
 
 
 def _validate_reward_mapping(
     payload: Any,
     *,
-    expected_dimensions: set[str],
+    expected_weights: Mapping[str, float],
     context: str,
 ) -> None:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: reward must be an object')
-    _validate_unit_score(payload.get('total'), label=f'{context}: reward total')
+    total = _validate_unit_score(payload.get('total'), label=f'{context}: reward total')
     dimensions = _mapping_from(payload.get('dimensions'), label=f'{context}: reward dimensions')
-    if set(dimensions) != expected_dimensions:
+    if set(dimensions) != set(expected_weights):
         raise DatasetValidationError(f'{context}: reward dimensions must match rubric dimensions')
+    scores: dict[str, float] = {}
     for name, score in dimensions.items():
-        _validate_unit_score(score, label=f'{context}: reward dimension {name}')
+        scores[name] = _validate_unit_score(score, label=f'{context}: reward dimension {name}')
+    if not _is_nonblank(payload.get('rationale')):
+        raise DatasetValidationError(f'{context}: reward rationale must not be blank')
     if not _is_nonblank(payload.get('reward_model_version')):
         raise DatasetValidationError(f'{context}: reward_model_version must not be blank')
+    expected_total = sum(scores[name] * expected_weights[name] for name in expected_weights)
+    if not math.isclose(
+        total,
+        expected_total,
+        rel_tol=_REWARD_TOTAL_TOLERANCE,
+        abs_tol=_REWARD_TOTAL_TOLERANCE,
+    ):
+        raise DatasetValidationError(
+            f'{context}: reward total must match the weighted rubric score'
+        )
 
 
 def _validate_completion_ids(completions: Iterable[CandidateCompletion], *, sample_id: str) -> None:
@@ -162,6 +183,7 @@ def _validate_completion_reward(
     sample: DatasetSample,
     completion: CandidateCompletion,
     *,
+    normalized_weights: Mapping[str, float],
     context: str,
 ) -> None:
     if sample.rubric is None:
@@ -170,9 +192,10 @@ def _validate_completion_reward(
         {
             'total': completion.reward.total,
             'dimensions': completion.reward.dimensions,
+            'rationale': completion.reward.rationale,
             'reward_model_version': completion.reward.reward_model_version,
         },
-        expected_dimensions=set(sample.rubric.dimensions),
+        expected_weights=normalized_weights,
         context=context,
     )
 
@@ -565,7 +588,7 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         rubric_payload = metadata.get('rubric')
         if not isinstance(rubric_payload, Mapping):
             raise DatasetValidationError(f'{context} metadata.rubric is required')
-        dimensions = _validate_rubric_mapping(rubric_payload, context=context)
+        _, normalized_weights = _validate_rubric_mapping(rubric_payload, context=context)
         _validate_teacher_scoring_metadata(
             metadata,
             rubric_version=rubric_payload['version'],
@@ -588,9 +611,10 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
                 {
                     'total': entry.get('total'),
                     'dimensions': entry.get('dimensions'),
+                    'rationale': entry.get('rationale'),
                     'reward_model_version': entry.get('reward_model_version'),
                 },
-                expected_dimensions=dimensions,
+                expected_weights=normalized_weights,
                 context=f'{context} completion {completion_id}',
             )
         if chosen_id not in reward_ids or rejected_id not in reward_ids:
@@ -626,7 +650,7 @@ def _validate_grpo_row(
     rubric_payload = row.get('rubric')
     if not isinstance(rubric_payload, Mapping):
         raise DatasetValidationError(f'{context} requires rubric')
-    dimensions = _validate_rubric_mapping(rubric_payload, context=context)
+    _, normalized_weights = _validate_rubric_mapping(rubric_payload, context=context)
     completions = row.get('completions')
     if not isinstance(completions, list) or not completions:
         raise DatasetValidationError(f'{context} requires completions')
@@ -647,7 +671,7 @@ def _validate_grpo_row(
             raise DatasetValidationError(f'{context} completion reward is required')
         _validate_reward_mapping(
             reward_payload,
-            expected_dimensions=dimensions,
+            expected_weights=normalized_weights,
             context=f'{context} completion {completion_id}',
         )
     evidence_refs = row.get('evidence_refs')
@@ -981,12 +1005,13 @@ def _resolve_dpo_preference(
         raise DatasetValidationError(
             f'{context}: DPO preferences must come from teacher-scored candidates'
         )
-    _validate_rubric_model(rubric, sample_id=context)
+    normalized_weights = _validate_rubric_model(rubric, sample_id=context)
     _validate_completion_ids(sample.completions, sample_id=context)
     for completion in sample.completions:
         _validate_completion_reward(
             sample,
             completion,
+            normalized_weights=normalized_weights,
             context=f'{context} completion {completion.completion_id}',
         )
     chosen_id, rejected_id = _validate_dpo_review_metadata(sample.metadata, context=context)
@@ -1218,12 +1243,13 @@ class GrpoExporter:
                 raise DatasetValidationError(
                     f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
                 )
-            _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
+            normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
             _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
             for completion in sample.completions:
                 _validate_completion_reward(
                     sample,
                     completion,
+                    normalized_weights=normalized_weights,
                     context=f'{sample.sample_id} completion {completion.completion_id}',
                 )
             completions = [

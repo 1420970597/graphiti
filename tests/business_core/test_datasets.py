@@ -1,5 +1,7 @@
 import copy
 import json
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -153,6 +155,19 @@ def _parquet_with_rows(rows: list[dict[str, object]]) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
+def _rewrite_grpo_parquet(content: bytes, mutate: Callable[[list[dict[str, Any]]], None]) -> bytes:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    table = parquet.read_table(BytesIO(content))
+    rows = table.to_pylist()
+    mutate(rows)
+    sink = pa.BufferOutputStream()
+    parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), sink)
+    return sink.getvalue().to_pybytes()
+
+
 def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
     sample = _sample()
     with_think = SftAlpacaExporter.to_records([sample])[0]
@@ -267,6 +282,7 @@ def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
                 reward=RewardScore(
                     total=0.9,
                     dimensions={'evidence': 0.9},
+                    rationale='Strong evidence support.',
                     reward_model_version='reward-1',
                 ),
             ),
@@ -276,6 +292,7 @@ def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
                 reward=RewardScore(
                     total=0.3,
                     dimensions={'evidence': 0.3},
+                    rationale='Incomplete evidence support.',
                     reward_model_version='reward-1',
                 ),
             ),
@@ -349,6 +366,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
                 reward=RewardScore(
                     total=0.9,
                     dimensions={'evidence': 0.9},
+                    rationale='Strong evidence support.',
                     reward_model_version='reward-1',
                 ),
             )
@@ -455,7 +473,10 @@ def test_grpo_reader_rejects_unknown_schema_version() -> None:
                 completion_id='completion-1',
                 answer='candidate',
                 reward=RewardScore(
-                    total=0.8, dimensions={'quality': 0.8}, reward_model_version='teacher-v1'
+                    total=0.8,
+                    dimensions={'quality': 0.8},
+                    rationale='Candidate satisfies the rubric.',
+                    reward_model_version='teacher-v1',
                 ),
             )
         ],
@@ -813,6 +834,173 @@ def test_rubric_and_reward_scoring_requires_finite_exact_dimensions() -> None:
             weights={'quality': 1.0},
             minimum_score=True,
         )
+
+
+def test_grpo_and_dpo_writes_require_reward_rationale_and_weighted_total() -> None:
+    base = _grpo_sample()
+    blank_reward = base.completions[0].reward.model_copy(update={'rationale': '   '})
+    blank_completions = [
+        base.completions[0].model_copy(update={'reward': blank_reward}),
+        base.completions[1],
+    ]
+    with pytest.raises(DatasetValidationError, match='rationale'):
+        GrpoExporter.to_rows([base.model_copy(update={'completions': blank_completions})])
+    with pytest.raises(DatasetValidationError, match='rationale'):
+        DpoExporter.to_records([_dpo_sample(completions=blank_completions)])
+
+    forged_reward = base.completions[0].reward.model_copy(update={'total': 0.1})
+    forged_completions = [
+        base.completions[0].model_copy(update={'reward': forged_reward}),
+        base.completions[1],
+    ]
+    with pytest.raises(DatasetValidationError, match='total'):
+        GrpoExporter.to_rows([base.model_copy(update={'completions': forged_completions})])
+    with pytest.raises(DatasetValidationError, match='total'):
+        DpoExporter.to_records([_dpo_sample(completions=forged_completions)])
+
+
+@pytest.mark.parametrize(
+    ('field', 'value', 'expected_error'),
+    [('rationale', '   ', 'rationale'), ('total', 0.1, 'total')],
+)
+def test_dpo_reader_rejects_tampered_reward_rationale_and_total(
+    field: str, value: object, expected_error: str
+) -> None:
+    record = json.loads(DpoExporter.to_jsonl([_dpo_sample()]))
+    record['metadata']['rewards'][0][field] = value
+    with pytest.raises(DatasetValidationError, match=expected_error):
+        read_dpo_jsonl(_jsonl(record))
+
+
+@pytest.mark.parametrize(
+    ('field', 'value', 'expected_error'),
+    [('rationale', '   ', 'rationale'), ('total', 0.1, 'total')],
+)
+def test_grpo_parquet_reader_rejects_tampered_reward_rationale_and_total(
+    field: str, value: object, expected_error: str
+) -> None:
+    def mutate(rows: list[dict[str, Any]]) -> None:
+        rows[0]['completions'][0]['reward'][field] = value
+
+    content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
+    with pytest.raises(DatasetValidationError, match=expected_error):
+        read_grpo_parquet(content)
+
+
+def test_grpo_and_dpo_reject_non_finite_weight_total() -> None:
+    rubric = Rubric(
+        version='rubric-v1',
+        dimensions={'first': 'First dimension', 'second': 'Second dimension'},
+        weights={'first': 1e308, 'second': 1e308},
+    )
+    completions = [
+        CandidateCompletion(
+            completion_id='completion-a',
+            answer='candidate A',
+            reward=RewardScore(
+                total=0.5,
+                dimensions={'first': 0.5, 'second': 0.5},
+                rationale='Both dimension scores are finite.',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+        CandidateCompletion(
+            completion_id='completion-b',
+            answer='candidate B',
+            reward=RewardScore(
+                total=0.5,
+                dimensions={'first': 0.5, 'second': 0.5},
+                rationale='Both dimension scores are finite.',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+    ]
+    with pytest.raises(DatasetValidationError, match='finite'):
+        GrpoExporter.to_rows([_grpo_sample(rubric=rubric, completions=completions)])
+    with pytest.raises(DatasetValidationError, match='finite'):
+        DpoExporter.to_records([_dpo_sample(rubric=rubric, completions=completions)])
+
+    record = json.loads(DpoExporter.to_jsonl([_dpo_sample()]))
+    record['metadata']['rubric']['dimensions']['extra'] = 'Extra dimension'
+    record['metadata']['rubric']['weights'] = {'quality': 1e308, 'extra': 1e308}
+    record['metadata']['rewards'][0]['dimensions']['extra'] = 0.5
+    record['metadata']['rewards'][1]['dimensions']['extra'] = 0.5
+    with pytest.raises(DatasetValidationError, match='finite'):
+        read_dpo_jsonl(_jsonl(record))
+
+    def mutate_weights(rows: list[dict[str, Any]]) -> None:
+        rows[0]['rubric']['dimensions'].append(('extra', 'Extra dimension'))
+        rows[0]['rubric']['weights'] = [('quality', 1e308), ('extra', 1e308)]
+        for completion in rows[0]['completions']:
+            completion['reward']['dimensions'].append(('extra', 0.5))
+
+    tampered_parquet = _rewrite_grpo_parquet(
+        GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate_weights
+    )
+    with pytest.raises(DatasetValidationError, match='finite'):
+        read_grpo_parquet(tampered_parquet)
+
+
+def test_grpo_and_dpo_accept_unnormalized_weights_and_retain_low_scoring_candidates() -> None:
+    rubric = Rubric(
+        version='rubric-v1',
+        dimensions={'evidence': 'Evidence use', 'format': 'Format compliance'},
+        weights={'evidence': 3.0, 'format': 1.0},
+        minimum_score=0.7,
+    )
+    completions = [
+        CandidateCompletion(
+            completion_id='completion-a',
+            answer='candidate A',
+            think='reasoning A',
+            reward=RewardScore(
+                total=0.875,
+                dimensions={'evidence': 0.9, 'format': 0.8},
+                rationale='Strong source support',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+        CandidateCompletion(
+            completion_id='completion-b',
+            answer='candidate B',
+            think='reasoning B',
+            reward=RewardScore(
+                total=0.15,
+                dimensions={'evidence': 0.2, 'format': 0.0},
+                rationale='Incomplete source support',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+    ]
+    grpo_sample = _grpo_sample(rubric=rubric, completions=completions)
+    grpo_row = GrpoExporter.to_rows([grpo_sample])[0]
+    assert grpo_row['rubric']['weights'] == {'evidence': 3.0, 'format': 1.0}
+    assert grpo_row['completions'][0]['reward']['total'] == 0.875
+    assert grpo_row['completions'][1]['reward']['total'] == 0.15
+    grpo_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
+    assert grpo_rows[0]['completions'][1]['reward']['total'] == 0.15
+
+    dpo_sample = _dpo_sample(rubric=rubric, completions=completions)
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    assert dpo_record['metadata']['rubric']['weights'] == {'evidence': 3.0, 'format': 1.0}
+    assert dpo_record['metadata']['rewards'][1]['total'] == 0.15
+    dpo_rows = read_dpo_jsonl(DpoExporter.to_jsonl([dpo_sample]).encode('utf-8'))
+    assert dpo_rows[0]['metadata']['rewards'][1]['total'] == 0.15
+
+
+def test_reward_total_allows_small_floating_point_difference() -> None:
+    sample = _grpo_sample()
+    completion = sample.completions[0]
+    rounded_completion = completion.model_copy(
+        update={'reward': completion.reward.model_copy(update={'total': 0.9 + 1e-12})}
+    )
+    adjusted = sample.model_copy(
+        update={'completions': [rounded_completion, sample.completions[1]]}
+    )
+
+    row = GrpoExporter.to_rows([adjusted])[0]
+
+    assert row['completions'][0]['reward']['total'] == 0.9 + 1e-12
 
 
 def test_dpo_rejects_duplicate_ids_and_inconsistent_preferences() -> None:
