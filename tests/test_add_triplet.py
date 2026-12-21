@@ -16,6 +16,7 @@ limitations under the License.
 
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -26,7 +27,7 @@ from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.graphiti import Graphiti
 from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
-from tests.helpers_test import GraphProvider, group_id
+from tests.helpers_test import group_id
 from tests.llm_runtime_helpers import make_llm_runtime
 
 pytest_plugins = ('pytest_asyncio', 'tests.helpers_test')
@@ -62,6 +63,58 @@ def mock_cross_encoder_client():
     mock_ce.rerank.return_value = []
 
     return mock_ce
+
+
+async def assert_triplet_persisted(
+    graph_driver,
+    result,
+    *,
+    source_uuid: str,
+    target_uuid: str,
+    edge: EntityEdge,
+) -> tuple[EntityNode, EntityNode, EntityEdge]:
+    """Assert the returned triplet and the stored nodes/edge keep their identifiers."""
+    assert result.nodes
+    assert result.edges
+    assert {node.uuid for node in result.nodes} == {source_uuid, target_uuid}
+    assert len(result.edges) == 1
+    assert result.edges[0].uuid == edge.uuid
+
+    retrieved_source = await graph_driver.entity_node_ops.get_by_uuid(
+        graph_driver, source_uuid, group_id
+    )
+    retrieved_target = await graph_driver.entity_node_ops.get_by_uuid(
+        graph_driver, target_uuid, group_id
+    )
+    retrieved_edge = await graph_driver.entity_edge_ops.get_by_uuid(
+        graph_driver, edge.uuid, group_id
+    )
+
+    assert retrieved_source is not None
+    assert retrieved_source.uuid == source_uuid
+    assert retrieved_source.name == 'Alice'
+    assert retrieved_source.group_id == group_id
+    assert retrieved_source.summary == 'Alice summary'
+    assert retrieved_source.attributes['age'] == 30
+    assert set(retrieved_source.labels) == {'Entity', 'Person'}
+
+    assert retrieved_target is not None
+    assert retrieved_target.uuid == target_uuid
+    assert retrieved_target.name == 'Bob'
+    assert retrieved_target.group_id == group_id
+    assert retrieved_target.summary == 'Bob summary'
+    assert retrieved_target.attributes['age'] == 25
+    assert set(retrieved_target.labels) == {'Entity', 'Person'}
+
+    assert retrieved_edge is not None
+    assert retrieved_edge.uuid == edge.uuid
+    assert retrieved_edge.group_id == group_id
+    assert retrieved_edge.source_node_uuid == source_uuid
+    assert retrieved_edge.target_node_uuid == target_uuid
+    assert retrieved_edge.name == edge.name
+    assert retrieved_edge.fact == edge.fact
+
+    return retrieved_source, retrieved_target, retrieved_edge
 
 
 @pytest.mark.asyncio
@@ -220,23 +273,9 @@ async def test_add_triplet_updates_summary(
 
 @pytest.mark.asyncio
 async def test_add_triplet_updates_labels(
-    request: pytest.FixtureRequest,
-    graph_driver,
-    mock_llm_client,
-    mock_embedder,
-    mock_cross_encoder_client,
+    graph_driver, mock_llm_client, mock_embedder, mock_cross_encoder_client
 ):
-    """Test that labels are updated when provided by user."""
-    if graph_driver.provider == GraphProvider.RELATE:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    'On Relate, get_by_uuid returns the Entity label, and add_triplet merges '
-                    'the labels. The test expects only the labels that the caller gives.'
-                ),
-            )
-        )
+    """Test that old and new domain labels are merged with the Entity base label."""
     graphiti = Graphiti(
         graph_driver=graph_driver,
         llm_runtime=make_llm_runtime(mock_llm_client),
@@ -248,11 +287,11 @@ async def test_add_triplet_updates_labels(
 
     now = datetime.now()
 
-    # Create an existing node with labels
+    # Create an existing node with old domain labels
     existing_source = EntityNode(
         name='Alice',
         group_id=group_id,
-        labels=['Person'],
+        labels=['Person', 'Customer'],
         created_at=now,
         summary='',
         attributes={},
@@ -260,12 +299,12 @@ async def test_add_triplet_updates_labels(
     await existing_source.generate_name_embedding(mock_embedder)
     await graph_driver.entity_node_ops.save(graph_driver, existing_source)
 
-    # Create user-provided node with different labels
+    # Create a user-provided node with disjoint new domain labels
     user_source = EntityNode(
         uuid=existing_source.uuid,
         name='Alice',
         group_id=group_id,
-        labels=['Person', 'Employee', 'Manager'],
+        labels=['Employee', 'Manager'],
         created_at=now,
         summary='',
         attributes={},
@@ -298,12 +337,26 @@ async def test_add_triplet_updates_labels(
 
         await graphiti.add_triplet(user_source, edge, user_target)
 
-        # Verify labels were updated
-        retrieved_source = await graph_driver.entity_node_ops.get_by_uuid(
-            graph_driver, existing_source.uuid, group_id
-        )
-        # Labels should be set to user-provided labels (not merged)
-        assert set(retrieved_source.labels) == {'Person', 'Employee', 'Manager'}
+    # Verify the triplet was persisted with the caller-authored endpoints
+    retrieved_edge = await graph_driver.entity_edge_ops.get_by_uuid(
+        graph_driver, edge.uuid, group_id
+    )
+    assert retrieved_edge.source_node_uuid == existing_source.uuid
+    assert retrieved_edge.target_node_uuid == user_target.uuid
+    assert retrieved_edge.group_id == group_id
+
+    # Verify old and new domain labels are preserved and Entity is the base label
+    retrieved_source = await graph_driver.entity_node_ops.get_by_uuid(
+        graph_driver, existing_source.uuid, group_id
+    )
+    assert 'Entity' in retrieved_source.labels
+    assert set(retrieved_source.labels) == {
+        'Entity',
+        'Person',
+        'Customer',
+        'Employee',
+        'Manager',
+    }
 
 
 @pytest.mark.asyncio
@@ -531,26 +584,10 @@ async def test_add_triplet_empty_attributes_preserved(
 
 
 @pytest.mark.asyncio
-async def test_add_triplet_invalid_source_uuid(
-    request: pytest.FixtureRequest,
-    graph_driver,
-    mock_llm_client,
-    mock_embedder,
-    mock_cross_encoder_client,
+async def test_add_triplet_creates_source_with_new_uuid(
+    graph_driver, mock_llm_client, mock_embedder, mock_cross_encoder_client
 ):
-    """Test that ValueError is raised when source_node has a UUID that doesn't exist."""
-    if graph_driver.provider == GraphProvider.RELATE:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    'Since #1964, add_triplet resolves a node with an unknown UUID and does not '
-                    'raise ValueError.'
-                ),
-            )
-        )
-    from uuid import uuid4
-
+    """Test that a source node with an unseen UUID in this group is resolved and persisted."""
     graphiti = Graphiti(
         graph_driver=graph_driver,
         llm_runtime=make_llm_runtime(mock_llm_client),
@@ -562,10 +599,23 @@ async def test_add_triplet_invalid_source_uuid(
 
     now = datetime.now()
 
-    # Create a node with a UUID that doesn't exist in the database
-    invalid_uuid = str(uuid4())
+    # Save an existing target so only the source has an unseen UUID
+    target_uuid = str(uuid4())
+    existing_target = EntityNode(
+        uuid=target_uuid,
+        name='Bob',
+        group_id=group_id,
+        labels=['Person'],
+        created_at=now,
+        summary='Bob summary',
+        attributes={'age': 25},
+    )
+    await existing_target.generate_name_embedding(mock_embedder)
+    await graph_driver.entity_node_ops.save(graph_driver, existing_target)
+
+    source_uuid = str(uuid4())
     user_source = EntityNode(
-        uuid=invalid_uuid,
+        uuid=source_uuid,
         name='Alice',
         group_id=group_id,
         labels=['Person'],
@@ -575,6 +625,7 @@ async def test_add_triplet_invalid_source_uuid(
     )
 
     user_target = EntityNode(
+        uuid=target_uuid,
         name='Bob',
         group_id=group_id,
         labels=['Person'],
@@ -584,40 +635,36 @@ async def test_add_triplet_invalid_source_uuid(
     )
 
     edge = EntityEdge(
-        source_node_uuid=user_source.uuid,
-        target_node_uuid=user_target.uuid,
+        source_node_uuid=source_uuid,
+        target_node_uuid=target_uuid,
         name='KNOWS',
         fact='Alice knows Bob',
         group_id=group_id,
         created_at=now,
     )
 
-    # Should raise ValueError for invalid source UUID
-    with pytest.raises(ValueError, match=f'Node with UUID {invalid_uuid} not found'):
-        await graphiti.add_triplet(user_source, edge, user_target)
+    with (
+        patch('graphiti_core.graphiti.search') as mock_search,
+        patch('graphiti_core.graphiti.resolve_extracted_edge') as mock_resolve_edge,
+    ):
+        mock_search.return_value = Mock(edges=[])
+        mock_resolve_edge.return_value = (edge, [], [])
+        result = await graphiti.add_triplet(user_source, edge, user_target)
+
+    await assert_triplet_persisted(
+        graph_driver,
+        result,
+        source_uuid=source_uuid,
+        target_uuid=target_uuid,
+        edge=edge,
+    )
 
 
 @pytest.mark.asyncio
-async def test_add_triplet_invalid_target_uuid(
-    request: pytest.FixtureRequest,
-    graph_driver,
-    mock_llm_client,
-    mock_embedder,
-    mock_cross_encoder_client,
+async def test_add_triplet_creates_target_with_new_uuid(
+    graph_driver, mock_llm_client, mock_embedder, mock_cross_encoder_client
 ):
-    """Test that ValueError is raised when target_node has a UUID that doesn't exist."""
-    if graph_driver.provider == GraphProvider.RELATE:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    'Since #1964, add_triplet resolves a node with an unknown UUID and does not '
-                    'raise ValueError.'
-                ),
-            )
-        )
-    from uuid import uuid4
-
+    """Test that a target node with an unseen UUID in this group is resolved and persisted."""
     graphiti = Graphiti(
         graph_driver=graph_driver,
         llm_runtime=make_llm_runtime(mock_llm_client),
@@ -640,11 +687,11 @@ async def test_add_triplet_invalid_target_uuid(
     )
     await existing_source.generate_name_embedding(mock_embedder)
     await graph_driver.entity_node_ops.save(graph_driver, existing_source)
+    source_uuid = existing_source.uuid
 
-    # Create a target node with a UUID that doesn't exist in the database
-    invalid_uuid = str(uuid4())
+    target_uuid = str(uuid4())
     user_source = EntityNode(
-        uuid=existing_source.uuid,
+        uuid=source_uuid,
         name='Alice',
         group_id=group_id,
         labels=['Person'],
@@ -654,7 +701,7 @@ async def test_add_triplet_invalid_target_uuid(
     )
 
     user_target = EntityNode(
-        uuid=invalid_uuid,
+        uuid=target_uuid,
         name='Bob',
         group_id=group_id,
         labels=['Person'],
@@ -664,40 +711,36 @@ async def test_add_triplet_invalid_target_uuid(
     )
 
     edge = EntityEdge(
-        source_node_uuid=user_source.uuid,
-        target_node_uuid=user_target.uuid,
+        source_node_uuid=source_uuid,
+        target_node_uuid=target_uuid,
         name='KNOWS',
         fact='Alice knows Bob',
         group_id=group_id,
         created_at=now,
     )
 
-    # Should raise ValueError for invalid target UUID
-    with pytest.raises(ValueError, match=f'Node with UUID {invalid_uuid} not found'):
-        await graphiti.add_triplet(user_source, edge, user_target)
+    with (
+        patch('graphiti_core.graphiti.search') as mock_search,
+        patch('graphiti_core.graphiti.resolve_extracted_edge') as mock_resolve_edge,
+    ):
+        mock_search.return_value = Mock(edges=[])
+        mock_resolve_edge.return_value = (edge, [], [])
+        result = await graphiti.add_triplet(user_source, edge, user_target)
+
+    await assert_triplet_persisted(
+        graph_driver,
+        result,
+        source_uuid=source_uuid,
+        target_uuid=target_uuid,
+        edge=edge,
+    )
 
 
 @pytest.mark.asyncio
-async def test_add_triplet_invalid_both_uuids(
-    request: pytest.FixtureRequest,
-    graph_driver,
-    mock_llm_client,
-    mock_embedder,
-    mock_cross_encoder_client,
+async def test_add_triplet_creates_both_nodes_with_new_uuids(
+    graph_driver, mock_llm_client, mock_embedder, mock_cross_encoder_client
 ):
-    """Test that ValueError is raised for source_node first when both UUIDs are invalid."""
-    if graph_driver.provider == GraphProvider.RELATE:
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    'Since #1964, add_triplet resolves a node with an unknown UUID and does not '
-                    'raise ValueError.'
-                ),
-            )
-        )
-    from uuid import uuid4
-
+    """Test that both nodes with unseen UUIDs in this group are resolved and persisted."""
     graphiti = Graphiti(
         graph_driver=graph_driver,
         llm_runtime=make_llm_runtime(mock_llm_client),
@@ -709,12 +752,10 @@ async def test_add_triplet_invalid_both_uuids(
 
     now = datetime.now()
 
-    # Create nodes with UUIDs that don't exist in the database
-    invalid_source_uuid = str(uuid4())
-    invalid_target_uuid = str(uuid4())
-
+    source_uuid = str(uuid4())
+    target_uuid = str(uuid4())
     user_source = EntityNode(
-        uuid=invalid_source_uuid,
+        uuid=source_uuid,
         name='Alice',
         group_id=group_id,
         labels=['Person'],
@@ -724,7 +765,7 @@ async def test_add_triplet_invalid_both_uuids(
     )
 
     user_target = EntityNode(
-        uuid=invalid_target_uuid,
+        uuid=target_uuid,
         name='Bob',
         group_id=group_id,
         labels=['Person'],
@@ -734,17 +775,29 @@ async def test_add_triplet_invalid_both_uuids(
     )
 
     edge = EntityEdge(
-        source_node_uuid=user_source.uuid,
-        target_node_uuid=user_target.uuid,
+        source_node_uuid=source_uuid,
+        target_node_uuid=target_uuid,
         name='KNOWS',
         fact='Alice knows Bob',
         group_id=group_id,
         created_at=now,
     )
 
-    # Should raise ValueError for source UUID first (source is checked before target)
-    with pytest.raises(ValueError, match=f'Node with UUID {invalid_source_uuid} not found'):
-        await graphiti.add_triplet(user_source, edge, user_target)
+    with (
+        patch('graphiti_core.graphiti.search') as mock_search,
+        patch('graphiti_core.graphiti.resolve_extracted_edge') as mock_resolve_edge,
+    ):
+        mock_search.return_value = Mock(edges=[])
+        mock_resolve_edge.return_value = (edge, [], [])
+        result = await graphiti.add_triplet(user_source, edge, user_target)
+
+    await assert_triplet_persisted(
+        graph_driver,
+        result,
+        source_uuid=source_uuid,
+        target_uuid=target_uuid,
+        edge=edge,
+    )
 
 
 @pytest.mark.asyncio
