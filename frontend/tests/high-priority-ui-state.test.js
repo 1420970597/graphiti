@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import { documentsApi } from '../src/api.js'
 
 let vite
 let buildDatasetExportRequest
@@ -335,12 +336,67 @@ test('document upload metadata includes optional usage_note and trims provided v
     ['chunk_min_characters', '800'],
     ['chunk_max_characters', '4000'],
     ['chunk_overlap_characters', '400'],
+    ['chunking_strategy_version', ' recursive-sentence-first-v1 '],
   ])
   const metadata = buildDocumentUploadMetadata({ get: (key) => values.get(key) ?? null })
   assert.equal(metadata.usage_note, 'Evaluation only.')
   assert.equal(metadata.authorization_note, 'Authorized for offline training.')
   assert.equal(metadata.title, 'Field manual')
-  assert.equal(buildDocumentUploadMetadata({ get: () => null }).usage_note, '')
+  assert.equal(metadata.chunking_strategy_version, 'recursive-sentence-first-v1')
+  const legacyFormMetadata = buildDocumentUploadMetadata({ get: () => null })
+  assert.equal(legacyFormMetadata.usage_note, '')
+  assert.equal(legacyFormMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
+  const legacyValueMetadata = buildDocumentUploadMetadata({
+    get: (key) => (key === 'chunking_strategy_version' ? 'unversioned-legacy' : null),
+  })
+  assert.equal(legacyValueMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
+})
+
+test('document upload request sends the chunk strategy version query parameter', async () => {
+  const previousSessionStorage = globalThis.sessionStorage
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.sessionStorage = {
+    getItem: (key) => (key === 'graphitiBusinessToken' ? 'token-1' : null),
+  }
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), options })
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({ document_id: 'doc-1', file_name: 'book.txt', chunk_count: 1 }),
+    }
+  }
+  try {
+    const metadata = buildDocumentUploadMetadata({
+      get: (key) => ({
+        title: ' Field manual ',
+        corpus_id: ' books ',
+        group_id: ' books-graph ',
+        chunk_min_characters: '800',
+        chunk_max_characters: '4000',
+        chunk_overlap_characters: '400',
+        chunking_strategy_version: 'recursive-sentence-first-v1',
+      })[key] ?? null,
+    })
+    const result = await documentsApi.upload(new Blob(['hello'], { type: 'text/plain' }), metadata)
+    assert.equal(result.document_id, 'doc-1')
+    assert.equal(calls.length, 1)
+    const url = new URL(calls[0].url, 'http://localhost')
+    assert.equal(url.pathname, '/api/v1/documents')
+    assert.equal(url.searchParams.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
+    assert.equal(url.searchParams.get('title'), 'Field manual')
+    assert.equal(calls[0].options.method, 'POST')
+
+    const legacyMetadata = buildDocumentUploadMetadata({ get: () => null })
+    await documentsApi.upload(new Blob(['legacy'], { type: 'text/plain' }), legacyMetadata)
+    const legacyUrl = new URL(calls[1].url, 'http://localhost')
+    assert.equal(legacyUrl.searchParams.get('chunking_strategy_version'), 'recursive-boundaries-v2')
+    assert.notEqual(legacyUrl.searchParams.get('chunking_strategy_version'), 'unversioned-legacy')
+  } finally {
+    globalThis.sessionStorage = previousSessionStorage
+    globalThis.fetch = previousFetch
+  }
 })
 
 test('filters documents to the selected corpus and assigned workspace scopes', () => {

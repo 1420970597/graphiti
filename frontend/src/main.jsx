@@ -56,8 +56,16 @@ import {
   parseExtractionProfileDraft,
 } from './graph-extraction-profile.js'
 import {
+  CHUNK_STRATEGY_OPTIONS,
+  DEFAULT_CHUNK_STRATEGY_VERSION,
+  buildChunkProfileApplyPayload,
+  chunkProfileRequestKey,
+  createChunkPreviewContext,
   isCurrentChunkProfileRequest,
+  normalizeChunkStrategyVersion,
+  parseChunkProfileForm,
   preserveChunkProfileWrite,
+  resolveInitialChunkStrategyVersion,
 } from './chunkProfileState.js'
 import {
   ChunkLengthStatus,
@@ -424,11 +432,17 @@ export const DOCUMENT_UPLOAD_METADATA_FIELDS = [
   'chunk_min_characters',
   'chunk_max_characters',
   'chunk_overlap_characters',
+  'chunking_strategy_version',
 ]
 
 export function buildDocumentUploadMetadata(formData) {
   return Object.fromEntries(
-    DOCUMENT_UPLOAD_METADATA_FIELDS.map((key) => [key, String(formData.get(key) ?? '').trim()]),
+    DOCUMENT_UPLOAD_METADATA_FIELDS.map((key) => {
+      if (key === 'chunking_strategy_version') {
+        return [key, normalizeChunkStrategyVersion(formData.get(key))]
+      }
+      return [key, String(formData.get(key) ?? '').trim()]
+    }),
   )
 }
 
@@ -673,6 +687,7 @@ function App() {
   const identityKey = identity?.user_id ?? identity?.subject ?? ''
   const previousIdentityKey = useRef(identityKey)
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
+  const [documentChunkStrategy, setDocumentChunkStrategy] = useState(DEFAULT_CHUNK_STRATEGY_VERSION)
   const [documentSaving, setDocumentSaving] = useState(false)
   const [documentFormats, setDocumentFormats] = useState([])
   const [documentFormatsLoading, setDocumentFormatsLoading] = useState(false)
@@ -1877,6 +1892,7 @@ function App() {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) return
     const epoch = sessionEpoch.current
     setDocumentError('')
+    setDocumentChunkStrategy(DEFAULT_CHUNK_STRATEGY_VERSION)
     setDocumentFormatsError('')
     setDocumentFormatsLoading(true)
     setDocumentDialogOpen(true)
@@ -3221,11 +3237,16 @@ function App() {
             <Field label="来源与权利说明"><Input name="authorization_note" maxLength={2000} placeholder="记录来源、权利或授权信息（可选）" /></Field>
             <Field label="用途说明"><Input name="usage_note" maxLength={2000} placeholder="记录使用范围、场景或用途限制（可选）" /></Field>
             <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
-            <details className="advanced-fields"><summary>分块参数</summary><div className="form-two-col">
-              <Field label="目标最小块长度"><Input name="chunk_min_characters" type="number" min="0" max="32000" step="1" defaultValue="800" required /></Field>
-              <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
-              <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
-            </div></details>
+            <details className="advanced-fields"><summary>分块参数</summary>
+              <div className="form-grid">
+                <DropdownField label="分块策略" name="chunking_strategy_version" value={documentChunkStrategy} onValueChange={setDocumentChunkStrategy} options={CHUNK_STRATEGY_OPTIONS} disabled={documentSaving} required />
+                <div className="form-two-col">
+                  <Field label="目标最小块长度"><Input name="chunk_min_characters" type="number" min="0" max="32000" step="1" defaultValue="800" required /></Field>
+                  <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
+                  <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
+                </div>
+              </div>
+            </details>
             {documentFormatsError && <Callout variant="danger" title="文档格式列表不可用" description={documentFormatsError} />}
             {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
             <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving || documentFormatsLoading || !documentFormats.length}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
@@ -3639,6 +3660,13 @@ function App() {
           </ol>
         </section>
         <section className="manual-section">
+          <h2>分块策略</h2>
+          <ul>
+            <li>换行优先按「段落 → 换行 → 句末」切分；句末优先按「段落 → 句末 → 换行」切分，适合正文含软换行的文档。</li>
+            <li>两种策略只调整边界优先级，不保证切分效果优劣；切换策略后需重新预览才能应用，实际已存策略以文档详情摘要为准。</li>
+          </ul>
+        </section>
+        <section className="manual-section">
           <h2>图谱检索排名与修订</h2>
           <ul>
             <li>关系结果由全文与向量检索结果按名次融合排序，只显示通过来源权限核验的关系；数据管理员或系统管理员可看到原始 RRF 排序分，排名与分数仅用于本次排序，不代替人工复核。</li>
@@ -3726,9 +3754,16 @@ function Field({ label, children }) {
   return <FormControl className="field-control"><Label htmlFor={inputId}>{label}</Label>{control}</FormControl>
 }
 
-function DropdownField({ label, value, onValueChange, options, required = false }) {
+function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
   const fieldId = useId()
-  return <FormControl className="field-control"><Label id={`${fieldId}-label`}>{label}</Label><Select value={value} onValueChange={onValueChange} required={required}><SelectTrigger id={fieldId} aria-labelledby={`${fieldId}-label`}><SelectValue /></SelectTrigger><SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></FormControl>
+  return <FormControl className="field-control">
+    <Label id={`${fieldId}-label`} htmlFor={fieldId}>{label}</Label>
+    <Select value={value} onValueChange={onValueChange} required={required} disabled={disabled}>
+      <SelectTrigger id={fieldId} aria-labelledby={`${fieldId}-label`} disabled={disabled}><SelectValue /></SelectTrigger>
+      <SelectContent>{options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+    </Select>
+    {name && <input type="hidden" name={name} value={value} disabled={disabled} />}
+  </FormControl>
 }
 
 function MultiSelectField({ label, values, onValuesChange, options }) {
@@ -4066,14 +4101,18 @@ function DocumentDetailView({
   const [enrichmentError, setEnrichmentError] = useState('')
   const [pageImageUrl, setPageImageUrl] = useState('')
   const [pageImageState, setPageImageState] = useState({ loading: false, error: '' })
-  const [chunkProfile, setChunkProfile] = useState({
+  const [chunkProfile, setChunkProfile] = useState(() => ({
+    chunking_strategy_version: resolveInitialChunkStrategyVersion(document.chunking_strategy_version),
     chunk_min_characters: String(document.chunk_min_characters),
     chunk_max_characters: String(document.chunk_max_characters),
     chunk_overlap_characters: String(document.chunk_overlap_characters),
-  })
+  }))
   const [chunkPreview, setChunkPreview] = useState(null)
+  const [chunkPreviewContext, setChunkPreviewContext] = useState(null)
   const [chunkProfileState, setChunkProfileState] = useState({ loading: false, operation: '', error: '' })
   const chunkPreviewRequest = useRef(0)
+  const currentChunkRequestSnapshot = useRef('')
+  currentChunkRequestSnapshot.current = chunkProfileRequestKey(chunkProfile)
   const documentSourceSnapshot = useMemo(
     () => JSON.stringify([document.document_id, document.source_blocks ?? []]),
     [document.document_id, document.source_blocks],
@@ -4094,6 +4133,26 @@ function DocumentDetailView({
       document.chunks,
     ],
   )
+  const chunkDocumentProfileSnapshot = useMemo(
+    () => JSON.stringify([
+      document.document_id,
+      document.corpus_id ?? '',
+      document.group_id ?? '',
+      document.chunking_strategy_version ?? '',
+      document.chunk_min_characters,
+      document.chunk_max_characters,
+      document.chunk_overlap_characters,
+    ]),
+    [
+      document.document_id,
+      document.corpus_id,
+      document.group_id,
+      document.chunking_strategy_version,
+      document.chunk_min_characters,
+      document.chunk_max_characters,
+      document.chunk_overlap_characters,
+    ],
+  )
   const currentDocumentSourceSnapshot = useRef(documentSourceSnapshot)
   currentDocumentSourceSnapshot.current = documentSourceSnapshot
   useEffect(() => {
@@ -4105,23 +4164,26 @@ function DocumentDetailView({
   }, [document.document_id])
   useEffect(() => {
     setChunkProfile({
+      chunking_strategy_version: resolveInitialChunkStrategyVersion(document.chunking_strategy_version),
       chunk_min_characters: String(document.chunk_min_characters),
       chunk_max_characters: String(document.chunk_max_characters),
       chunk_overlap_characters: String(document.chunk_overlap_characters),
     })
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
+    setChunkPreviewContext(null)
     setChunkProfileState(preserveChunkProfileWrite)
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
-  }, [document.document_id, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
+  }, [document.document_id, document.chunking_strategy_version, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
   useEffect(() => {
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
+    setChunkPreviewContext(null)
     setChunkProfileState(preserveChunkProfileWrite)
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
-  }, [document.document_id, documentSourceSnapshot])
+  }, [document, documentSourceSnapshot])
 
   const pages = [...(document.pages ?? [])].sort((left, right) => left.page_number - right.page_number)
   const sourceBlocks = [...(document.source_blocks ?? [])].sort((left, right) => left.sequence - right.sequence)
@@ -4182,17 +4244,19 @@ function DocumentDetailView({
     }
   }, [document.document_id, onLoadPageImage, selectedPage?.page_number])
   const ingestionLocked = document.ingest_status !== 'not_started'
-  const numericChunkProfile = Object.fromEntries(Object.entries(chunkProfile).map(([key, value]) => [key, Number(value)]))
-  const chunkProfileValid = Object.values(chunkProfile).every((value) => value.trim() !== '')
-    && Number.isInteger(numericChunkProfile.chunk_min_characters)
-    && numericChunkProfile.chunk_min_characters >= 0
-    && Number.isInteger(numericChunkProfile.chunk_max_characters)
-    && numericChunkProfile.chunk_max_characters >= 256
-    && numericChunkProfile.chunk_max_characters <= 32_000
-    && Number.isInteger(numericChunkProfile.chunk_overlap_characters)
-    && numericChunkProfile.chunk_overlap_characters >= 0
-    && numericChunkProfile.chunk_overlap_characters <= 16_000
-    && numericChunkProfile.chunk_min_characters + numericChunkProfile.chunk_overlap_characters < numericChunkProfile.chunk_max_characters
+  const chunkProfileRequest = parseChunkProfileForm(chunkProfile)
+  const chunkProfileValid = Boolean(chunkProfileRequest)
+  const chunkProfileFieldsDisabled = !canWrite || ingestionLocked || loading || chunkProfileState.loading
+  const chunkApplyPayload = buildChunkProfileApplyPayload({
+    preview: chunkPreview,
+    context: chunkPreviewContext,
+    request: chunkProfileRequest,
+    sourceSnapshot: documentSourceSnapshot,
+    profileSnapshot: chunkDocumentProfileSnapshot,
+    documentId: document.document_id,
+    corpusId: document.corpus_id,
+    groupId: document.group_id,
+  })
   const canEnrich = canWrite && !ingestionLocked && !loading
   const activeJobs = enrichmentJobs.filter(isActiveJob)
   const completedPageNumbers = new Set(enrichmentJobs
@@ -4217,26 +4281,64 @@ function DocumentDetailView({
     chunkPreviewRequest.current += 1
     setChunkProfile((current) => ({ ...current, [key]: value }))
     setChunkPreview(null)
+    setChunkPreviewContext(null)
     setChunkProfileState({ loading: false, operation: '', error: '' })
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }
 
+  function refreshChunkDocument() {
+    chunkPreviewRequest.current += 1
+    setChunkPreview(null)
+    setChunkPreviewContext(null)
+    setChunkProfileState(preserveChunkProfileWrite)
+    setChunkPage(0)
+    setChunkOnlyAnomalies(false)
+    onRefresh()
+  }
+
   async function previewChunkProfile() {
-    if (!canWrite || !chunkProfileValid || ingestionLocked || chunkProfileState.loading) return
+    const requestProfile = parseChunkProfileForm(chunkProfile)
+    if (!canWrite || !requestProfile || ingestionLocked || chunkProfileState.loading) return
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
+    const profileSnapshot = chunkDocumentProfileSnapshot
+    const requestSnapshot = chunkProfileRequestKey(requestProfile)
     chunkPreviewRequest.current = requestId
     setChunkProfileState({ loading: true, operation: 'preview', error: '' })
     try {
-      const preview = await documentsApi.previewChunkProfile(document.document_id, numericChunkProfile)
+      const preview = await documentsApi.previewChunkProfile(document.document_id, requestProfile)
       if (!isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+        profileSnapshot: requestSnapshot,
+        latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) return
+      const context = createChunkPreviewContext({
+        preview,
+        request: requestProfile,
+        sourceSnapshot,
+        profileSnapshot,
+        documentId: document.document_id,
+        corpusId: document.corpus_id,
+        groupId: document.group_id,
+      })
+      if (!context) {
+        setChunkPreview(null)
+        setChunkPreviewContext(null)
+        setChunkPage(0)
+        setChunkOnlyAnomalies(false)
+        setChunkProfileState({
+          loading: false,
+          operation: '',
+          error: '分块预览响应与当前策略或参数不一致，请重新预览。',
+        })
+        return
+      }
       setChunkPreview(preview)
+      setChunkPreviewContext(context)
       setChunkPage(0)
       setChunkOnlyAnomalies(false)
       setChunkProfileState({ loading: false, operation: '', error: '' })
@@ -4246,30 +4348,33 @@ function DocumentDetailView({
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+        profileSnapshot: requestSnapshot,
+        latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) return
       setChunkProfileState({ loading: false, operation: '', error: error.message })
     }
   }
 
   async function applyChunkProfile() {
-    if (!canWrite || !chunkPreview || !chunkProfileValid || ingestionLocked || chunkProfileState.loading) return
+    const payload = chunkApplyPayload
+    if (!canWrite || !payload || ingestionLocked || chunkProfileState.loading) return
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
+    const requestSnapshot = chunkProfileRequestKey(chunkProfile)
     chunkPreviewRequest.current = requestId
     setChunkProfileState({ loading: true, operation: 'apply', error: '' })
     try {
-      await documentsApi.applyChunkProfile(document.document_id, {
-        ...numericChunkProfile,
-        source_blocks_sha256: chunkPreview.source_blocks_sha256,
-        preview_sha256: chunkPreview.preview_sha256,
-      })
+      await documentsApi.applyChunkProfile(document.document_id, payload)
       if (isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+        profileSnapshot: requestSnapshot,
+        latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) {
         setChunkPreview(null)
+        setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
       }
@@ -4283,8 +4388,11 @@ function DocumentDetailView({
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+        profileSnapshot: requestSnapshot,
+        latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) {
         setChunkPreview(null)
+        setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
         setChunkProfileState({ loading: false, operation: '', error: error.message })
@@ -4363,7 +4471,7 @@ function DocumentDetailView({
         <span>解析状态 <StatusTag status={document.status} label={document.status === 'parsed' ? '已解析' : undefined} /></span>
         <span>图谱状态 <StatusTag status={document.ingest_status} /></span>
       </div>
-      <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} disabled={loading} onClick={onRefresh}>刷新详情</Button>
+      <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} disabled={loading} onClick={refreshChunkDocument}>刷新详情</Button>
     </div>
     <div className="document-detail-provenance">
       <div><strong>文档 ID</strong><span>{document.document_id}</span></div>
@@ -4504,18 +4612,21 @@ function DocumentDetailView({
       <div className="panel-heading"><div><h3>分块预览</h3></div><span className="toolbar-count">{chunkCount} 个片段</span></div>
       <div className="chunk-profile-toolbar">
         <div className="chunk-profile-fields">
-          <Field label="最小字符数"><Input type="number" min="0" max="32000" value={chunkProfile.chunk_min_characters} disabled={!canWrite || ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_min_characters', event.target.value)} /></Field>
-          <Field label="最大字符数"><Input type="number" min="256" max="32000" value={chunkProfile.chunk_max_characters} disabled={!canWrite || ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_max_characters', event.target.value)} /></Field>
-          <Field label="重叠字符数"><Input type="number" min="0" max="16000" value={chunkProfile.chunk_overlap_characters} disabled={!canWrite || ingestionLocked || loading || chunkProfileState.loading} onChange={(event) => updateChunkProfile('chunk_overlap_characters', event.target.value)} /></Field>
+          <div className="chunk-profile-strategy">
+            <DropdownField label="分块策略" value={chunkProfile.chunking_strategy_version} onValueChange={(value) => updateChunkProfile('chunking_strategy_version', value)} options={CHUNK_STRATEGY_OPTIONS} disabled={chunkProfileFieldsDisabled} required />
+          </div>
+          <Field label="最小字符数"><Input type="number" min="0" max="32000" value={chunkProfile.chunk_min_characters} disabled={chunkProfileFieldsDisabled} onChange={(event) => updateChunkProfile('chunk_min_characters', event.target.value)} /></Field>
+          <Field label="最大字符数"><Input type="number" min="256" max="32000" value={chunkProfile.chunk_max_characters} disabled={chunkProfileFieldsDisabled} onChange={(event) => updateChunkProfile('chunk_max_characters', event.target.value)} /></Field>
+          <Field label="重叠字符数"><Input type="number" min="0" max="16000" value={chunkProfile.chunk_overlap_characters} disabled={chunkProfileFieldsDisabled} onChange={(event) => updateChunkProfile('chunk_overlap_characters', event.target.value)} /></Field>
         </div>
         <div className="chunk-profile-actions">
-          <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} disabled={!canWrite || ingestionLocked || loading || chunkProfileState.loading || !chunkProfileValid} onClick={previewChunkProfile}>{chunkProfileState.operation === 'preview' ? '生成预览…' : '预览分块'}</Button>
-          <Button variant="primary" size="small" iconLeft={<Check size={14} />} disabled={!canWrite || !chunkPreview || ingestionLocked || loading || chunkProfileState.loading} onClick={applyChunkProfile}>{chunkProfileState.operation === 'apply' ? '应用中…' : '应用配置'}</Button>
+          <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} disabled={chunkProfileFieldsDisabled || !chunkProfileValid} onClick={previewChunkProfile}>{chunkProfileState.operation === 'preview' ? '生成预览…' : '预览分块'}</Button>
+          <Button variant="primary" size="small" iconLeft={<Check size={14} />} disabled={chunkProfileFieldsDisabled || !chunkApplyPayload} onClick={applyChunkProfile}>{chunkProfileState.operation === 'apply' ? '应用中…' : '应用配置'}</Button>
         </div>
       </div>
       {!canWrite && <p className="chunk-profile-state">当前账号仅可查看文档分块。</p>}
       {ingestionLocked && <p className="chunk-profile-state">图谱摄取已开始，分块配置已锁定。</p>}
-      {!chunkProfileValid && <p className="chunk-profile-error">请检查字符数范围，并确保最小长度加重叠长度小于最大长度。</p>}
+      {!chunkProfileValid && <p className="chunk-profile-error">请选择受支持的分块策略，并检查字符数范围；最小长度加重叠长度须小于最大长度。</p>}
       {chunkProfileState.error && <Callout variant="danger" title="分块配置未完成" description={chunkProfileState.error} />}
       <ChunkPreviewSummary
         profile={chunkView.profile}
