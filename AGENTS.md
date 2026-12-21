@@ -21,6 +21,13 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 - During active business development, push completed task-scoped commits to the current task branch after container checks pass. Never force-push or overwrite another contributor's commits.
 - Run `git diff --check` and inspect `git status --short` before handing work back.
 
+## Agent Roles and Model Selection
+- Use Codex with `gpt-6.3-astra` and `reasoningEffort=xhigh` for planning, architecture, task instructions, review, and adjudicating review findings.
+- Use OpenCode Go DeepSeek V4.1 Flash 1214 (model id `opencode-go/deepseek-v4.1-flash`, `variant=max`) for implementation, container-based execution, and Git operations.
+- Codex reviews OpenCode's changes and test evidence, then gives focused follow-up instructions when corrections are needed.
+- Confirm the selected provider, model, and reasoning option on delegated work. If a requested provider or model is unavailable, report that limitation and do not claim it was used.
+- OpenCode must follow the Git safeguards above, stage explicit paths, inspect the staged diff, and verify `origin` before every push. Codex must review the resulting branch and commit before the work is reported complete.
+
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.
 - Build the development image with `docker compose -f docker-compose.dev.yml build app-dev`. Run repository checks with `docker compose -f docker-compose.dev.yml run --rm app-dev make <target>`.
