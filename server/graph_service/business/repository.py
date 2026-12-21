@@ -314,42 +314,52 @@ class BusinessRepository:
         commit: bool = True,
         details: dict[str, object] | None = None,
     ) -> None:
-        now = utc_now().isoformat()
-        previous = self._connection.execute(
-            'SELECT event_hash FROM audit_events ORDER BY event_id DESC LIMIT 1'
-        ).fetchone()
-        previous_hash = previous['event_hash'] if previous else ''
-        event = {
-            'actor': actor,
-            'action': action,
-            'object_ref': object_ref,
-            'method': method,
-            'status_code': status_code,
-            'created_at': now,
-            'previous_hash': previous_hash,
-            'details': details or {},
-        }
-        event_hash = hashlib.sha256(
-            json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
-        ).hexdigest()
-        self._connection.execute(
-            'INSERT INTO audit_events '
-            '(actor, action, object_ref, details_json, method, status_code, created_at, '
-            'previous_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                actor,
-                action,
-                object_ref,
-                json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
-                method,
-                status_code,
-                now,
-                previous_hash,
-                event_hash,
-            ),
-        )
-        if commit:
-            self._connection.commit()
+        with self._lock:
+            owns_transaction = False
+            if commit and not self._connection.in_transaction:
+                self._connection.execute('BEGIN IMMEDIATE')
+                owns_transaction = True
+            try:
+                now = utc_now().isoformat()
+                previous = self._connection.execute(
+                    'SELECT event_hash FROM audit_events ORDER BY event_id DESC LIMIT 1'
+                ).fetchone()
+                previous_hash = previous['event_hash'] if previous else ''
+                event = {
+                    'actor': actor,
+                    'action': action,
+                    'object_ref': object_ref,
+                    'method': method,
+                    'status_code': status_code,
+                    'created_at': now,
+                    'previous_hash': previous_hash,
+                    'details': details or {},
+                }
+                event_hash = hashlib.sha256(
+                    json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
+                ).hexdigest()
+                self._connection.execute(
+                    'INSERT INTO audit_events '
+                    '(actor, action, object_ref, details_json, method, status_code, created_at, '
+                    'previous_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        actor,
+                        action,
+                        object_ref,
+                        json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
+                        method,
+                        status_code,
+                        now,
+                        previous_hash,
+                        event_hash,
+                    ),
+                )
+                if owns_transaction:
+                    self._connection.commit()
+            except BaseException:
+                if owns_transaction and self._connection.in_transaction:
+                    self._connection.rollback()
+                raise
 
     def get_graph_relation_reviews(
         self, graph_scope: str, edge_uuids: list[str]
