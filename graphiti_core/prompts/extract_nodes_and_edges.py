@@ -68,9 +68,10 @@ class CombinedFact(BaseModel):
         default_factory=lambda: [0],
         description=(
             'List of 0-indexed episodes that each independently support this complete fact, '
-            'after permitted context is used only to resolve references. Include all episodes '
-            'that state the same fact, and exclude episodes that only provide background or '
-            'support a weaker claim. With one episode, use [0].'
+            'after permitted context is used only to resolve references. Must contain at least '
+            'one numbered episode from CURRENT MESSAGES and no out-of-range indices. Include all '
+            'episodes that state the same fact, and exclude episodes that only provide '
+            'background or support a weaker claim. With one episode, use [0].'
         ),
     )
 
@@ -141,10 +142,11 @@ Turn CURRENT MESSAGES into a knowledge graph: a list of entities and a list of f
 # Facts
 - source_entity_name and target_entity_name must be names from extracted_entities. If an endpoint is a value such as a version, add it as an entity.
 - Connect the actor directly to the thing: "Calvin -> PERFORMED_IN -> Tokyo", "Mira Sen -> RECOMMENDS_METRICS_FOR -> Ember & Oak". Do not route a relationship through descriptive nouns ("city lights -> LOCATED_IN -> Tokyo"), and do not turn an actor's claim into a fact between two nouns that the actor mentioned.
-- Use a self-referencing fact (source and target are the same entity) only when a statement is about one entity and no other extracted entity fits, for example a routine, a feeling, or a health state ("Evan has a knee injury.").
-- When a fact involves two extracted entities, use both as source and target.
+- Use a self-referencing fact (source and target are the same entity) only for a statement about that entity's own attribute or state, when no distinct extracted entity participates in the fact.
+- Never use a self-referencing edge when the source explicitly relates two distinct entities that both appear in extracted_entities. Use those entities as the source and target. Before emitting an edge, check whether another extracted entity is the stated object of the relationship.
 - Use PREVIOUS MESSAGES and [CONTEXT EPISODE] messages to resolve what the current message refers to, and write the resolved fact ("all the hard work paid off" becomes what paid off). [CONTEXT EPISODE] messages are conversation turns between the numbered episodes, shown so you can read the conversation in order.
 - Set episode_indices to the 0-based [Episode N] numbers that the fact comes from. Messages headed [CONTEXT EPISODE] are not numbered episodes: do not extract facts from them and do not give them an episode index.
+- Every fact must cite at least one numbered episode in episode_indices, and every cited index must refer to a numbered episode shown in CURRENT MESSAGES. Do not leave episode_indices empty or cite an index that is not present.
 - Evidence-bounded claims: the complete fact, including its actor, action, object, qualifiers, modality, and temporal scope, must be stated or directly entailed by every episode listed in episode_indices. Permitted context may resolve references only. Do not use background context to strengthen what the cited episode says.
 - Do not infer intent, purpose, cause, strategy, target, or outcome from an action, sequence, correlation, or surrounding historical context. Record those details only when the source explicitly states them. An action occurring before another action does not by itself establish that the first action was intended to cause or enable the second.
 - Preserve the source's degree of certainty and attribution. A reported possibility, allegation, estimate, or attributed opinion must not become an unqualified fact. Do not add a stronger causal or intentional claim while paraphrasing.

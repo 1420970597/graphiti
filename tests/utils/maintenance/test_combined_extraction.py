@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.prompts.extract_nodes_and_edges import (
+    CombinedFact,
     _build_extract_user_prompt,
     extract_message,
 )
@@ -44,6 +45,16 @@ def _make_episode() -> EpisodicNode:
         source_description='test',
         content='Acme Robotics announced the Atlas launch.',
         valid_at=utc_now(),
+    )
+
+
+def _make_fact(episode_indices: list[int]) -> CombinedFact:
+    return CombinedFact(
+        source_entity_name='Alice',
+        target_entity_name='Bob',
+        relation_type='KNOWS',
+        fact='Alice knows Bob.',
+        episode_indices=episode_indices,
     )
 
 
@@ -310,6 +321,495 @@ async def test_combined_extraction_keeps_edge_when_both_endpoints_present():
         in prompt_text
     )
     assert 'If an endpoint is a value such as a version, add it as an entity.' in prompt_text
+
+
+def test_episode_uuids_for_fact_deduplicates_valid_indices() -> None:
+    episodes = [_make_episode() for _ in range(3)]
+
+    assert combined_extraction._episode_uuids_for_fact(_make_fact([2, 0, 2, 0]), episodes) == [
+        episodes[2].uuid,
+        episodes[0].uuid,
+    ]
+
+
+def test_episode_uuids_for_fact_rejects_empty_and_invalid_indices() -> None:
+    episodes = [_make_episode(), _make_episode()]
+
+    for episode_indices in ([], [2], [-1], [0, 2]):
+        assert (
+            combined_extraction._episode_uuids_for_fact(_make_fact(episode_indices), episodes) == []
+        )
+
+
+def test_episode_uuids_for_fact_single_episode_requires_valid_reference() -> None:
+    episode = _make_episode()
+
+    assert combined_extraction._episode_uuids_for_fact(_make_fact([0]), [episode]) == [episode.uuid]
+    assert combined_extraction._episode_uuids_for_fact(_make_fact([]), [episode]) == []
+    assert combined_extraction._episode_uuids_for_fact(_make_fact([1]), [episode]) == []
+
+
+def test_episode_uuids_for_fact_rejects_omitted_indices_for_multiple_episodes() -> None:
+    episodes = [_make_episode(), _make_episode()]
+    fact = CombinedFact(
+        source_entity_name='Alice',
+        target_entity_name='Bob',
+        relation_type='KNOWS',
+        fact='Alice knows Bob.',
+    )
+
+    assert 'episode_indices' not in fact.model_fields_set
+    assert combined_extraction._episode_uuids_for_fact(fact, episodes) == []
+    assert combined_extraction._episode_uuids_for_fact(fact, episodes[:1]) == [episodes[0].uuid]
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_drops_edges_without_valid_episode_references():
+    episodes = [_make_episode(), _make_episode()]
+    clients, llm_generate = _make_clients()
+    llm_generate.return_value = {
+        'extracted_entities': [
+            {'name': 'Alice', 'entity_type_id': 0},
+            {'name': 'Bob', 'entity_type_id': 0},
+        ],
+        'edges': [
+            {
+                'source_entity_name': 'Alice',
+                'target_entity_name': 'Bob',
+                'relation_type': 'KNOWS',
+                'fact': 'Alice knows Bob.',
+                'episode_indices': [],
+            },
+            {
+                'source_entity_name': 'Alice',
+                'target_entity_name': 'Bob',
+                'relation_type': 'KNOWS',
+                'fact': 'Alice knows Bob.',
+                'episode_indices': [2],
+            },
+            {
+                'source_entity_name': 'Alice',
+                'target_entity_name': 'Bob',
+                'relation_type': 'KNOWS',
+                'fact': 'Alice knows Bob.',
+                'episode_indices': [0, 2],
+            },
+        ],
+    }
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert nodes == []
+    assert edges == []
+    assert node_episode_index_map == {}
+    assert llm_generate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_single_episode_preserves_default_reference_and_drops_empty():
+    episode = _make_episode()
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob.',
+                },
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob from an episode.',
+                    'episode_indices': [],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episode,
+        previous_episodes=[],
+    )
+
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert len(edges) == 1
+    assert edges[0].fact == 'Alice knows Bob.'
+    assert edges[0].episodes == [episode.uuid]
+    assert all(indices == [0] for indices in node_episode_index_map.values())
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_deduplicates_episode_references():
+    episodes = [_make_episode(), _make_episode()]
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob.',
+                    'episode_indices': [1, 1, 0],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert len(edges) == 1
+    assert edges[0].episodes == [episodes[1].uuid, episodes[0].uuid]
+    assert all(sorted(indices) == [0, 1] for indices in node_episode_index_map.values())
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_drops_omitted_episode_indices_for_multiple_episodes():
+    episodes = [_make_episode(), _make_episode()]
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob without an episode reference.',
+                },
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob from episode zero.',
+                    'episode_indices': [0],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert [edge.fact for edge in edges] == ['Alice knows Bob from episode zero.']
+    assert edges[0].episodes == [episodes[0].uuid]
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_rejects_non_integer_episode_offsets():
+    episodes = [_make_episode(), _make_episode()]
+    clients, llm_generate = _make_clients()
+    base_edge = {
+        'source_entity_name': 'Alice',
+        'target_entity_name': 'Bob',
+        'relation_type': 'KNOWS',
+    }
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {**base_edge, 'fact': 'Boolean offset.', 'episode_indices': [True]},
+                {**base_edge, 'fact': 'String offset.', 'episode_indices': ['1']},
+                {**base_edge, 'fact': 'Mixed offsets.', 'episode_indices': [0, '1']},
+                {**base_edge, 'fact': 'Float offset.', 'episode_indices': [1.0]},
+                {**base_edge, 'fact': 'Valid offset.', 'episode_indices': [1]},
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    _nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        episodes,
+        previous_episodes=[],
+    )
+
+    assert [edge.fact for edge in edges] == ['Valid offset.']
+    assert edges[0].episodes == [episodes[1].uuid]
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_skips_malformed_edges_without_losing_siblings():
+    episode = _make_episode()
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {'source_entity_name': 'Alice', 'target_entity_name': 'Bob'},
+                'not-an-edge',
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Malformed offset container.',
+                    'episode_indices': '0',
+                },
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Missing offset value.',
+                    'episode_indices': None,
+                },
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob.',
+                    'episode_indices': [0],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        episode,
+        previous_episodes=[],
+    )
+
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert [edge.fact for edge in edges] == ['Alice knows Bob.']
+    assert all(indices == [0] for indices in node_episode_index_map.values())
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_drops_self_edge_that_mentions_another_extracted_entity():
+    clients, llm_generate = _make_clients()
+    llm_generate.return_value = {
+        'extracted_entities': [
+            {'name': 'Alice', 'entity_type_id': 0},
+            {'name': 'Bob', 'entity_type_id': 0},
+        ],
+        'edges': [
+            {
+                'source_entity_name': 'Alice',
+                'target_entity_name': 'Alice',
+                'relation_type': 'GAVE_BOOK_TO',
+                'fact': 'ALICE gave the book to BOB.',
+                'episode_indices': [0],
+            }
+        ],
+    }
+
+    nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert edges == []
+    assert nodes == []
+    assert llm_generate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_keeps_self_edge_for_own_state():
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Alice',
+                    'relation_type': 'FEELS',
+                    'fact': 'Alice feels tired today.',
+                    'episode_indices': [0],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert {node.name for node in nodes} == {'Alice'}
+    assert len(edges) == 1
+    assert edges[0].source_node_uuid == edges[0].target_node_uuid
+    assert edges[0].fact == 'Alice feels tired today.'
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_keeps_self_edge_for_comparison_context_mention():
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Alice',
+                    'relation_type': 'FEELS',
+                    'fact': 'Alice feels more confident than Bob.',
+                    'episode_indices': [0],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    _nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert len(edges) == 1
+    assert edges[0].source_node_uuid == edges[0].target_node_uuid
+    assert edges[0].fact == 'Alice feels more confident than Bob.'
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_keeps_self_edge_when_other_name_is_part_of_self_name():
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Acme Robotics', 'entity_type_id': 0},
+                {'name': 'Acme', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Acme Robotics',
+                    'target_entity_name': 'Acme Robotics',
+                    'relation_type': 'BUILDS',
+                    'fact': 'Acme Robotics builds warehouse robots.',
+                    'episode_indices': [0],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    _nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert len(edges) == 1
+    assert edges[0].fact == 'Acme Robotics builds warehouse robots.'
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_self_edge_validation_supports_chinese_names():
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': '小明', 'entity_type_id': 0},
+                {'name': '小红', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': '小明',
+                    'target_entity_name': '小明',
+                    'relation_type': 'GAVE_BOOK_TO',
+                    'fact': '小明把书送给了小红。',
+                    'episode_indices': [0],
+                },
+                {
+                    'source_entity_name': '小明',
+                    'target_entity_name': '小明',
+                    'relation_type': 'FEELS',
+                    'fact': '小明今天很开心。',
+                    'episode_indices': [0],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    _nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert [edge.fact for edge in edges] == ['小明今天很开心。']
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_keeps_self_edge_for_chinese_comparison_context():
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': '小明', 'entity_type_id': 0},
+                {'name': '小红', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': '小明',
+                    'target_entity_name': '小明',
+                    'relation_type': 'FEELS',
+                    'fact': '与小红相比，小明今天很开心。',
+                    'episode_indices': [0],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    _nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert len(edges) == 1
+    assert edges[0].source_node_uuid == edges[0].target_node_uuid
+    assert edges[0].fact == '与小红相比，小明今天很开心。'
 
 
 @pytest.mark.asyncio

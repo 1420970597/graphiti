@@ -15,10 +15,12 @@ limitations under the License.
 """
 
 import logging
+import re
 from itertools import zip_longest
 from time import time
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from graphiti_core.edges import EntityEdge
 from graphiti_core.graphiti_types import GraphitiClients, generate_prompt_response
@@ -26,7 +28,11 @@ from graphiti_core.helpers import semaphore_gather
 from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.nodes import EntityNode, EpisodicNode
 from graphiti_core.prompts.extract_edges import BatchEdgeTimestamps
-from graphiti_core.prompts.extract_nodes_and_edges import CombinedExtraction, CombinedFact
+from graphiti_core.prompts.extract_nodes_and_edges import (
+    CombinedEntity,
+    CombinedExtraction,
+    CombinedFact,
+)
 from graphiti_core.utils.datetime_utils import utc_now
 from graphiti_core.utils.maintenance.dangling_endpoints import resolve_endpoint
 from graphiti_core.utils.maintenance.dedup_helpers import normalize_string_exact
@@ -46,14 +52,131 @@ TIMESTAMP_BATCH_SIZE = 20
 TIMESTAMP_BATCH_ATTEMPTS = 2
 
 
+class _RawCombinedExtraction(BaseModel):
+    """Top-level response container that validates entities but keeps edges raw."""
+
+    extracted_entities: list[CombinedEntity]
+    edges: list[Any]
+
+
+def _parse_combined_fact(raw_edge: Any) -> CombinedFact | None:
+    """Validate one edge without letting a malformed edge drop valid siblings."""
+    if isinstance(raw_edge, CombinedFact):
+        return raw_edge
+    if not isinstance(raw_edge, dict):
+        return None
+    if 'episode_indices' in raw_edge:
+        raw_indices = raw_edge['episode_indices']
+        if not isinstance(raw_indices, list) or any(
+            isinstance(index, bool) or not isinstance(index, int) for index in raw_indices
+        ):
+            return None
+    try:
+        return CombinedFact.model_validate(raw_edge)
+    except ValidationError:
+        return None
+
+
+def _name_occurrences(text: str, name: str) -> list[tuple[int, int]]:
+    """Find name occurrences in normalized text, using word boundaries for ASCII names."""
+    if not name:
+        return []
+    if name.isascii():
+        return [match.span() for match in re.finditer(rf'(?<!\w){re.escape(name)}(?!\w)', text)]
+    spans: list[tuple[int, int]] = []
+    start = text.find(name)
+    while start != -1:
+        spans.append((start, start + len(name)))
+        start = text.find(name, start + 1)
+    return spans
+
+
+_COMPARISON_CUE_RE = re.compile(
+    r'(?:(?<!\w)(?:than|unlike|like|versus|vs\.?|as|compared (?:to|with)|relative to|'
+    r'similar to|different from)|(?:比|相比|比起|相对于|不如|不像|像))\s*$'
+)
+_LIST_SEPARATOR_RE = re.compile(
+    r'\s*(?:(?:,|、|，)\s*(?:and|or)?|(?:and|or)|以及|或者|还是|和|及|与)\s*'
+)
+_COMPARISON_SUFFIX_RE = re.compile(r'^\s*(?:相比|比起来?|而言|来说)')
+
+
+def _is_comparison_context(text: str, start: int, end: int) -> bool:
+    """Return True when a name mention is introduced or followed by a comparison cue."""
+    prefix = text[max(0, start - 32) : start]
+    if _COMPARISON_CUE_RE.search(prefix):
+        return True
+    return bool(_COMPARISON_SUFFIX_RE.match(text[end : end + 16]))
+
+
+def _comparison_mention_statuses(
+    text: str, spans: list[tuple[int, int]]
+) -> dict[tuple[int, int], bool]:
+    """Mark mentions that follow a comparison cue or coordinate with one."""
+    statuses: dict[tuple[int, int], bool] = {}
+    for start, end in sorted(set(spans)):
+        if _is_comparison_context(text, start, end):
+            statuses[(start, end)] = True
+            continue
+        preceding = [span for span in statuses if span[1] <= start]
+        previous = max(preceding, key=lambda span: span[1]) if preceding else None
+        statuses[(start, end)] = bool(
+            previous is not None
+            and statuses[previous]
+            and _LIST_SEPARATOR_RE.fullmatch(text[previous[1] : start])
+        )
+    return statuses
+
+
+def _fact_relates_self_to_other_entity(
+    fact: str,
+    self_name_key: str,
+    extracted_name_keys: set[str],
+) -> bool:
+    """Return True when a self-edge fact names another extracted entity as a participant.
+
+    A mention that only appears in comparison context (for example "Alice feels more
+    confident than Bob and Carol") does not make the fact a relationship between the
+    entities.
+    """
+    normalized_fact = normalize_string_exact(fact)
+    self_spans = _name_occurrences(normalized_fact, self_name_key)
+    other_spans: list[tuple[int, int]] = []
+    for other_key in extracted_name_keys:
+        if not other_key or other_key == self_name_key:
+            continue
+        for start, end in _name_occurrences(normalized_fact, other_key):
+            if any(s <= start and end <= e for s, e in self_spans):
+                continue
+            other_spans.append((start, end))
+    statuses = _comparison_mention_statuses(normalized_fact, other_spans)
+    return any(not is_comparison for is_comparison in statuses.values())
+
+
 def _episode_uuids_for_fact(
     edge_data: CombinedFact,
     episodes: list[EpisodicNode],
 ) -> list[str]:
-    episode_uuids = [
-        episodes[idx].uuid for idx in edge_data.episode_indices if 0 <= idx < len(episodes)
-    ]
-    return episode_uuids or [episode.uuid for episode in episodes]
+    """Return de-duplicated episode UUIDs for a fact's episode references.
+
+    Returns an empty list when the fact has no episode references or when any
+    referenced index is invalid, rather than attributing the fact to all episodes.
+    """
+    if not edge_data.episode_indices:
+        return []
+    if 'episode_indices' not in edge_data.model_fields_set and len(episodes) > 1:
+        return []
+
+    episode_uuids: list[str] = []
+    seen_episode_uuids: set[str] = set()
+    for idx in edge_data.episode_indices:
+        if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(episodes):
+            return []
+        episode_uuid = episodes[idx].uuid
+        if episode_uuid not in seen_episode_uuids:
+            seen_episode_uuids.add(episode_uuid)
+            episode_uuids.append(episode_uuid)
+    return episode_uuids
 
 
 async def extract_nodes_and_edges(
@@ -148,18 +271,31 @@ async def extract_nodes_and_edges(
         context,
         response_model=CombinedExtraction,
     )
-    response_object = CombinedExtraction(**llm_response)
+    raw_response = _RawCombinedExtraction.model_validate(llm_response)
+    parsed_edges: list[CombinedFact] = []
+    malformed_edge_count = 0
+    for raw_edge in raw_response.edges:
+        edge = _parse_combined_fact(raw_edge)
+        if edge is None:
+            malformed_edge_count += 1
+            continue
+        parsed_edges.append(edge)
+    if malformed_edge_count:
+        logger.warning(
+            'Skipping %d malformed edge(s) from combined extraction response',
+            malformed_edge_count,
+        )
 
     end = time()
     logger.debug(
-        f'Combined extraction: {len(response_object.extracted_entities)} entities, '
-        f'{len(response_object.edges)} edges in {(end - start) * 1000:.0f} ms'
+        f'Combined extraction: {len(raw_response.extracted_entities)} entities, '
+        f'{len(parsed_edges)} edges in {(end - start) * 1000:.0f} ms'
     )
 
     # --- Process nodes ---
 
     # Filter empty names
-    filtered_entities = [e for e in response_object.extracted_entities if e.name.strip()]
+    filtered_entities = [e for e in raw_response.extracted_entities if e.name.strip()]
 
     # Convert CombinedEntity objects to EntityNode objects (no episode attribution yet —
     # that is derived from edges below).
@@ -200,23 +336,25 @@ async def extract_nodes_and_edges(
     name_to_node: dict[str, EntityNode] = {
         normalize_string_exact(node.name): node for node in extracted_nodes
     }
+    extracted_name_keys = {normalize_string_exact(node.name) for node in extracted_nodes}
 
     extracted_edges: list[EntityEdge] = []
     materialized_endpoint_uuids: set[str] = set()
-    for edge_data in response_object.edges:
+    for edge_data in parsed_edges:
         if not edge_data.fact.strip():
             logger.debug('Skipping edge with empty fact')
             continue
 
-        # Map episode_indices (0-indexed) to episode UUIDs
+        # Map episode_indices (0-indexed) to episode UUIDs. Facts with missing,
+        # empty, or invalid episode references are dropped rather than attributed
+        # to every episode.
         edge_episode_uuids = _episode_uuids_for_fact(edge_data, episodes)
+        if not edge_episode_uuids:
+            logger.debug('Skipping edge with missing or invalid episode references')
+            continue
 
         # Use the first attributed episode's timestamp as the reference time
-        edge_reference_time = (
-            episodes[edge_data.episode_indices[0]].valid_at
-            if edge_data.episode_indices and 0 <= edge_data.episode_indices[0] < len(episodes)
-            else primary_episode.valid_at
-        )
+        edge_reference_time = episodes[edge_data.episode_indices[0]].valid_at
         source_name = edge_data.source_entity_name.strip()
         target_name = edge_data.target_entity_name.strip()
         if not source_name or not target_name:
@@ -237,6 +375,16 @@ async def extract_nodes_and_edges(
         target_key = normalize_string_exact(target_name)
         if source_key in excluded_entity_names or target_key in excluded_entity_names:
             logger.debug('Skipping edge with excluded entity endpoint')
+            continue
+
+        if source_key == target_key and _fact_relates_self_to_other_entity(
+            edge_data.fact, source_key, extracted_name_keys
+        ):
+            logger.debug(
+                'Skipping malformed self-edge from %r: fact relates self to another '
+                'extracted entity',
+                source_name,
+            )
             continue
 
         source_node, source_created = resolve_endpoint(
@@ -367,7 +515,7 @@ async def extract_nodes_and_edges(
 
     logger.debug(
         f'Combined extraction final: {len(extracted_nodes)} nodes, '
-        f'{len(extracted_edges)} edges (from {len(response_object.edges)} raw)'
+        f'{len(extracted_edges)} edges (from {len(raw_response.edges)} raw)'
     )
 
     return extracted_nodes, extracted_edges, node_episode_index_map

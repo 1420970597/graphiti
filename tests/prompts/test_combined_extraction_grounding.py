@@ -18,6 +18,26 @@ def test_combined_extraction_prompt_bounds_relation_claims_to_evidence() -> None
     )
 
 
+def test_combined_extraction_prompt_avoids_self_edges_between_distinct_entities() -> None:
+    assert 'Never use a self-referencing edge' in _COMBINED_EXTRACTION_INSTRUCTIONS
+    assert 'both appear in extracted_entities' in _COMBINED_EXTRACTION_INSTRUCTIONS
+    assert 'another extracted entity is the stated object' in _COMBINED_EXTRACTION_INSTRUCTIONS
+
+
+def test_combined_extraction_prompt_requires_present_episode_indices() -> None:
+    assert (
+        'Every fact must cite at least one numbered episode in episode_indices'
+        in _COMBINED_EXTRACTION_INSTRUCTIONS
+    )
+    assert (
+        'Do not leave episode_indices empty or cite an index that is not present.'
+        in _COMBINED_EXTRACTION_INSTRUCTIONS
+    )
+    episode_description = CombinedFact.model_fields['episode_indices'].description or ''
+    assert 'Must contain at least one numbered episode from CURRENT MESSAGES' in episode_description
+    assert 'no out-of-range indices' in episode_description
+
+
 def test_combined_fact_schema_requires_each_source_to_support_full_fact() -> None:
     fact_description = CombinedFact.model_fields['fact'].description or ''
     episode_description = CombinedFact.model_fields['episode_indices'].description or ''
