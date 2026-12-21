@@ -749,6 +749,11 @@ class GenerationService:
         if self.on_progress:
             self.on_progress(stage, progress, detail)
 
+    def _mark_generation_failed(self, task_id: UUID, error: str) -> None:
+        current = self.business_repository.get_task(task_id)
+        progress = current.progress if current is not None else 10
+        self.business_repository.update_task(task_id, TaskStatus.FAILED, progress, error)
+
     async def generate(self, task_id: str, request: GenerationRequest) -> GenerationResult:
         task = self.business_repository.get_task(UUID(task_id))
         if task is None:
@@ -780,50 +785,133 @@ class GenerationService:
             candidate_units_by_id = {
                 unit.unit_id: unit for goal in goals for unit in goal_units[goal]
             }
-            candidate_units = [
-                candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
-            ]
             covered_goals = [goal for goal in goals if goal_evidence[goal]]
-            if not covered_goals:
-                stop_reason = 'no_verified_graph_evidence'
-                error = 'No verified graph evidence was retrieved for any coverage goal.'
-                self.business_repository.update_task(task.task_id, TaskStatus.FAILED, 10, error)
+            goal_questions: dict[str, list[str]] = {}
+            accepted_questions: list[str] = []
+            evidence_count = 0
+            duplicate_counts = dict.fromkeys(goals, 0)
+            supported_counts = dict.fromkeys(goals, 0)
+            unsupported_counts = dict.fromkeys(goals, 0)
+            covered_units_by_goal = {goal: set() for goal in goals}
+
+            def finalize_result(
+                *,
+                status: TaskStatus,
+                sample_ids: list[str],
+                stop_reason: str | None = None,
+                retrieved_evidence_count: int = 0,
+                failure: tuple[str, str] | None = None,
+            ) -> GenerationResult:
                 coverage = [
                     CoverageResult(
                         goal=goal,
-                        matched=False,
-                        evidence_count=0,
-                        generated_question_count=0,
-                        duplicate_question_count=0,
-                        unsupported_question_count=0,
-                        supported_sample_count=0,
-                        status='no_evidence',
+                        matched=bool(goal_evidence[goal]),
+                        evidence_count=len(goal_evidence[goal]),
+                        generated_question_count=len(goal_questions.get(goal, [])),
+                        duplicate_question_count=duplicate_counts[goal],
+                        unsupported_question_count=unsupported_counts[goal],
+                        supported_sample_count=supported_counts[goal],
+                        candidate_coverage_unit_ids=[unit.unit_id for unit in goal_units[goal]],
+                        covered_coverage_unit_ids=sorted(covered_units_by_goal[goal]),
+                        uncovered_coverage_unit_ids=sorted(
+                            {unit.unit_id for unit in goal_units[goal]}.difference(
+                                covered_units_by_goal[goal]
+                            )
+                        ),
+                        status=(
+                            'no_evidence'
+                            if not goal_evidence[goal]
+                            else 'no_questions'
+                            if not goal_questions.get(goal)
+                            else 'no_supported_samples'
+                            if not supported_counts[goal]
+                            else 'covered'
+                        ),
                     )
                     for goal in goals
                 ]
-                return GenerationResult(
-                    task_id=task_id,
-                    sample_ids=[],
-                    status=TaskStatus.FAILED,
-                    question_count=0,
-                    retrieved_evidence_count=0,
-                    duplicate_question_count=0,
-                    unsupported_question_count=0,
-                    coverage_goals=goals,
-                    coverage=coverage,
-                    uncovered_goals=goals,
-                    stop_reason=stop_reason,
-                    coverage_note=(
-                        f'{error} No questions were generated and no samples were stored. '
+                uncovered_goals = [item.goal for item in coverage if item.status != 'covered']
+                covered_unit_ids = sorted(
+                    set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
+                )
+                uncovered_unit_ids = sorted(set(candidate_units_by_id).difference(covered_unit_ids))
+                candidate_units = [
+                    candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
+                ]
+                if failure is None:
+                    if stop_reason is None:
+                        if uncovered_goals:
+                            stop_reason = 'coverage_goals_unresolved'
+                        elif len(sample_ids) >= request.question_count:
+                            stop_reason = 'question_budget_exhausted'
+                        elif sum(unsupported_counts.values()) or sum(duplicate_counts.values()):
+                            stop_reason = 'evidence_or_quality_filters'
+                        else:
+                            stop_reason = 'model_returned_fewer_questions'
+                    coverage_note = (
+                        'Coverage reports configured-goal retrieval, duplicate questions, and '
+                        'questions without supporting evidence. Candidate relationship units are '
+                        'limited to verified edges returned by configured-goal retrieval, and '
+                        'covered units require edge evidence on a persisted sample. '
+                        f'Relationship units: {len(covered_unit_ids)}/'
+                        f'{len(candidate_units)} covered. '
+                        f'Stop reason: {stop_reason}. '
+                        f'Uncovered configured goals: '
+                        f'{json.dumps(uncovered_goals, ensure_ascii=False)}. '
+                        'This report does not enumerate all graph entities or relationships and '
+                        'does not assert exhaustive graph coverage.'
+                    )
+                else:
+                    if stop_reason is None:
+                        raise ValueError('failure result requires a stop reason')
+                    candidate_units = [
+                        unit.model_copy(update={'label': ''}) for unit in candidate_units
+                    ]
+                    error, summary = failure
+                    coverage_note = (
+                        f'{error} {summary} '
                         f'Stop reason: {stop_reason}. '
                         'This report covers configured goals only and does not assert '
                         'exhaustive graph coverage.'
-                    ),
+                    )
+                return GenerationResult(
+                    task_id=task_id,
+                    sample_ids=sample_ids,
+                    status=status,
+                    question_count=len(sample_ids),
+                    retrieved_evidence_count=retrieved_evidence_count,
+                    duplicate_question_count=sum(duplicate_counts.values()),
+                    unsupported_question_count=sum(unsupported_counts.values()),
+                    coverage_goals=goals,
+                    coverage=coverage,
+                    uncovered_goals=uncovered_goals,
+                    stop_reason=stop_reason,
+                    coverage_note=coverage_note,
+                    candidate_coverage_units=candidate_units,
+                    covered_coverage_unit_ids=covered_unit_ids,
+                    uncovered_coverage_unit_ids=uncovered_unit_ids,
+                    coverage_scope='configured_goal_retrieval_results',
+                    coverage_exhaustive=False,
+                )
+
+            def failed_result(stop_reason: str, error: str, summary: str) -> GenerationResult:
+                self._check_cancelled()
+                self._mark_generation_failed(task.task_id, error)
+                return finalize_result(
+                    status=TaskStatus.FAILED,
+                    sample_ids=[],
+                    stop_reason=stop_reason,
+                    retrieved_evidence_count=evidence_count,
+                    failure=(error, summary),
+                )
+
+            if not covered_goals:
+                return failed_result(
+                    stop_reason='no_verified_graph_evidence',
+                    error='No verified graph evidence was retrieved for any coverage goal.',
+                    summary='No questions were generated and no samples were stored.',
                 )
             budgets = _allocate_question_budget(request.question_count, covered_goals)
-            goal_questions: dict[str, list[str]] = {}
-            accepted_questions: list[str] = []
-            duplicate_counts = dict.fromkeys(goals, 0)
             for goal in covered_goals:
                 self._check_cancelled()
                 budget = budgets[goal]
@@ -847,7 +935,11 @@ class GenerationService:
                     {'completed_goals': len(goal_questions), 'total_goals': len(covered_goals)},
                 )
             if not accepted_questions:
-                raise ValueError('question-generation model returned no usable questions')
+                return failed_result(
+                    stop_reason='no_usable_questions',
+                    error='No usable questions were generated for any matched coverage goal.',
+                    summary='No samples were stored.',
+                )
             next_status = (
                 TaskStatus.THINK_GENERATION
                 if request.include_think
@@ -856,10 +948,6 @@ class GenerationService:
             self.business_repository.update_task(task.task_id, next_status, 35)
 
             prepared: list[DatasetSample] = []
-            evidence_count = 0
-            supported_counts = dict.fromkeys(goals, 0)
-            unsupported_counts = dict.fromkeys(goals, 0)
-            covered_units_by_goal = {goal: set() for goal in goals}
             stage_parameters = self.generation_parameters.model_dump(mode='json')
             think_template: str | None = None
             think_template_version: str | None = None
@@ -1029,79 +1117,15 @@ class GenerationService:
                     )
 
             if not prepared:
-                raise ValueError(
-                    'no generated question had retrievable evidence and a usable answer'
+                return failed_result(
+                    stop_reason='no_supported_samples',
+                    error='No generated question had retrievable evidence for answer generation.',
+                    summary='No samples were stored.',
                 )
-            coverage = [
-                CoverageResult(
-                    goal=goal,
-                    matched=bool(goal_evidence[goal]),
-                    evidence_count=len(goal_evidence[goal]),
-                    generated_question_count=len(goal_questions.get(goal, [])),
-                    duplicate_question_count=duplicate_counts[goal],
-                    unsupported_question_count=unsupported_counts[goal],
-                    supported_sample_count=supported_counts[goal],
-                    candidate_coverage_unit_ids=[unit.unit_id for unit in goal_units[goal]],
-                    covered_coverage_unit_ids=sorted(covered_units_by_goal[goal]),
-                    uncovered_coverage_unit_ids=sorted(
-                        {unit.unit_id for unit in goal_units[goal]}.difference(
-                            covered_units_by_goal[goal]
-                        )
-                    ),
-                    status=(
-                        'no_evidence'
-                        if not goal_evidence[goal]
-                        else 'no_questions'
-                        if not goal_questions.get(goal)
-                        else 'no_supported_samples'
-                        if not supported_counts[goal]
-                        else 'covered'
-                    ),
-                )
-                for goal in goals
-            ]
-            covered_unit_ids = sorted(
-                set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
-            )
-            candidate_unit_ids = set(candidate_units_by_id)
-            uncovered_unit_ids = sorted(candidate_unit_ids.difference(covered_unit_ids))
-            uncovered_goals = [item.goal for item in coverage if item.status != 'covered']
-            if uncovered_goals:
-                stop_reason = 'coverage_goals_unresolved'
-            elif len(prepared) >= request.question_count:
-                stop_reason = 'question_budget_exhausted'
-            elif sum(unsupported_counts.values()) or sum(duplicate_counts.values()):
-                stop_reason = 'evidence_or_quality_filters'
-            else:
-                stop_reason = 'model_returned_fewer_questions'
-            result = GenerationResult(
-                task_id=task_id,
-                sample_ids=[sample.sample_id for sample in prepared],
+            result = finalize_result(
                 status=TaskStatus.REVIEW,
-                question_count=len(prepared),
+                sample_ids=[sample.sample_id for sample in prepared],
                 retrieved_evidence_count=evidence_count,
-                duplicate_question_count=sum(duplicate_counts.values()),
-                unsupported_question_count=sum(unsupported_counts.values()),
-                coverage_goals=goals,
-                coverage=coverage,
-                uncovered_goals=uncovered_goals,
-                stop_reason=stop_reason,
-                candidate_coverage_units=candidate_units,
-                covered_coverage_unit_ids=covered_unit_ids,
-                uncovered_coverage_unit_ids=uncovered_unit_ids,
-                coverage_scope='configured_goal_retrieval_results',
-                coverage_exhaustive=False,
-                coverage_note=(
-                    'Coverage reports configured-goal retrieval, duplicate questions, and '
-                    'questions without supporting evidence. Candidate relationship units are '
-                    'limited to verified edges returned by configured-goal retrieval, and '
-                    'covered units require edge evidence on a persisted sample. '
-                    f'Relationship units: {len(covered_unit_ids)}/{len(candidate_units)} covered. '
-                    f'Stop reason: {stop_reason}. '
-                    f'Uncovered configured goals: {json.dumps(uncovered_goals, ensure_ascii=False)}. '
-                    'This report does not enumerate all graph entities or relationships and '
-                    'does not assert exhaustive graph coverage.'
-                ),
             )
             self._check_cancelled()
             before_persist = self._sample_persistence_guard(scope, prepared)

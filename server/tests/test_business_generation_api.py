@@ -2072,6 +2072,373 @@ async def test_generation_reports_every_goal_when_no_verified_evidence_exists(ap
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('model_response', ['[]', '["   ", ""]'])
+async def test_generation_reports_no_usable_questions_with_matched_and_unmatched_goals(
+    app_state, monkeypatch, model_response
+):
+    repository, samples, snapshot, task = app_state
+
+    class MixedGoalGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('unmatched goal'):
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    graphiti = MixedGoalGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return model_response
+
+    task_updates: list[tuple[TaskStatus, int, str | None]] = []
+    original_update_task = repository.update_task
+
+    def record_update_task(task_id, status, progress, error=None):
+        task_updates.append((status, progress, error))
+        return original_update_task(task_id, status, progress, error)
+
+    def fail_create_many(*args, **kwargs):
+        raise AssertionError('create_many must not be called')
+
+    monkeypatch.setattr(repository, 'update_task', record_update_task)
+    monkeypatch.setattr(samples, 'create_many', fail_create_many)
+    progress_events: list[tuple[str, int, dict[str, Any] | None]] = []
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        on_progress=lambda stage, progress, detail: progress_events.append(
+            (stage, progress, detail)
+        ),
+    )
+    request = generation_request(snapshot).model_copy(
+        update={
+            'coverage_goals': ['matched goal', 'unmatched goal'],
+            'question_count': 2,
+        }
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert len(prompts) == 1
+    assert '生成训练样本问题' in prompts[0]
+    assert result.status is TaskStatus.FAILED
+    assert result.sample_ids == []
+    assert result.question_count == 0
+    assert result.retrieved_evidence_count == 0
+    assert result.duplicate_question_count == 0
+    assert result.unsupported_question_count == 0
+    assert result.coverage_goals == ['matched goal', 'unmatched goal']
+    assert result.uncovered_goals == ['matched goal', 'unmatched goal']
+    assert result.stop_reason == 'no_usable_questions'
+    assert [item.goal for item in result.coverage] == ['matched goal', 'unmatched goal']
+    assert [item.matched for item in result.coverage] == [True, False]
+    assert [item.status for item in result.coverage] == ['no_questions', 'no_evidence']
+    matched, unmatched = result.coverage
+    assert matched.evidence_count == 2
+    assert matched.generated_question_count == 0
+    assert matched.duplicate_question_count == 0
+    assert matched.unsupported_question_count == 0
+    assert matched.supported_sample_count == 0
+    assert matched.candidate_coverage_unit_ids == ['graph_edge:edge-1']
+    assert matched.covered_coverage_unit_ids == []
+    assert matched.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert unmatched.evidence_count == 0
+    assert unmatched.generated_question_count == 0
+    assert unmatched.candidate_coverage_unit_ids == []
+    assert unmatched.covered_coverage_unit_ids == []
+    assert unmatched.uncovered_coverage_unit_ids == []
+    assert [unit.unit_id for unit in result.candidate_coverage_units] == ['graph_edge:edge-1']
+    failed_unit = result.candidate_coverage_units[0]
+    assert failed_unit.label == ''
+    assert failed_unit.source_id == 'edge-1'
+    assert failed_unit.graph_scope == 'books-graph'
+    assert failed_unit.evidence_source_ids == [EPISODE_ID]
+    assert result.covered_coverage_unit_ids == []
+    assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert result.coverage_scope == 'configured_goal_retrieval_results'
+    assert result.coverage_exhaustive is False
+    assert 'no samples were stored' in result.coverage_note.lower()
+    assert 'Stop reason: no_usable_questions.' in result.coverage_note
+    assert 'does not assert exhaustive graph coverage' in result.coverage_note
+    serialized = result.model_dump_json()
+    assert '实体甲与实体乙存在关系。' not in serialized
+    assert CHUNK_TEXT not in serialized
+    dumped = result.model_dump(mode='json')
+    assert set(dumped) == {
+        'task_id',
+        'sample_ids',
+        'status',
+        'question_count',
+        'retrieved_evidence_count',
+        'duplicate_question_count',
+        'unsupported_question_count',
+        'coverage_goals',
+        'coverage',
+        'uncovered_goals',
+        'stop_reason',
+        'coverage_note',
+        'candidate_coverage_units',
+        'covered_coverage_unit_ids',
+        'uncovered_coverage_unit_ids',
+        'coverage_scope',
+        'coverage_exhaustive',
+    }
+    assert set(dumped['coverage'][0]) == {
+        'goal',
+        'matched',
+        'evidence_count',
+        'generated_question_count',
+        'duplicate_question_count',
+        'unsupported_question_count',
+        'supported_sample_count',
+        'status',
+        'candidate_coverage_unit_ids',
+        'covered_coverage_unit_ids',
+        'uncovered_coverage_unit_ids',
+    }
+    assert set(dumped['candidate_coverage_units'][0]) == {
+        'unit_id',
+        'unit_type',
+        'graph_scope',
+        'source_id',
+        'label',
+        'evidence_source_ids',
+        'evidence_ref_sha256',
+    }
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == 'No usable questions were generated for any matched coverage goal.'
+    assert failed_task.progress >= 10
+    assert samples.list(task_id=str(task.task_id)) == []
+    assert [status for status, _, _ in task_updates] == [
+        TaskStatus.QUESTION_GENERATION,
+        TaskStatus.FAILED,
+    ]
+    assert all(stage != 'review' for stage, _, _ in progress_events)
+    assert [stage for stage, _, _ in progress_events] == [
+        'retrieving_coverage_evidence',
+        'generating_questions',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_reports_no_supported_samples_without_leaking_rejected_questions(
+    app_state, monkeypatch
+):
+    repository, samples, snapshot, task = app_state
+
+    class MissingAnswerEvidenceGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('unmatched goal'):
+                return SimpleNamespace(edges=[], episodes=[])
+            if query.startswith('敏感问题不应出现在诊断') or query.startswith('第二个问题'):
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    graphiti = MissingAnswerEvidenceGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return '["敏感问题不应出现在诊断？", "敏感问题不应出现在诊断。", "第二个问题？"]'
+
+    def fail_create_many(*args, **kwargs):
+        raise AssertionError('create_many must not be called')
+
+    monkeypatch.setattr(samples, 'create_many', fail_create_many)
+    progress_events: list[tuple[str, int, dict[str, Any] | None]] = []
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        on_progress=lambda stage, progress, detail: progress_events.append(
+            (stage, progress, detail)
+        ),
+    )
+    request = generation_request(snapshot).model_copy(
+        update={
+            'coverage_goals': ['matched goal', 'unmatched goal'],
+            'question_count': 3,
+        }
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert len(prompts) == 1
+    assert '生成训练样本问题' in prompts[0]
+    assert result.status is TaskStatus.FAILED
+    assert result.sample_ids == []
+    assert result.question_count == 0
+    assert result.retrieved_evidence_count == 0
+    assert result.duplicate_question_count == 1
+    assert result.unsupported_question_count == 2
+    assert result.coverage_goals == ['matched goal', 'unmatched goal']
+    assert result.uncovered_goals == ['matched goal', 'unmatched goal']
+    assert result.stop_reason == 'no_supported_samples'
+    assert [item.status for item in result.coverage] == ['no_supported_samples', 'no_evidence']
+    matched, unmatched = result.coverage
+    assert matched.matched is True
+    assert matched.evidence_count == 2
+    assert matched.generated_question_count == 2
+    assert matched.duplicate_question_count == 1
+    assert matched.unsupported_question_count == 2
+    assert matched.supported_sample_count == 0
+    assert matched.candidate_coverage_unit_ids == ['graph_edge:edge-1']
+    assert matched.covered_coverage_unit_ids == []
+    assert matched.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert unmatched.matched is False
+    assert unmatched.evidence_count == 0
+    assert unmatched.generated_question_count == 0
+    assert unmatched.duplicate_question_count == 0
+    assert unmatched.unsupported_question_count == 0
+    assert unmatched.supported_sample_count == 0
+    assert unmatched.status == 'no_evidence'
+    assert [unit.unit_id for unit in result.candidate_coverage_units] == ['graph_edge:edge-1']
+    failed_unit = result.candidate_coverage_units[0]
+    assert failed_unit.label == ''
+    assert failed_unit.source_id == 'edge-1'
+    assert failed_unit.graph_scope == 'books-graph'
+    assert failed_unit.evidence_source_ids == [EPISODE_ID]
+    assert result.covered_coverage_unit_ids == []
+    assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert result.coverage_scope == 'configured_goal_retrieval_results'
+    assert result.coverage_exhaustive is False
+    assert 'no samples were stored' in result.coverage_note.lower()
+    assert 'Stop reason: no_supported_samples.' in result.coverage_note
+    assert 'does not assert exhaustive graph coverage' in result.coverage_note
+    serialized = result.model_dump_json()
+    assert '实体甲与实体乙存在关系。' not in serialized
+    assert CHUNK_TEXT not in serialized
+    assert '敏感问题不应出现在诊断' not in serialized
+    assert '第二个问题' not in serialized
+    assert samples.list(task_id=str(task.task_id)) == []
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == (
+        'No generated question had retrievable evidence for answer generation.'
+    )
+    assert failed_task.progress == 35
+    assert '敏感问题不应出现在诊断' not in (failed_task.error or '')
+    assert all(stage != 'review' for stage, _, _ in progress_events)
+    assert [stage for stage, _, _ in progress_events] == [
+        'retrieving_coverage_evidence',
+        'generating_questions',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_cancellation_precedes_empty_question_diagnostic(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    cancelled = False
+
+    async def llm_call(_: str) -> str:
+        return '[]'
+
+    def on_progress(stage: str, progress: int, detail: dict[str, Any] | None) -> None:
+        nonlocal cancelled
+        if stage == 'generating_questions':
+            cancelled = True
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+        on_progress=on_progress,
+        defer_task_failure=True,
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert samples.list(task_id=str(task.task_id)) == []
+    current_task = repository.get_task(task.task_id)
+    assert current_task.status is TaskStatus.QUESTION_GENERATION
+
+
+@pytest.mark.asyncio
+async def test_generation_cancellation_precedes_no_supported_samples_diagnostic(
+    app_state, monkeypatch
+):
+    repository, samples, snapshot, task = app_state
+
+    class EmptyQuestionEvidenceGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('problem question'):
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    graphiti = EmptyQuestionEvidenceGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    cancelled = False
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return '["problem question?"]'
+
+    original_get_reviews = repository.get_graph_relation_reviews
+
+    def cancel_after_answer_evidence_lookup(graph_scope, edge_ids):
+        nonlocal cancelled
+        if not edge_ids and prompts:
+            cancelled = True
+        return original_get_reviews(graph_scope, edge_ids)
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    monkeypatch.setattr(
+        repository, 'get_graph_relation_reviews', cancel_after_answer_evidence_lookup
+    )
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+        defer_task_failure=True,
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert samples.list(task_id=str(task.task_id)) == []
+    current_task = repository.get_task(task.task_id)
+    assert current_task.status is TaskStatus.THINK_GENERATION
+
+
+@pytest.mark.asyncio
 async def test_generation_fails_closed_when_only_retrieved_corpus_is_unauthorized(app_state):
     repository, samples, snapshot, task = app_state
     service = GenerationService(
@@ -2175,6 +2542,7 @@ async def test_generation_reports_each_goal_and_skips_goals_without_evidence(app
     assert result.coverage[0].covered_coverage_unit_ids == ['graph_edge:edge-1']
     assert result.coverage[0].uncovered_coverage_unit_ids == []
     assert [unit.unit_id for unit in result.candidate_coverage_units] == ['graph_edge:edge-1']
+    assert result.candidate_coverage_units[0].label == '实体甲与实体乙存在关系。'
     assert result.covered_coverage_unit_ids == ['graph_edge:edge-1']
     assert result.uncovered_coverage_unit_ids == []
     assert result.coverage_scope == 'configured_goal_retrieval_results'

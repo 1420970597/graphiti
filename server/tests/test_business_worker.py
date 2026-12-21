@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from threading import Event
@@ -260,6 +261,9 @@ async def test_worker_completes_generation_and_persists_result(tmp_path, monkeyp
     assert completed.domain_reconciled is True
     assert completed.result is not None
     assert completed.result['task_id'] == str(task.task_id)
+    assert (
+        completed.result['candidate_coverage_units'][0]['label'] == 'Entity A relates to Entity B.'
+    )
     completed_task = repository.get_task(task.task_id)
     assert completed_task is not None
     assert completed_task.status is TaskStatus.REVIEW
@@ -506,6 +510,217 @@ async def test_worker_completes_no_evidence_diagnostic_and_fails_generation_task
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
     assert samples.list(task_id=str(task.task_id)) == []
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_completes_no_usable_questions_diagnostic_and_fails_generation_task(
+    tmp_path, monkeypatch
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
+    prompts: list[str] = []
+
+    class FakeGenerator:
+        async def __call__(self, prompt):
+            prompts.append(prompt)
+            return '[]'
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+
+    assert await worker.run_once() is True
+
+    completed = queue.get(job.job_id)
+    assert completed.status is JobStatus.SUCCEEDED
+    assert completed.domain_reconciled is True
+    assert completed.result is not None
+    assert completed.result['status'] == TaskStatus.FAILED.value
+    assert completed.result['sample_ids'] == []
+    assert completed.result['question_count'] == 0
+    assert completed.result['retrieved_evidence_count'] == 0
+    assert completed.result['stop_reason'] == 'no_usable_questions'
+    assert completed.result['coverage_exhaustive'] is False
+    assert completed.result['coverage_goals'] == ['relationship explanation']
+    coverage = completed.result['coverage'][0]
+    assert coverage['matched'] is True
+    assert coverage['status'] == 'no_questions'
+    assert coverage['generated_question_count'] == 0
+    assert coverage['duplicate_question_count'] == 0
+    assert coverage['unsupported_question_count'] == 0
+    assert coverage['supported_sample_count'] == 0
+    assert coverage['candidate_coverage_unit_ids'] == ['graph_edge:edge-1']
+    assert coverage['covered_coverage_unit_ids'] == []
+    assert coverage['uncovered_coverage_unit_ids'] == ['graph_edge:edge-1']
+    assert [unit['unit_id'] for unit in completed.result['candidate_coverage_units']] == [
+        'graph_edge:edge-1'
+    ]
+    failed_unit = completed.result['candidate_coverage_units'][0]
+    assert set(failed_unit) == {
+        'unit_id',
+        'unit_type',
+        'graph_scope',
+        'source_id',
+        'label',
+        'evidence_source_ids',
+        'evidence_ref_sha256',
+    }
+    assert failed_unit['label'] == ''
+    assert failed_unit['source_id'] == 'edge-1'
+    assert failed_unit['graph_scope'] == 'books-graph'
+    assert completed.result['covered_coverage_unit_ids'] == []
+    assert completed.result['uncovered_coverage_unit_ids'] == ['graph_edge:edge-1']
+    serialized_result = json.dumps(completed.result, ensure_ascii=False)
+    assert 'Entity A relates to Entity B.' not in serialized_result
+    assert CHUNK_TEXT not in serialized_result
+    assert len(prompts) == 1
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task is not None
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == 'No usable questions were generated for any matched coverage goal.'
+    assert failed_task.progress >= 10
+    assert samples.list(task_id=str(task.task_id)) == []
+    progress_events = [
+        event for event in queue.list_events(job.job_id) if event.event_type == 'progress'
+    ]
+    assert all(event.stage != 'review' for event in progress_events)
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_completes_no_supported_samples_diagnostic_and_fails_generation_task(
+    tmp_path, monkeypatch
+):
+    queue, repository, samples, task, job, worker, _ = setup_job(tmp_path)
+
+    class EmptyQuestionEvidenceGraph(FakeGraph):
+        async def search(self, *, group_ids, query, scope, limit):
+            if query.startswith('What relationship'):
+                return SimpleNamespace(edges=[], episodes=[])
+            return await super().search(group_ids=group_ids, query=query, scope=scope, limit=limit)
+
+    graph = EmptyQuestionEvidenceGraph()
+    prompts: list[str] = []
+
+    class FakeGenerator:
+        async def __call__(self, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return '["What relationship is documented?"]'
+            raise AssertionError('think and answer stages must not be called without evidence')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+
+    assert await worker.run_once() is True
+
+    completed = queue.get(job.job_id)
+    assert completed.status is JobStatus.SUCCEEDED
+    assert completed.domain_reconciled is True
+    assert completed.result is not None
+    assert completed.result['status'] == TaskStatus.FAILED.value
+    assert completed.result['sample_ids'] == []
+    assert completed.result['question_count'] == 0
+    assert completed.result['retrieved_evidence_count'] == 0
+    assert completed.result['duplicate_question_count'] == 0
+    assert completed.result['unsupported_question_count'] == 1
+    assert completed.result['stop_reason'] == 'no_supported_samples'
+    assert completed.result['coverage_exhaustive'] is False
+    assert completed.result['uncovered_goals'] == ['relationship explanation']
+    coverage = completed.result['coverage'][0]
+    assert coverage['matched'] is True
+    assert coverage['status'] == 'no_supported_samples'
+    assert coverage['generated_question_count'] == 1
+    assert coverage['duplicate_question_count'] == 0
+    assert coverage['unsupported_question_count'] == 1
+    assert coverage['supported_sample_count'] == 0
+    assert coverage['candidate_coverage_unit_ids'] == ['graph_edge:edge-1']
+    assert coverage['covered_coverage_unit_ids'] == []
+    assert coverage['uncovered_coverage_unit_ids'] == ['graph_edge:edge-1']
+    assert [unit['unit_id'] for unit in completed.result['candidate_coverage_units']] == [
+        'graph_edge:edge-1'
+    ]
+    failed_unit = completed.result['candidate_coverage_units'][0]
+    assert set(failed_unit) == {
+        'unit_id',
+        'unit_type',
+        'graph_scope',
+        'source_id',
+        'label',
+        'evidence_source_ids',
+        'evidence_ref_sha256',
+    }
+    assert failed_unit['label'] == ''
+    assert failed_unit['source_id'] == 'edge-1'
+    assert failed_unit['graph_scope'] == 'books-graph'
+    assert completed.result['covered_coverage_unit_ids'] == []
+    assert completed.result['uncovered_coverage_unit_ids'] == ['graph_edge:edge-1']
+    serialized_result = json.dumps(completed.result, ensure_ascii=False)
+    assert 'Entity A relates to Entity B.' not in serialized_result
+    assert CHUNK_TEXT not in serialized_result
+    assert 'What relationship is documented?' not in serialized_result
+    assert len(prompts) == 1
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task is not None
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == (
+        'No generated question had retrievable evidence for answer generation.'
+    )
+    assert failed_task.progress == 35
+    assert samples.list(task_id=str(task.task_id)) == []
+    progress_events = [
+        event for event in queue.list_events(job.job_id) if event.event_type == 'progress'
+    ]
+    assert all(event.stage != 'review' for event in progress_events)
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_cancellation_precedes_empty_question_diagnostic(tmp_path, monkeypatch):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
+    prompts: list[str] = []
+
+    class FakeGenerator:
+        async def __call__(self, prompt):
+            prompts.append(prompt)
+            return '[]'
+
+    original_update_progress = queue.update_progress
+    cancellation_requested = False
+
+    def update_progress_then_cancel(job_id, lease_token, *, stage, progress, detail=None, now=None):
+        nonlocal cancellation_requested
+        updated = original_update_progress(
+            job_id,
+            lease_token,
+            stage=stage,
+            progress=progress,
+            detail=detail,
+            now=now,
+        )
+        if stage == 'generating_questions' and not cancellation_requested:
+            cancellation_requested = True
+            queue.request_cancel(job.job_id)
+        return updated
+
+    monkeypatch.setattr(queue, 'update_progress', update_progress_then_cancel)
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+
+    assert await worker.run_once() is True
+
+    cancelled = queue.get(job.job_id)
+    assert cancelled.status is JobStatus.CANCELLED
+    assert cancelled.domain_reconciled is True
+    assert cancelled.result is None
+    cancelled_task = repository.get_task(task.task_id)
+    assert cancelled_task is not None
+    assert cancelled_task.status is TaskStatus.CANCELLED
+    assert cancelled_task.error == 'Cancelled by user'
+    assert samples.list(task_id=str(task.task_id)) == []
+    assert len(prompts) == 1
     queue.close()
     repository.close()
 
