@@ -849,6 +849,126 @@ async def test_combined_extraction_resolves_dangling_endpoint_case_insensitively
 
 
 @pytest.mark.asyncio
+async def test_combined_extraction_skips_ambiguous_same_name_endpoints_without_materializing():
+    class Person(BaseModel):
+        """A person."""
+
+        pass
+
+    class Organization(BaseModel):
+        """An organization."""
+
+        pass
+
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 1},
+                {'name': 'Bob', 'entity_type_id': 1},
+                {'name': 'Meridian', 'entity_type_id': 1},
+                {'name': ' meridian ', 'entity_type_id': 2},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob.',
+                    'episode_indices': [0],
+                },
+                {
+                    'source_entity_name': 'Meridian',
+                    'target_entity_name': 'Alice',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Meridian knows Alice.',
+                    'episode_indices': [0],
+                },
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'meridian',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Meridian.',
+                    'episode_indices': [0],
+                },
+                {
+                    'source_entity_name': 'Unknown',
+                    'target_entity_name': 'Meridian',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Unknown knows Meridian.',
+                    'episode_indices': [0],
+                },
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+        entity_types={'Person': Person, 'Organization': Organization},
+    )
+
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert [edge.fact for edge in edges] == ['Alice knows Bob.']
+    name_to_uuid = {node.name: node.uuid for node in nodes}
+    assert edges[0].source_node_uuid == name_to_uuid['Alice']
+    assert edges[0].target_node_uuid == name_to_uuid['Bob']
+    assert all(node.name != 'Unknown' for node in nodes)
+    assert set(node_episode_index_map) == set(name_to_uuid.values())
+
+
+@pytest.mark.asyncio
+async def test_combined_extraction_tolerates_same_uuid_duplicate_endpoint_names(monkeypatch):
+    original_collapse = combined_extraction._collapse_exact_duplicate_extracted_nodes
+
+    def duplicate_first_collapsed(extracted_nodes, map=None, entity_types=None):
+        collapsed = original_collapse(extracted_nodes, map, entity_types)
+        if collapsed:
+            return [*collapsed, collapsed[0].model_copy(deep=True)]
+        return collapsed
+
+    monkeypatch.setattr(
+        combined_extraction,
+        '_collapse_exact_duplicate_extracted_nodes',
+        duplicate_first_collapsed,
+    )
+    clients, llm_generate = _make_clients()
+    llm_generate.side_effect = [
+        {
+            'extracted_entities': [
+                {'name': 'Alice', 'entity_type_id': 0},
+                {'name': 'Bob', 'entity_type_id': 0},
+            ],
+            'edges': [
+                {
+                    'source_entity_name': 'Alice',
+                    'target_entity_name': 'Bob',
+                    'relation_type': 'KNOWS',
+                    'fact': 'Alice knows Bob.',
+                    'episode_indices': [0],
+                }
+            ],
+        },
+        {'timestamps': [{'valid_at': None, 'invalid_at': None}]},
+    ]
+
+    nodes, edges, _ = await extract_nodes_and_edges(
+        clients,
+        _make_episode(),
+        previous_episodes=[],
+    )
+
+    assert [edge.fact for edge in edges] == ['Alice knows Bob.']
+    alice_uuids = {node.uuid for node in nodes if node.name == 'Alice'}
+    assert len(alice_uuids) == 1
+    assert edges[0].source_node_uuid in alice_uuids
+    assert {node.name for node in nodes} == {'Alice', 'Bob'}
+    assert len({node.uuid for node in nodes}) == 2
+
+
+@pytest.mark.asyncio
 async def test_combined_extraction_does_not_resurrect_excluded_entity_endpoint():
     """Excluded entity types stay out of the graph even if used as edge endpoints."""
 

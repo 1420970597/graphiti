@@ -1540,6 +1540,272 @@ async def test_extract_edges_with_empty_edge_type_map_keeps_default_signature(mo
     ]
 
 
+def _make_extract_episode(uuid: str, valid_at: datetime) -> EpisodicNode:
+    return EpisodicNode(
+        uuid=uuid,
+        name='Episode',
+        group_id='group_1',
+        source='message',
+        source_description='desc',
+        content='Episode content',
+        valid_at=valid_at,
+    )
+
+
+def _raw_extracted_edge(
+    source: str,
+    target: str,
+    fact: str,
+    *,
+    episode_indices: object = ...,
+) -> dict:
+    payload = {
+        'source_entity_name': source,
+        'target_entity_name': target,
+        'relation_type': 'KNOWS',
+        'fact': fact,
+        'valid_at': None,
+        'invalid_at': None,
+    }
+    if episode_indices is not ...:
+        payload['episode_indices'] = episode_indices
+    return payload
+
+
+async def _extract_edges_for_response(
+    llm_response: dict,
+    episodes: list[EpisodicNode],
+    nodes: list[EntityNode],
+):
+    mock_llm = MagicMock()
+    mock_llm.generate_response = AsyncMock(return_value=llm_response)
+    clients = _clients_for(
+        driver=MagicMock(),
+        llm_client=mock_llm,
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+    )
+    return await extract_edges(
+        clients,
+        episodes,
+        nodes,
+        [],
+        {},
+        group_id='group_1',
+    )
+
+
+@pytest.mark.asyncio
+async def test_extract_edges_validates_episode_indices_and_isolates_bad_rows():
+    episodes = [
+        _make_extract_episode('ep-0', datetime(2024, 1, 1, tzinfo=UTC)),
+        _make_extract_episode('ep-1', datetime(2024, 1, 2, tzinfo=UTC)),
+    ]
+    alice = EntityNode(
+        uuid='alice_uuid',
+        name='Alice',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    bob = EntityNode(
+        uuid='bob_uuid',
+        name='Bob',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    llm_response = {
+        'edges': [
+            _raw_extracted_edge('Alice', 'Bob', 'Missing multi-episode indices.'),
+            _raw_extracted_edge('Alice', 'Bob', 'Empty indices.', episode_indices=[]),
+            _raw_extracted_edge('Alice', 'Bob', 'Boolean index.', episode_indices=[True]),
+            _raw_extracted_edge('Alice', 'Bob', 'String index.', episode_indices=['1']),
+            _raw_extracted_edge('Alice', 'Bob', 'Float index.', episode_indices=[1.0]),
+            _raw_extracted_edge('Alice', 'Bob', 'Out of range index.', episode_indices=[2]),
+            _raw_extracted_edge('Alice', 'Bob', 'Negative index.', episode_indices=[-1]),
+            _raw_extracted_edge(
+                'Alice', 'Bob', 'Mixed valid invalid index.', episode_indices=[0, 2]
+            ),
+            _raw_extracted_edge(
+                'Alice', 'Bob', 'Mixed valid string index.', episode_indices=[0, '1']
+            ),
+            _raw_extracted_edge('Alice', 'Bob', 'Non-list container.', episode_indices=None),
+            'not-an-edge',
+            {'source_entity_name': 'Alice'},
+            _raw_extracted_edge(
+                'Alice', 'Bob', 'Valid multi-episode edge.', episode_indices=[1, 0, 1]
+            ),
+            _raw_extracted_edge('Alice', 'Bob', 'Valid episode zero edge.', episode_indices=[0]),
+        ]
+    }
+
+    edges, materialized = await _extract_edges_for_response(llm_response, episodes, [alice, bob])
+
+    assert [edge.fact for edge in edges] == [
+        'Valid multi-episode edge.',
+        'Valid episode zero edge.',
+    ]
+    assert edges[0].episodes == [episodes[1].uuid, episodes[0].uuid]
+    assert edges[0].reference_time == episodes[1].valid_at
+    assert edges[1].episodes == [episodes[0].uuid]
+    assert edges[1].reference_time == episodes[0].valid_at
+    assert materialized == []
+
+
+@pytest.mark.asyncio
+async def test_extract_edges_single_episode_defaults_omitted_indices_but_rejects_empty():
+    episode = _make_extract_episode('ep-0', datetime(2024, 1, 1, tzinfo=UTC))
+    alice = EntityNode(
+        uuid='alice_uuid',
+        name='Alice',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    bob = EntityNode(
+        uuid='bob_uuid',
+        name='Bob',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    llm_response = {
+        'edges': [
+            _raw_extracted_edge('Alice', 'Bob', 'Omitted indices on single episode.'),
+            _raw_extracted_edge(
+                'Alice', 'Bob', 'Explicit empty on single episode.', episode_indices=[]
+            ),
+            _raw_extracted_edge(
+                'Alice', 'Bob', 'Explicit episode zero on single episode.', episode_indices=[0]
+            ),
+        ]
+    }
+
+    edges, materialized = await _extract_edges_for_response(llm_response, [episode], [alice, bob])
+
+    assert [edge.fact for edge in edges] == [
+        'Omitted indices on single episode.',
+        'Explicit episode zero on single episode.',
+    ]
+    assert all(edge.episodes == [episode.uuid] for edge in edges)
+    assert all(edge.reference_time == episode.valid_at for edge in edges)
+    assert materialized == []
+
+
+@pytest.mark.asyncio
+async def test_extract_edges_invalid_episode_reference_does_not_materialize_endpoint():
+    episode = _make_extract_episode('ep-0', datetime(2024, 1, 1, tzinfo=UTC))
+    alice = EntityNode(
+        uuid='alice_uuid',
+        name='Alice',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    nodes = [alice]
+    llm_response = {
+        'edges': [
+            _raw_extracted_edge(
+                'Alice',
+                'version 2.18.1',
+                'Alice is pinned at version 2.18.1.',
+                episode_indices=[],
+            )
+        ]
+    }
+
+    edges, materialized = await _extract_edges_for_response(llm_response, [episode], nodes)
+
+    assert edges == []
+    assert materialized == []
+    assert [node.uuid for node in nodes] == ['alice_uuid']
+    assert [node.name for node in nodes] == ['Alice']
+
+
+@pytest.mark.asyncio
+async def test_extract_edges_skips_ambiguous_same_name_endpoints_without_materializing():
+    episode = _make_extract_episode('ep-0', datetime(2024, 1, 1, tzinfo=UTC))
+    alice = EntityNode(
+        uuid='alice_uuid',
+        name='Alice',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    bob = EntityNode(
+        uuid='bob_uuid',
+        name='Bob',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    meridian_person = EntityNode(
+        uuid='meridian_person_uuid',
+        name='Meridian',
+        group_id='group_1',
+        labels=['Entity', 'Person'],
+    )
+    meridian_org = EntityNode(
+        uuid='meridian_org_uuid',
+        name=' meridian ',
+        group_id='group_1',
+        labels=['Entity', 'Organization'],
+    )
+    nodes = [alice, bob, meridian_person, meridian_org]
+    llm_response = {
+        'edges': [
+            _raw_extracted_edge('Alice', 'Bob', 'Alice knows Bob.', episode_indices=[0]),
+            _raw_extracted_edge('Meridian', 'Alice', 'Meridian knows Alice.', episode_indices=[0]),
+            _raw_extracted_edge('Alice', 'meridian', 'Alice knows Meridian.', episode_indices=[0]),
+            _raw_extracted_edge(
+                'Unknown', 'Meridian', 'Unknown knows Meridian.', episode_indices=[0]
+            ),
+        ]
+    }
+
+    edges, materialized = await _extract_edges_for_response(llm_response, [episode], nodes)
+
+    assert [edge.fact for edge in edges] == ['Alice knows Bob.']
+    assert edges[0].source_node_uuid == 'alice_uuid'
+    assert edges[0].target_node_uuid == 'bob_uuid'
+    assert materialized == []
+    assert {node.uuid for node in nodes} == {
+        'alice_uuid',
+        'bob_uuid',
+        'meridian_person_uuid',
+        'meridian_org_uuid',
+    }
+
+
+@pytest.mark.asyncio
+async def test_extract_edges_tolerates_same_uuid_duplicate_endpoint_names():
+    episode = _make_extract_episode('ep-0', datetime(2024, 1, 1, tzinfo=UTC))
+    alice = EntityNode(
+        uuid='alice_uuid',
+        name='Alice',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    alice_duplicate = EntityNode(
+        uuid='alice_uuid',
+        name=' alice ',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    bob = EntityNode(
+        uuid='bob_uuid',
+        name='Bob',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    llm_response = {
+        'edges': [_raw_extracted_edge('Alice', 'Bob', 'Alice knows Bob.', episode_indices=[0])]
+    }
+
+    edges, materialized = await _extract_edges_for_response(
+        llm_response, [episode], [alice, alice_duplicate, bob]
+    )
+
+    assert [edge.fact for edge in edges] == ['Alice knows Bob.']
+    assert edges[0].source_node_uuid == 'alice_uuid'
+    assert edges[0].target_node_uuid == 'bob_uuid'
+    assert materialized == []
+
+
 class _EmploymentEdge(BaseModel):
     """Edge attribute schema mirroring a customer's EMPLOYMENT relation."""
 
@@ -2107,3 +2373,306 @@ async def test_extract_edge_timestamps_prefers_edge_reference_time(monkeypatch):
         None,
         edge_reference_time,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('second_source', 'second_target', 'second_name'),
+    [
+        ('source_uuid', 'target_uuid', 'recommends'),
+        ('target_uuid', 'source_uuid', 'recommends'),
+    ],
+    ids=['same-direction', 'allowed-reverse'],
+)
+async def test_resolve_extracted_edges_fast_path_merges_dropped_episode_provenance(
+    monkeypatch, second_source, second_target, second_name
+):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
+
+    resolved_uuids: list[str] = []
+
+    async def capture_resolve(
+        extracted_edge,
+        related_edges,
+        existing_edges,
+        episode,
+        edge_type_candidates=None,
+        *,
+        clients,
+    ):
+        resolved_uuids.append(extracted_edge.uuid)
+        return extracted_edge, [], None
+
+    monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', capture_resolve)
+
+    source_node = EntityNode(
+        uuid='source_uuid',
+        name='Assistant',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    target_node = EntityNode(
+        uuid='target_uuid',
+        name='User',
+        group_id='group_1',
+        labels=['Entity'],
+    )
+    first = EntityEdge(
+        uuid='edge-1',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='recommends',
+        group_id='group_1',
+        fact='assistant recommends yoga poses',
+        episodes=['ep-1', 'ep-2'],
+        created_at=datetime.now(UTC),
+    )
+    second = EntityEdge(
+        uuid='edge-2',
+        source_node_uuid=second_source,
+        target_node_uuid=second_target,
+        name=second_name,
+        group_id='group_1',
+        fact='  Assistant Recommends YOGA Poses  ',
+        episodes=['ep-2', 'ep-3'],
+        created_at=datetime.now(UTC),
+    )
+    episode = _make_extract_episode('ep-1', datetime(2024, 1, 1, tzinfo=UTC))
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        _clients_for(
+            driver=MagicMock(),
+            llm_client=MagicMock(),
+            embedder=MagicMock(),
+            cross_encoder=MagicMock(),
+        ),
+        [first, second],
+        episode,
+        [source_node, target_node],
+        {},
+        {},
+    )
+
+    assert resolved_uuids == ['edge-1']
+    assert resolved == [first]
+    assert resolved[0].episodes == ['ep-1', 'ep-2', 'ep-3']
+    assert invalidated == []
+    assert new_edges == resolved
+
+
+@pytest.mark.asyncio
+async def test_resolve_extracted_edges_fast_path_keeps_reverse_other_name_separate(monkeypatch):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
+
+    async def keep_edge(
+        extracted_edge,
+        related_edges,
+        existing_edges,
+        episode,
+        edge_type_candidates=None,
+        *,
+        clients,
+    ):
+        return extracted_edge, [], None
+
+    monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', keep_edge)
+
+    source_node = EntityNode(
+        uuid='source_uuid', name='Assistant', group_id='group_1', labels=['Entity']
+    )
+    target_node = EntityNode(uuid='target_uuid', name='User', group_id='group_1', labels=['Entity'])
+    first = EntityEdge(
+        uuid='edge-1',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='recommends',
+        group_id='group_1',
+        fact='assistant recommends yoga poses',
+        episodes=['ep-1'],
+        created_at=datetime.now(UTC),
+    )
+    reverse_other_name = EntityEdge(
+        uuid='edge-2',
+        source_node_uuid='target_uuid',
+        target_node_uuid='source_uuid',
+        name='recommended_by',
+        group_id='group_1',
+        fact='assistant recommends yoga poses',
+        episodes=['ep-2'],
+        created_at=datetime.now(UTC),
+    )
+    episode = _make_extract_episode('ep-1', datetime(2024, 1, 1, tzinfo=UTC))
+
+    resolved, _, new_edges = await resolve_extracted_edges(
+        _clients_for(
+            driver=MagicMock(),
+            llm_client=MagicMock(),
+            embedder=MagicMock(),
+            cross_encoder=MagicMock(),
+        ),
+        [first, reverse_other_name],
+        episode,
+        [source_node, target_node],
+        {},
+        {},
+    )
+
+    assert [edge.uuid for edge in resolved] == ['edge-1', 'edge-2']
+    assert resolved[0].episodes == ['ep-1']
+    assert resolved[1].episodes == ['ep-2']
+    assert new_edges == resolved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exact_match', [True, False])
+async def test_resolve_extracted_edges_does_not_attach_primary_context_to_explicit_provenance(
+    monkeypatch, exact_match
+):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+
+    stored_edge = EntityEdge(
+        uuid='stored-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='likes',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=['stored-episode'],
+        created_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    monkeypatch.setattr(
+        edge_ops,
+        'search',
+        AsyncMock(
+            side_effect=[
+                SearchResults(edges=[stored_edge]),
+                SearchResults(edges=[stored_edge]),
+            ]
+        ),
+    )
+
+    llm_client = MagicMock()
+    llm_client.generate_response = AsyncMock(
+        return_value={'duplicate_facts': [0], 'contradicted_facts': []}
+    )
+    clients = _clients_for(
+        driver=MagicMock(),
+        llm_client=llm_client,
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+    )
+    extracted_edge = EntityEdge(
+        uuid='extracted-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='likes',
+        group_id='group_1',
+        fact='User likes yoga' if exact_match else 'User really likes yoga',
+        episodes=['second-source-episode'],
+        created_at=datetime.now(UTC),
+    )
+    primary_episode = _make_extract_episode(
+        'primary-context-episode', datetime(2024, 1, 1, tzinfo=UTC)
+    )
+    nodes = [
+        EntityNode(uuid='source_uuid', name='User', group_id='group_1', labels=['Entity']),
+        EntityNode(uuid='target_uuid', name='Yoga', group_id='group_1', labels=['Entity']),
+    ]
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        clients,
+        [extracted_edge],
+        primary_episode,
+        nodes,
+        {},
+        {},
+    )
+
+    assert resolved[0] is stored_edge
+    assert resolved[0].episodes == ['stored-episode', 'second-source-episode']
+    assert 'primary-context-episode' not in resolved[0].episodes
+    assert invalidated == []
+    assert new_edges == []
+    if exact_match:
+        llm_client.generate_response.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resolve_extracted_edges_keeps_single_episode_fallback_provenance(monkeypatch):
+    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
+
+    async def immediate_gather(*aws, max_coroutines=None):
+        return [await aw for aw in aws]
+
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    stored_edge = EntityEdge(
+        uuid='stored-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='likes',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=['stored-episode'],
+        created_at=datetime.now(UTC) - timedelta(days=1),
+    )
+    monkeypatch.setattr(
+        edge_ops,
+        'search',
+        AsyncMock(
+            side_effect=[
+                SearchResults(edges=[stored_edge]),
+                SearchResults(edges=[stored_edge]),
+            ]
+        ),
+    )
+    extracted_edge = EntityEdge(
+        uuid='extracted-edge',
+        source_node_uuid='source_uuid',
+        target_node_uuid='target_uuid',
+        name='likes',
+        group_id='group_1',
+        fact='User likes yoga',
+        episodes=[],
+        created_at=datetime.now(UTC),
+    )
+    episode = _make_extract_episode('single-episode', datetime(2024, 1, 1, tzinfo=UTC))
+    nodes = [
+        EntityNode(uuid='source_uuid', name='User', group_id='group_1', labels=['Entity']),
+        EntityNode(uuid='target_uuid', name='Yoga', group_id='group_1', labels=['Entity']),
+    ]
+
+    resolved, invalidated, new_edges = await resolve_extracted_edges(
+        _clients_for(
+            driver=MagicMock(),
+            llm_client=MagicMock(),
+            embedder=MagicMock(),
+            cross_encoder=MagicMock(),
+        ),
+        [extracted_edge],
+        episode,
+        nodes,
+        {},
+        {},
+    )
+
+    assert resolved[0] is stored_edge
+    assert resolved[0].episodes == ['stored-episode', 'single-episode']
+    assert invalidated == []
+    assert new_edges == []

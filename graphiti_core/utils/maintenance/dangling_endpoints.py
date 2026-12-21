@@ -23,6 +23,30 @@ from graphiti_core.utils.maintenance.dedup_helpers import normalize_string_exact
 logger = logging.getLogger(__name__)
 
 
+def build_endpoint_name_index(
+    nodes: list[EntityNode],
+) -> tuple[dict[str, EntityNode], set[str]]:
+    """Index nodes by canonical name and report names shared by distinct UUIDs.
+
+    Duplicate entries for the same node UUID collapse and stay resolvable. A
+    canonical name used by nodes with different UUIDs is ambiguous: callers must
+    omit it from the returned map so traversal order cannot pick an endpoint, and
+    must not materialize a new node for that name.
+    """
+    indexed: dict[str, EntityNode] = {}
+    ambiguous: set[str] = set()
+    for node in nodes:
+        normalized = normalize_string_exact(node.name)
+        existing = indexed.get(normalized)
+        if existing is None:
+            indexed[normalized] = node
+        elif existing.uuid != node.uuid:
+            ambiguous.add(normalized)
+    for normalized in ambiguous:
+        indexed.pop(normalized, None)
+    return indexed, ambiguous
+
+
 def materialize_dangling_endpoint_node(
     name: str,
     *,

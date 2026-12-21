@@ -34,9 +34,16 @@ from graphiti_core.prompts.extract_nodes_and_edges import (
     CombinedFact,
 )
 from graphiti_core.utils.datetime_utils import utc_now
-from graphiti_core.utils.maintenance.dangling_endpoints import resolve_endpoint
+from graphiti_core.utils.maintenance.dangling_endpoints import (
+    build_endpoint_name_index,
+    resolve_endpoint,
+)
 from graphiti_core.utils.maintenance.dedup_helpers import normalize_string_exact
 from graphiti_core.utils.maintenance.edge_type_hierarchy import top_level_edge_types
+from graphiti_core.utils.maintenance.extraction_attribution import (
+    raw_episode_indices_are_valid,
+    resolve_edge_episode_attribution,
+)
 from graphiti_core.utils.maintenance.extraction_utils import build_edge_types_context
 from graphiti_core.utils.maintenance.node_operations import (
     _build_entity_types_context,
@@ -65,12 +72,8 @@ def _parse_combined_fact(raw_edge: Any) -> CombinedFact | None:
         return raw_edge
     if not isinstance(raw_edge, dict):
         return None
-    if 'episode_indices' in raw_edge:
-        raw_indices = raw_edge['episode_indices']
-        if not isinstance(raw_indices, list) or any(
-            isinstance(index, bool) or not isinstance(index, int) for index in raw_indices
-        ):
-            return None
+    if not raw_episode_indices_are_valid(raw_edge):
+        return None
     try:
         return CombinedFact.model_validate(raw_edge)
     except ValidationError:
@@ -162,21 +165,10 @@ def _episode_uuids_for_fact(
     Returns an empty list when the fact has no episode references or when any
     referenced index is invalid, rather than attributing the fact to all episodes.
     """
-    if not edge_data.episode_indices:
+    attribution = resolve_edge_episode_attribution(edge_data, episodes)
+    if attribution is None:
         return []
-    if 'episode_indices' not in edge_data.model_fields_set and len(episodes) > 1:
-        return []
-
-    episode_uuids: list[str] = []
-    seen_episode_uuids: set[str] = set()
-    for idx in edge_data.episode_indices:
-        if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(episodes):
-            return []
-        episode_uuid = episodes[idx].uuid
-        if episode_uuid not in seen_episode_uuids:
-            seen_episode_uuids.add(episode_uuid)
-            episode_uuids.append(episode_uuid)
-    return episode_uuids
+    return attribution[0]
 
 
 async def extract_nodes_and_edges(
@@ -332,10 +324,9 @@ async def extract_nodes_and_edges(
 
     # --- Process edges ---
 
-    # Build normalized name-to-node map so case/whitespace differences don't drop edges
-    name_to_node: dict[str, EntityNode] = {
-        normalize_string_exact(node.name): node for node in extracted_nodes
-    }
+    # Build normalized name-to-node map so case/whitespace differences don't drop edges.
+    # Ambiguous names map to multiple UUIDs and must not be resolved by traversal order.
+    name_to_node, ambiguous_endpoint_names = build_endpoint_name_index(extracted_nodes)
     extracted_name_keys = {normalize_string_exact(node.name) for node in extracted_nodes}
 
     extracted_edges: list[EntityEdge] = []
@@ -348,13 +339,12 @@ async def extract_nodes_and_edges(
         # Map episode_indices (0-indexed) to episode UUIDs. Facts with missing,
         # empty, or invalid episode references are dropped rather than attributed
         # to every episode.
-        edge_episode_uuids = _episode_uuids_for_fact(edge_data, episodes)
-        if not edge_episode_uuids:
+        attribution = resolve_edge_episode_attribution(edge_data, episodes)
+        if attribution is None:
             logger.debug('Skipping edge with missing or invalid episode references')
             continue
+        edge_episode_uuids, edge_reference_time = attribution
 
-        # Use the first attributed episode's timestamp as the reference time
-        edge_reference_time = episodes[edge_data.episode_indices[0]].valid_at
         source_name = edge_data.source_entity_name.strip()
         target_name = edge_data.target_entity_name.strip()
         if not source_name or not target_name:
@@ -375,6 +365,14 @@ async def extract_nodes_and_edges(
         target_key = normalize_string_exact(target_name)
         if source_key in excluded_entity_names or target_key in excluded_entity_names:
             logger.debug('Skipping edge with excluded entity endpoint')
+            continue
+
+        if source_key in ambiguous_endpoint_names or target_key in ambiguous_endpoint_names:
+            logger.debug(
+                'Skipping edge with ambiguous endpoint name(s): %r -> %r',
+                source_name,
+                target_name,
+            )
             continue
 
         if source_key == target_key and _fact_relates_self_to_other_entity(

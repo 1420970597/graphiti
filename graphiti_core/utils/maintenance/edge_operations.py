@@ -18,9 +18,9 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from graphiti_core.edges import (
     CommunityEdge,
@@ -47,6 +47,7 @@ from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
 from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attributes
 from graphiti_core.utils.maintenance.dangling_endpoints import (
+    build_endpoint_name_index,
     prune_unreferenced_materialized_nodes,
     resolve_endpoint,
 )
@@ -55,6 +56,10 @@ from graphiti_core.utils.maintenance.edge_type_hierarchy import (
     classify_edge_subtypes,
     is_strict_ancestor,
     top_level_edge_types,
+)
+from graphiti_core.utils.maintenance.extraction_attribution import (
+    raw_episode_indices_are_valid,
+    resolve_edge_episode_attribution,
 )
 from graphiti_core.utils.maintenance.extraction_utils import build_edge_types_context
 from graphiti_core.utils.maintenance.temporal_edge_utils import (
@@ -69,6 +74,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_EDGE_NAME = 'RELATES_TO'
+
+
+class _RawExtractedEdges(BaseModel):
+    """Top-level response container that validates edges one row at a time."""
+
+    edges: list[Any]
+
+
+def _parse_extracted_edge(raw_edge: Any) -> ExtractedEdge | None:
+    """Validate one edge without letting a malformed row drop valid siblings."""
+    if isinstance(raw_edge, ExtractedEdge):
+        return raw_edge
+    if not isinstance(raw_edge, dict):
+        return None
+    if not raw_episode_indices_are_valid(raw_edge):
+        return None
+    try:
+        return ExtractedEdge.model_validate(raw_edge)
+    except ValidationError:
+        return None
+
+
+def _merge_episode_provenance(edge: EntityEdge, episode_uuids: list[str]) -> None:
+    """Append unseen episode UUIDs to an edge in stable first-seen order."""
+    for episode_uuid in episode_uuids:
+        if episode_uuid not in edge.episodes:
+            edge.episodes.append(episode_uuid)
 
 
 def build_episodic_edges(
@@ -181,10 +213,8 @@ async def extract_edges(
 
     allowed_edge_type_names = set(prompt_edge_types or {}) if strict_edge_types else None
 
-    # Build normalized name-to-node mapping for validation / materialization
-    name_to_node: dict[str, EntityNode] = {
-        normalize_string_exact(node.name): node for node in nodes
-    }
+    # Build endpoint name index; ambiguous names are shared by distinct node UUIDs
+    name_to_node, ambiguous_endpoint_names = build_endpoint_name_index(nodes)
 
     # Build episode attribution instructions for multi-episode extraction
     episode_attribution = ''
@@ -226,12 +256,25 @@ async def extract_edges(
         response_model=ExtractedEdges,
         max_tokens=extract_edges_max_tokens,
     )
-    all_edges_data = ExtractedEdges(**llm_response).edges
+    raw_response = _RawExtractedEdges.model_validate(llm_response)
+    all_edges_data: list[ExtractedEdge] = []
+    malformed_edge_count = 0
+    for raw_edge in raw_response.edges:
+        edge = _parse_extracted_edge(raw_edge)
+        if edge is None:
+            malformed_edge_count += 1
+            continue
+        all_edges_data.append(edge)
+    if malformed_edge_count:
+        logger.warning(
+            'Skipping %d malformed edge(s) from edge extraction response',
+            malformed_edge_count,
+        )
 
     edge_group_id = group_id or primary_episode.group_id
 
-    # Validate entity names; materialize dangling endpoints only for edges we keep
-    edges_data: list[ExtractedEdge] = []
+    # Validate every edge before resolving or materializing any endpoint.
+    edges: list[EntityEdge] = []
     for edge_data in all_edges_data:
         source_name = edge_data.source_entity_name.strip()
         target_name = edge_data.target_entity_name.strip()
@@ -252,50 +295,27 @@ async def extract_edges(
             )
             continue
 
-        source_node, _ = resolve_endpoint(
-            source_name,
-            group_id=edge_group_id,
-            name_to_node=name_to_node,
-            nodes=nodes,
-        )
-        target_node, _ = resolve_endpoint(
-            target_name,
-            group_id=edge_group_id,
-            name_to_node=name_to_node,
-            nodes=nodes,
-        )
+        source_key = normalize_string_exact(source_name)
+        target_key = normalize_string_exact(target_name)
+        if source_key in ambiguous_endpoint_names or target_key in ambiguous_endpoint_names:
+            logger.debug(
+                'Skipping edge with ambiguous endpoint name(s): %r -> %r',
+                source_name,
+                target_name,
+            )
+            continue
 
-        # Keep canonical names on the edge payload for the conversion loop below
-        edge_data.source_entity_name = source_node.name
-        edge_data.target_entity_name = target_node.name
-        edges_data.append(edge_data)
+        attribution = resolve_edge_episode_attribution(edge_data, episodes)
+        if attribution is None:
+            logger.debug('Skipping edge with missing or invalid episode references')
+            continue
+        edge_episode_uuids, edge_reference_time = attribution
 
-    end = time()
-    logger.debug(f'Extracted {len(edges_data)} new edges in {(end - start) * 1000:.0f} ms')
-
-    if len(edges_data) == 0:
-        materialized_nodes = prune_unreferenced_materialized_nodes(
-            nodes,
-            initial_uuids=initial_node_uuids,
-            referenced_uuids=set(),
-        )
-        return [], materialized_nodes
-
-    # Convert the extracted data into EntityEdge objects
-    edges = []
-    for edge_data in edges_data:
         # Validate Edge Date information
         valid_at = edge_data.valid_at
         invalid_at = edge_data.invalid_at
         valid_at_datetime = None
         invalid_at_datetime = None
-
-        # Names already validated / rewritten to canonical node names above
-        source_node = name_to_node[normalize_string_exact(edge_data.source_entity_name)]
-        target_node = name_to_node[normalize_string_exact(edge_data.target_entity_name)]
-
-        source_node_uuid = source_node.uuid
-        target_node_uuid = target_node.uuid
 
         if valid_at:
             try:
@@ -313,20 +333,6 @@ async def extract_edges(
             except ValueError as e:
                 logger.warning(f'WARNING: Error parsing invalid_at date: {e}. Input: {invalid_at}')
 
-        # Map episode_indices (0-indexed) to episode UUIDs.
-        # Clamp indices to valid range and fall back to all episodes if empty.
-        edge_episode_uuids = []
-        for idx in edge_data.episode_indices:
-            if 0 <= idx < len(episodes):
-                edge_episode_uuids.append(episodes[idx].uuid)
-        if not edge_episode_uuids:
-            edge_episode_uuids = [ep.uuid for ep in episodes]
-
-        edge_reference_time = (
-            episodes[edge_data.episode_indices[0]].valid_at
-            if edge_data.episode_indices and 0 <= edge_data.episode_indices[0] < len(episodes)
-            else primary_episode.valid_at
-        )
         valid_at_datetime, invalid_at_datetime = normalize_future_temporal_bounds(
             edge_data.fact,
             edge_reference_time,
@@ -334,11 +340,24 @@ async def extract_edges(
             invalid_at_datetime,
         )
 
+        source_node, _ = resolve_endpoint(
+            source_name,
+            group_id=edge_group_id,
+            name_to_node=name_to_node,
+            nodes=nodes,
+        )
+        target_node, _ = resolve_endpoint(
+            target_name,
+            group_id=edge_group_id,
+            name_to_node=name_to_node,
+            nodes=nodes,
+        )
+
         edge = EntityEdge(
-            source_node_uuid=source_node_uuid,
-            target_node_uuid=target_node_uuid,
+            source_node_uuid=source_node.uuid,
+            target_node_uuid=target_node.uuid,
             name=edge_data.relation_type,
-            group_id=group_id or primary_episode.group_id,
+            group_id=edge_group_id,
             fact=edge_data.fact,
             episodes=edge_episode_uuids,
             created_at=utc_now(),
@@ -351,6 +370,8 @@ async def extract_edges(
             f'Created new edge {edge.uuid} from {edge.source_node_uuid} to {edge.target_node_uuid}'
         )
 
+    end = time()
+    logger.debug(f'Extracted {len(edges)} new edges in {(end - start) * 1000:.0f} ms')
     logger.debug(f'Extracted edges: {[e.uuid for e in edges]}')
 
     referenced_uuids = {edge.source_node_uuid for edge in edges} | {
@@ -570,7 +591,9 @@ async def resolve_extracted_edges(
     deduplicated_edge_types: list[dict[str, type[BaseModel]]] = []
 
     for edge, matching_edge_types in zip(extracted_edges, edge_types_lst, strict=True):
-        if find_exact_duplicate_edge(edge, seen) is not None:
+        duplicate_edge = find_exact_duplicate_edge(edge, seen)
+        if duplicate_edge is not None:
+            _merge_episode_provenance(duplicate_edge, edge.episodes)
             continue
 
         deduplicated_edges.append(edge)
@@ -890,11 +913,18 @@ async def resolve_extracted_edge(
     existing_edges: list[EntityEdge],
     episode: EpisodicNode,
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
+    *,
+    episode_is_provenance: bool | None = None,
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge]]:
     """Fully resolve one edge on its own: dedupe it, date it, then apply contradictions.
 
     This wrapper resolves one edge and applies its temporal contradictions.
     """
+    dedupe_kwargs: dict[str, Any] = (
+        {'episode_is_provenance': episode_is_provenance}
+        if episode_is_provenance is not None
+        else {}
+    )
     resolved_edge, duplicate_edges, candidates = await _dedupe_extracted_edge(
         extracted_edge,
         related_edges,
@@ -902,6 +932,7 @@ async def resolve_extracted_edge(
         episode,
         edge_type_candidates,
         clients=clients,
+        **dedupe_kwargs,
     )
     if candidates is None:
         return resolved_edge, [], duplicate_edges
@@ -1069,6 +1100,7 @@ async def _dedupe_extracted_edge(
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
     *,
     clients: GraphitiClients,
+    episode_is_provenance: bool | None = None,
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]:
     """Deduplicate an extracted edge and gather the edges it might contradict.
 
@@ -1092,16 +1124,24 @@ async def _dedupe_extracted_edge(
         Custom edge types permitted for the current source/target signature.
     clients : GraphitiClients
         The clients used for prompt generation and graph access.
+    episode_is_provenance : bool | None
+        Whether ``episode`` is an evidence source to add when an existing edge is
+        reused. ``False`` marks a context-only episode (for example the temporary
+        episode built by ``add_triplet``); ``None`` keeps the legacy fallback of
+        using it only when the extracted edge has no episode attribution.
     Returns
     -------
     tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]
         The resolved edge, duplicates, and invalidation candidates or None.
     """
+    if episode_is_provenance is None:
+        episode_is_provenance = not extracted_edge.episodes
 
     def append_episode_provenance(resolved_edge: EntityEdge) -> None:
-        for episode_uuid in [*extracted_edge.episodes, episode.uuid]:
-            if episode_uuid not in resolved_edge.episodes:
-                resolved_edge.episodes.append(episode_uuid)
+        episode_uuids = list(extracted_edge.episodes)
+        if episode_is_provenance:
+            episode_uuids.append(episode.uuid)
+        _merge_episode_provenance(resolved_edge, episode_uuids)
 
     # Nothing to compare against, so there is no duplicate and nothing to contradict.
     if len(related_edges) == 0 and len(existing_edges) == 0:
