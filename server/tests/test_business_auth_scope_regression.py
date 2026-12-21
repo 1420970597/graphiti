@@ -274,8 +274,9 @@ async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
         get_job_queue: lambda: queue,
         get_graphiti: lambda: graph,
     }
-    missing = object()
-    previous = {key: app.dependency_overrides.get(key, missing) for key in overrides}
+    previous = {
+        key: app.dependency_overrides[key] for key in overrides if key in app.dependency_overrides
+    }
     app.dependency_overrides.update(overrides)
     try:
         async with AsyncClient(
@@ -283,11 +284,9 @@ async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
         ) as client:
             yield ApiHarness(client, repository, users, documents, queue, graph)
     finally:
-        for key, value in previous.items():
-            if value is missing:
-                app.dependency_overrides.pop(key, None)
-            else:
-                app.dependency_overrides[key] = value
+        for key in overrides:
+            app.dependency_overrides.pop(key, None)
+        app.dependency_overrides.update(previous)
         queue.close()
         documents.close()
         users.close()

@@ -184,5 +184,7 @@ async def test_ingestion_passes_pinned_profile_to_graphiti() -> None:
         'Extract explicitly stated relationships.'
     )
     episode = graphiti.episode_store.episodes[result[0]]
-    assert episode.episode_metadata['graph_extraction_profile_version'] == 3
-    assert episode.episode_metadata['graph_extraction_profile_hash'] == profile_sha256(profile)
+    metadata = episode.episode_metadata
+    assert metadata is not None
+    assert metadata['graph_extraction_profile_version'] == 3
+    assert metadata['graph_extraction_profile_hash'] == profile_sha256(profile)

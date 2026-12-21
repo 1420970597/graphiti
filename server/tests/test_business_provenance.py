@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from types import SimpleNamespace
+from typing import TypedDict
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -26,7 +27,22 @@ CHUNK_ID = 'corpus:document:0'
 FILE_HASH = 'd' * 64
 TEXT = 'A registered source chunk.'
 TEXT_HASH = hashlib.sha256(TEXT.encode()).hexdigest()
-DECLARATIONS = {
+
+
+class DocumentDeclarations(TypedDict):
+    author: str
+    source_url: str
+    authorization_note: str
+    usage_note: str
+
+
+class DocumentDeclarationsWithoutUsage(TypedDict):
+    author: str
+    source_url: str
+    authorization_note: str
+
+
+DECLARATIONS: DocumentDeclarations = {
     'author': 'Example Author',
     'source_url': 'https://sources.example/document',
     'authorization_note': 'Authorized for offline training.',
@@ -183,7 +199,13 @@ def persisted_document_factory(tmp_path):
     stores = []
     builds = 0
 
-    def build(declarations: dict[str, str] | None = None):
+    def build(
+        *,
+        author: str = '',
+        source_url: str = '',
+        authorization_note: str = '',
+        usage_note: str = '',
+    ):
         nonlocal builds
         builds += 1
         root = tmp_path / f'document-{builds}'
@@ -197,11 +219,14 @@ def persisted_document_factory(tmp_path):
             file_name='source.pdf',
             file_sha256=FILE_HASH,
             title='Public document',
+            author=author,
+            source_url=source_url,
+            authorization_note=authorization_note,
+            usage_note=usage_note,
             parser_version='parser-v1',
             chunking_strategy_version=chunks[0].chunking_strategy_version,
             page_count=1,
             status='parsed',
-            **(declarations or {}),
         )
         store.save(
             StoredDocument(
@@ -235,7 +260,7 @@ def _legacy_reference_without_declarations(reference: EvidenceRef) -> EvidenceRe
 def test_verified_episode_reference_populates_declarations_from_persisted_document(
     persisted_document_factory,
 ):
-    episode, store, document = persisted_document_factory(DECLARATIONS)
+    episode, store, document = persisted_document_factory(**DECLARATIONS)
 
     reference = verified_episode_reference(
         episode,
@@ -263,7 +288,7 @@ def test_verified_episode_reference_populates_declarations_from_persisted_docume
 def test_verified_stored_episode_reference_rejects_mismatched_declarations(
     persisted_document_factory, field
 ):
-    episode, store, _ = persisted_document_factory(DECLARATIONS)
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
     reference = verified_episode_reference(
         episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
     )
@@ -280,7 +305,7 @@ def test_verified_stored_episode_reference_rejects_mismatched_declarations(
 def test_verified_stored_episode_reference_rejects_blanked_declarations_as_bypass(
     persisted_document_factory, field
 ):
-    episode, store, _ = persisted_document_factory(DECLARATIONS)
+    episode, store, _ = persisted_document_factory(**DECLARATIONS)
     reference = verified_episode_reference(
         episode, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
     )
@@ -325,7 +350,7 @@ def test_legacy_reference_without_declaration_fields_remains_empty_and_explicit(
     )
     assert legacy.model_fields_set.isdisjoint(EVIDENCE_DECLARATION_FIELDS)
 
-    declared_episode, declared_store, declared_document = persisted_document_factory(DECLARATIONS)
+    declared_episode, declared_store, declared_document = persisted_document_factory(**DECLARATIONS)
     declared_reference = verified_episode_reference(
         declared_episode,
         document_store=declared_store,
@@ -350,10 +375,12 @@ def test_legacy_reference_without_declaration_fields_remains_empty_and_explicit(
 def test_document_store_defaults_missing_legacy_usage_note_on_persisted_document(
     persisted_document_factory,
 ):
-    declarations_without_usage = {
-        field: value for field, value in DECLARATIONS.items() if field != 'usage_note'
+    declarations_without_usage: DocumentDeclarationsWithoutUsage = {
+        'author': DECLARATIONS['author'],
+        'source_url': DECLARATIONS['source_url'],
+        'authorization_note': DECLARATIONS['authorization_note'],
     }
-    episode, store, _ = persisted_document_factory(declarations_without_usage)
+    episode, store, _ = persisted_document_factory(**declarations_without_usage)
     row = store._connection.execute(
         'SELECT payload FROM business_documents WHERE document_id = ?', ('document',)
     ).fetchone()

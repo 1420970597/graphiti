@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
@@ -174,8 +175,13 @@ def test_concurrent_document_store_initialization_serializes_legacy_migration(
         def __init__(self, wrapped: sqlite3.Connection) -> None:
             self.wrapped = wrapped
 
-        def execute(self, sql: str, *args: object):
-            cursor = self.wrapped.execute(sql, *args)
+        def execute(
+            self,
+            sql: str,
+            parameters: Sequence[object] | Mapping[str, object] = (),
+            /,
+        ):
+            cursor = self.wrapped.execute(sql, parameters)
             if sql == "PRAGMA index_list('business_graph_extraction_profiles')":
                 return SynchronizedCursor(cursor)
             return cursor

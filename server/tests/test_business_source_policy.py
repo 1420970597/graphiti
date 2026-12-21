@@ -470,8 +470,9 @@ async def policy_harness(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace
         get_business_repository: lambda: repository,
         get_document_store: lambda: documents,
     }
-    missing = object()
-    previous = {key: app.dependency_overrides.get(key, missing) for key in overrides}
+    previous = {
+        key: app.dependency_overrides[key] for key in overrides if key in app.dependency_overrides
+    }
     app.dependency_overrides.update(overrides)
     monkeypatch.setattr(business_app_module, 'get_business_repository', lambda: repository)
     try:
@@ -492,11 +493,9 @@ async def policy_harness(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace
                 wrong_graph_headers=wrong_graph_headers,
             )
     finally:
-        for key, value in previous.items():
-            if value is missing:
-                app.dependency_overrides.pop(key, None)
-            else:
-                app.dependency_overrides[key] = value
+        for key in overrides:
+            app.dependency_overrides.pop(key, None)
+        app.dependency_overrides.update(previous)
         users.close()
         documents.close()
         repository.close()
@@ -668,7 +667,7 @@ async def test_scheduled_cleanup_loop_purges_expired_exports_until_cancelled(tmp
 
 
 @pytest.mark.asyncio
-async def test_scheduled_cleanup_loop_continues_after_purge_failure(monkeypatch):
+async def test_scheduled_cleanup_loop_continues_after_purge_failure(tmp_path, monkeypatch):
     calls: list[int] = []
 
     class FlakyExports:
@@ -681,9 +680,10 @@ async def test_scheduled_cleanup_loop_continues_after_purge_failure(monkeypatch)
                 raise RuntimeError('transient purge failure')
             return 0
 
+    repository = BusinessRepository(str(tmp_path / 'cleanup-failure.db'))
     monkeypatch.setattr(business_app_module, 'DatasetExportRepository', FlakyExports)
     task = asyncio.create_task(
-        business_app_module._export_expiry_cleanup_loop(object(), interval_seconds=0.01)
+        business_app_module._export_expiry_cleanup_loop(repository, interval_seconds=0.01)
     )
     try:
         await _wait_until(lambda: len(calls) >= 2)
@@ -692,6 +692,7 @@ async def test_scheduled_cleanup_loop_continues_after_purge_failure(monkeypatch)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        repository.close()
 
 
 @pytest.mark.asyncio

@@ -151,9 +151,11 @@ def test_document_store_versions_profiles_and_pins_scope(tmp_path) -> None:
     assert current['profile_version'] == 2
     assert [row['version'] for row in current['history']] == [2, 1]
 
+    first_profile_hash = first['profile_hash']
+    assert first_profile_hash is not None
     with pytest.raises(ValueError, match='pinned to a different extraction profile'):
         store.claim_graph_extraction_profile(
-            group_id='books', version=1, profile_hash=first['profile_hash']
+            group_id='books', version=1, profile_hash=first_profile_hash
         )
     with pytest.raises(ValueError, match='already pinned'):
         store.create_graph_extraction_profile('books', _profile('A later profile.'))
@@ -288,10 +290,12 @@ def test_legacy_ingested_scope_can_continue_with_default_profile_only(tmp_path) 
     custom_profile = _profile()
     custom = store.create_graph_extraction_profile('new-scope', custom_profile)
     save_ingested_document('legacy-custom', 'new-scope')
+    custom_profile_hash = custom['profile_hash']
+    assert custom_profile_hash is not None
     with pytest.raises(ValueError, match='only the default extraction profile can continue'):
         store.claim_graph_extraction_profile(
             group_id='new-scope',
             version=custom['profile_version'],
-            profile_hash=custom['profile_hash'],
+            profile_hash=custom_profile_hash,
         )
     store.close()
