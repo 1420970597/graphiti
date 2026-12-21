@@ -18,6 +18,14 @@ from business_core.parsers import PyMuPdfPageParser
 CORPUS_ROOT = Path(__file__).parents[2] / 'spec' / '舰队战术合集'
 PDF_PATHS = sorted(CORPUS_ROOT.glob('*.pdf'))
 
+if not PDF_PATHS:
+    pytest.skip(
+        'No local PDF files found in '
+        f'{CORPUS_ROOT}; place the user-provided PDF corpus in spec/舰队战术合集 '
+        'to run the real PDF corpus tests.',
+        allow_module_level=True,
+    )
+
 
 @pytest.mark.real_data
 @pytest.mark.parametrize('pdf_path', PDF_PATHS, ids=lambda path: path.name)

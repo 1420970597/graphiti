@@ -146,6 +146,40 @@ def _jsonl(record: dict[str, object]) -> bytes:
     return json.dumps(record, ensure_ascii=False).encode('utf-8')
 
 
+def _unnormalized_weight_rubric_and_completions() -> tuple[Rubric, list[CandidateCompletion]]:
+    rubric = Rubric(
+        version='rubric-v1',
+        dimensions={'evidence': 'Evidence use', 'format': 'Format compliance'},
+        weights={'evidence': 3.0, 'format': 1.0},
+        minimum_score=0.7,
+    )
+    completions = [
+        CandidateCompletion(
+            completion_id='completion-a',
+            answer='candidate A',
+            think='reasoning A',
+            reward=RewardScore(
+                total=0.875,
+                dimensions={'evidence': 0.9, 'format': 0.8},
+                rationale='Strong source support',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+        CandidateCompletion(
+            completion_id='completion-b',
+            answer='candidate B',
+            think='reasoning B',
+            reward=RewardScore(
+                total=0.15,
+                dimensions={'evidence': 0.2, 'format': 0.0},
+                rationale='Incomplete source support',
+                reward_model_version='teacher-v1',
+            ),
+        ),
+    ]
+    return rubric, completions
+
+
 def _parquet_with_rows(rows: list[dict[str, object]]) -> bytes:
     pa = pytest.importorskip('pyarrow')
     parquet = pytest.importorskip('pyarrow.parquet')
@@ -583,11 +617,6 @@ def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> Non
         'candidate A',
         'candidate B',
     ]
-    pytest.importorskip('pyarrow')
-    grpo_rows = read_grpo_parquet(
-        GrpoExporter.to_parquet_bytes([_grpo_sample()], include_think=False)
-    )
-    assert grpo_rows[0]['completions'][0]['text'] == 'candidate A'
 
     dpo_metadata = {**_dpo_sample().metadata, **secret_metadata}
     dpo_without_think = DpoExporter.to_records(
@@ -608,6 +637,16 @@ def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> Non
     serialized = json.dumps(dpo_without_think, ensure_ascii=False)
     assert 'SECRET_THINK' not in serialized
     assert 'SECRET_NESTED_THINK' not in serialized
+
+
+def test_include_think_policy_is_honored_by_grpo_parquet_round_trip() -> None:
+    pytest.importorskip('pyarrow')
+
+    grpo_rows = read_grpo_parquet(
+        GrpoExporter.to_parquet_bytes([_grpo_sample()], include_think=False)
+    )
+
+    assert grpo_rows[0]['completions'][0]['text'] == 'candidate A'
 
 
 def test_json_exports_retain_usage_declarations_and_review_provenance() -> None:
@@ -879,6 +918,8 @@ def test_dpo_reader_rejects_tampered_reward_rationale_and_total(
 def test_grpo_parquet_reader_rejects_tampered_reward_rationale_and_total(
     field: str, value: object, expected_error: str
 ) -> None:
+    pytest.importorskip('pyarrow')
+
     def mutate(rows: list[dict[str, Any]]) -> None:
         rows[0]['completions'][0]['reward'][field] = value
 
@@ -928,6 +969,10 @@ def test_grpo_and_dpo_reject_non_finite_weight_total() -> None:
     with pytest.raises(DatasetValidationError, match='finite'):
         read_dpo_jsonl(_jsonl(record))
 
+
+def test_grpo_parquet_reader_rejects_non_finite_weight_total() -> None:
+    pytest.importorskip('pyarrow')
+
     def mutate_weights(rows: list[dict[str, Any]]) -> None:
         rows[0]['rubric']['dimensions'].append(('extra', 'Extra dimension'))
         rows[0]['rubric']['weights'] = [('quality', 1e308), ('extra', 1e308)]
@@ -942,43 +987,12 @@ def test_grpo_and_dpo_reject_non_finite_weight_total() -> None:
 
 
 def test_grpo_and_dpo_accept_unnormalized_weights_and_retain_low_scoring_candidates() -> None:
-    rubric = Rubric(
-        version='rubric-v1',
-        dimensions={'evidence': 'Evidence use', 'format': 'Format compliance'},
-        weights={'evidence': 3.0, 'format': 1.0},
-        minimum_score=0.7,
-    )
-    completions = [
-        CandidateCompletion(
-            completion_id='completion-a',
-            answer='candidate A',
-            think='reasoning A',
-            reward=RewardScore(
-                total=0.875,
-                dimensions={'evidence': 0.9, 'format': 0.8},
-                rationale='Strong source support',
-                reward_model_version='teacher-v1',
-            ),
-        ),
-        CandidateCompletion(
-            completion_id='completion-b',
-            answer='candidate B',
-            think='reasoning B',
-            reward=RewardScore(
-                total=0.15,
-                dimensions={'evidence': 0.2, 'format': 0.0},
-                rationale='Incomplete source support',
-                reward_model_version='teacher-v1',
-            ),
-        ),
-    ]
+    rubric, completions = _unnormalized_weight_rubric_and_completions()
     grpo_sample = _grpo_sample(rubric=rubric, completions=completions)
     grpo_row = GrpoExporter.to_rows([grpo_sample])[0]
     assert grpo_row['rubric']['weights'] == {'evidence': 3.0, 'format': 1.0}
     assert grpo_row['completions'][0]['reward']['total'] == 0.875
     assert grpo_row['completions'][1]['reward']['total'] == 0.15
-    grpo_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
-    assert grpo_rows[0]['completions'][1]['reward']['total'] == 0.15
 
     dpo_sample = _dpo_sample(rubric=rubric, completions=completions)
     dpo_record = DpoExporter.to_records([dpo_sample])[0]
@@ -986,6 +1000,16 @@ def test_grpo_and_dpo_accept_unnormalized_weights_and_retain_low_scoring_candida
     assert dpo_record['metadata']['rewards'][1]['total'] == 0.15
     dpo_rows = read_dpo_jsonl(DpoExporter.to_jsonl([dpo_sample]).encode('utf-8'))
     assert dpo_rows[0]['metadata']['rewards'][1]['total'] == 0.15
+
+
+def test_grpo_parquet_accepts_unnormalized_weights_and_retains_low_scoring_candidates() -> None:
+    pytest.importorskip('pyarrow')
+    rubric, completions = _unnormalized_weight_rubric_and_completions()
+    grpo_sample = _grpo_sample(rubric=rubric, completions=completions)
+
+    grpo_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
+
+    assert grpo_rows[0]['completions'][1]['reward']['total'] == 0.15
 
 
 def test_reward_total_allows_small_floating_point_difference() -> None:
