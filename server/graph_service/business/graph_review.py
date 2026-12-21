@@ -10,6 +10,7 @@ def relation_evidence_hash(
     fact: str,
     evidence: list[EvidenceRef],
     *,
+    graph_scope: str,
     edge_uuid: str,
     edge_name: str,
     source_node_uuid: str,
@@ -39,6 +40,7 @@ def relation_evidence_hash(
     )
     payload = {
         'relation': {
+            'graph_scope': graph_scope,
             'edge_uuid': edge_uuid,
             'edge_name': edge_name,
             'source_node_uuid': source_node_uuid,
@@ -57,6 +59,7 @@ def relation_review_blocks_evidence(
     source_references: list[EvidenceRef],
     review: dict[str, str] | None,
     *,
+    graph_scope: str | None,
     edge_uuid: str | None,
     edge_name: str | None,
     source_node_uuid: str | None,
@@ -64,11 +67,16 @@ def relation_review_blocks_evidence(
 ) -> bool:
     if (
         review is None
+        or graph_scope is None
+        or not graph_scope.strip()
         or edge_uuid is None
         or edge_name is None
         or source_node_uuid is None
         or target_node_uuid is None
     ):
+        return True
+    reviewer = review.get('reviewer')
+    if not isinstance(reviewer, str) or not reviewer.strip():
         return True
     return bool(
         review.get('status') != 'supported'
@@ -76,6 +84,7 @@ def relation_review_blocks_evidence(
         != relation_evidence_hash(
             fact,
             source_references,
+            graph_scope=graph_scope,
             edge_uuid=edge_uuid,
             edge_name=edge_name,
             source_node_uuid=source_node_uuid,

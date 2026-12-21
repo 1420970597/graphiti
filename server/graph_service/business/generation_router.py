@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import Annotated
+from collections.abc import Mapping
+from typing import Annotated, Literal, TypeGuard
 from uuid import UUID
 
 from business_core.datasets import (
@@ -31,7 +32,7 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.document_store import DocumentStore
+from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.exports import (
     DatasetExportManifest,
@@ -39,6 +40,8 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.generation import (
+    QUESTION_PROMPT_VERSION,
+    STAGE_SOURCES_VERSION,
     DatasetSampleConflictError,
     DatasetSampleRepository,
     ExportRequest,
@@ -47,16 +50,22 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
+    _evidence_digest,
+    _source_key,
     scenario_field_evidence,
     score_candidates,
 )
 from graph_service.business.graph_review import relation_review_blocks_evidence
-from graph_service.business.jobs import IdempotencyConflictError
+from graph_service.business.jobs import ActiveResourceConflictError, IdempotencyConflictError
 from graph_service.business.jobs_router import JobQueueDep, JobResponse
 from graph_service.business.models import utc_now
-from graph_service.business.provenance import verified_stored_episode_reference
+from graph_service.business.provenance import (
+    EVIDENCE_DECLARATION_FIELDS,
+    verified_stored_episode_reference,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import BusinessRepositoryDep
+from graph_service.business.source_policy import disabled_export_sources
 from graph_service.config import ZepEnvDep
 from graph_service.zep_graphiti import ZepGraphitiDep
 
@@ -120,6 +129,59 @@ def _dataset_schema_version(format_name: str) -> str:
     }[format_name]
 
 
+def _sample_source_documents(
+    sample: DatasetSample,
+    document_store: DocumentStore,
+) -> dict[str, StoredDocument] | None:
+    documents: dict[str, StoredDocument] = {}
+    for reference in sample.evidence:
+        if reference.kind == 'scenario_field':
+            continue
+        if reference.document_id is None:
+            return None
+        document = document_store.get(reference.document_id)
+        if document is None:
+            return None
+        documents[reference.document_id] = document
+    return documents
+
+
+def _sample_export_visible(
+    sample: DatasetSample,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+) -> bool:
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        return False
+    if not principal.can_access_all_scopes and (
+        not principal.graph_scopes or graph_scope not in principal.graph_scopes
+    ):
+        return False
+    if not sample.evidence:
+        return False
+    documents = _sample_source_documents(sample, document_store)
+    if documents is None:
+        return False
+    return principal.can_access_all_scopes or not any(
+        principal.corpus_ids is None or document.corpus_id not in principal.corpus_ids
+        for document in documents.values()
+    )
+
+
+def _sample_matches_corpora(
+    sample: DatasetSample,
+    requested_corpora: set[str],
+    document_store: DocumentStore,
+) -> bool:
+    if not requested_corpora:
+        return True
+    documents = _sample_source_documents(sample, document_store)
+    if not documents:
+        return False
+    return all(document.corpus_id in requested_corpora for document in documents.values())
+
+
 async def _matching_export_samples(
     request: ExportRequest,
     *,
@@ -129,13 +191,23 @@ async def _matching_export_samples(
     principal: BusinessPrincipal,
     graphiti: ZepGraphitiDep,
 ) -> list[DatasetSample]:
+    del business_repository, graphiti
     samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
     for corpus_id in requested_corpora:
         require_corpus_scope(principal, corpus_id)
+    requested_graph_scopes = set(request.graph_scopes)
+    for graph_scope in requested_graph_scopes:
+        require_graph_scope(principal, graph_scope)
     if sample_ids:
         samples = [sample for sample in samples if sample.sample_id in sample_ids]
+    if requested_graph_scopes:
+        samples = [
+            sample
+            for sample in samples
+            if sample.metadata.get('graph_scope') in requested_graph_scopes
+        ]
     if request.scenario_id is not None:
         samples = [sample for sample in samples if sample.scenario_id == str(request.scenario_id)]
     if request.scenario_snapshot_version is not None:
@@ -151,87 +223,451 @@ async def _matching_export_samples(
         ]
     visible: list[DatasetSample] = []
     for sample in samples:
-        if not await _sample_visible(
-            sample, principal, document_store, business_repository, graphiti
-        ):
+        if not _sample_export_visible(sample, principal, document_store):
             continue
-        if requested_corpora:
-            sample_corpora = {
-                document.corpus_id
-                for evidence in sample.evidence
-                if evidence.document_id is not None
-                and (document := document_store.get(evidence.document_id)) is not None
-            }
-            if not requested_corpora.intersection(sample_corpora):
-                continue
+        if not _sample_matches_corpora(sample, requested_corpora, document_store):
+            continue
         visible.append(sample)
     return visible
 
 
+def _production_code_version() -> tuple[str | None, str | None]:
+    configured = os.getenv('BUSINESS_CODE_VERSION') or os.getenv('VCS_REF')
+    version = configured.strip() if configured else None
+    if not version or version.casefold() == 'unknown':
+        return None, 'production code version must be explicitly configured and cannot be unknown'
+    return version, None
+
+
+GenerationStageName = Literal['question', 'think', 'answer']
+
+
+def _is_nonblank_text(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_generation_stage_name(value: object) -> TypeGuard[GenerationStageName]:
+    return value in ('question', 'think', 'answer')
+
+
+DEFAULT_COVERAGE_GOAL = 'scenario-relevant graph evidence'
+
+
+def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
+    metadata = sample.metadata
+    has_version = 'stage_sources_version' in metadata
+    has_sources = 'stage_sources' in metadata
+    if not has_version and not has_sources:
+        return []
+    if has_version != has_sources:
+        return ['stage source provenance marker is incomplete']
+    if metadata.get('stage_sources_version') != STAGE_SOURCES_VERSION:
+        return ['stage_sources_version is unknown or unsupported']
+    stage_sources_payload = metadata.get('stage_sources')
+    if not isinstance(stage_sources_payload, Mapping):
+        return ['stage_sources metadata must be an object']
+    stage_sources = dict(stage_sources_payload)
+
+    errors: list[str] = []
+    if metadata.get('scenario_evidence_version') != 'snapshot-fields.v1':
+        errors.append('stage source sample must bind snapshot-fields.v1 scenario evidence')
+    include_think = metadata.get('include_think')
+    include_think_valid = isinstance(include_think, bool)
+    if not include_think_valid:
+        errors.append('stage source metadata must declare a boolean include_think')
+
+    expected_stage_prompt_versions: dict[str, str] = {
+        'question': QUESTION_PROMPT_VERSION,
+    }
+    for stage, version_field, snapshot_field in (
+        ('think', 'think_template_version', 'think_template_snapshot'),
+        ('answer', 'answer_template_version', 'answer_template_snapshot'),
+    ):
+        version = metadata.get(version_field)
+        snapshot = metadata.get(snapshot_field)
+        if (
+            stage == 'think'
+            and include_think is False
+            and version_field not in metadata
+            and snapshot_field not in metadata
+        ):
+            continue
+        if version_field not in metadata or not _is_nonblank_text(version):
+            errors.append(f'stage source metadata {version_field} is missing or invalid')
+            continue
+        if snapshot_field not in metadata or not _is_nonblank_text(snapshot):
+            errors.append(f'stage source metadata {snapshot_field} is missing or invalid')
+            continue
+        # Legacy include_think=false samples may retain both template fields; validate them.
+        if stage == 'think' and include_think is False:
+            continue
+        expected_stage_prompt_versions[stage] = (
+            f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'
+        )
+
+    expected_stages: set[str] | None = None
+    if include_think_valid:
+        expected_stages = (
+            {'question', 'think', 'answer'} if include_think else {'question', 'answer'}
+        )
+        if set(stage_sources) != expected_stages:
+            errors.append('stage_sources keys must match the configured generation stages')
+        if set(sample.provenance.generation_stages) != expected_stages:
+            errors.append('generation stages must match the include_think policy')
+    elif set(stage_sources) != set(sample.provenance.generation_stages):
+        errors.append('stage_sources keys must match generation stages')
+
+    def stage_fields(stage_name: GenerationStageName) -> tuple[object, object]:
+        stage_value = sample.provenance.generation_stages.get(stage_name)
+        if isinstance(stage_value, Mapping):
+            return stage_value.get('prompt_version'), stage_value.get('model_id')
+        return (
+            getattr(stage_value, 'prompt_version', None),
+            getattr(stage_value, 'model_id', None),
+        )
+
+    for stage in sample.provenance.generation_stages:
+        stage_prompt_version, stage_model_id = stage_fields(stage)
+        expected_prompt_version = expected_stage_prompt_versions.get(stage)
+        if expected_prompt_version is None:
+            errors.append(f'generation stage {stage} is unsupported')
+            continue
+        if stage_prompt_version != expected_prompt_version:
+            errors.append(f'{stage} generation stage prompt_version does not match metadata')
+        if stage_model_id != sample.provenance.model_id:
+            errors.append(f'{stage} generation stage model_id does not match provenance')
+
+    if include_think_valid and all(
+        stage in expected_stage_prompt_versions
+        for stage in (('question', 'think', 'answer') if include_think else ('question', 'answer'))
+    ):
+        expected_prompt_version = QUESTION_PROMPT_VERSION
+        if include_think:
+            expected_prompt_version += f';think.{expected_stage_prompt_versions["think"]}'
+        expected_prompt_version += f';answer.{expected_stage_prompt_versions["answer"]}'
+        if sample.provenance.prompt_version != expected_prompt_version:
+            errors.append('sample prompt_version does not match generation metadata')
+
+    if include_think_valid:
+        if include_think:
+            if not _is_nonblank_text(sample.think):
+                errors.append('sample think field is required when include_think is enabled')
+        elif sample.think is not None:
+            errors.append('sample think field must be omitted when include_think is disabled')
+
+    coverage_goals = metadata.get('coverage_goals')
+    coverage_goals_valid = (
+        isinstance(coverage_goals, list)
+        and all(_is_nonblank_text(goal) for goal in coverage_goals)
+        and len(coverage_goals) == len(set(coverage_goals))
+    )
+    if not coverage_goals_valid:
+        errors.append('stage source metadata coverage_goals is missing or invalid')
+
+    graph_evidence = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ]
+    records_by_key: dict[str, EvidenceRef] = {}
+    for reference in graph_evidence:
+        key = _source_key(reference)
+        if key in records_by_key:
+            errors.append(f'graph evidence contains duplicate source key {key}')
+            continue
+        records_by_key[key] = reference
+
+    allowed_stage_fields: dict[GenerationStageName, set[str]] = {
+        'question': {'prompt_version', 'source_keys', 'source_sha256', 'goal', 'budget'},
+        'think': {'prompt_version', 'source_keys', 'source_sha256'},
+        'answer': {'prompt_version', 'source_keys', 'source_sha256'},
+    }
+    parsed_stage_keys: dict[str, list[str]] = {}
+    for stage, record in stage_sources.items():
+        if not _is_generation_stage_name(stage):
+            errors.append(f'stage_sources contains unsupported stage {stage}')
+            continue
+        if not isinstance(record, Mapping):
+            errors.append(f'stage_sources.{stage} must be an object')
+            continue
+        if set(record) != allowed_stage_fields[stage]:
+            errors.append(f'stage_sources.{stage} has missing or unexpected fields')
+            continue
+        prompt_version = record.get('prompt_version')
+        if not _is_nonblank_text(prompt_version):
+            errors.append(f'stage_sources.{stage}.prompt_version is missing or invalid')
+        else:
+            expected_prompt_version = expected_stage_prompt_versions.get(stage)
+            if expected_prompt_version is not None and prompt_version != expected_prompt_version:
+                errors.append(f'stage_sources.{stage}.prompt_version does not match metadata')
+            stage_prompt, _ = stage_fields(stage)
+            if stage_prompt is not None and prompt_version != stage_prompt:
+                errors.append(
+                    f'stage_sources.{stage}.prompt_version does not match generation stage'
+                )
+
+        source_keys = record.get('source_keys')
+        if (
+            not isinstance(source_keys, list)
+            or not source_keys
+            or any(not _is_nonblank_text(key) for key in source_keys)
+        ):
+            errors.append(f'stage_sources.{stage}.source_keys are missing or invalid')
+        elif len(source_keys) != len(set(source_keys)):
+            errors.append(f'stage_sources.{stage}.source_keys contain duplicates')
+        else:
+            parsed_stage_keys[stage] = source_keys
+            if any(key not in records_by_key for key in source_keys):
+                errors.append(
+                    f'stage_sources.{stage}.source_keys reference undeclared graph evidence'
+                )
+            else:
+                restored = [records_by_key[key] for key in source_keys]
+                source_sha256 = record.get('source_sha256')
+                if not _is_nonblank_text(source_sha256) or source_sha256 != _evidence_digest(
+                    restored
+                ):
+                    errors.append(
+                        f'stage_sources.{stage}.source_sha256 does not match its evidence'
+                    )
+
+        if stage == 'question':
+            goal = record.get('goal')
+            if not _is_nonblank_text(goal):
+                errors.append('stage_sources.question.goal is missing or invalid')
+            elif coverage_goals_valid:
+                if coverage_goals:
+                    if goal not in coverage_goals:
+                        errors.append(
+                            'stage_sources.question.goal is not in configured coverage_goals'
+                        )
+                elif goal != DEFAULT_COVERAGE_GOAL:
+                    errors.append(
+                        'stage_sources.question.goal does not match the default coverage goal'
+                    )
+            budget = record.get('budget')
+            if isinstance(budget, bool) or not isinstance(budget, int) or not 1 <= budget <= 50:
+                errors.append('stage_sources.question.budget is invalid')
+
+    if (
+        include_think is True
+        and 'think' in parsed_stage_keys
+        and 'answer' in parsed_stage_keys
+        and parsed_stage_keys['think'] != parsed_stage_keys['answer']
+    ):
+        errors.append('stage_sources.think must match stage_sources.answer sources')
+
+    if 'question' in parsed_stage_keys and 'answer' in parsed_stage_keys:
+        merged_keys = list(
+            dict.fromkeys([*parsed_stage_keys['question'], *parsed_stage_keys['answer']])
+        )
+        actual_graph_keys = [_source_key(reference) for reference in graph_evidence]
+        if set(merged_keys) != set(actual_graph_keys):
+            errors.append('stage sources must cover every graph evidence source')
+        elif merged_keys != actual_graph_keys:
+            errors.append('stage sources must preserve the ordered graph evidence union')
+
+    expected_graph_version = f'evidence-sha256:{_evidence_digest(graph_evidence)}'
+    if sample.provenance.graph_version != expected_graph_version:
+        errors.append('sample graph_version does not match the ordered graph evidence union')
+
+    if 'teacher_scoring' in metadata:
+        teacher_scoring = metadata.get('teacher_scoring')
+        if not isinstance(teacher_scoring, Mapping):
+            errors.append('teacher_scoring metadata must be an object')
+        else:
+            evidence_sha256 = teacher_scoring.get('evidence_sha256')
+            if not _is_nonblank_text(evidence_sha256) or evidence_sha256 != _evidence_digest(
+                sample.evidence
+            ):
+                errors.append('teacher_scoring evidence_sha256 does not match full sample evidence')
+
+    return errors[:20]
+
+
+def _export_sample_binding_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+) -> list[str]:
+    errors: list[str] = []
+    try:
+        task = business_repository.get_task(UUID(sample.task_id))
+    except (TypeError, ValueError):
+        task = None
+    if task is None:
+        errors.append('sample task binding could not be verified')
+        return errors
+
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str) or not graph_scope or graph_scope != task.graph_scope:
+        errors.append('sample graph scope does not match its task')
+    if sample.scenario_id != str(task.scenario_id) or sample.scenario_version != str(
+        task.scenario_snapshot_version
+    ):
+        errors.append('sample scenario snapshot does not match its task')
+
+    try:
+        snapshot = business_repository.get_snapshot(
+            UUID(sample.scenario_id), int(sample.scenario_version)
+        )
+    except (TypeError, ValueError):
+        snapshot = None
+    if snapshot is None:
+        errors.append('sample scenario snapshot does not exist')
+        return errors
+    expected_snapshot_id = f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+    if sample.provenance.scenario_snapshot_id != expected_snapshot_id:
+        errors.append('sample scenario snapshot provenance is invalid')
+    if snapshot.graph_scope != task.graph_scope:
+        errors.append('scenario snapshot graph scope does not match its task')
+    expected_context = json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True)
+    if sample.scenario_context != expected_context:
+        errors.append('sample scenario context does not match its snapshot')
+
+    scenario_references = [
+        reference for reference in sample.evidence if reference.kind == 'scenario_field'
+    ]
+    expected_by_path = {
+        reference.field_path: reference for reference in scenario_field_evidence(snapshot)
+    }
+    if any(
+        expected_by_path.get(reference.field_path) != reference for reference in scenario_references
+    ):
+        errors.append('sample scenario field provenance is invalid')
+    if sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1' and (
+        len(scenario_references) != len(expected_by_path)
+        or {reference.field_path for reference in scenario_references} != set(expected_by_path)
+    ):
+        errors.append('sample scenario field provenance is incomplete')
+    document_ids = {
+        reference.document_id for reference in sample.evidence if reference.document_id is not None
+    }
+    disabled_sources = disabled_export_sources(business_repository, document_ids)
+    if disabled_sources:
+        errors.append('disabled export source documents: ' + ', '.join(sorted(disabled_sources)))
+    return errors
+
+
+def _sample_scope_errors(
+    sample: DatasetSample,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+    business_repository: BusinessRepository,
+) -> list[str]:
+    try:
+        _require_sample_scope(sample, principal, document_store, business_repository)
+    except HTTPException as error:
+        return [str(error.detail)[:500]]
+    return []
+
+
+async def _graph_edge_errors(sample: DatasetSample, graphiti: ZepGraphitiDep) -> list[str]:
+    try:
+        await _verify_graph_edges(sample, graphiti)
+    except HTTPException as error:
+        return [str(error.detail)[:500]]
+    return []
+
+
+def _sample_export_filter_errors(
+    sample: DatasetSample,
+    request: ExportRequest,
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+) -> list[str]:
+    errors: list[str] = []
+    if request.task_id is not None and sample.task_id != request.task_id:
+        errors.append('sample task no longer matches the export filter')
+    if request.sample_ids and sample.sample_id not in request.sample_ids:
+        errors.append('sample is no longer selected by the sample_ids filter')
+    requested_graph_scopes = set(request.graph_scopes)
+    if requested_graph_scopes and sample.metadata.get('graph_scope') not in requested_graph_scopes:
+        errors.append('sample graph scope no longer matches the export filter')
+    if request.scenario_id is not None and sample.scenario_id != str(request.scenario_id):
+        errors.append('sample scenario no longer matches the export filter')
+    if request.scenario_snapshot_version is not None and sample.scenario_version != str(
+        request.scenario_snapshot_version
+    ):
+        errors.append('sample scenario snapshot no longer matches the export filter')
+    if request.coverage_units and not set(request.coverage_units).intersection(
+        sample.coverage_units
+    ):
+        errors.append('sample coverage units no longer match the export filter')
+    if not _sample_export_visible(sample, principal, document_store):
+        errors.append('sample is no longer visible within the caller export scopes')
+    elif not _sample_matches_corpora(sample, set(request.corpus_ids), document_store):
+        errors.append('sample sources no longer match the requested corpora')
+    return errors
+
+
+def _serialize_export_samples(samples: list[DatasetSample], request: ExportRequest) -> bytes:
+    if request.format == 'alpaca':
+        content: str | bytes = SftAlpacaExporter.to_jsonl(
+            samples, include_think=request.include_think
+        )
+    elif request.format == 'sharegpt':
+        content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
+    elif request.format == 'grpo':
+        content = GrpoExporter.to_parquet_bytes(samples, include_think=request.include_think)
+    else:
+        content = DpoExporter.to_jsonl(samples, include_think=request.include_think)
+    return content.encode('utf-8') if isinstance(content, str) else content
+
+
 def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRequest) -> list[str]:
+    errors: list[str] = []
     try:
         validate_sample(sample)
-        if request.format == 'alpaca':
-            records = SftAlpacaExporter.to_records([sample], include_think=request.include_think)
-            record = records[0]
-            if not {'instruction', 'input', 'output', 'metadata'} <= record.keys():
-                raise DatasetValidationError('Alpaca output fields are incomplete')
-        elif request.format == 'sharegpt':
-            records = SftShareGptExporter.to_records([sample], include_think=request.include_think)
-            record = records[0]
-            if not isinstance(record.get('conversations'), list):
-                raise DatasetValidationError('ShareGPT conversation schema is invalid')
-        elif request.format == 'grpo':
-            rows = GrpoExporter.to_rows([sample])
-            import pyarrow as pa
-
-            pa.Table.from_pylist(rows, schema=GrpoExporter.arrow_schema(pa))
-        else:
-            records = DpoExporter.to_records([sample])
-            record = records[0]
-            if not {'prompt', 'chosen', 'rejected', 'metadata'} <= record.keys():
-                raise DatasetValidationError('DPO preference fields are incomplete')
+        content = _serialize_export_samples([sample], request)
+        validate_export_content(request.format, content)
     except DatasetValidationError as error:
-        return [str(error)[:500]]
+        errors.append(str(error)[:500])
     except ImportError as error:
         raise ExportPreflightUnavailable('Parquet validation dependency is unavailable') from error
-    return []
+    except RuntimeError as error:
+        if 'optional pyarrow dependency' in str(error):
+            raise ExportPreflightUnavailable(str(error)) from error
+        raise
+    errors.extend(_stage_source_validation_errors(sample))
+    return errors[:20]
 
 
 def _relation_review_errors(
     sample: DatasetSample, business_repository: BusinessRepository
 ) -> list[str]:
     graph_scope = sample.metadata.get('graph_scope')
-    if not isinstance(graph_scope, str):
+    relations = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
+    if not relations:
         return []
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        return [
+            f'graph relation {relation.source_id} lacks a current supporting review'
+            for relation in relations
+        ]
     episode_references = {
         reference.source_id: reference
         for reference in sample.evidence
         if reference.kind == 'episode'
     }
-    relations = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
     reviews = business_repository.get_graph_relation_reviews(
         graph_scope, [reference.source_id for reference in relations]
     )
     errors: list[str] = []
     for relation in relations:
-        sources = [
-            episode_references[source_id]
-            for source_id in relation.episode_source_ids
-            if source_id in episode_references
-        ]
+        sources = [episode_references.get(source_id) for source_id in relation.episode_source_ids]
+        if not relation.episode_source_ids or any(source is None for source in sources):
+            errors.append(f'graph relation {relation.source_id} source evidence is incomplete')
+            continue
+        verified_sources = [source for source in sources if source is not None]
         if relation_review_blocks_evidence(
             relation.excerpt,
-            sources,
+            verified_sources,
             reviews.get(relation.source_id),
+            graph_scope=graph_scope,
             edge_uuid=relation.source_id,
             edge_name=relation.relation_name,
             source_node_uuid=relation.source_node_uuid,
             target_node_uuid=relation.target_node_uuid,
         ):
-            errors.append(
-                f'graph relation {relation.source_id} lacks a current supporting review'
-            )
+            errors.append(f'graph relation {relation.source_id} lacks a current supporting review')
     return errors
 
 
@@ -265,9 +701,13 @@ async def preview_dataset_export(
             errors = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
+        errors.extend(_export_sample_binding_errors(sample, business_repository))
+        errors.extend(_sample_scope_errors(sample, principal, document_store, business_repository))
         errors.extend(_relation_review_errors(sample, business_repository))
+        errors.extend(await _graph_edge_errors(sample, graphiti))
+        errors = errors[:20]
         sample_warnings = []
-        if request.format in {'alpaca', 'sharegpt'} and not request.include_think and sample.think:
+        if not request.include_think and sample.think:
             sample_warnings.append('Configured output omits this sample’s think field.')
         if errors:
             invalid_count += 1
@@ -284,6 +724,10 @@ async def preview_dataset_export(
                 )
             else:
                 issues_truncated = True
+    _, code_version_issue = _production_code_version()
+    warnings = ['Only approved samples within the caller’s accessible scopes are considered.']
+    if code_version_issue:
+        warnings.append(code_version_issue)
     return DatasetExportPreview(
         format=request.format,
         schema_version=_dataset_schema_version(request.format),
@@ -292,7 +736,7 @@ async def preview_dataset_export(
         invalid_sample_count=invalid_count,
         sample_issues=issues[:MAX_EXPORT_PREVIEW_ISSUES],
         sample_issues_truncated=issues_truncated,
-        warnings=['Only approved samples within the caller’s accessible scopes are considered.'],
+        warnings=warnings,
     )
 
 
@@ -322,6 +766,11 @@ async def generate_task_samples(
         raise HTTPException(
             status_code=422, detail='task must reference an existing scenario snapshot'
         )
+    if snapshot.graph_scope != task.graph_scope:
+        raise HTTPException(
+            status_code=422,
+            detail='scenario snapshot graph scope must match task graph scope',
+        )
     payload = {
         'task_id': str(task_id),
         'request': request.model_dump(mode='json'),
@@ -340,7 +789,16 @@ async def generate_task_samples(
             'dataset_generation',
             payload,
             idempotency_key=idempotency_key,
+            resource_key=f'dataset-generation:{task_id}',
         )
+    except ActiveResourceConflictError as error:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': 'a different generation request is already active for this task',
+                'active_job_id': str(error.job_id),
+            },
+        ) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return JobResponse(
@@ -529,13 +987,20 @@ async def review_sample(
             reason if review.status is DatasetStatus.REJECTED else sample.review_reason
         )
         updated = DatasetSample.model_validate(values)
+        if updated.status is DatasetStatus.APPROVED and updated.chosen is not None and not reason:
+            raise DatasetValidationError('approved preference samples require a review reason')
         if updated.status is DatasetStatus.APPROVED:
             validate_sample(updated)
             relation_errors = _relation_review_errors(updated, business_repository)
             if relation_errors:
                 raise DatasetValidationError('; '.join(relation_errors))
         if updated.chosen is not None:
-            _set_preference_provenance(updated)
+            _set_preference_provenance(
+                updated,
+                reviewer=principal.subject,
+                decided_at=utc_now().isoformat(),
+                reason=reason,
+            )
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
         database = business_repository._connection
@@ -547,6 +1012,21 @@ async def review_sample(
                 expected_updated_at=sample_updated_at,
                 commit=False,
             )
+            audit_details: dict[str, object] = {
+                'status': updated.status.value,
+                'reason': reason if updated.status is DatasetStatus.REJECTED else None,
+            }
+            if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
+                audit_details.update(
+                    {
+                        'preference_source': updated.metadata.get('preference_source'),
+                        'chosen_completion_id': updated.metadata.get('chosen_completion_id'),
+                        'rejected_completion_id': updated.metadata.get('rejected_completion_id'),
+                        'preference_reviewer': updated.metadata.get('preference_reviewer'),
+                        'preference_decided_at': updated.metadata.get('preference_decided_at'),
+                        'preference_reason': updated.metadata.get('preference_reason'),
+                    }
+                )
             business_repository.record_audit(
                 actor=principal.subject,
                 action=f'dataset_sample_review_{updated.status.value}',
@@ -554,10 +1034,7 @@ async def review_sample(
                 method='PATCH',
                 status_code=200,
                 commit=False,
-                details={
-                    'status': updated.status.value,
-                    'reason': reason if updated.status is DatasetStatus.REJECTED else None,
-                },
+                details=audit_details,
             )
             database.commit()
         except BaseException:
@@ -583,6 +1060,9 @@ async def export_dataset(
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> Response:
+    code_version, code_version_issue = _production_code_version()
+    if code_version_issue:
+        raise HTTPException(status_code=422, detail=code_version_issue)
     samples = await _matching_export_samples(
         request,
         repository=repository,
@@ -594,14 +1074,22 @@ async def export_dataset(
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
     sample_failures = []
+    export_samples: list[DatasetSample] = []
     for sample in samples:
         try:
             failures = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
+        failures.extend(_export_sample_binding_errors(sample, business_repository))
+        failures.extend(
+            _sample_scope_errors(sample, principal, document_store, business_repository)
+        )
         failures.extend(_relation_review_errors(sample, business_repository))
+        failures.extend(await _graph_edge_errors(sample, graphiti))
         if failures:
             sample_failures.append((sample.sample_id, failures))
+        else:
+            export_samples.append(sample)
     if sample_failures:
         raise HTTPException(
             status_code=422,
@@ -611,26 +1099,14 @@ async def export_dataset(
             ),
         )
     try:
-        if request.format == 'alpaca':
-            content = SftAlpacaExporter.to_jsonl(samples, include_think=request.include_think)
-            media_type = 'application/x-ndjson'
-            schema_version = SftAlpacaExporter.schema_version
-            extension = 'jsonl'
-        elif request.format == 'sharegpt':
-            content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
-            media_type = 'application/x-ndjson'
-            schema_version = SftShareGptExporter.schema_version
-            extension = 'jsonl'
-        elif request.format == 'grpo':
-            content = GrpoExporter.to_parquet_bytes(samples)
-            media_type = 'application/vnd.apache.parquet'
-            schema_version = GrpoExporter.schema_version
-            extension = 'parquet'
-        else:
-            content = DpoExporter.to_jsonl(samples)
-            media_type = 'application/x-ndjson'
-            schema_version = DpoExporter.schema_version
-            extension = 'jsonl'
+        content = _serialize_export_samples(export_samples, request)
+        media_type, extension = {
+            'alpaca': ('application/x-ndjson', 'jsonl'),
+            'sharegpt': ('application/x-ndjson', 'jsonl'),
+            'grpo': ('application/vnd.apache.parquet', 'parquet'),
+            'dpo': ('application/x-ndjson', 'jsonl'),
+        }[request.format]
+        schema_version = _dataset_schema_version(request.format)
     except DatasetValidationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except RuntimeError as error:
@@ -652,9 +1128,9 @@ async def export_dataset(
         raise HTTPException(status_code=501, detail=str(error)) from error
     source_document_ids = {
         reference.document_id
-        for sample in samples
+        for sample in export_samples
         for reference in sample.evidence
-        if reference.kind != 'scenario_field' and reference.document_id is not None
+        if reference.document_id is not None
     }
     source_documents = {
         document_id: document
@@ -667,6 +1143,11 @@ async def export_dataset(
             'document_id': document.document_id,
             'corpus_id': document.corpus_id,
             'graph_scope': document.group_id,
+            'title': document.title,
+            'author': getattr(document, 'author', ''),
+            'source_url': getattr(document, 'source_url', ''),
+            'authorization_note': getattr(document, 'authorization_note', ''),
+            'usage_note': getattr(document, 'usage_note', ''),
             'file_sha256': document.file_sha256,
             'parser_version': document.parser_version,
             'chunking_strategy_version': document.chunking_strategy_version,
@@ -676,7 +1157,7 @@ async def export_dataset(
     scenario_snapshot_versions: set[str] = set()
     scenario_snapshot_hashes: list[dict[str, str]] = []
     template_versions: set[str] = set()
-    for sample in samples:
+    for sample in export_samples:
         snapshot_key = f'{sample.scenario_id}:{sample.scenario_version}'
         scenario_snapshot_versions.add(snapshot_key)
         try:
@@ -696,12 +1177,28 @@ async def export_dataset(
                     'sha256': hashlib.sha256(snapshot_json.encode()).hexdigest(),
                 }
             )
+    source_provenance_verified = (
+        bool(source_document_ids)
+        and source_document_ids == set(source_documents)
+        and all(
+            document.group_id == sample.metadata.get('graph_scope')
+            for sample in export_samples
+            for reference in sample.evidence
+            if reference.document_id is not None
+            for document in [source_documents.get(reference.document_id)]
+            if document is not None
+        )
+    )
+    if not source_provenance_verified:
+        raise HTTPException(
+            status_code=422, detail='export source provenance bindings could not be verified'
+        )
     file_name = f'dataset.{extension}'
     manifest = new_export_manifest(
         actor=principal.subject,
         format=request.format,
         schema_version=schema_version,
-        sample_ids=[sample.sample_id for sample in samples],
+        sample_ids=[sample.sample_id for sample in export_samples],
         filters={
             'task_id': request.task_id,
             'format': request.format,
@@ -712,10 +1209,11 @@ async def export_dataset(
             'scenario_snapshot_version': request.scenario_snapshot_version,
             'coverage_units': request.coverage_units,
             'corpus_ids': request.corpus_ids,
+            'graph_scopes': request.graph_scopes,
         },
         graph_scopes={
             scope
-            for sample in samples
+            for sample in export_samples
             if isinstance((scope := sample.metadata.get('graph_scope')), str)
         },
         corpus_ids=corpus_ids,
@@ -726,39 +1224,64 @@ async def export_dataset(
             scenario_snapshot_hashes, key=lambda item: item['snapshot']
         ),
         template_versions=template_versions,
-        code_version=(os.getenv('BUSINESS_CODE_VERSION') or os.getenv('VCS_REF') or None),
+        code_version=code_version,
         validation={
             'passed': True,
             'approved_only': True,
-            'source_provenance_verified': True,
+            'source_provenance_verified': source_provenance_verified,
             'schema_validated': True,
         },
         file_name=file_name,
         media_type=media_type,
         content=content,
     )
-    export_repository.create(manifest, content)
-    business_repository.record_audit(
-        actor=principal.subject,
-        action='dataset_export_created',
-        object_ref=str(manifest.export_id),
-        method='POST',
-        status_code=200,
-    )
-    business_repository.record_audit(
-        actor=principal.subject,
-        action='dataset_export_downloaded',
-        object_ref=str(manifest.export_id),
-        method='POST',
-        status_code=200,
-    )
+
+    def before_persist() -> None:
+        for expected in export_samples:
+            current = repository.get(expected.sample_id)
+            if current is None or current.status is not DatasetStatus.APPROVED:
+                raise ValueError('dataset sample changed during export; retry export')
+            try:
+                validation_errors = _validate_export_sample_for_preview(current, request)
+            except ExportPreflightUnavailable as error:
+                raise ValueError(str(error)) from error
+            if validation_errors:
+                raise ValueError(validation_errors[0])
+            if current.model_dump() != expected.model_dump():
+                raise ValueError('dataset sample changed during export; retry export')
+            binding_errors = _export_sample_binding_errors(current, business_repository)
+            if binding_errors:
+                raise ValueError(binding_errors[0])
+            filter_errors = _sample_export_filter_errors(
+                current, request, principal, document_store
+            )
+            if filter_errors:
+                raise ValueError(filter_errors[0])
+            scope_errors = _sample_scope_errors(
+                current, principal, document_store, business_repository
+            )
+            if scope_errors:
+                raise ValueError(scope_errors[0])
+            relation_errors = _relation_review_errors(current, business_repository)
+            if relation_errors:
+                raise ValueError(relation_errors[0])
+        disabled_sources = disabled_export_sources(business_repository, source_document_ids)
+        if disabled_sources:
+            raise ValueError(
+                'disabled export source documents: ' + ', '.join(sorted(disabled_sources))
+            )
+
+    try:
+        stored_manifest = export_repository.create(manifest, content, before_persist=before_persist)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return Response(
         content=content,
         media_type=media_type,
         headers={
             'Content-Disposition': f'attachment; filename="{file_name}"',
             'X-Dataset-Schema-Version': schema_version,
-            'X-Dataset-Export-ID': str(manifest.export_id),
+            'X-Dataset-Export-ID': str(stored_manifest.export_id),
         },
     )
 
@@ -801,6 +1324,15 @@ async def download_dataset_export(
         raise HTTPException(status_code=404, detail='dataset export not found')
     manifest, content = stored
     _require_dataset_export_access(manifest, principal)
+    disabled_sources = disabled_export_sources(
+        business_repository, set(manifest.source_document_ids)
+    )
+    if disabled_sources:
+        raise HTTPException(
+            status_code=409,
+            detail='dataset export references disabled source documents: '
+            + ', '.join(sorted(disabled_sources)),
+        )
     now = utc_now()
     if manifest.revoked_at is not None:
         raise HTTPException(status_code=410, detail='dataset export has been revoked')
@@ -849,6 +1381,8 @@ async def revoke_dataset_export(
         raise HTTPException(status_code=404, detail='dataset export not found')
     manifest, _ = stored
     _require_dataset_export_access(manifest, principal)
+    if manifest.revoked_at is not None:
+        raise HTTPException(status_code=409, detail='dataset export is already revoked')
     try:
         revoked = export_repository.revoke(
             export_id, actor=principal.subject, reason=request.reason
@@ -857,13 +1391,6 @@ async def revoke_dataset_export(
         raise HTTPException(status_code=409, detail=str(error)) from error
     if revoked is None:
         raise HTTPException(status_code=404, detail='dataset export not found')
-    business_repository.record_audit(
-        actor=principal.subject,
-        action='dataset_export_revoked',
-        object_ref=str(export_id),
-        method='POST',
-        status_code=200,
-    )
     return revoked
 
 
@@ -905,13 +1432,15 @@ def _require_sample_scope(
     principal: BusinessPrincipal,
     document_store: DocumentStore,
     business_repository: BusinessRepositoryDep,
+    *,
+    verify_scenario: bool = True,
 ) -> None:
     graph_scope = sample.metadata.get('graph_scope')
     if not isinstance(graph_scope, str):
         raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
     require_graph_scope(principal, graph_scope)
     scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
-    if (
+    if verify_scenario and (
         scenario_references
         or sample.scenario_context
         or sample.metadata.get('scenario_evidence_version')
@@ -956,6 +1485,13 @@ def _require_sample_scope(
         document = document_store.get(evidence.document_id)
         if document is None or document.group_id != graph_scope:
             raise HTTPException(status_code=403, detail='sample source is outside its graph scope')
+        if any(
+            (getattr(evidence, field, '') or '') != (getattr(document, field, '') or '')
+            for field in EVIDENCE_DECLARATION_FIELDS
+        ):
+            raise HTTPException(
+                status_code=403, detail='sample source declarations do not match its document'
+            )
         if not principal.can_access_all_scopes and (
             principal.corpus_ids is None or document.corpus_id not in principal.corpus_ids
         ):
@@ -1062,16 +1598,30 @@ async def _sample_visible(
     document_store: DocumentStore,
     business_repository: BusinessRepositoryDep,
     graphiti: ZepGraphitiDep,
+    *,
+    verify_scenario: bool = True,
 ) -> bool:
     try:
-        _require_sample_scope(sample, principal, document_store, business_repository)
+        _require_sample_scope(
+            sample,
+            principal,
+            document_store,
+            business_repository,
+            verify_scenario=verify_scenario,
+        )
         await _verify_graph_edges(sample, graphiti)
     except HTTPException:
         return False
     return bool(sample.evidence)
 
 
-def _set_preference_provenance(sample: DatasetSample) -> None:
+def _set_preference_provenance(
+    sample: DatasetSample,
+    *,
+    reviewer: str,
+    decided_at: str,
+    reason: str | None,
+) -> None:
     if sample.chosen is None or sample.rejected is None:
         raise DatasetValidationError('chosen and rejected must be selected together')
     if sample.chosen == sample.rejected or sample.rubric is None or not sample.completions:
@@ -1084,9 +1634,25 @@ def _set_preference_provenance(sample: DatasetSample) -> None:
         raise DatasetValidationError(
             'chosen and rejected must identify unique teacher-scored completions'
         )
+    completion_ids = [item.completion_id for item in sample.completions]
+    if len(completion_ids) != len(set(completion_ids)):
+        raise DatasetValidationError('teacher-scored completion identifiers must be distinct')
+    if chosen[0].completion_id == rejected[0].completion_id:
+        raise DatasetValidationError(
+            'chosen and rejected must identify distinct teacher-scored completions'
+        )
+    trimmed_reviewer = reviewer.strip()
+    trimmed_reason = reason.strip() if reason is not None else ''
+    if not trimmed_reviewer or not decided_at or not trimmed_reason:
+        raise DatasetValidationError(
+            'DPO preference selection requires a reviewer, decision time, and review reason'
+        )
     sample.metadata = {
         **sample.metadata,
         'preference_source': 'teacher_scored_candidates_human_selected',
         'chosen_completion_id': chosen[0].completion_id,
         'rejected_completion_id': rejected[0].completion_id,
+        'preference_reviewer': trimmed_reviewer,
+        'preference_decided_at': decided_at,
+        'preference_reason': trimmed_reason,
     }

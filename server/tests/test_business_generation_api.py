@@ -5,7 +5,7 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
@@ -15,6 +15,7 @@ from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
     GenerationProvenance,
+    GenerationStageProvenance,
     GrpoExporter,
     RewardScore,
     Rubric,
@@ -22,6 +23,7 @@ from business_core.datasets import (
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
@@ -30,10 +32,13 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
     DatasetSampleRepository,
+    GenerationModelParameters,
     GenerationRequest,
     GenerationService,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
+    _parse_questions,
+    _parse_score,
     _unique_questions,
     scenario_field_evidence,
 )
@@ -55,6 +60,7 @@ from graph_service.business.jobs_router import (
 )
 from graph_service.business.models import (
     ScenarioInstanceCreate,
+    ScenarioSnapshot,
     ScenarioTemplateCreate,
     TaskCreate,
     TaskStatus,
@@ -77,6 +83,30 @@ SOURCE_NODE_UUID = 'entity-alpha'
 TARGET_NODE_UUID = 'entity-beta'
 
 
+@pytest.fixture(autouse=True)
+def configured_code_version(monkeypatch):
+    monkeypatch.setenv('BUSINESS_CODE_VERSION', 'test-code-version')
+    monkeypatch.delenv('VCS_REF', raising=False)
+
+
+def _review_source_reference(**updates: Any) -> EvidenceRef:
+    values: dict[str, Any] = {
+        'kind': 'episode',
+        'source_id': EPISODE_ID,
+        'document_id': 'book-1',
+        'file_sha256': FILE_HASH,
+        'chunk_id': CHUNK_ID,
+        'chunk_sha256': CHUNK_HASH,
+        'page_start': 8,
+        'page_end': 8,
+        'parser_version': 'test-parser-v1',
+        'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
+        'enrichment_model_ids': (),
+    }
+    values.update(updates)
+    return EvidenceRef(**values)
+
+
 @pytest.mark.parametrize(
     ('status', 'is_current', 'expected'),
     [
@@ -88,19 +118,10 @@ TARGET_NODE_UUID = 'entity-beta'
     ],
 )
 def test_relation_review_requires_current_supporting_evidence(status, is_current, expected):
-    source = EvidenceRef(
-        kind='episode',
-        source_id=EPISODE_ID,
-        document_id='book-1',
-        file_sha256=FILE_HASH,
-        chunk_id=CHUNK_ID,
-        chunk_sha256=CHUNK_HASH,
-        page_start=8,
-        page_end=8,
-        parser_version='test-parser-v1',
-    )
+    source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
     relation_identity = {
+        'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
         'source_node_uuid': SOURCE_NODE_UUID,
@@ -109,6 +130,7 @@ def test_relation_review_requires_current_supporting_evidence(status, is_current
     review = (
         {
             'status': status,
+            'reviewer': 'test-reviewer',
             'evidence_sha256': (
                 relation_evidence_hash(fact, [source], **relation_identity)
                 if is_current
@@ -122,20 +144,32 @@ def test_relation_review_requires_current_supporting_evidence(status, is_current
     assert relation_review_blocks_evidence(fact, [source], review, **relation_identity) is expected
 
 
-def test_relation_review_fingerprint_binds_edge_type_and_endpoints():
-    source = EvidenceRef(
-        kind='episode',
-        source_id=EPISODE_ID,
-        document_id='book-1',
-        file_sha256=FILE_HASH,
-        chunk_id=CHUNK_ID,
-        chunk_sha256=CHUNK_HASH,
-        page_start=8,
-        page_end=8,
-        parser_version='test-parser-v1',
-    )
+@pytest.mark.parametrize('reviewer', [None, '', '   '])
+def test_relation_review_requires_human_reviewer(reviewer):
+    source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
     relation_identity = {
+        'graph_scope': 'books-graph',
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
+    review: dict[str, str] = {
+        'status': 'supported',
+        'evidence_sha256': relation_evidence_hash(fact, [source], **relation_identity),
+    }
+    if reviewer is not None:
+        review['reviewer'] = reviewer
+
+    assert relation_review_blocks_evidence(fact, [source], review, **relation_identity) is True
+
+
+def test_relation_review_fingerprint_binds_edge_type_endpoints_and_scope():
+    source = _review_source_reference()
+    fact = '实体甲与实体乙存在关系。'
+    relation_identity = {
+        'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
         'source_node_uuid': SOURCE_NODE_UUID,
@@ -143,6 +177,8 @@ def test_relation_review_fingerprint_binds_edge_type_and_endpoints():
     }
     fingerprint = relation_evidence_hash(fact, [source], **relation_identity)
     changed_identities = [
+        {**relation_identity, 'graph_scope': 'other-graph'},
+        {**relation_identity, 'edge_uuid': 'edge-2'},
         {**relation_identity, 'edge_name': 'supports'},
         {**relation_identity, 'source_node_uuid': 'entity-gamma'},
         {**relation_identity, 'target_node_uuid': 'entity-delta'},
@@ -153,9 +189,66 @@ def test_relation_review_fingerprint_binds_edge_type_and_endpoints():
         assert relation_review_blocks_evidence(
             fact,
             [source],
-            {'status': 'supported', 'evidence_sha256': fingerprint},
+            {
+                'status': 'supported',
+                'reviewer': 'test-reviewer',
+                'evidence_sha256': fingerprint,
+            },
             **changed_identity,
         )
+
+
+def test_relation_review_fingerprint_binds_fact_source_episode_and_fingerprints():
+    source = _review_source_reference()
+    fact = '实体甲与实体乙存在关系。'
+    relation_identity = {
+        'graph_scope': 'books-graph',
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
+    fingerprint = relation_evidence_hash(fact, [source], **relation_identity)
+    review = {
+        'status': 'supported',
+        'reviewer': 'test-reviewer',
+        'evidence_sha256': fingerprint,
+    }
+    changed_cases = [
+        ('forged fact', [source], relation_identity),
+        (
+            'changed source episode',
+            [_review_source_reference(source_id='episode-other')],
+            relation_identity,
+        ),
+        (
+            'changed document id',
+            [_review_source_reference(document_id='book-2')],
+            relation_identity,
+        ),
+        (
+            'changed document fingerprint',
+            [_review_source_reference(file_sha256='d' * 64)],
+            relation_identity,
+        ),
+        (
+            'changed chunk id',
+            [_review_source_reference(chunk_id='books:book-1:1')],
+            relation_identity,
+        ),
+        (
+            'changed chunk fingerprint',
+            [_review_source_reference(chunk_sha256='e' * 64)],
+            relation_identity,
+        ),
+    ]
+
+    for label, sources, identity in changed_cases:
+        candidate_fact = '伪造的关系事实。' if label == 'forged fact' else fact
+        assert relation_evidence_hash(candidate_fact, sources, **identity) != fingerprint, label
+        assert (
+            relation_review_blocks_evidence(candidate_fact, sources, review, **identity) is True
+        ), label
 
 
 def publish_template_for_test(repository: BusinessRepository, template) -> None:
@@ -173,8 +266,39 @@ def publish_template_for_test(repository: BusinessRepository, template) -> None:
     )
 
 
-def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads() -> None:
-    business_repository = BusinessRepository(':memory:')
+def create_snapshot_and_task(
+    repository: BusinessRepository, *, graph_scope: str = 'books-graph'
+) -> tuple[ScenarioSnapshot, Any]:
+    template = repository.create_template(
+        ScenarioTemplateCreate(
+            name='Scenario sample',
+            initial_situation={'area': 'training-area'},
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope=graph_scope,
+        )
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope=graph_scope,
+        )
+    )
+    return snapshot, task
+
+
+def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads(
+    tmp_path,
+) -> None:
+    business_repository = BusinessRepository(str(tmp_path / 'export-purge.db'))
     export_repository = DatasetExportRepository(business_repository)
     common = {
         'actor': 'exporter',
@@ -203,15 +327,17 @@ def test_dataset_export_repository_physically_purges_expired_and_revoked_payload
         }
     )
     revoked = fresh.model_copy(update={'export_id': uuid4()})
-    export_repository.create(fresh, b'fresh')
-    export_repository.create(expired, b'expired')
-    export_repository.create(revoked, b'revoked')
+    content = common['content']
+    export_repository.create(fresh, content)
+    export_repository.create(expired, content)
+    export_repository.create(revoked, content)
     export_repository.revoke(revoked.export_id, actor='admin', reason='撤回授权')
 
     assert export_repository.purge_expired() == 2
     assert export_repository.get(fresh.export_id) is not None
     assert export_repository.get(expired.export_id) is None
     assert export_repository.get(revoked.export_id) is None
+    business_repository.close()
 
 
 class FakeGraphiti:
@@ -348,6 +474,7 @@ def save_relation_review_for_test(
     edge_uuid: str = 'edge-1',
     fact: str = '实体甲与实体乙存在关系。',
     is_current: bool = True,
+    reviewer: str = 'test-reviewer',
 ) -> None:
     references = []
     for episode_id in graphiti.edge_episode_ids:
@@ -363,12 +490,13 @@ def save_relation_review_for_test(
         graph_scope='books-graph',
         edge_uuid=edge_uuid,
         status=status,
-        reviewer='test-reviewer',
+        reviewer=reviewer,
         note='Reviewed against the source snapshot.',
         evidence_sha256=(
             relation_evidence_hash(
                 fact,
                 references,
+                graph_scope='books-graph',
                 edge_uuid=edge_uuid,
                 edge_name=graphiti.edge_name,
                 source_node_uuid=graphiti.source_node_uuid,
@@ -381,38 +509,16 @@ def save_relation_review_for_test(
 
 
 @pytest.fixture
-def app_state():
-    repository = BusinessRepository(':memory:')
-    template = repository.create_template(
-        ScenarioTemplateCreate(
-            name='Scenario sample',
-            initial_situation={'area': 'training-area'},
-            forces=[{'unit': 'training-unit'}],
-        )
-    )
-    publish_template_for_test(repository, template)
-    snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(
-            template_id=template.template_id,
-            template_version=1,
-            graph_scope='books-graph',
-        )
-    )
-    task = repository.create_task(
-        TaskCreate(
-            task_type='dataset_generation',
-            scenario_id=snapshot.scenario_id,
-            scenario_snapshot_version=snapshot.snapshot_version,
-            graph_scope='books-graph',
-        )
-    )
+def app_state(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    snapshot, task = create_snapshot_and_task(repository)
     samples = DatasetSampleRepository(repository)
     yield repository, samples, snapshot, task
     repository.close()
 
 
-def test_dataset_sample_repository_initialization_does_not_commit_caller_transaction():
-    repository = BusinessRepository(':memory:')
+def test_dataset_sample_repository_initialization_does_not_commit_caller_transaction(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'sample-initialization.db'))
     try:
         repository._connection.execute('BEGIN IMMEDIATE')
 
@@ -424,8 +530,8 @@ def test_dataset_sample_repository_initialization_does_not_commit_caller_transac
         repository.close()
 
 
-def test_dataset_export_repository_initialization_does_not_commit_caller_transaction():
-    repository = BusinessRepository(':memory:')
+def test_dataset_export_repository_initialization_does_not_commit_caller_transaction(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'export-initialization.db'))
     try:
         repository._connection.execute('BEGIN IMMEDIATE')
 
@@ -451,6 +557,60 @@ def generation_request(snapshot) -> GenerationRequest:
     )
 
 
+def test_generation_request_requires_templates_according_to_include_think(app_state):
+    _, _, snapshot, _ = app_state
+    base = generation_request(snapshot).model_dump(mode='json')
+    omitted_think = {
+        key: value
+        for key, value in base.items()
+        if key not in {'think_template', 'think_template_version'}
+    }
+
+    with pytest.raises(ValidationError, match='think_template'):
+        GenerationRequest.model_validate(omitted_think)
+
+    for update in (
+        {'think_template': None},
+        {'think_template_version': None},
+        {'think_template': '   '},
+        {'think_template_version': '   '},
+        {'answer_template': None},
+        {'answer_template_version': None},
+        {'answer_template': '   '},
+        {'answer_template_version': '   '},
+    ):
+        with pytest.raises(ValidationError):
+            GenerationRequest.model_validate({**base, **update})
+
+    disabled_omitted = GenerationRequest.model_validate({**omitted_think, 'include_think': False})
+    assert disabled_omitted.include_think is False
+    assert disabled_omitted.think_template is None
+    assert disabled_omitted.think_template_version is None
+
+    disabled_legacy = GenerationRequest.model_validate(
+        {
+            **base,
+            'include_think': False,
+            'think_template': '旧版思维模板。',
+            'think_template_version': 'old-think-v1',
+        }
+    )
+    assert disabled_legacy.think_template == '旧版思维模板。'
+
+    for update in (
+        {'answer_template': None},
+        {'answer_template_version': None},
+        {'answer_template': '   '},
+        {'answer_template_version': '   '},
+        {'think_template': None},
+        {'think_template_version': None},
+        {'think_template': '   '},
+        {'think_template_version': '   '},
+    ):
+        with pytest.raises(ValidationError):
+            GenerationRequest.model_validate({**base, 'include_think': False, **update})
+
+
 def test_question_deduplication_normalizes_punctuation_and_compares_across_goals():
     unique, duplicate_count = _unique_questions(
         ['甲乙之间有什么关系？', '甲乙之间有什么关系。', '甲丙之间有什么关系？'],
@@ -459,6 +619,33 @@ def test_question_deduplication_normalizes_punctuation_and_compares_across_goals
 
     assert unique == ['甲丙之间有什么关系？']
     assert duplicate_count == 2
+
+
+def test_question_parser_requires_structured_json():
+    with pytest.raises(ValueError, match='invalid JSON'):
+        _parse_questions('问题一？\n问题二？')
+    with pytest.raises(ValueError, match='JSON array'):
+        _parse_questions('{"not_questions": []}')
+    with pytest.raises(ValueError, match='must be text'):
+        _parse_questions('[1]')
+
+    assert _parse_questions('[" 问题一？ ", "问题二？"]') == ['问题一？', '问题二？']
+    assert _parse_questions('{"questions": ["问题一？"]}') == ['问题一？']
+
+
+def test_score_parser_requires_exact_dimensions_and_non_empty_rationale():
+    assert _parse_score(
+        '{"dimensions":{"quality":0.8},"rationale":" supported "}', {'quality'}
+    ) == {'dimensions': {'quality': 0.8}, 'rationale': 'supported'}
+
+    for response in (
+        '{"dimensions":{},"rationale":"missing"}',
+        '{"dimensions":{"quality":0.8,"extra":0.2},"rationale":"extra"}',
+        '{"dimensions":{"quality":0.8},"rationale":"   "}',
+        '{"dimensions":{"quality":0.8}}',
+    ):
+        with pytest.raises(ValueError, match='teacher model'):
+            _parse_score(response, {'quality'})
 
 
 @pytest.mark.asyncio
@@ -503,6 +690,34 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert sample.provenance.generation_stages['think'].prompt_version.startswith('think-v1.')
     assert sample.provenance.generation_stages['answer'].prompt_version.startswith('answer-v1.')
     assert sample.provenance.graph_version.startswith('evidence-sha256:')
+    graph_references = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ]
+    expected_source_keys = [
+        f'{reference.kind}:{reference.source_id}' for reference in graph_references
+    ]
+    expected_source_sha256 = _evidence_sha256(graph_references)
+    assert sample.provenance.graph_version == f'evidence-sha256:{expected_source_sha256}'
+    assert sample.metadata['stage_sources_version'] == 'stage-sources.v1'
+    stage_sources = sample.metadata['stage_sources']
+    assert set(stage_sources) == {'question', 'think', 'answer'}
+    assert stage_sources['question']['prompt_version'] == 'question.v1'
+    assert stage_sources['question']['goal'] == '关系识别'
+    assert stage_sources['question']['budget'] == 1
+    assert stage_sources['question']['source_keys'] == expected_source_keys
+    assert stage_sources['question']['source_sha256'] == expected_source_sha256
+    assert stage_sources['think']['prompt_version'].startswith('think-v1.')
+    assert stage_sources['think']['source_keys'] == expected_source_keys
+    assert stage_sources['think']['source_sha256'] == expected_source_sha256
+    assert 'goal' not in stage_sources['think']
+    assert 'budget' not in stage_sources['think']
+    assert stage_sources['answer']['prompt_version'].startswith('answer-v1.')
+    assert stage_sources['answer']['source_keys'] == expected_source_keys
+    assert stage_sources['answer']['source_sha256'] == expected_source_sha256
+    serialized_stage_sources = json.dumps(stage_sources, ensure_ascii=False)
+    assert CHUNK_TEXT not in serialized_stage_sources
+    assert '实体甲与实体乙存在关系。' not in serialized_stage_sources
+    assert 'excerpt' not in serialized_stage_sources
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
     assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v1'
@@ -516,17 +731,367 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
 
 
 @pytest.mark.asyncio
+async def test_generation_without_think_skips_think_stage_and_provenance(app_state, monkeypatch):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '仅依据证据生成的回答。'])
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    task_statuses: list[TaskStatus] = []
+    original_update_task = repository.update_task
+
+    def record_update_task(task_id, status, progress, error=None):
+        task_statuses.append(status)
+        return original_update_task(task_id, status, progress, error)
+
+    monkeypatch.setattr(repository, 'update_task', record_update_task)
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        generation_parameters=GenerationModelParameters(temperature=0.7),
+    )
+    request = generation_request(snapshot).model_copy(update={'include_think': False})
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert len(prompts) == 2
+    assert all('按步骤整理证据依据。' not in prompt for prompt in prompts)
+    assert TaskStatus.THINK_GENERATION not in task_statuses
+    assert TaskStatus.ANSWER_GENERATION in task_statuses
+    assert sample is not None
+    assert sample.think is None
+    assert sample.metadata['include_think'] is False
+    assert sample.provenance.prompt_version.startswith('question.v1;answer.answer-v1.')
+    assert 'think' not in sample.provenance.prompt_version
+    stages = sample.provenance.generation_stages
+    assert set(stages) == {'question', 'answer'}
+    assert 'think' not in stages
+    assert stages['question'].model_id == 'test-model'
+    assert stages['question'].prompt_version == 'question.v1'
+    assert stages['question'].parameters == {'temperature': 0.7}
+    assert stages['answer'].model_id == 'test-model'
+    assert stages['answer'].prompt_version.startswith('answer-v1.')
+    assert stages['answer'].parameters == {'temperature': 0.7}
+    assert sample.metadata['stage_sources_version'] == 'stage-sources.v1'
+    stage_sources = sample.metadata['stage_sources']
+    assert set(stage_sources) == {'question', 'answer'}
+    assert stage_sources['question']['goal'] == '关系识别'
+    assert stage_sources['question']['budget'] == 1
+    graph_references = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ]
+    expected_source_keys = [
+        f'{reference.kind}:{reference.source_id}' for reference in graph_references
+    ]
+    expected_source_sha256 = _evidence_sha256(graph_references)
+    assert stage_sources['question']['source_keys'] == expected_source_keys
+    assert stage_sources['question']['source_sha256'] == expected_source_sha256
+    assert stage_sources['answer']['source_keys'] == expected_source_keys
+    assert stage_sources['answer']['source_sha256'] == expected_source_sha256
+    assert sample.provenance.graph_version == f'evidence-sha256:{expected_source_sha256}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('omit_think_template_fields', [True, False])
+async def test_generation_without_think_omitted_template_fields_are_not_used_or_persisted(
+    app_state, omit_think_template_fields
+):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '仅依据证据生成的回答。'])
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    unused_think_template = '旧版未使用的思维模板。'
+    unused_think_version = 'think-unused-v9'
+    payload = generation_request(snapshot).model_dump(mode='json')
+    payload['include_think'] = False
+    if omit_think_template_fields:
+        del payload['think_template']
+        del payload['think_template_version']
+    else:
+        payload.update(
+            {
+                'think_template': unused_think_template,
+                'think_template_version': unused_think_version,
+            }
+        )
+    request = GenerationRequest.model_validate(payload)
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert len(prompts) == 2
+    assert all(unused_think_template not in prompt for prompt in prompts)
+    assert sample.think is None
+    assert sample.metadata['include_think'] is False
+    assert 'think_template_version' not in sample.metadata
+    assert 'think_template_snapshot' not in sample.metadata
+    assert sample.metadata['answer_template_version'] == 'answer-v1'
+    assert sample.metadata['answer_template_snapshot'] == '按训练公文结构生成答案。'
+    assert set(sample.provenance.generation_stages) == {'question', 'answer'}
+    assert set(sample.metadata['stage_sources']) == {'question', 'answer'}
+    assert sample.provenance.prompt_version.startswith('question.v1;answer.answer-v1.')
+    serialized = json.dumps(sample.model_dump(mode='json'), ensure_ascii=False)
+    for unused in (
+        unused_think_template,
+        unused_think_version,
+        hashlib.sha256(unused_think_template.encode()).hexdigest(),
+    ):
+        assert unused not in serialized
+
+
+@pytest.mark.asyncio
+async def test_generation_copies_source_declarations_to_graph_edge_evidence(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    declarations = {
+        'author': 'Public Author',
+        'source_url': 'https://example.test/public-book',
+        'authorization_note': 'Approved for training data preparation.',
+        'usage_note': 'Internal evaluation only.',
+    }
+    base_get = document_store.get
+
+    def get_document_with_declarations(document_id):
+        document = base_get(document_id)
+        if document is None:
+            return None
+        return SimpleNamespace(**(vars(document) | declarations))
+
+    document_store.get = get_document_with_declarations
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["受证据支持的问题？"]', '依据图谱证据整理。', '形成回答。'])
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    graph_edge = next(reference for reference in sample.evidence if reference.kind == 'graph_edge')
+    episode = next(reference for reference in sample.evidence if reference.kind == 'episode')
+    for reference in (graph_edge, episode):
+        assert reference.author == declarations['author']
+        assert reference.source_url == declarations['source_url']
+        assert reference.authorization_note == declarations['authorization_note']
+        assert reference.usage_note == declarations['usage_note']
+
+
+@pytest.mark.asyncio
+async def test_generation_rejects_conflicting_question_and_answer_evidence_sources(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    base_get = document_store.get
+    current_author = 'First Author'
+
+    def get_document_with_variant(document_id):
+        document = base_get(document_id)
+        if document is None:
+            return None
+        return SimpleNamespace(**(vars(document) | {'author': current_author}))
+
+    document_store.get = get_document_with_variant
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["受证据支持的问题？"]', '依据图谱证据整理。', '形成回答。'])
+
+    async def llm_call(prompt: str) -> str:
+        nonlocal current_author
+        if '生成训练样本问题' in prompt:
+            current_author = 'Second Author'
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    with pytest.raises(ValueError, match='conflicting evidence'):
+        await service.generate(str(task.task_id), generation_request(snapshot))
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_generation_records_question_goal_budget_and_ordered_stage_sources_per_sample(
+    app_state,
+):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["目标甲问题一？", "目标甲问题二？"]',
+            '["目标乙问题？"]',
+            '分析甲一。',
+            '回答甲一。',
+            '分析甲二。',
+            '回答甲二。',
+            '分析乙。',
+            '回答乙。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'coverage_goals': ['目标甲', '目标乙'], 'question_count': 3}
+    )
+
+    result = await service.generate(str(task.task_id), request)
+    samples_by_question = {
+        sample.question: sample for sample in samples.list(task_id=str(task.task_id))
+    }
+
+    assert result.question_count == 3
+    assert samples_by_question['目标甲问题一？'].metadata['stage_sources']['question'] == {
+        'prompt_version': 'question.v1',
+        'source_keys': ['graph_edge:edge-1', f'episode:{EPISODE_ID}'],
+        'source_sha256': _evidence_sha256(
+            [
+                reference
+                for reference in samples_by_question['目标甲问题一？'].evidence
+                if reference.kind != 'scenario_field'
+            ]
+        ),
+        'goal': '目标甲',
+        'budget': 2,
+    }
+    assert (
+        samples_by_question['目标甲问题二？'].metadata['stage_sources']['question']['budget'] == 2
+    )
+    assert (
+        samples_by_question['目标乙问题？'].metadata['stage_sources']['question']['goal']
+        == '目标乙'
+    )
+    assert samples_by_question['目标乙问题？'].metadata['stage_sources']['question']['budget'] == 1
+    for sample in samples_by_question.values():
+        graph_references = [
+            reference for reference in sample.evidence if reference.kind != 'scenario_field'
+        ]
+        expected_source_keys = [
+            f'{reference.kind}:{reference.source_id}' for reference in graph_references
+        ]
+        expected_source_sha256 = _evidence_sha256(graph_references)
+        stage_sources = sample.metadata['stage_sources']
+        assert stage_sources['question']['source_keys'] == expected_source_keys
+        assert stage_sources['question']['source_sha256'] == expected_source_sha256
+        assert stage_sources['answer']['source_keys'] == expected_source_keys
+        assert stage_sources['answer']['source_sha256'] == expected_source_sha256
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('status', 'is_current'),
+    ('include_think', 'outputs', 'message'),
     [
-        (None, True),
-        ('unsupported', True),
-        ('partially_supported', True),
-        ('unsupported', False),
-        ('supported', False),
+        (True, ['["问题？"]', '   '], 'think-generation model returned empty content'),
+        (
+            True,
+            ['["问题？"]', '分析内容。', '   '],
+            'answer-generation model returned empty content',
+        ),
+        (False, ['["问题？"]', '   '], 'answer-generation model returned empty content'),
     ],
 )
-async def test_generation_requires_current_supported_graph_review(app_state, status, is_current):
+async def test_generation_rejects_empty_enabled_content(app_state, include_think, outputs, message):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    responses = iter(outputs)
+
+    async def llm_call(_: str) -> str:
+        return next(responses)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(update={'include_think': include_think})
+
+    with pytest.raises(ValueError, match=message):
+        await service.generate(str(task.task_id), request)
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status', 'is_current', 'reviewer'),
+    [
+        (None, True, 'test-reviewer'),
+        ('unsupported', True, 'test-reviewer'),
+        ('partially_supported', True, 'test-reviewer'),
+        ('unsupported', False, 'test-reviewer'),
+        ('supported', False, 'test-reviewer'),
+        ('supported', True, ''),
+        ('supported', True, '   '),
+    ],
+)
+async def test_generation_requires_current_supported_graph_review(
+    app_state, status, is_current, reviewer
+):
     repository, samples, snapshot, task = app_state
     document_store = FakeDocumentStore()
     if status is not None:
@@ -536,6 +1101,7 @@ async def test_generation_requires_current_supported_graph_review(app_state, sta
             document_store,
             status=status,
             is_current=is_current,
+            reviewer=reviewer,
         )
     service = GenerationService(
         business_repository=repository,
@@ -563,6 +1129,7 @@ async def test_retrieval_loads_missing_episode_sources_for_cross_document_relati
     repository, samples, _, _ = app_state
     first_store = FakeDocumentStore()
     first_document = first_store.get('book-1')
+    assert first_document is not None
     first_chunk = first_document.chunks[0]
     second_text = '第二本书也记载了实体甲与实体乙之间的关系。'
     second_chunk_id = 'books:book-2:0'
@@ -603,7 +1170,11 @@ async def test_retrieval_loads_missing_episode_sources_for_cross_document_relati
     )
     document_store = first_store
     documents = {'book-1': first_document, 'book-2': second_document}
-    document_store.get = documents.get
+
+    def get_document(document_id: str) -> SimpleNamespace | None:
+        return documents.get(document_id)
+
+    document_store.get = get_document
     graphiti = FakeGraphiti()
     graphiti.edge_episode_ids = [EPISODE_ID, second_episode_id]
     if include_supplemental_episode:
@@ -1033,6 +1604,33 @@ async def test_generation_reports_candidate_edges_without_claiming_they_were_cov
     assert result.coverage[0].uncovered_coverage_unit_ids == ['graph_edge:edge-1']
     sample = samples.list(task_id=str(task.task_id))[0]
     assert sample.coverage_units == ['关系识别', 'graph_edge:edge-2']
+    assert [
+        (reference.kind, reference.source_id)
+        for reference in sample.evidence
+        if reference.kind != 'scenario_field'
+    ] == [
+        ('graph_edge', 'edge-1'),
+        ('episode', EPISODE_ID),
+        ('graph_edge', 'edge-2'),
+    ]
+    graph_references = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ]
+    expected_source_sha256 = _evidence_sha256(graph_references)
+    assert sample.provenance.graph_version == f'evidence-sha256:{expected_source_sha256}'
+    stage_sources = sample.metadata['stage_sources']
+    assert stage_sources['question']['source_keys'] == [
+        'graph_edge:edge-1',
+        f'episode:{EPISODE_ID}',
+    ]
+    assert stage_sources['think']['source_keys'] == [
+        'graph_edge:edge-2',
+        f'episode:{EPISODE_ID}',
+    ]
+    assert stage_sources['answer']['source_keys'] == [
+        'graph_edge:edge-2',
+        f'episode:{EPISODE_ID}',
+    ]
 
 
 @pytest.mark.asyncio
@@ -1144,9 +1742,9 @@ async def _unexpected_llm_call(_: str) -> str:
 
 
 @pytest.fixture
-def api_app(app_state, monkeypatch):
+def api_app(app_state, monkeypatch, tmp_path):
     repository, samples, _, _ = app_state
-    queue = SQLiteJobQueue(':memory:')
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     api = FastAPI()
     api.state.job_queue = queue
     api.include_router(router)
@@ -1202,6 +1800,28 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_generation_endpoint_accepts_disabled_think_without_template_fields(
+    client, app_state, api_app
+):
+    _, _, snapshot, task = app_state
+    payload = generation_request(snapshot).model_dump(mode='json')
+    payload['include_think'] = False
+    del payload['think_template']
+    del payload['think_template_version']
+
+    response = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate',
+        json=payload,
+    )
+
+    assert response.status_code == 202, response.text
+    queued = api_app.state.job_queue.get(response.json()['job_id'])
+    assert queued.payload['request']['include_think'] is False
+    assert queued.payload['request']['think_template'] is None
+    assert queued.payload['request']['think_template_version'] is None
 
 
 @pytest.mark.asyncio
@@ -1314,20 +1934,35 @@ async def test_job_list_scans_past_other_scopes_to_fill_requested_page(client, a
 
 
 @pytest.mark.asyncio
-async def test_generation_idempotency_key_is_optional_and_respected(client, app_state):
+async def test_generation_idempotency_and_active_task_conflict(client, app_state, api_app):
     _, _, snapshot, task = app_state
     body = generation_request(snapshot).model_dump(mode='json')
-    headers = {'Idempotency-Key': 'generation-request-1'}
-
-    first = await client.post(f'/api/v1/tasks/{task.task_id}/generate', json=body, headers=headers)
-    repeated = await client.post(
-        f'/api/v1/tasks/{task.task_id}/generate', json=body, headers=headers
+    changed_body = (
+        generation_request(snapshot)
+        .model_copy(update={'question_count': 2})
+        .model_dump(mode='json')
     )
-    new_request = await client.post(f'/api/v1/tasks/{task.task_id}/generate', json=body)
+    headers = {'Idempotency-Key': 'generation-request-1'}
+    url = f'/api/v1/tasks/{task.task_id}/generate'
 
-    assert first.status_code == repeated.status_code == new_request.status_code == 202
-    assert first.json()['job_id'] == repeated.json()['job_id']
-    assert new_request.json()['job_id'] != first.json()['job_id']
+    first = await client.post(url, json=body, headers=headers)
+    repeated = await client.post(url, json=body, headers=headers)
+    replay_without_key = await client.post(url, json=body)
+    changed_without_key = await client.post(url, json=changed_body)
+    changed_same_key = await client.post(url, json=changed_body, headers=headers)
+
+    assert first.status_code == repeated.status_code == 202
+    assert replay_without_key.status_code == 202
+    job_id = first.json()['job_id']
+    assert repeated.json()['job_id'] == job_id
+    assert replay_without_key.json()['job_id'] == job_id
+    assert changed_without_key.status_code == 409
+    conflict = changed_without_key.json()['detail']
+    assert conflict['active_job_id'] == job_id
+    assert 'already active' in conflict['message']
+    assert changed_same_key.status_code == 409
+    assert 'idempotency key' in changed_same_key.json()['detail']
+    assert len(api_app.state.job_queue.list_jobs()) == 1
 
 
 @pytest.mark.asyncio
@@ -1335,11 +1970,8 @@ async def test_generation_and_sample_access_require_an_assigned_graph_scope(
     client, app_state, api_app, monkeypatch
 ):
     _, samples, snapshot, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
-        update={
-            'status': DatasetStatus.NEEDS_REVIEW,
-            'metadata': {'graph_scope': 'books-graph'},
-        }
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
     api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
@@ -1384,7 +2016,11 @@ async def test_read_only_users_can_read_only_approved_samples(client, app_state,
     score = await client.post(
         f'/api/v1/samples/{approved.sample_id}/score',
         json={
-            'rubric': {'version': 'v1', 'dimensions': {'evidence': 'Evidence quality'}},
+            'rubric': {
+                'version': 'v1',
+                'dimensions': {'evidence': 'Evidence quality'},
+                'weights': {'evidence': 1.0},
+            },
             'candidates': [{'completion_id': 'candidate', 'answer': 'A supported answer'}],
         },
     )
@@ -1406,8 +2042,8 @@ async def test_read_only_users_can_read_only_approved_samples(client, app_state,
 
 @pytest.mark.asyncio
 async def test_samples_and_exports_require_corpus_access(client, app_state, api_app):
-    _, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id))
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
     samples.create_many([sample])
 
     class RestrictedDocumentStore(FakeDocumentStore):
@@ -1597,6 +2233,7 @@ async def test_legacy_graph_evidence_cannot_be_approved_without_relation_identit
         evidence_sha256=relation_evidence_hash(
             relation.excerpt,
             [source],
+            graph_scope='books-graph',
             edge_uuid=relation.source_id,
             edge_name=EDGE_NAME,
             source_node_uuid=SOURCE_NODE_UUID,
@@ -1631,8 +2268,8 @@ async def test_sample_access_rejects_scenario_context_outside_snapshot(client, a
 
 @pytest.mark.asyncio
 async def test_review_rejects_preferences_without_teacher_scored_candidates(client, app_state):
-    _, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
@@ -1643,6 +2280,7 @@ async def test_review_rejects_preferences_without_teacher_scored_candidates(clie
             'status': DatasetStatus.APPROVED.value,
             'chosen': 'unverified preferred answer',
             'rejected': 'unverified rejected answer',
+            'reason': '人工偏好选择',
         },
     )
 
@@ -1655,8 +2293,8 @@ async def test_review_rejects_preferences_without_teacher_scored_candidates(clie
 
 @pytest.mark.asyncio
 async def test_rejected_review_requires_reason_persists_reason_and_audits(client, app_state):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     save_supported_reviews_for_sample(repository, sample)
@@ -1702,8 +2340,8 @@ async def test_rejected_review_requires_reason_persists_reason_and_audits(client
 async def test_review_and_audit_roll_back_together_when_audit_write_fails(
     client, app_state, monkeypatch
 ):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
@@ -1733,15 +2371,23 @@ async def test_review_and_audit_roll_back_together_when_audit_write_fails(
     )
 
 
+def _evidence_sha256(evidence: list[EvidenceRef]) -> str:
+    payload = json.dumps(
+        [reference.model_dump(mode='json') for reference in evidence],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def approved_sample(
     task_id: str,
     *,
+    snapshot: ScenarioSnapshot,
     with_grpo: bool = False,
     with_dpo: bool = False,
-    snapshot=None,
-):
-    scenario_id = str(snapshot.scenario_id) if snapshot else 'scenario-1'
-    scenario_version = str(snapshot.snapshot_version) if snapshot else '1'
+) -> DatasetSample:
     episode_reference = EvidenceRef(
         kind='episode',
         source_id=EPISODE_ID,
@@ -1779,82 +2425,119 @@ def approved_sample(
         ),
         episode_reference,
     ]
-    if snapshot:
-        evidence.extend(scenario_field_evidence(snapshot))
-    metadata = {'graph_scope': 'books-graph'}
-    if snapshot:
-        metadata['scenario_evidence_version'] = 'snapshot-fields.v1'
+    evidence.extend(scenario_field_evidence(snapshot))
+    rubric = (
+        Rubric(
+            version='rubric-v1',
+            dimensions={'evidence': '证据一致性', 'format': '格式合规'},
+            weights={'evidence': 0.75, 'format': 0.25},
+            minimum_score=0.5,
+        )
+        if with_grpo or with_dpo
+        else None
+    )
+    completions = (
+        [
+            CandidateCompletion(
+                completion_id='completion-1',
+                answer='较好答案',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'evidence': 0.92, 'format': 0.84},
+                    rationale='证据支持充分且格式完整。',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+            CandidateCompletion(
+                completion_id='completion-2',
+                answer='较差答案',
+                reward=RewardScore(
+                    total=0.3,
+                    dimensions={'evidence': 0.32, 'format': 0.24},
+                    rationale='证据支持不足且格式不完整。',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+        ]
+        if with_grpo or with_dpo
+        else []
+    )
+    metadata: dict[str, Any] = {
+        'graph_scope': snapshot.graph_scope,
+        'scenario_evidence_version': 'snapshot-fields.v1',
+    }
+    if with_grpo or with_dpo:
+        metadata['teacher_scoring'] = {
+            'actor': 'reviewer-1',
+            'model_id': 'teacher-v1',
+            'prompt_version': 'teacher-score.v1',
+            'rubric_version': 'rubric-v1',
+            'evidence_sha256': _evidence_sha256(evidence),
+            'scored_at': '2026-12-18T08:00:00+00:00',
+        }
+    if with_dpo:
+        metadata.update(
+            {
+                'preference_source': 'teacher_scored_candidates_human_selected',
+                'chosen_completion_id': 'completion-1',
+                'rejected_completion_id': 'completion-2',
+                'preference_reviewer': 'reviewer-1',
+                'preference_decided_at': '2026-12-18T09:00:00+00:00',
+                'preference_reason': '候选答案甲更符合图谱证据。',
+            }
+        )
+    generation_stages: dict[Literal['question', 'think', 'answer'], GenerationStageProvenance] = {
+        'question': GenerationStageProvenance(
+            model_id='test-model',
+            prompt_version='question.v1',
+            parameters={'temperature': 0.2},
+        ),
+        'think': GenerationStageProvenance(
+            model_id='test-model',
+            prompt_version='think.v1',
+            parameters={'temperature': 0.2},
+        ),
+        'answer': GenerationStageProvenance(
+            model_id='test-model',
+            prompt_version='answer.v1',
+            parameters={'temperature': 0.2},
+        ),
+    }
     return DatasetSample(
         sample_id=str(uuid4()),
         task_id=task_id,
-        scenario_id=scenario_id,
-        scenario_version=scenario_version,
+        scenario_id=str(snapshot.scenario_id),
+        scenario_version=str(snapshot.snapshot_version),
         question='模拟问题？',
         think='依据模板整理的分析。',
         answer='模拟训练答案。',
         instruction='基于证据回答',
-        scenario_context=(
-            json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True) if snapshot else ''
-        ),
+        scenario_context=json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True),
         evidence=evidence,
-        rubric=(
-            Rubric(version='rubric-v1', dimensions={'evidence': '证据一致性'})
-            if with_grpo or with_dpo
-            else None
-        ),
-        completions=(
-            [
-                CandidateCompletion(
-                    completion_id='completion-1',
-                    answer='较好答案',
-                    reward=RewardScore(total=0.9, reward_model_version='teacher-v1'),
-                ),
-                CandidateCompletion(
-                    completion_id='completion-2',
-                    answer='较差答案',
-                    reward=RewardScore(total=0.3, reward_model_version='teacher-v1'),
-                ),
-            ]
-            if with_dpo
-            else [
-                CandidateCompletion(
-                    completion_id='completion-1',
-                    answer='候选答案',
-                    reward=RewardScore(total=0.8, reward_model_version='teacher-v1'),
-                )
-            ]
-            if with_grpo
-            else []
-        ),
+        rubric=rubric,
+        completions=completions,
         chosen='较好答案' if with_dpo else None,
         rejected='较差答案' if with_dpo else None,
+        review_reason=('已比较两个教师评分候选答案并完成人工复核。' if with_dpo else None),
         status=DatasetStatus.APPROVED,
         provenance=GenerationProvenance(
-            graph_version='evidence-sha256:fixture',
-            scenario_snapshot_id=f'{scenario_id}:{scenario_version}',
+            graph_version=f'evidence-sha256:{_evidence_sha256(evidence)}',
+            scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
             model_id='test-model',
             prompt_version='question.v1;think.v1;answer.v1',
             generator_version='single-turn.v1',
-            schema_version='dataset.sample.v1',
+            schema_version='dataset.sample.v2',
+            generation_stages=generation_stages,
         ),
-        metadata={
-            **metadata,
-            **(
-                {
-                    'preference_source': 'teacher_scored_candidates_human_selected',
-                    'chosen_completion_id': 'completion-1',
-                    'rejected_completion_id': 'completion-2',
-                }
-                if with_dpo
-                else {}
-            ),
-        },
+        metadata=metadata,
     )
 
 
 def save_supported_reviews_for_sample(
     repository: BusinessRepository, sample: DatasetSample
 ) -> None:
+    graph_scope = sample.metadata.get('graph_scope')
+    assert isinstance(graph_scope, str) and graph_scope
     episodes = {
         reference.source_id: reference
         for reference in sample.evidence
@@ -1863,9 +2546,12 @@ def save_supported_reviews_for_sample(
     for relation in sample.evidence:
         if relation.kind != 'graph_edge':
             continue
+        assert relation.relation_name is not None
+        assert relation.source_node_uuid is not None
+        assert relation.target_node_uuid is not None
         sources = [episodes[source_id] for source_id in relation.episode_source_ids]
         repository.save_graph_relation_review(
-            graph_scope='books-graph',
+            graph_scope=graph_scope,
             edge_uuid=relation.source_id,
             status='supported',
             reviewer='test-reviewer',
@@ -1873,6 +2559,7 @@ def save_supported_reviews_for_sample(
             evidence_sha256=relation_evidence_hash(
                 relation.excerpt,
                 sources,
+                graph_scope=graph_scope,
                 edge_uuid=relation.source_id,
                 edge_name=relation.relation_name,
                 source_node_uuid=relation.source_node_uuid,
@@ -1885,8 +2572,8 @@ def save_supported_reviews_for_sample(
 async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
     client, app_state, monkeypatch
 ):
-    business_repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    business_repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     save_supported_reviews_for_sample(business_repository, sample)
@@ -1923,8 +2610,17 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
     scored = response.json()
     assert scored['status'] == DatasetStatus.NEEDS_REVIEW.value
     assert scored['rubric']['version'] == 'rubric-v2'
+    assert scored['rubric']['weights'] == {'evidence': 0.75, 'format': 0.25}
     assert scored['completions'][0]['reward']['total'] == pytest.approx(0.875)
     assert scored['completions'][1]['reward']['total'] == pytest.approx(0.525)
+    assert scored['completions'][0]['reward']['dimensions'] == {
+        'evidence': 0.9,
+        'format': 0.8,
+    }
+    assert scored['completions'][1]['reward']['dimensions'] == {
+        'evidence': 0.5,
+        'format': 0.6,
+    }
     assert scored['completions'][0]['reward']['reward_model_version'] == 'test-model'
     assert scored['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
     assert scored['metadata']['teacher_scoring']['model_id'] == 'test-model'
@@ -1949,31 +2645,61 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
             'status': DatasetStatus.APPROVED.value,
             'chosen': 'unscored answer',
             'rejected': '候选答案乙',
+            'reason': '人工核对候选答案',
         },
     )
     assert invalid_preference.status_code == 422
 
+    for missing_reason in (None, '', '   '):
+        review_payload: dict[str, Any] = {
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': '候选答案甲',
+            'rejected': '候选答案乙',
+        }
+        if missing_reason is not None:
+            review_payload['reason'] = missing_reason
+        unreviewed = await client.patch(
+            f'/api/v1/samples/{sample.sample_id}/review', json=review_payload
+        )
+        assert unreviewed.status_code == 422
+        restored = samples.get(sample.sample_id)
+        assert restored is not None
+        assert restored.status is DatasetStatus.NEEDS_REVIEW
+        assert restored.chosen is None
+        assert restored.metadata.get('preference_reason') is None
+
+    reason = '候选答案甲更符合证据且格式完整。'
     approved = await client.patch(
         f'/api/v1/samples/{sample.sample_id}/review',
         json={
             'status': DatasetStatus.APPROVED.value,
             'chosen': '候选答案甲',
             'rejected': '候选答案乙',
+            'reason': reason,
         },
     )
     assert approved.status_code == 200
-    assert (
-        approved.json()['metadata']['preference_source']
-        == 'teacher_scored_candidates_human_selected'
-    )
+    approved_payload = approved.json()
+    metadata = approved_payload['metadata']
+    assert metadata['preference_source'] == 'teacher_scored_candidates_human_selected'
+    assert metadata['chosen_completion_id'] == 'candidate-a'
+    assert metadata['rejected_completion_id'] == 'candidate-b'
+    assert metadata['preference_reviewer'] == 'reviewer-1'
+    assert metadata['preference_reason'] == reason
+    assert datetime.fromisoformat(metadata['preference_decided_at']).tzinfo is not None
+    assert approved_payload['rubric']['weights'] == {'evidence': 0.75, 'format': 0.25}
+    assert approved_payload['completions'][0]['reward']['dimensions'] == {
+        'evidence': 0.9,
+        'format': 0.8,
+    }
 
 
 @pytest.mark.asyncio
 async def test_teacher_scoring_rejects_out_of_range_scores_without_persisting(
     client, app_state, monkeypatch
 ):
-    _, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
@@ -1986,7 +2712,11 @@ async def test_teacher_scoring_rejects_out_of_range_scores_without_persisting(
     response = await client.post(
         f'/api/v1/samples/{sample.sample_id}/score',
         json={
-            'rubric': {'version': 'rubric-v1', 'dimensions': {'quality': 'quality'}},
+            'rubric': {
+                'version': 'rubric-v1',
+                'dimensions': {'quality': 'quality'},
+                'weights': {'quality': 1.0},
+            },
             'candidates': [
                 {'completion_id': 'candidate-a', 'answer': 'answer a'},
                 {'completion_id': 'candidate-b', 'answer': 'answer b'},
@@ -2001,11 +2731,119 @@ async def test_teacher_scoring_rejects_out_of_range_scores_without_persisting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'output',
+    [
+        '{"dimensions":{"quality":0.8},"rationale":"   "}',
+        '{"dimensions":{"quality":0.8,"extra":0.2},"rationale":"supported"}',
+        '{"dimensions":{},"rationale":"supported"}',
+    ],
+)
+async def test_teacher_scoring_requires_exact_dimensions_and_rationale(
+    client, app_state, monkeypatch, output
+):
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    class FakeGenerator:
+        async def __call__(self, _: str) -> str:
+            return output
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+    response = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score',
+        json={
+            'rubric': {
+                'version': 'rubric-v1',
+                'dimensions': {'quality': 'quality'},
+                'weights': {'quality': 1.0},
+            },
+            'candidates': [
+                {'completion_id': 'candidate-a', 'answer': 'answer a'},
+                {'completion_id': 'candidate-b', 'answer': 'answer b'},
+            ],
+        },
+    )
+
+    assert response.status_code == 422
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.completions == []
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_persists_normalized_effective_weights(
+    client, app_state, monkeypatch
+):
+    business_repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    save_supported_reviews_for_sample(business_repository, sample)
+    samples.create_many([sample])
+    outputs = iter(
+        [
+            '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"evidence aligned"}',
+            '{"dimensions":{"evidence":0.5,"format":0.6},"rationale":"partial support"}',
+            '{"dimensions":{"evidence":0.6,"format":0.4},"rationale":"balanced"}',
+            '{"dimensions":{"evidence":0.2,"format":0.0},"rationale":"weak"}',
+        ]
+    )
+
+    class FakeGenerator:
+        async def __call__(self, _: str) -> str:
+            return next(outputs)
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
+    weighted = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score',
+        json={
+            'rubric': {
+                'version': 'rubric-v2',
+                'dimensions': {'evidence': 'evidence fidelity', 'format': 'format compliance'},
+                'weights': {'evidence': 3.0, 'format': 1.0},
+            },
+            'candidates': [
+                {'completion_id': 'candidate-a', 'answer': '候选答案甲'},
+                {'completion_id': 'candidate-b', 'answer': '候选答案乙'},
+            ],
+        },
+    )
+    uniform = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score',
+        json={
+            'rubric': {
+                'version': 'rubric-v3',
+                'dimensions': {'evidence': 'evidence fidelity', 'format': 'format compliance'},
+            },
+            'candidates': [
+                {'completion_id': 'candidate-a', 'answer': '候选答案甲'},
+                {'completion_id': 'candidate-b', 'answer': '候选答案乙'},
+            ],
+        },
+    )
+
+    assert weighted.status_code == 200, weighted.text
+    weighted_payload = weighted.json()
+    assert weighted_payload['rubric']['weights'] == {'evidence': 0.75, 'format': 0.25}
+    assert weighted_payload['completions'][0]['reward']['total'] == pytest.approx(0.875)
+    assert weighted_payload['completions'][1]['reward']['total'] == pytest.approx(0.525)
+    assert uniform.status_code == 200, uniform.text
+    uniform_payload = uniform.json()
+    assert uniform_payload['rubric']['weights'] == {'evidence': 0.5, 'format': 0.5}
+    assert uniform_payload['completions'][0]['reward']['total'] == pytest.approx(0.5)
+    assert uniform_payload['completions'][1]['reward']['total'] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
 async def test_concurrent_review_cannot_be_overwritten_by_stale_teacher_score(
     client, app_state, monkeypatch
 ):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     save_supported_reviews_for_sample(repository, sample)
@@ -2038,7 +2876,11 @@ async def test_concurrent_review_cannot_be_overwritten_by_stale_teacher_score(
     scored = await client.post(
         f'/api/v1/samples/{sample.sample_id}/score',
         json={
-            'rubric': {'version': 'rubric-v1', 'dimensions': {'quality': 'quality'}},
+            'rubric': {
+                'version': 'rubric-v1',
+                'dimensions': {'quality': 'quality'},
+                'weights': {'quality': 1.0},
+            },
             'candidates': [
                 {'completion_id': 'candidate-a', 'answer': 'answer a'},
                 {'completion_id': 'candidate-b', 'answer': 'answer b'},
@@ -2064,8 +2906,8 @@ async def test_concurrent_review_cannot_be_overwritten_by_stale_teacher_score(
 async def test_teacher_score_and_audit_roll_back_together_when_audit_write_fails(
     client, app_state, monkeypatch
 ):
-    business_repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    business_repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
@@ -2085,7 +2927,11 @@ async def test_teacher_score_and_audit_roll_back_together_when_audit_write_fails
     response = await client.post(
         f'/api/v1/samples/{sample.sample_id}/score',
         json={
-            'rubric': {'version': 'rubric-v1', 'dimensions': {'quality': 'quality'}},
+            'rubric': {
+                'version': 'rubric-v1',
+                'dimensions': {'quality': 'quality'},
+                'weights': {'quality': 1.0},
+            },
             'candidates': [
                 {'completion_id': 'candidate-a', 'answer': 'answer a'},
                 {'completion_id': 'candidate-b', 'answer': 'answer b'},
@@ -2108,8 +2954,8 @@ async def test_teacher_score_and_audit_roll_back_together_when_audit_write_fails
 
 @pytest.mark.asyncio
 async def test_review_cannot_overwrite_teacher_scores(client, app_state):
-    _, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id)).model_copy(
+    _, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([sample])
@@ -2118,7 +2964,11 @@ async def test_review_cannot_overwrite_teacher_scores(client, app_state):
         f'/api/v1/samples/{sample.sample_id}/review',
         json={
             'status': DatasetStatus.APPROVED.value,
-            'rubric': {'version': 'forged', 'dimensions': {'quality': 'forged'}},
+            'rubric': {
+                'version': 'forged',
+                'dimensions': {'quality': 'forged'},
+                'weights': {'quality': 1.0},
+            },
             'completions': [],
         },
     )
@@ -2133,8 +2983,9 @@ async def test_review_cannot_overwrite_teacher_scores(client, app_state):
 def test_dataset_samples_persist_across_repository_restart(tmp_path):
     database_path = tmp_path / 'business.db'
     repository = BusinessRepository(str(database_path))
+    snapshot, task = create_snapshot_and_task(repository)
     sample_repository = DatasetSampleRepository(repository)
-    sample = approved_sample('task-1')
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
     sample_repository.create_many([sample])
     repository.close()
 
@@ -2151,9 +3002,9 @@ def test_dataset_samples_persist_across_repository_restart(tmp_path):
 
 
 def test_interrupted_generation_recovers_saved_samples_and_fails_empty_tasks(app_state):
-    repository, samples, _, task = app_state
+    repository, samples, snapshot, task = app_state
     repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
-    saved = approved_sample(str(task.task_id)).model_copy(
+    saved = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
         update={'status': DatasetStatus.NEEDS_REVIEW}
     )
     samples.create_many([saved])
@@ -2177,8 +3028,8 @@ def test_interrupted_generation_recovers_saved_samples_and_fails_empty_tasks(app
 
 @pytest.mark.asyncio
 async def test_review_and_exports_only_include_approved_samples(client, app_state):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id))
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
     save_supported_reviews_for_sample(repository, sample)
     sample.status = DatasetStatus.NEEDS_REVIEW
     samples.create_many([sample])
@@ -2209,7 +3060,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     [
         ('alpaca', False, False, 'alpaca.single-turn.v3'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
-        ('grpo', True, False, 'grpo.parquet.v6'),
+        ('grpo', True, False, 'grpo.parquet.v7'),
         ('dpo', False, True, 'dpo.preference.v3'),
     ],
 )
@@ -2245,33 +3096,39 @@ async def test_export_preview_validates_all_formats_without_creating_exports(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('status', 'is_current'),
+    ('status', 'is_current', 'reviewer'),
     [
-        (None, True),
-        ('unsupported', True),
-        ('partially_supported', True),
-        ('unsupported', False),
-        ('supported', False),
+        (None, True, 'test-reviewer'),
+        ('unsupported', True, 'test-reviewer'),
+        ('partially_supported', True, 'test-reviewer'),
+        ('unsupported', False, 'test-reviewer'),
+        ('supported', False, 'test-reviewer'),
+        ('supported', True, ''),
+        ('supported', True, '   '),
     ],
 )
 async def test_export_preview_and_export_require_current_supported_graph_reviews(
-    client, app_state, status, is_current
+    client, app_state, status, is_current, reviewer
 ):
     repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot)
     source = next(reference for reference in sample.evidence if reference.kind == 'episode')
     relation = next(reference for reference in sample.evidence if reference.kind == 'graph_edge')
     if status is not None:
+        assert relation.relation_name is not None
+        assert relation.source_node_uuid is not None
+        assert relation.target_node_uuid is not None
         repository.save_graph_relation_review(
             graph_scope='books-graph',
             edge_uuid='edge-1',
             status=status,
-            reviewer='test-reviewer',
+            reviewer=reviewer,
             note='The source does not support this relation.',
             evidence_sha256=(
                 relation_evidence_hash(
                     relation.excerpt,
                     [source],
+                    graph_scope='books-graph',
                     edge_uuid=relation.source_id,
                     edge_name=relation.relation_name,
                     source_node_uuid=relation.source_node_uuid,
@@ -2398,6 +3255,152 @@ async def test_export_preview_does_not_disclose_samples_outside_accessible_scope
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('configured', [None, ' unknown '])
+async def test_export_requires_explicit_business_code_version(
+    client, app_state, monkeypatch, configured
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    monkeypatch.delenv('BUSINESS_CODE_VERSION', raising=False)
+    monkeypatch.delenv('VCS_REF', raising=False)
+    if configured is not None:
+        monkeypatch.setenv('BUSINESS_CODE_VERSION', configured)
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    exported = await client.post(
+        '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
+    )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['eligible_sample_count'] == 1
+    assert any('production code version' in warning for warning in preview.json()['warnings'])
+    assert exported.status_code == 422
+    assert 'production code version' in exported.json()['detail']
+    assert DatasetExportRepository(repository).list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'tamper',
+    ['missing_task', 'graph_scope_mismatch', 'snapshot_id', 'scenario_context'],
+)
+async def test_export_requires_persisted_task_matching_snapshot_and_scope(
+    client, app_state, tamper
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    if tamper == 'missing_task':
+        sample = sample.model_copy(update={'task_id': str(uuid4())})
+    elif tamper == 'graph_scope_mismatch':
+        repository._connection.execute(
+            'UPDATE dataset_tasks SET graph_scope = ? WHERE task_id = ?',
+            ('other-graph', str(task.task_id)),
+        )
+        repository._connection.commit()
+    elif tamper == 'snapshot_id':
+        sample = sample.model_copy(
+            update={
+                'provenance': sample.provenance.model_copy(
+                    update={'scenario_snapshot_id': f'{snapshot.scenario_id}:99'}
+                )
+            }
+        )
+    else:
+        sample = sample.model_copy(update={'scenario_context': '{"invented":"value"}'})
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    preview = await client.post('/api/v1/datasets/export/preview', json={'format': 'alpaca'})
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+
+    assert preview.status_code == 200, preview.text
+    payload = preview.json()
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 0
+    assert payload['invalid_sample_count'] == 1
+    assert payload['sample_issues'][0]['sample_id'] == sample.sample_id
+    assert payload['sample_issues'][0]['errors']
+    assert exported.status_code == 422
+    assert DatasetExportRepository(repository).list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('format_name', 'tamper'),
+    [
+        ('grpo', 'missing_weights'),
+        ('grpo', 'mismatched_reward_dimensions'),
+        ('dpo', 'missing_preference_reason'),
+        ('dpo', 'missing_teacher_scoring'),
+    ],
+)
+async def test_export_preview_rejects_incomplete_rubric_and_dpo_review_provenance(
+    client, app_state, format_name, tamper
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True, snapshot=snapshot)
+    if tamper == 'missing_weights':
+        assert sample.rubric is not None
+        sample = sample.model_copy(
+            update={'rubric': sample.rubric.model_copy(update={'weights': {}})}
+        )
+    elif tamper == 'mismatched_reward_dimensions':
+        assert sample.completions
+        sample = sample.model_copy(
+            update={
+                'completions': [
+                    completion.model_copy(
+                        update={
+                            'reward': completion.reward.model_copy(
+                                update={'dimensions': {'evidence': 0.9}}
+                            )
+                        }
+                    )
+                    for completion in sample.completions
+                ]
+            }
+        )
+    elif tamper == 'missing_preference_reason':
+        sample = sample.model_copy(
+            update={
+                'metadata': {
+                    key: value
+                    for key, value in sample.metadata.items()
+                    if key != 'preference_reason'
+                }
+            }
+        )
+    else:
+        sample = sample.model_copy(
+            update={
+                'metadata': {
+                    key: value for key, value in sample.metadata.items() if key != 'teacher_scoring'
+                }
+            }
+        )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': format_name, 'task_id': str(task.task_id)},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 0
+    assert payload['invalid_sample_count'] == 1
+    assert payload['sample_issues'][0]['sample_id'] == sample.sample_id
+    assert payload['sample_issues'][0]['errors']
+
+
+@pytest.mark.asyncio
 async def test_export_supports_sample_scenario_coverage_and_corpus_filters(client, app_state):
     repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
@@ -2467,11 +3470,17 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
             'document_id': 'book-1',
             'corpus_id': 'books',
             'graph_scope': 'books-graph',
+            'title': 'Public book',
+            'author': '',
+            'source_url': '',
+            'authorization_note': '',
+            'usage_note': '',
             'file_sha256': FILE_HASH,
             'parser_version': 'test-parser-v1',
             'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         }
     ]
+    assert manifest['code_version'] == 'test-code-version'
     assert manifest['scenario_snapshot_versions'] == [
         f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
     ]
@@ -2519,8 +3528,8 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
 
 @pytest.mark.asyncio
 async def test_export_can_be_revoked_and_download_is_denied(client, app_state, api_app):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id))
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
     save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
     exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
@@ -2545,8 +3554,8 @@ async def test_export_can_be_revoked_and_download_is_denied(client, app_state, a
 
 @pytest.mark.asyncio
 async def test_export_download_is_denied_after_manifest_expiry(client, app_state):
-    repository, samples, _, task = app_state
-    sample = approved_sample(str(task.task_id))
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
     save_supported_reviews_for_sample(repository, sample)
     samples.create_many([sample])
     exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
@@ -2582,6 +3591,11 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
         ref['field_path'] == scenario_ref.field_path and ref['source_title'] is None
         for ref in parquet_row['evidence_refs']
     )
+    assert parquet_row['rubric']['weights'] == {'evidence': 0.75, 'format': 0.25}
+    assert parquet_row['completions'][0]['reward']['dimensions'] == {
+        'evidence': 0.92,
+        'format': 0.84,
+    }
 
     grpo_export = await client.post(
         '/api/v1/datasets/export', json={'format': 'grpo', 'task_id': str(task.task_id)}
@@ -2591,7 +3605,15 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v6'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v7'
     assert grpo_export.content[:4] == b'PAR1'
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content
+    dpo_metadata = json.loads(dpo_export.content)['metadata']
+    assert dpo_metadata['preference_source'] == 'teacher_scored_candidates_human_selected'
+    assert dpo_metadata['chosen_completion_id'] == 'completion-1'
+    assert dpo_metadata['rejected_completion_id'] == 'completion-2'
+    assert dpo_metadata['preference_reviewer'] == 'reviewer-1'
+    assert dpo_metadata['preference_decided_at'] == '2026-12-18T09:00:00+00:00'
+    assert dpo_metadata['preference_reason'] == '候选答案甲更符合图谱证据。'
+    assert dpo_metadata['teacher_scoring']['rubric_version'] == 'rubric-v1'

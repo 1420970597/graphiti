@@ -33,6 +33,7 @@ LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
+STAGE_SOURCES_VERSION = 'stage-sources.v1'
 
 
 class GenerationModelParameters(BaseModel):
@@ -52,8 +53,8 @@ class GenerationRequest(BaseModel):
     scenario_snapshot_version: int = Field(ge=1)
     question_count: int = Field(default=1, ge=1, le=50)
     coverage_goals: list[str] = Field(default_factory=list, max_length=30)
-    think_template: str = Field(min_length=1, max_length=10_000)
-    think_template_version: str = Field(min_length=1, max_length=100)
+    think_template: str | None = Field(default=None, max_length=10_000)
+    think_template_version: str | None = Field(default=None, max_length=100)
     answer_template: str = Field(min_length=1, max_length=10_000)
     answer_template_version: str = Field(min_length=1, max_length=100)
     instruction: str = Field(default='', max_length=5_000)
@@ -66,6 +67,30 @@ class GenerationRequest(BaseModel):
         if len(goals) != len(set(goals)):
             raise ValueError('coverage goals must be unique')
         return goals
+
+    @model_validator(mode='after')
+    def validate_templates(self) -> GenerationRequest:
+        if not self.answer_template.strip():
+            raise ValueError('answer_template must not be blank')
+        if not self.answer_template_version.strip():
+            raise ValueError('answer_template_version must not be blank')
+        if self.include_think:
+            if self.think_template is None:
+                raise ValueError('think_template is required when include_think is enabled')
+            if not self.think_template.strip():
+                raise ValueError('think_template must not be blank')
+            if self.think_template_version is None:
+                raise ValueError('think_template_version is required when include_think is enabled')
+            if not self.think_template_version.strip():
+                raise ValueError('think_template_version must not be blank')
+        else:
+            if (self.think_template is None) != (self.think_template_version is None):
+                raise ValueError('think template and version must be supplied together')
+            if self.think_template is not None and not self.think_template.strip():
+                raise ValueError('think_template must not be blank')
+            if self.think_template_version is not None and not self.think_template_version.strip():
+                raise ValueError('think_template_version must not be blank')
+        return self
 
 
 class SampleReview(BaseModel):
@@ -143,6 +168,29 @@ class GenerationResult(BaseModel):
     coverage_exhaustive: Literal[False] = False
 
 
+def validate_stored_generation_result(
+    stored_result: Any,
+    *,
+    task_id: str,
+    sample_ids: list[str],
+) -> dict[str, Any]:
+    if not isinstance(stored_result, dict):
+        raise ValueError('stored generation result is invalid')
+    try:
+        recovered = GenerationResult.model_validate(stored_result)
+    except ValueError as error:
+        raise ValueError('stored generation result is invalid') from error
+    if recovered.task_id != task_id:
+        raise ValueError('stored generation result task id does not match the job')
+    if recovered.status != TaskStatus.REVIEW:
+        raise ValueError('stored generation result status must be review')
+    if recovered.question_count != len(recovered.sample_ids):
+        raise ValueError('stored generation result question_count does not match sample_ids')
+    if not sample_ids or sorted(recovered.sample_ids) != sorted(sample_ids):
+        raise ValueError('stored generation result sample ids do not match persisted samples')
+    return recovered.model_dump(mode='json')
+
+
 class ExportRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -154,8 +202,9 @@ class ExportRequest(BaseModel):
     scenario_snapshot_version: int | None = Field(default=None, ge=1)
     coverage_units: list[str] = Field(default_factory=list, max_length=100)
     corpus_ids: list[str] = Field(default_factory=list, max_length=100)
+    graph_scopes: list[str] = Field(default_factory=list, max_length=100)
 
-    @field_validator('sample_ids', 'coverage_units', 'corpus_ids')
+    @field_validator('sample_ids', 'coverage_units', 'corpus_ids', 'graph_scopes')
     @classmethod
     def normalize_filter_values(cls, value: list[str]) -> list[str]:
         normalized = [item.strip() for item in value if item.strip()]
@@ -204,16 +253,36 @@ class DatasetSampleRepository:
         *,
         job_id: str | None = None,
         lease_token: str | None = None,
+        result: GenerationResult | dict[str, Any] | None = None,
     ) -> None:
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
-        now = utc_now().isoformat()
+        if result is not None and (job_id is None or lease_token is None):
+            raise ValueError('generation result requires job_id and lease_token')
+        result_payload = (
+            result.model_dump(mode='json') if isinstance(result, GenerationResult) else result
+        )
+        result_json: str | None = None
+        if result_payload is not None:
+            if not isinstance(result_payload, dict):
+                raise ValueError('generation result must be a JSON object')
+            try:
+                result_json = json.dumps(
+                    result_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(',', ':'),
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as error:
+                raise ValueError('generation result must contain valid JSON data') from error
         self.connection.execute('BEGIN IMMEDIATE')
         try:
+            now = utc_now().isoformat()
             if job_id is not None and lease_token is not None:
                 row = self.connection.execute(
-                    'SELECT status, lease_token, lease_expires_at, cancellation_requested '
-                    'FROM business_jobs WHERE job_id = ?',
+                    'SELECT job_type, payload, status, lease_token, lease_expires_at, '
+                    'cancellation_requested FROM business_jobs WHERE job_id = ?',
                     (job_id,),
                 ).fetchone()
                 if row is not None and row['cancellation_requested']:
@@ -226,6 +295,32 @@ class DatasetSampleRepository:
                     or row['lease_expires_at'] <= now
                 ):
                     raise LeaseLostError('job execution lease was lost before sample persistence')
+                if row['job_type'] != 'dataset_generation':
+                    raise ValueError('job is not a dataset generation job')
+                try:
+                    job_payload = json.loads(row['payload'])
+                except (TypeError, ValueError) as error:
+                    raise ValueError('job payload is invalid') from error
+                job_task_id = job_payload.get('task_id') if isinstance(job_payload, dict) else None
+                if not isinstance(job_task_id, str) or not job_task_id:
+                    raise ValueError('job payload is missing task_id')
+                if any(sample.task_id != job_task_id for sample in samples):
+                    raise ValueError('samples task_id does not match the job task_id')
+                if result_payload is not None:
+                    if 'task_id' in result_payload and result_payload['task_id'] != job_task_id:
+                        raise ValueError('generation result task_id does not match the job task_id')
+                    if 'sample_ids' in result_payload:
+                        result_sample_ids = result_payload['sample_ids']
+                        if not isinstance(result_sample_ids, list) or any(
+                            not isinstance(sample_id, str) for sample_id in result_sample_ids
+                        ):
+                            raise ValueError('generation result sample_ids must be text')
+                        if sorted(result_sample_ids) != sorted(
+                            sample.sample_id for sample in samples
+                        ):
+                            raise ValueError(
+                                'generation result sample_ids do not match persisted samples'
+                            )
             self.connection.executemany(
                 'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
                 [
@@ -240,6 +335,13 @@ class DatasetSampleRepository:
                     for sample in samples
                 ],
             )
+            if result_payload is not None:
+                cursor = self.connection.execute(
+                    'UPDATE business_jobs SET result = ?, stage = ?, updated_at = ? WHERE job_id = ?',
+                    (result_json, 'review', now, job_id),
+                )
+                if cursor.rowcount != 1:
+                    raise LeaseLostError('job execution lease was lost before sample persistence')
             self.connection.commit()
         except BaseException:
             self.connection.rollback()
@@ -473,109 +575,167 @@ class GenerationService:
                 )
             if not accepted_questions:
                 raise ValueError('question-generation model returned no usable questions')
-            self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 35)
+            next_status = (
+                TaskStatus.THINK_GENERATION
+                if request.include_think
+                else TaskStatus.ANSWER_GENERATION
+            )
+            self.business_repository.update_task(task.task_id, next_status, 35)
 
             prepared: list[DatasetSample] = []
             evidence_count = 0
             supported_counts = dict.fromkeys(goals, 0)
             unsupported_counts = dict.fromkeys(goals, 0)
             covered_units_by_goal = {goal: set() for goal in goals}
+            stage_parameters = self.generation_parameters.model_dump(mode='json')
+            think_template: str | None = None
+            think_template_version: str | None = None
+            think_prompt_version: str | None = None
+            if request.include_think:
+                think_template, think_template_version = _enabled_think_template_values(request)
+                think_prompt_version = f'{think_template_version}.{_content_digest(think_template)}'
+            answer_prompt_version = (
+                f'{request.answer_template_version}.{_content_digest(request.answer_template)}'
+            )
             for goal in covered_goals:
                 for question in goal_questions[goal]:
                     self._check_cancelled()
-                    evidence = await self._retrieve(scope, question, limit=12)
-                    if not evidence:
+                    question_evidence = goal_evidence[goal]
+                    answer_evidence = await self._retrieve(scope, question, limit=12)
+                    if not answer_evidence:
                         unsupported_counts[goal] += 1
                         continue
-                    evidence_count += len(evidence)
-                    evidence_context = _evidence_context(evidence)
-                    think = await self.llm_call(
-                        _template_prompt(
-                            request.think_template, question, scenario_context, evidence_context
-                        )
-                    )
+                    evidence_count += len(answer_evidence)
+                    graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
+                    sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
+                    evidence_context = _evidence_context(answer_evidence)
+                    think = None
+                    if request.include_think:
+                        if think_template is None:
+                            raise ValueError(
+                                'think_template is required when include_think is enabled'
+                            )
+                        think = (
+                            await self.llm_call(
+                                _template_prompt(
+                                    think_template,
+                                    question,
+                                    scenario_context,
+                                    evidence_context,
+                                )
+                            )
+                        ).strip()
+                        if not think:
+                            raise ValueError('think-generation model returned empty content')
                     self._check_cancelled()
                     self.business_repository.update_task(
                         task.task_id, TaskStatus.ANSWER_GENERATION, 65
                     )
-                    answer = await self.llm_call(
-                        _template_prompt(
-                            request.answer_template,
-                            question,
-                            scenario_context,
-                            evidence_context,
-                            think=think,
+                    answer = (
+                        await self.llm_call(
+                            _template_prompt(
+                                request.answer_template,
+                                question,
+                                scenario_context,
+                                evidence_context,
+                                think=think,
+                            )
                         )
-                    )
-                    self._check_cancelled()
-                    answer = answer.strip()
+                    ).strip()
                     if not answer:
-                        continue
-                    sample_units = _coverage_units(scope, evidence)
+                        raise ValueError('answer-generation model returned empty content')
+                    self._check_cancelled()
+                    sample_units = _coverage_units(scope, answer_evidence)
                     sample_unit_ids = [unit.unit_id for unit in sample_units]
                     candidate_unit_ids = {unit.unit_id for unit in goal_units[goal]}
                     covered_units_by_goal[goal].update(
                         candidate_unit_ids.intersection(sample_unit_ids)
                     )
+                    prompt_version = f'{QUESTION_PROMPT_VERSION};'
+                    generation_stages: dict[
+                        Literal['question', 'think', 'answer'], GenerationStageProvenance
+                    ] = {
+                        'question': GenerationStageProvenance(
+                            model_id=self.model_id,
+                            prompt_version=QUESTION_PROMPT_VERSION,
+                            parameters=dict(stage_parameters),
+                        )
+                    }
+                    stage_sources: dict[str, dict[str, Any]] = {
+                        'question': _stage_source_record(
+                            question_evidence,
+                            prompt_version=QUESTION_PROMPT_VERSION,
+                            goal=goal,
+                            budget=budgets[goal],
+                        )
+                    }
+                    if request.include_think:
+                        if think_prompt_version is None:
+                            raise ValueError(
+                                'think_prompt_version is required when include_think is enabled'
+                            )
+                        prompt_version += f'think.{think_prompt_version};'
+                        generation_stages['think'] = GenerationStageProvenance(
+                            model_id=self.model_id,
+                            prompt_version=think_prompt_version,
+                            parameters=dict(stage_parameters),
+                        )
+                        stage_sources['think'] = _stage_source_record(
+                            answer_evidence,
+                            prompt_version=think_prompt_version,
+                        )
+                    prompt_version += f'answer.{answer_prompt_version}'
+                    generation_stages['answer'] = GenerationStageProvenance(
+                        model_id=self.model_id,
+                        prompt_version=answer_prompt_version,
+                        parameters=dict(stage_parameters),
+                    )
+                    stage_sources['answer'] = _stage_source_record(
+                        answer_evidence,
+                        prompt_version=answer_prompt_version,
+                    )
+                    sample_metadata: dict[str, Any] = {
+                        'include_think': request.include_think,
+                        'answer_template_version': request.answer_template_version,
+                        'coverage_goals': request.coverage_goals,
+                        'graph_scope': scope,
+                        'generated_at': utc_now().isoformat(),
+                        'scenario_evidence_version': 'snapshot-fields.v1',
+                        'stage_sources_version': STAGE_SOURCES_VERSION,
+                        'stage_sources': stage_sources,
+                        'answer_template_snapshot': request.answer_template,
+                    }
+                    if request.include_think:
+                        if think_template is None or think_template_version is None:
+                            raise ValueError(
+                                'think template and version are required when '
+                                'include_think is enabled'
+                            )
+                        sample_metadata['think_template_version'] = think_template_version
+                        sample_metadata['think_template_snapshot'] = think_template
                     sample = DatasetSample(
                         sample_id=str(uuid4()),
                         task_id=task_id,
                         scenario_id=str(snapshot.scenario_id),
                         scenario_version=str(snapshot.snapshot_version),
                         question=question,
-                        think=think.strip() if request.include_think else None,
+                        think=think,
                         answer=answer,
                         instruction=request.instruction,
                         scenario_context=scenario_context,
-                        evidence=[*evidence, *scenario_evidence],
+                        evidence=sample_evidence,
                         coverage_units=[goal, *sample_unit_ids],
                         status=DatasetStatus.NEEDS_REVIEW,
                         provenance=GenerationProvenance(
-                            graph_version=f'evidence-sha256:{_evidence_digest(evidence)}',
+                            graph_version=f'evidence-sha256:{_evidence_digest(graph_evidence)}',
                             scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
                             model_id=self.model_id,
-                            prompt_version=(
-                                f'{QUESTION_PROMPT_VERSION};think.{request.think_template_version}.'
-                                f'{_content_digest(request.think_template)};'
-                                f'answer.{request.answer_template_version}.'
-                                f'{_content_digest(request.answer_template)}'
-                            ),
+                            prompt_version=prompt_version,
                             generator_version=self.generator_version,
                             schema_version='dataset.sample.v2',
-                            generation_stages={
-                                'question': GenerationStageProvenance(
-                                    model_id=self.model_id,
-                                    prompt_version=QUESTION_PROMPT_VERSION,
-                                    parameters=self.generation_parameters.model_dump(mode='json'),
-                                ),
-                                'think': GenerationStageProvenance(
-                                    model_id=self.model_id,
-                                    prompt_version=(
-                                        f'{request.think_template_version}.'
-                                        f'{_content_digest(request.think_template)}'
-                                    ),
-                                    parameters=self.generation_parameters.model_dump(mode='json'),
-                                ),
-                                'answer': GenerationStageProvenance(
-                                    model_id=self.model_id,
-                                    prompt_version=(
-                                        f'{request.answer_template_version}.'
-                                        f'{_content_digest(request.answer_template)}'
-                                    ),
-                                    parameters=self.generation_parameters.model_dump(mode='json'),
-                                ),
-                            },
+                            generation_stages=generation_stages,
                         ),
-                        metadata={
-                            'think_template_version': request.think_template_version,
-                            'answer_template_version': request.answer_template_version,
-                            'coverage_goals': request.coverage_goals,
-                            'graph_scope': scope,
-                            'generated_at': utc_now().isoformat(),
-                            'scenario_evidence_version': 'snapshot-fields.v1',
-                            'think_template_snapshot': request.think_template,
-                            'answer_template_snapshot': request.answer_template,
-                        },
+                        metadata=sample_metadata,
                     )
                     prepared.append(sample)
                     supported_counts[goal] += 1
@@ -592,16 +752,6 @@ class GenerationService:
                 raise ValueError(
                     'no generated question had retrievable evidence and a usable answer'
                 )
-            self._check_cancelled()
-            self.sample_repository.create_many(
-                prepared, job_id=self.job_id, lease_token=self.job_lease_token
-            )
-            self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
-            self._progress(
-                'review',
-                95,
-                {'completed_samples': len(prepared), 'target_samples': request.question_count},
-            )
             coverage = [
                 CoverageResult(
                     goal=goal,
@@ -644,7 +794,7 @@ class GenerationService:
                 stop_reason = 'evidence_or_quality_filters'
             else:
                 stop_reason = 'model_returned_fewer_questions'
-            return GenerationResult(
+            result = GenerationResult(
                 task_id=task_id,
                 sample_ids=[sample.sample_id for sample in prepared],
                 status=TaskStatus.REVIEW,
@@ -673,6 +823,24 @@ class GenerationService:
                     'does not assert exhaustive graph coverage.'
                 ),
             )
+            self._check_cancelled()
+            self.sample_repository.create_many(
+                prepared,
+                job_id=self.job_id,
+                lease_token=self.job_lease_token,
+                result=(
+                    result.model_dump(mode='json')
+                    if self.job_id is not None and self.job_lease_token is not None
+                    else None
+                ),
+            )
+            self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+            self._progress(
+                'review',
+                95,
+                {'completed_samples': len(prepared), 'target_samples': request.question_count},
+            )
+            return result
         except Exception as error:
             current = self.business_repository.get_task(task.task_id)
             if (
@@ -750,6 +918,7 @@ class GenerationService:
                 edge.fact,
                 source_refs,
                 review,
+                graph_scope=group_id,
                 edge_uuid=edge.uuid,
                 edge_name=edge.name,
                 source_node_uuid=edge.source_node_uuid,
@@ -763,6 +932,10 @@ class GenerationService:
                     source_id=edge.uuid,
                     document_id=source.document_id,
                     source_title=source.source_title,
+                    author=source.author,
+                    source_url=source.source_url,
+                    authorization_note=source.authorization_note,
+                    usage_note=source.usage_note,
                     page_start=source.page_start,
                     page_end=source.page_end,
                     source_locators=source.source_locators,
@@ -822,6 +995,8 @@ class GenerationService:
         )
         if snapshot is None:
             raise ValueError('task must reference an existing scenario snapshot')
+        if snapshot.graph_scope != task.graph_scope:
+            raise ValueError('scenario snapshot graph scope must match task graph scope')
         return snapshot, task.graph_scope
 
 
@@ -835,24 +1010,35 @@ async def score_candidates(
     """Score candidates with the selected rubric and retain model/version provenance."""
     if sample.status in {DatasetStatus.APPROVED, DatasetStatus.REJECTED}:
         raise ValueError('approved or rejected samples cannot be rescored')
-    dimension_names = set(request.rubric.dimensions)
-    weights = request.rubric.weights or {
-        name: 1.0 / len(dimension_names) for name in dimension_names
-    }
+    dimension_names = list(request.rubric.dimensions)
+    expected_dimensions = set(dimension_names)
+    weights = request.rubric.weights or {name: 1.0 for name in dimension_names}
+    if set(weights) != expected_dimensions:
+        raise ValueError('rubric weights must match all rubric dimensions')
+    if any(not math.isfinite(weight) or weight < 0 for weight in weights.values()):
+        raise ValueError('rubric weights must be finite and non-negative')
     total_weight = sum(weights.values())
+    if not math.isfinite(total_weight) or total_weight <= 0:
+        raise ValueError('rubric weights must have a positive total')
+    normalized_weights = {name: weights[name] / total_weight for name in dimension_names}
+    completion_ids = [candidate.completion_id for candidate in request.candidates]
+    if len(completion_ids) != len(set(completion_ids)):
+        raise ValueError('completion_id values must be unique')
     scored: list[CandidateCompletion] = []
     for candidate in request.candidates:
         result = _parse_score(
-            await llm_call(_scoring_prompt(sample, request.rubric, candidate)), dimension_names
+            await llm_call(_scoring_prompt(sample, request.rubric, candidate)), expected_dimensions
         )
-        total = sum(result['dimensions'][name] * weights[name] for name in dimension_names)
+        total = sum(
+            result['dimensions'][name] * normalized_weights[name] for name in dimension_names
+        )
         scored.append(
             CandidateCompletion(
                 completion_id=candidate.completion_id,
                 answer=candidate.answer,
                 think=candidate.think,
                 reward=RewardScore(
-                    total=total / total_weight,
+                    total=total,
                     dimensions=result['dimensions'],
                     rationale=result['rationale'],
                     reward_model_version=reward_model_version,
@@ -860,7 +1046,12 @@ async def score_candidates(
             )
         )
     return sample.model_copy(
-        update={'rubric': request.rubric, 'completions': scored, 'chosen': None, 'rejected': None}
+        update={
+            'rubric': request.rubric.model_copy(update={'weights': normalized_weights}),
+            'completions': scored,
+            'chosen': None,
+            'rejected': None,
+        }
     )
 
 
@@ -919,11 +1110,11 @@ def _parse_score(response: str, dimensions: set[str]) -> dict[str, Any]:
     except json.JSONDecodeError as error:
         raise ValueError('teacher model returned invalid JSON') from error
     scores = parsed.get('dimensions') if isinstance(parsed, dict) else None
-    rationale = parsed.get('rationale', '') if isinstance(parsed, dict) else ''
+    rationale = parsed.get('rationale') if isinstance(parsed, dict) else None
     if not isinstance(scores, dict) or set(scores) != dimensions:
         raise ValueError('teacher model scores must match every rubric dimension')
-    if not isinstance(rationale, str):
-        raise ValueError('teacher model rationale must be text')
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ValueError('teacher model rationale must be non-empty text')
     normalized: dict[str, float] = {}
     for name, value in scores.items():
         if isinstance(value, bool) or not isinstance(value, int | float):
@@ -931,7 +1122,7 @@ def _parse_score(response: str, dimensions: set[str]) -> dict[str, Any]:
         if not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError('teacher model dimension scores must be between 0 and 1')
         normalized[name] = float(value)
-    return {'dimensions': normalized, 'rationale': rationale[:2_000]}
+    return {'dimensions': normalized, 'rationale': rationale.strip()[:2_000]}
 
 
 def _scenario_context(snapshot: ScenarioSnapshot) -> str:
@@ -985,6 +1176,12 @@ def _question_similarity(left: str, right: str) -> float:
     return len(left_pairs & right_pairs) / len(left_pairs | right_pairs)
 
 
+def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:
+    if request.think_template is None or request.think_template_version is None:
+        raise ValueError('think template and version are required when include_think is enabled')
+    return request.think_template, request.think_template_version
+
+
 def _template_prompt(
     template: str,
     question: str,
@@ -993,13 +1190,15 @@ def _template_prompt(
     *,
     think: str | None = None,
 ) -> str:
-    return (
+    prompt = (
         '输出内容用于离线训练数据制备。'
         '只能使用提供的证据与场景信息，不得补造事实。\n'
         f'模板版本内容：\n{template}\n问题：\n{question}\n'
-        f'场景信息：\n{scenario}\n图谱证据：\n{evidence}\n'
-        f'思维过程字段：\n{think or "(disabled for this prompt)"}'
+        f'场景信息：\n{scenario}\n图谱证据：\n{evidence}'
     )
+    if think is not None:
+        prompt += f'\n思维过程字段：\n{think}'
+    return prompt
 
 
 def _evidence_context(evidence: list[EvidenceRef]) -> str:
@@ -1018,6 +1217,47 @@ def _evidence_digest(evidence: list[EvidenceRef]) -> str:
         separators=(',', ':'),
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _source_key(reference: EvidenceRef) -> str:
+    return f'{reference.kind}:{reference.source_id}'
+
+
+def _merge_evidence_sources(*groups: list[EvidenceRef]) -> list[EvidenceRef]:
+    """Return an ordered union keyed by kind/source_id, rejecting conflicts."""
+    merged: list[EvidenceRef] = []
+    seen: dict[tuple[str, str], EvidenceRef] = {}
+    for group in groups:
+        for reference in group:
+            key = (reference.kind, reference.source_id)
+            existing = seen.get(key)
+            if existing is None:
+                seen[key] = reference
+                merged.append(reference)
+            elif existing != reference:
+                raise ValueError(
+                    f'conflicting evidence content for source {_source_key(reference)}'
+                )
+    return merged
+
+
+def _stage_source_record(
+    evidence: list[EvidenceRef],
+    *,
+    prompt_version: str,
+    goal: str | None = None,
+    budget: int | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        'prompt_version': prompt_version,
+        'source_keys': [_source_key(reference) for reference in evidence],
+        'source_sha256': _evidence_digest(evidence),
+    }
+    if goal is not None:
+        record['goal'] = goal
+    if budget is not None:
+        record['budget'] = budget
+    return record
 
 
 def _coverage_units(graph_scope: str, evidence: list[EvidenceRef]) -> list[CoverageUnit]:
@@ -1043,13 +1283,20 @@ def _parse_questions(response: str) -> list[str]:
     content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content, flags=re.IGNORECASE)
     try:
         parsed = json.loads(content)
-    except json.JSONDecodeError:
-        return [line.strip('- \t"') for line in content.splitlines() if line.strip()]
+    except json.JSONDecodeError as error:
+        raise ValueError('question-generation model returned invalid JSON') from error
     if isinstance(parsed, dict):
-        parsed = parsed.get('questions', [])
+        parsed = parsed.get('questions')
     if not isinstance(parsed, list):
-        return []
-    return [value.strip() for value in parsed if isinstance(value, str) and value.strip()]
+        raise ValueError('question-generation model must return a JSON array of questions')
+    questions: list[str] = []
+    for value in parsed:
+        if not isinstance(value, str):
+            raise ValueError('question-generation model questions must be text')
+        question = value.strip()
+        if question:
+            questions.append(question)
+    return questions
 
 
 def _safe_error(error: Exception) -> str:

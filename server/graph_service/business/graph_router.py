@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Query
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
-from graphiti_core.search.search_config import SearchScope
-from graphiti_core.search.search_config import SearchResults
+from graphiti_core.search.search_config import SearchResults, SearchScope
 from pydantic import BaseModel, Field, model_validator
 
 from graph_service.business.auth import (
@@ -25,6 +24,10 @@ from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
 router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_business_principal)])
+
+_EPISODE_LOOKUP_BATCH_SIZE = 64
+_EPISODE_LOOKUP_MAX_WINDOW_EDGES = 64
+_ENTITY_LOOKUP_BATCH_SIZE = 25
 
 
 class GraphEntity(BaseModel):
@@ -48,6 +51,10 @@ class GraphEvidence(BaseModel):
     chunking_strategy_version: str
     enrichment_model_ids: list[str] = Field(default_factory=list)
     ingest_job_id: str | None = None
+    author: str = ''
+    source_url: str = ''
+    authorization_note: str = ''
+    usage_note: str = ''
     excerpt: str
 
 
@@ -139,6 +146,126 @@ def _review_source_references(evidence: list[GraphEvidence]) -> list[EvidenceRef
     ]
 
 
+def _in_graph_scope(item: Any, graph_scope: str) -> bool:
+    return getattr(item, 'group_id', None) == graph_scope
+
+
+def _reference_text(reference: Any, field: str) -> str:
+    value = getattr(reference, field, '')
+    return value if isinstance(value, str) else ''
+
+
+def _graph_evidence(episode: Any, reference: Any) -> GraphEvidence:
+    ingest_job_id = (episode.episode_metadata or {}).get('ingest_job_id')
+    return GraphEvidence(
+        episode_id=episode.uuid,
+        document_id=reference.document_id,
+        chunk_id=reference.chunk_id,
+        file_sha256=reference.file_sha256,
+        chunk_sha256=reference.chunk_sha256,
+        source_title=reference.source_title,
+        page_start=reference.page_start,
+        page_end=reference.page_end,
+        source_locators=list(reference.source_locators),
+        parser_version=reference.parser_version,
+        chunking_strategy_version=reference.chunking_strategy_version,
+        enrichment_model_ids=list(reference.enrichment_model_ids),
+        ingest_job_id=ingest_job_id if isinstance(ingest_job_id, str) else None,
+        author=_reference_text(reference, 'author'),
+        source_url=_reference_text(reference, 'source_url'),
+        authorization_note=_reference_text(reference, 'authorization_note'),
+        usage_note=_reference_text(reference, 'usage_note'),
+        excerpt=reference.excerpt[:1_000],
+    )
+
+
+def _verified_graph_evidence(
+    episode: Any,
+    *,
+    document_store: DocumentStoreDep,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None,
+) -> GraphEvidence | None:
+    reference = verified_episode_reference(
+        episode,
+        document_store=document_store,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
+    if reference is None or reference.file_sha256 is None or reference.chunk_sha256 is None:
+        return None
+    return _graph_evidence(episode, reference)
+
+
+async def _load_episode_batch(
+    graphiti: ZepGraphiti,
+    episode_ids: list[str],
+    *,
+    graph_scope: str,
+    episode_cache: dict[str, GraphEvidence | None],
+    document_store: DocumentStoreDep,
+    allowed_corpus_ids: set[str] | None,
+) -> set[str]:
+    """Load one bounded episode batch and return ids newly resolved as unverified."""
+    if not episode_ids:
+        return set()
+    try:
+        episodes = await graphiti.nodes.episode.get_by_uuids(episode_ids, group_id=graph_scope)
+    except NodeNotFoundError:
+        episodes = []
+    requested_ids = set(episode_ids)
+    episodes_by_id = {
+        episode.uuid: episode
+        for episode in (episodes or [])
+        if getattr(episode, 'uuid', None) in requested_ids and _in_graph_scope(episode, graph_scope)
+    }
+    newly_unverified: set[str] = set()
+    for episode_id in episode_ids:
+        if episode_id in episode_cache:
+            continue
+        episode = episodes_by_id.get(episode_id)
+        source = (
+            _verified_graph_evidence(
+                episode,
+                document_store=document_store,
+                graph_scope=graph_scope,
+                allowed_corpus_ids=allowed_corpus_ids,
+            )
+            if episode is not None
+            else None
+        )
+        episode_cache[episode_id] = source
+        if source is None:
+            newly_unverified.add(episode_id)
+    return newly_unverified
+
+
+async def _load_entity_names(
+    graphiti: ZepGraphiti,
+    entity_ids: list[str],
+    *,
+    graph_scope: str,
+    known_names: dict[str, str],
+) -> None:
+    missing_ids = list(
+        dict.fromkeys(entity_id for entity_id in entity_ids if entity_id not in known_names)
+    )
+    for batch_start in range(0, len(missing_ids), _ENTITY_LOOKUP_BATCH_SIZE):
+        batch_ids = missing_ids[batch_start : batch_start + _ENTITY_LOOKUP_BATCH_SIZE]
+        try:
+            entities = await graphiti.nodes.entity.get_by_uuids(batch_ids, graph_scope)
+        except NodeNotFoundError:
+            continue
+        requested_ids = set(batch_ids)
+        for entity in entities or []:
+            entity_id = getattr(entity, 'uuid', None)
+            if entity_id not in requested_ids or not _in_graph_scope(entity, graph_scope):
+                continue
+            name = getattr(entity, 'name', None)
+            if isinstance(name, str):
+                known_names[entity_id] = name
+
+
 async def _search_verified_relations(
     *,
     graphiti: ZepGraphiti,
@@ -157,9 +284,11 @@ async def _search_verified_relations(
     int,
 ]:
     episode_cache: dict[str, GraphEvidence | None] = {}
+    allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
     result: SearchResults | None = None
     relations: list[GraphRelation] = []
     relation_fingerprints: dict[str, str] = {}
+    entity_names: dict[str, str] = {}
     unverified_source_count = 0
     visible_entity_ids: set[str] = set()
     candidate_limit_reached = False
@@ -174,97 +303,84 @@ async def _search_verified_relations(
             scope=[SearchScope.edges, SearchScope.nodes],
             limit=candidate_limit,
         )
-        entity_names = {node.uuid: node.name for node in result.nodes}
+        scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
+        scoped_nodes = [node for node in result.nodes if _in_graph_scope(node, graph_scope)]
+        entity_names = {node.uuid: node.name for node in scoped_nodes}
         relations = []
         relation_fingerprints = {}
         visible_entity_ids = set()
-        unverified_source_count = 0
-        scoped_edges = [edge for edge in result.edges if edge.group_id == graph_scope]
-        for edge in scoped_edges:
+        encountered_unverified_ids: set[str] = set()
+        edge_offset = 0
+        window_edges = min(max(limit - len(relations), 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+        while edge_offset < len(scoped_edges) and len(relations) < limit:
+            window_size = min(
+                window_edges,
+                _EPISODE_LOOKUP_MAX_WINDOW_EDGES,
+                len(scoped_edges) - edge_offset,
+            )
+            window = scoped_edges[edge_offset : edge_offset + window_size]
+            pending_ids: list[str] = []
+            pending_seen: set[str] = set()
+            for edge in window:
+                for episode_id in edge.episodes or []:
+                    if episode_id in episode_cache or episode_id in pending_seen:
+                        continue
+                    pending_seen.add(episode_id)
+                    pending_ids.append(episode_id)
+            for batch_start in range(0, len(pending_ids), _EPISODE_LOOKUP_BATCH_SIZE):
+                await _load_episode_batch(
+                    graphiti,
+                    pending_ids[batch_start : batch_start + _EPISODE_LOOKUP_BATCH_SIZE],
+                    graph_scope=graph_scope,
+                    episode_cache=episode_cache,
+                    document_store=document_store,
+                    allowed_corpus_ids=allowed_corpus_ids,
+                )
+            relations_before_window = len(relations)
+            for edge in window:
+                if len(relations) >= limit:
+                    break
+                episode_ids = edge.episodes or []
+                evidence: list[GraphEvidence] = []
+                for episode_id in episode_ids:
+                    source = episode_cache.get(episode_id)
+                    if source is None:
+                        encountered_unverified_ids.add(episode_id)
+                    else:
+                        evidence.append(source)
+                if not episode_ids or len(evidence) != len(episode_ids):
+                    continue
+                visible_entity_ids.update((edge.source_node_uuid, edge.target_node_uuid))
+                evidence_sha256 = relation_evidence_hash(
+                    edge.fact,
+                    _review_source_references(evidence),
+                    graph_scope=graph_scope,
+                    edge_uuid=edge.uuid,
+                    edge_name=edge.name,
+                    source_node_uuid=edge.source_node_uuid,
+                    target_node_uuid=edge.target_node_uuid,
+                )
+                relations.append(
+                    GraphRelation(
+                        uuid=edge.uuid,
+                        name=edge.name,
+                        fact=edge.fact[:20_000],
+                        source_node_uuid=edge.source_node_uuid,
+                        target_node_uuid=edge.target_node_uuid,
+                        evidence_sha256=evidence_sha256,
+                        evidence=evidence,
+                        fact_truncated=len(edge.fact) > 20_000,
+                    )
+                )
+                relation_fingerprints[edge.uuid] = evidence_sha256
+            edge_offset += len(window)
             if len(relations) >= limit:
                 break
-            episode_ids = edge.episodes or []
-            evidence: list[GraphEvidence] = []
-            for episode_id in episode_ids:
-                if episode_id not in episode_cache:
-                    try:
-                        episode = await graphiti.nodes.episode.get_by_uuid(episode_id, graph_scope)
-                    except NodeNotFoundError:
-                        episode_cache[episode_id] = None
-                    else:
-                        reference = verified_episode_reference(
-                            episode,
-                            document_store=document_store,
-                            graph_scope=graph_scope,
-                            allowed_corpus_ids=(
-                                None
-                                if principal.can_access_all_scopes
-                                else principal.corpus_ids or set()
-                            ),
-                        )
-                        if (
-                            reference is None
-                            or reference.file_sha256 is None
-                            or reference.chunk_sha256 is None
-                        ):
-                            episode_cache[episode_id] = None
-                        else:
-                            ingest_job_id = (episode.episode_metadata or {}).get('ingest_job_id')
-                            episode_cache[episode_id] = GraphEvidence(
-                                episode_id=episode.uuid,
-                                document_id=reference.document_id,
-                                chunk_id=reference.chunk_id,
-                                file_sha256=reference.file_sha256,
-                                chunk_sha256=reference.chunk_sha256,
-                                source_title=reference.source_title,
-                                page_start=reference.page_start,
-                                page_end=reference.page_end,
-                                source_locators=list(reference.source_locators),
-                                parser_version=reference.parser_version,
-                                chunking_strategy_version=reference.chunking_strategy_version,
-                                enrichment_model_ids=list(reference.enrichment_model_ids),
-                                ingest_job_id=(
-                                    ingest_job_id if isinstance(ingest_job_id, str) else None
-                                ),
-                                excerpt=reference.excerpt[:1_000],
-                            )
-                    if episode_cache[episode_id] is None:
-                        unverified_source_count += 1
-                source = episode_cache[episode_id]
-                if source is not None:
-                    evidence.append(source)
-            if not episode_ids or len(evidence) != len(episode_ids):
-                continue
-            visible_entity_ids.update((edge.source_node_uuid, edge.target_node_uuid))
-            source_name = await _entity_name(
-                graphiti, edge.source_node_uuid, graph_scope, entity_names
-            )
-            target_name = await _entity_name(
-                graphiti, edge.target_node_uuid, graph_scope, entity_names
-            )
-            evidence_sha256 = relation_evidence_hash(
-                edge.fact,
-                _review_source_references(evidence),
-                edge_uuid=edge.uuid,
-                edge_name=edge.name,
-                source_node_uuid=edge.source_node_uuid,
-                target_node_uuid=edge.target_node_uuid,
-            )
-            relations.append(
-                GraphRelation(
-                    uuid=edge.uuid,
-                    name=edge.name,
-                    fact=edge.fact[:20_000],
-                    source_node_uuid=edge.source_node_uuid,
-                    source_name=source_name,
-                    target_node_uuid=edge.target_node_uuid,
-                    target_name=target_name,
-                    evidence_sha256=evidence_sha256,
-                    evidence=evidence,
-                    fact_truncated=len(edge.fact) > 20_000,
-                )
-            )
-            relation_fingerprints[edge.uuid] = evidence_sha256
+            if len(relations) == relations_before_window:
+                window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+            else:
+                window_edges = max(limit - len(relations), 1)
+        unverified_source_count = len(encountered_unverified_ids)
         candidate_limit_reached = (
             len(relations) < limit
             and len(scoped_edges) >= candidate_limit
@@ -279,6 +395,19 @@ async def _search_verified_relations(
 
     if result is None:
         raise RuntimeError('graph search returned no result')
+    await _load_entity_names(
+        graphiti,
+        [
+            endpoint_id
+            for relation in relations
+            for endpoint_id in (relation.source_node_uuid, relation.target_node_uuid)
+        ],
+        graph_scope=graph_scope,
+        known_names=entity_names,
+    )
+    for relation in relations:
+        relation.source_name = entity_names.get(relation.source_node_uuid)
+        relation.target_name = entity_names.get(relation.target_node_uuid)
     entities = [
         GraphEntity(
             uuid=node.uuid,
@@ -287,7 +416,7 @@ async def _search_verified_relations(
             labels=node.labels,
         )
         for node in result.nodes
-        if node.uuid in visible_entity_ids
+        if node.uuid in visible_entity_ids and _in_graph_scope(node, graph_scope)
     ]
     return (
         result,
@@ -469,32 +598,14 @@ async def review_graph_relation(
             raise HTTPException(
                 status_code=409, detail='relation evidence is unavailable or outside your scope'
             )
-        metadata = episode.episode_metadata or {}
-        ingest_job_id = metadata.get('ingest_job_id')
-        evidence.append(
-            GraphEvidence(
-                episode_id=episode.uuid,
-                document_id=reference.document_id,
-                chunk_id=reference.chunk_id,
-                file_sha256=reference.file_sha256,
-                chunk_sha256=reference.chunk_sha256,
-                source_title=reference.source_title,
-                page_start=reference.page_start,
-                page_end=reference.page_end,
-                source_locators=list(reference.source_locators),
-                parser_version=reference.parser_version,
-                chunking_strategy_version=reference.chunking_strategy_version,
-                enrichment_model_ids=list(reference.enrichment_model_ids),
-                ingest_job_id=ingest_job_id if isinstance(ingest_job_id, str) else None,
-                excerpt=reference.excerpt[:1_000],
-            )
-        )
+        evidence.append(_graph_evidence(episode, reference))
     if not evidence or len(evidence) != len(episode_ids):
         raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
 
     evidence_sha256 = relation_evidence_hash(
         edge.fact,
         _review_source_references(evidence),
+        graph_scope=graph_scope,
         edge_uuid=edge.uuid,
         edge_name=edge.name,
         source_node_uuid=edge.source_node_uuid,
@@ -525,19 +636,3 @@ async def review_graph_relation(
             'history': history.get(edge_uuid, []),
         }
     )
-
-
-async def _entity_name(
-    graphiti: ZepGraphiti,
-    entity_uuid: str,
-    graph_scope: str,
-    known_names: dict[str, str],
-) -> str | None:
-    if entity_uuid in known_names:
-        return known_names[entity_uuid]
-    try:
-        entity = await graphiti.nodes.entity.get_by_uuid(entity_uuid, graph_scope)
-    except NodeNotFoundError:
-        return None
-    known_names[entity_uuid] = entity.name
-    return entity.name
