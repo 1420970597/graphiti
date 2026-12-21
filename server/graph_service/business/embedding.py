@@ -11,6 +11,7 @@ from graphiti_core.embedder.client import EMBEDDING_DIM, EmbedderClient
 from openai import AsyncOpenAI
 
 _MISSING_INDEX = object()
+_OPENAI_EMBEDDING_BATCH_SIZE = 8
 
 
 @lru_cache(maxsize=2)
@@ -83,22 +84,33 @@ class OpenAICompatibleEmbedder(EmbedderClient):
             raise ValueError('embedding input must not be empty')
         if all(isinstance(item, int) for item in normalized):
             embedding_input = cast(list[int], normalized)
-            expected_count = 1
-        else:
-            embedding_input = [list(cast(Iterable[int], item)) for item in normalized]
-            expected_count = len(embedding_input)
-        response = await self.client.embeddings.create(model=self.model_name, input=embedding_input)
-        vectors = self._response_vectors(response.data, expected_count)
+            vectors = await self._request_vectors(embedding_input, 1)
+            return vectors[0]
+
+        token_groups = [list(cast(Iterable[int], item)) for item in normalized]
+        vectors: list[list[float]] = []
+        for start in range(0, len(token_groups), _OPENAI_EMBEDDING_BATCH_SIZE):
+            batch = token_groups[start : start + _OPENAI_EMBEDDING_BATCH_SIZE]
+            vectors.extend(await self._request_vectors(batch, len(batch)))
         return vectors[0]
 
     async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
         if not input_data_list:
             return []
+        vectors: list[list[float]] = []
+        for start in range(0, len(input_data_list), _OPENAI_EMBEDDING_BATCH_SIZE):
+            batch = input_data_list[start : start + _OPENAI_EMBEDDING_BATCH_SIZE]
+            vectors.extend(await self._request_vectors(batch, len(batch)))
+        return vectors
+
+    async def _request_vectors(
+        self, embedding_input: Any, expected_count: int
+    ) -> list[list[float]]:
         response = await self.client.embeddings.create(
             model=self.model_name,
-            input=input_data_list,
+            input=embedding_input,
         )
-        return self._response_vectors(response.data, len(input_data_list))
+        return self._response_vectors(response.data, expected_count)
 
     @classmethod
     def _response_vectors(

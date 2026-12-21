@@ -90,6 +90,40 @@ def make_embedder(monkeypatch, data):
     return embedder, embeddings
 
 
+class ScriptedEmbeddings:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if not self.responses:
+            raise AssertionError('unexpected embedding request')
+        return self.responses.pop(0)
+
+
+def make_scripted_embedder(monkeypatch, responses):
+    embeddings = ScriptedEmbeddings(responses)
+    client = SimpleNamespace(embeddings=embeddings)
+    monkeypatch.setattr('graph_service.business.embedding._create_openai_client', lambda *_: client)
+    embedder = OpenAICompatibleEmbedder(
+        model_name='configured-embedding-model',
+        api_key='test-embedding-key',
+        base_url='https://embedding.example/v1',
+    )
+    return embedder, embeddings
+
+
+def embedding_vector(position):
+    return [float(position)] * EMBEDDING_DIM
+
+
+def indexed_response(entries):
+    return SimpleNamespace(
+        data=[SimpleNamespace(index=index, embedding=embedding) for index, embedding in entries]
+    )
+
+
 @pytest.mark.asyncio
 async def test_openai_compatible_embedder_aligns_out_of_order_indexed_batch(monkeypatch):
     first = [0.25] * EMBEDDING_DIM
@@ -284,3 +318,242 @@ async def test_openai_compatible_embedder_rejects_nonfinite_token_array_embeddin
 
     with pytest.raises(ValueError, match='non-finite component'):
         await embedder.create([11, 22, 33])
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_sends_eight_text_batch_once(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(8)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [indexed_response([(index, embedding_vector(index)) for index in range(8)])],
+    )
+
+    vectors = await embedder.create_batch(texts)
+
+    assert client.calls == [{'model': 'configured-embedding-model', 'input': texts}]
+    assert vectors == [embedding_vector(index) for index in range(8)]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_splits_nine_texts_into_ordered_batches(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(9)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(8))]),
+        ],
+    )
+
+    vectors = await embedder.create_batch(texts)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': texts[:8]},
+        {'model': 'configured-embedding-model', 'input': texts[8:]},
+    ]
+    assert vectors == [embedding_vector(index) for index in range(9)]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_splits_seventeen_texts_and_merges_in_order(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(17)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response(
+                [(index, embedding_vector(8 + index)) for index in reversed(range(8))]
+            ),
+            indexed_response([(0, embedding_vector(16))]),
+        ],
+    )
+
+    vectors = await embedder.create_batch(texts)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': texts[:8]},
+        {'model': 'configured-embedding-model', 'input': texts[8:16]},
+        {'model': 'configured-embedding-model', 'input': texts[16:]},
+    ]
+    assert vectors == [embedding_vector(index) for index in range(17)]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_aligns_out_of_order_final_text_batch(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(10)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response(
+                [
+                    (1, embedding_vector(9)),
+                    (0, embedding_vector(8)),
+                ]
+            ),
+        ],
+    )
+
+    vectors = await embedder.create_batch(texts)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': texts[:8]},
+        {'model': 'configured-embedding-model', 'input': texts[8:]},
+    ]
+    assert vectors == [embedding_vector(index) for index in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_rejects_duplicate_index_in_later_text_batch(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(10)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(8)), (0, embedding_vector(9))]),
+        ],
+    )
+
+    with pytest.raises(ValueError, match='duplicate index 0'):
+        await embedder.create_batch(texts)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': texts[:8]},
+        {'model': 'configured-embedding-model', 'input': texts[8:]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_rejects_wrong_dimension_in_later_text_batch(monkeypatch):
+    texts = [f'source excerpt {index}' for index in range(10)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(8)), (1, [0.1, 0.2])]),
+        ],
+    )
+
+    with pytest.raises(ValueError, match=f'expected EMBEDDING_DIM={EMBEDDING_DIM}'):
+        await embedder.create_batch(texts)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': texts[:8]},
+        {'model': 'configured-embedding-model', 'input': texts[8:]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_sends_eight_token_groups_once(monkeypatch):
+    groups = [[index, index + 100] for index in range(8)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [indexed_response([(index, embedding_vector(index)) for index in range(8)])],
+    )
+
+    vector = await embedder.create(groups)
+
+    assert client.calls == [{'model': 'configured-embedding-model', 'input': groups}]
+    assert vector == embedding_vector(0)
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_splits_nine_token_groups_into_ordered_batches(
+    monkeypatch,
+):
+    groups = [[index, index + 100] for index in range(9)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in reversed(range(8))]),
+            indexed_response([(0, embedding_vector(8))]),
+        ],
+    )
+
+    vector = await embedder.create(groups)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': groups[:8]},
+        {'model': 'configured-embedding-model', 'input': groups[8:]},
+    ]
+    assert vector == embedding_vector(0)
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_splits_seventeen_token_groups_and_merges_in_order(
+    monkeypatch,
+):
+    groups = [[index, index + 100] for index in range(17)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in reversed(range(8))]),
+            indexed_response([(index, embedding_vector(8 + index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(16))]),
+        ],
+    )
+
+    vector = await embedder.create(groups)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': groups[:8]},
+        {'model': 'configured-embedding-model', 'input': groups[8:16]},
+        {'model': 'configured-embedding-model', 'input': groups[16:]},
+    ]
+    assert vector == embedding_vector(0)
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_rejects_duplicate_index_in_later_token_batch(monkeypatch):
+    groups = [[index, index + 100] for index in range(10)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(8)), (0, embedding_vector(9))]),
+        ],
+    )
+
+    with pytest.raises(ValueError, match='duplicate index 0'):
+        await embedder.create(groups)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': groups[:8]},
+        {'model': 'configured-embedding-model', 'input': groups[8:]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_rejects_wrong_dimension_in_later_token_batch(
+    monkeypatch,
+):
+    groups = [[index, index + 100] for index in range(10)]
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [
+            indexed_response([(index, embedding_vector(index)) for index in range(8)]),
+            indexed_response([(0, embedding_vector(8)), (1, [0.1, 0.2])]),
+        ],
+    )
+
+    with pytest.raises(ValueError, match=f'expected EMBEDDING_DIM={EMBEDDING_DIM}'):
+        await embedder.create(groups)
+
+    assert client.calls == [
+        {'model': 'configured-embedding-model', 'input': groups[:8]},
+        {'model': 'configured-embedding-model', 'input': groups[8:]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_embedder_does_not_split_single_token_sequence(monkeypatch):
+    tokens = list(range(1, 18))
+    embedder, client = make_scripted_embedder(
+        monkeypatch,
+        [indexed_response([(0, embedding_vector(0))])],
+    )
+
+    vector = await embedder.create(tokens)
+
+    assert client.calls == [{'model': 'configured-embedding-model', 'input': tokens}]
+    assert vector == embedding_vector(0)
