@@ -1,39 +1,96 @@
 # Graphiti business frontend
 
-This is the React 19 browser application for the modular business workspace. Operational pages use the official OpenUI React controls and styles for tables, inputs, forms, buttons, feedback, tabs, and status tags. OpenUI is a generative UI runtime and component-library contract, not a fixed product design system.
+This React 19 browser application is the modular business workspace. Operational pages use pinned OpenUI React
+controls (`@openuidev/react-ui@0.20.6`, `@openuidev/react-lang@1.3.0`) in standard React pages, including generation;
+`src/openui-runtime.jsx` keeps a constrained renderer library, but the OpenUI Lang `Renderer` is not mounted or
+required (the API returns no Lang messages). Page layout, role visibility, and accessibility conventions are in the
+[UI design guide](../spec/business_ui.md). Upstream framework links
+([repository](https://github.com/getzep/graphiti), [documentation](https://help.getzep.com/graphiti),
+[paper](https://arxiv.org/abs/2501.13956)) describe Graphiti, not this authenticated application.
 
-The OpenUI integration is pinned to `@openuidev/react-ui@0.20.6` and `@openuidev/react-lang@1.3.0`. Business forms, tables, status tags, notices, tabs, and controls use the official React UI package. `src/openui-runtime.jsx` defines a constrained renderer library, but the current business pages do not mount the OpenUI Lang `Renderer` because the API does not return OpenUI Lang messages. The renderer is not part of the active generation workflow.
+## Run and test
+
+Follow the [root Quick start](../README.md#quick-start-development) for `.llm_config`, bootstrap credentials, and
+starting the development stack:
+
+```sh
+docker compose -f docker-compose.dev.yml --profile integration up --build -d \
+  neo4j business-api business-worker web-dev
+```
+
+The Vite server listens on `0.0.0.0:5173` (Docker host `http://<host-address>:5173`); `/api` proxies to
+`business-api`. Development Compose uses the `graphiti` project name, which must not be reused for a business
+deployment. Log in with username and password; there is no static development token. Run isolated lockfile, lint,
+backend, and frontend checks with the [root container test script](../README.md#develop-and-test-in-containers). For
+frontend tests and build without overwriting bind-mounted `node_modules` or `dist`:
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm -T --no-deps \
+  -v /workspace/frontend/node_modules -v /workspace/frontend/dist \
+  web-dev sh -ec 'npm ci && npm test && npm run build'
+```
+
+Build the production static image from the pinned lockfile with `docker build -t graphiti-business-ui .` in this
+directory.
 
 ## Connected workflows
 
-- Scenario template list/search, create, version, and publish use the authenticated `/api/v1/scenarios/templates` API.
-- PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM registration and listing use `/api/v1/documents`. Non-PDF formats preserve their supported document structure and locators. Source authorization, corpus, graph scope, and file hash remain visible in the workflow.
-- Unresolved PDF pages are shown by page number. Each OCR/image enrichment call requires a separate confirmation before it is sent to the server-side vision model.
-- Graph ingestion with unresolved pages requires a separate explicit confirmation. The request sets `allow_unresolved_pages=true` and the UI explains that unrecognized page content is omitted.
-- Generation creates a scenario snapshot from a published template, creates a server task, invokes the task generation API, and reads authorized tasks from the server task list.
-- Review reads persisted samples and evidence, submits at least two candidates with a versioned rubric to the configured teacher model, and records explicit human approval or rejection. Optional DPO chosen/rejected selections refer to scored candidate answers.
-- Dataset export downloads the binary or text response from the server. The UI shows the approved sample count and export history. The service rechecks source provenance, approval status, and schema, then records a manifest for each export.
-- Multi-turn generation and dataset quality evaluation remain future work. The current generation workflow produces single-turn samples.
+**Documents and confirmation.** Register and list PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM while keeping source
+authorization, corpus/graph scope, and file hash visible. Choose newline-first or sentence-first chunking in the
+upload form or document detail, preview the profile before ingestion with length statistics and an anomaly-only
+filter, then apply it; parameter, strategy, or source changes and ingestion start invalidate previews, and
+configuration locks once ingestion begins. Unresolved PDF pages are listed by page number. Selecting one or more
+pages for OCR/image enrichment asks for confirmation and submits a queued page-enrichment job before sending those
+pages' extracted text and page images to the server-side vision model (the direct single-page enrich API remains
+synchronous). Ingestion with unresolved pages asks separately and explicitly confirms ingesting only the currently
+extracted text; already extracted text remains included, while content not yet recognized is excluded. In the
+document list, roles with document write access can submit 写入图谱 for a parsed document whose ingest status is
+`not_started` or `failed` only when no active `document_ingest` job exists for that document. Terminal failed or
+cancelled job history stays available under 处理记录, does not replace the current document status or block
+resubmission, and an active job takes precedence with its progress and cancel control (for writers) while hiding
+写入图谱.
 
-The browser stores the business access token in `sessionStorage` only. It does not contain model credentials. The workflow records source provenance and binds generation tasks to versioned scenario snapshots. Generation, teacher scoring, and export requests show a confirmation before content is submitted.
+**Generation and zero samples.** Generation snapshots a published template, creates a server task, and reads
+authorized tasks. A generation job can end `succeeded` with a failed business result and no samples: show 处理失败
+with the mapped stop reason, preserve configured-goal coverage without candidate fact labels, store no samples, and
+keep them out of review. Metrics distinguish 有效候选数, 二次检索证据, and 已入库样本, showing 不可用 when unavailable.
 
-## Container development
+**Review and export.** Review uses persisted samples and evidence. Teacher scoring submits 2–20 candidate answers with
+a versioned rubric to the configured teacher model; teacher scores do not replace explicit human approval or rejection.
+DPO choices pair two distinct scored candidates and require a review reason on approval; ordinary single-turn SFT
+approval requires explicit human review, not a preference pair or teacher-scored candidates, and rejection requires a
+reason. Export preview and creation recheck provenance, approval, schema, and source policy; existing archive downloads
+check manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without re-running sample validation.
 
-Start the frontend and business API from the repository root:
+**Evidence and provenance.** Relation details show short excerpts and collapse multiple locators; full chunks load on
+explicit request with loading, error/stale, and retry states and stale-response guards, and PDF page images load on
+request. The relation review dialog loads full chunks and its initial page image immediately; sample details keep
+returned excerpts without full-chunk loading. Counts distinguish `1 条来源证据`, `N 个片段 · M 份文档`, and same-file
+registrations `N 个片段 · M 次登记 · K 份文件`; same-title documents stay separate, shared-node labels
+(`跨文档共享节点`, `N 份文档`) note that sharing is not multi-book confirmation, and imperfect legacy metadata
+degrades conservatively.
 
-```sh
-docker compose -f docker-compose.dev.yml up web-dev business-api
-```
+**Graph and mobile controls.** Selecting a relation shows a readable 14px wrapping row below the canvas
+(`source → relation → target`) and highlights its edge without moving the graph or page. The 关联视图缩放 buttons
+have Chinese accessible names and visible focus, zoom around the selected entity, relation midpoint, or viewport
+center within the graph's zoom limits, and zoom in from a thumbnail to at least 1.2; 适应画布 fits all content and
+重置视图 clears focus and refits. On narrow screens, document titles wrap in the scrollable table, and 查看详情 opens
+the document detail drawer full-screen. Implementation is in [GraphNeighborhood.jsx](src/GraphNeighborhood.jsx),
+[graph-neighborhood-layout.js](src/graph-neighborhood-layout.js), [styles.css](src/styles.css), and
+[main.jsx](src/main.jsx).
 
-The Vite development server binds to `0.0.0.0:5173` and is available from the Docker host at `http://<host-address>:5173`. Its `/api` proxy targets the `business-api` Compose service. The development token is intended for trusted development networks only. To build in the development container:
-
-```sh
-docker compose -f docker-compose.dev.yml run --rm web-dev npm ci
-docker compose -f docker-compose.dev.yml run --rm web-dev npm run build
-```
-
-The production static image is built by `Dockerfile` from the pinned npm lockfile. From this directory:
-
-```sh
-docker build -t graphiti-business-ui .
-```
+**Sessions, roles, and limits.** Login stores only a bearer session token in `sessionStorage`; no model credentials
+are in the browser. Role visibility and server enforcement are described in the
+[UI design guide](../spec/business_ui.md) and [Roles and API](../README.md#roles-and-api). Job tracking stays in session
+memory: after identity confirmation the workspace fetches the latest up to 100 authorized server jobs, clears the
+legacy browser job cache, and ignores late responses after logout or account changes. New jobs tracked during the
+current login do not push known `queued`, `running`, or `retry_wait` jobs out of the retained list; terminal jobs
+outside the 100-job window are pruned. A refresh does not guarantee restoring jobs outside the API window or local
+temporary context. The overview shows only the latest 5 jobs, and document-list 处理记录 history reflects the latest
+matching job among the jobs actually loaded. Cases above 100 jobs are frontend unit tests; browser verification covers
+only two documents in two scopes, not large-scale behavior. Generation, teacher scoring, and export confirm before
+submitting content. Detailed API behavior and failure logic are in the [module contracts](../spec/business_module_contracts.md),
+[validation record](../spec/document_graph_validation.md), and root
+[Limits and validation status](../README.md#limits-and-validation-status). Multi-turn generation and dataset quality
+evaluation remain future work; these notes describe current source behavior, not full-site browser, keyboard, or
+cross-device acceptance.

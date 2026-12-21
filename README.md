@@ -1,153 +1,302 @@
-<p align="center">
-  <a href="https://www.getzep.com/">
-    <img src="https://github.com/user-attachments/assets/119c5682-9654-4257-8922-56b7cb8ffd73" width="150" alt="Zep Logo">
-  </a>
-</p>
+# Graphiti Business Data Preparation Application (B/S)
 
-<h1 align="center">
-Graphiti
-</h1>
-<h2 align="center">A Framework for Building Temporal Knowledge Graphs</h2>
+This repository contains a browser/server (B/S) application for preparing traceable LLM training data from documents
+and configured scenarios, built on the [upstream Graphiti framework](https://github.com/getzep/graphiti). It implements
+part of the [training-data preparation requirements](spec/llm_training_data_preparation_requirements.md); first-phase
+requirements and production acceptance are not complete. Licensed under [Apache License 2.0](LICENSE).
 
-<div align="center">
+Upstream attribution: Graphiti is developed by Zep and contributors at
+[getzep/graphiti](https://github.com/getzep/graphiti) ([documentation](https://help.getzep.com/graphiti),
+[paper](https://arxiv.org/abs/2501.13956), [Zep](https://www.getzep.com)). The upstream framework material and
+reference REST/MCP notes are retained below and are separate from this authenticated B/S application.
 
-[![Lint](https://github.com/getzep/Graphiti/actions/workflows/lint.yml/badge.svg?style=flat)](https://github.com/getzep/Graphiti/actions/workflows/lint.yml)
-[![Unit Tests](https://github.com/getzep/Graphiti/actions/workflows/unit_tests.yml/badge.svg)](https://github.com/getzep/Graphiti/actions/workflows/unit_tests.yml)
-[![Pyright](https://github.com/getzep/Graphiti/actions/workflows/typecheck.yml/badge.svg)](https://github.com/getzep/Graphiti/actions/workflows/typecheck.yml)
+## Quick start (development)
 
-[![GitHub Repo stars](https://img.shields.io/github/stars/getzep/graphiti)](https://github.com/getzep/graphiti/stargazers)
-[![arXiv](https://img.shields.io/badge/arXiv-2501.13956-b31b1b.svg?style=flat)](https://arxiv.org/abs/2501.13956)
-[![Release](https://img.shields.io/github/v/release/getzep/graphiti?style=flat&label=Release&color=limegreen)](https://github.com/getzep/graphiti/releases)
-
-</div>
-<div align="center">
-
-<a href="https://trendshift.io/repositories/12986" target="_blank"><img src="https://trendshift.io/api/badge/repositories/12986" alt="getzep%2Fgraphiti | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
-
-</div>
-
-> [!NOTE]
-> **We're Hiring!** Build context graphs that power reliable, personalized, fast production AI agents.
-> Come build with us — we're hiring Engineers and Developer Relations folks. [View open roles](https://www.getzep.com/careers/).
-
-⭐ *Help us reach more developers and grow the Graphiti community. Star this repo!*
-
-&nbsp;
-
-Graphiti is a framework for building and querying temporal context graphs for AI agents. Unlike static knowledge graphs,
-Graphiti's context graphs track how facts change over time, maintain provenance to source data, and support both
-prescribed and learned ontology — making them purpose-built for agents operating on evolving, real-world data.
-
-Unlike traditional retrieval-augmented generation (RAG) methods, Graphiti continuously integrates user interactions,
-structured and unstructured enterprise data, and external information into a coherent, queryable graph. The framework
-supports incremental data updates, efficient retrieval, and precise historical queries without requiring complete graph
-recomputation, making it suitable for developing interactive, context-aware AI applications.
-
-Use Graphiti to:
-
-- Build temporal knowledge graphs that evolve with every interaction — tracking what's true now and what was true before.
-- Represent rich, structured context instead of flat document chunks or raw event streams.
-- Query across time, meaning, and relationships with hybrid retrieval (semantic + keyword + graph traversal).
-
-## Business Data Preparation Application
-
-This repository also includes a separate, open-source B/S application for preparing traceable LLM training data from
-PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM documents and configured scenarios. The repository is licensed under
-[Apache License 2.0](LICENSE). The business application is separate from the Graphiti reference REST API and MCP
-server described below.
-
-The current application supports multi-format document registration and structure-aware parsing, page-level OCR or image
-enrichment for PDF, graph ingestion and scoped retrieval with page or section-level source provenance, versioned scenario templates and snapshots, and single-turn question, `think`,
-and answer generation. It also includes teacher scoring, human review, user and role management, background jobs, and
-export workflows for Alpaca, ShareGPT, GRPO Parquet, and DPO. User-provided source and scenario data are accepted without
-source-type restrictions and retain their provenance and version metadata. The application does not connect to external
-operational systems or execute generated instructions.
-
-### Run the development application
-
-Application services and checks run in Docker containers. Copy the sample LLM configuration, then edit it with your
-provider credentials and model identifiers:
+Application services and checks run in Docker containers. If `.llm_config` already exists, leave it unchanged: it is
+gitignored and may contain real provider credentials. Create it from the sample only when absent, then edit it with
+your provider credentials and model identifiers:
 
 ```sh
-cp .llm_config.example .llm_config
+if [ ! -e .llm_config ]; then
+  cp .llm_config.example .llm_config
+fi
 ```
 
-Set `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` in an untracked root `.env` file or in
-the environment before starting a new development database. Use a unique password with at least 12 characters. The
-bootstrap values are used only while the user database is empty. After the first administrator exists, user accounts
-are managed in the application.
+Set `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` in an untracked root `.env` file or the
+environment before starting a new development database. Use a unique password of at least 12 characters. These values
+are used only while the user database is empty; manage later accounts in the application. Development Compose keeps
+its existing default project name (`graphiti` in this checkout); do not use that project name for the business
+deployment.
 
 ```sh
 docker compose -f docker-compose.dev.yml --profile integration up --build -d \
   neo4j business-api business-worker web-dev
 ```
 
-Open the application at `http://localhost:5173/`. The development API is bound to `127.0.0.1:8010`. The worker
-concurrency defaults to four jobs and can be configured with `BUSINESS_WORKER_CONCURRENCY`. Each batch page
-enrichment job processes two pages concurrently by default. Set `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` to a value
-from 1 to 4 to adjust its per-job page limit.
+Open `http://localhost:5173/` (or `http://<host-address>:5173/`); the development API binds `127.0.0.1:8010`. The
+root `docker-compose.yml`, reference `server/` REST API, and `mcp_server/` are not part of this authenticated
+application's runtime or deployment topology.
 
-### Deploy the business application
+## Architecture and capabilities
 
-Create a deployment env file outside the repository from `.env.business.example`, then configure LLM credentials,
-Neo4j credentials, and the initial administrator account. Keep the file secret and do not commit it.
+The application is a modular monolith with document/dataset core modules, versioned FastAPI `/api/v1` routes, a
+React/OpenUI frontend, a SQLite-backed job queue and worker, and Neo4j, deployed as separate web, API, worker, and Neo4j
+containers. Worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`); batch page enrichment
+defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct single-page enrichment
+(`POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`), document registration/parsing, teacher scoring,
+and dataset export preview/export run synchronously in API requests. Queued page-enrichment jobs submitted from the UI
+for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
+queue and worker.
+
+- **Documents and provenance:** ingest PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM with structure-aware parsing,
+  selectable `recursive-boundaries-v2` (newline-first) or `recursive-sentence-first-v1` (sentence-first) chunks, page
+  or structure locators, page OCR/visual enrichment, integrity reports, and preserved source declarations. Legacy
+  episodes with no declaration keys keep historical compatibility by resolving declarations from the registered
+  document; once any declaration key is recorded, `author`, `source_url`, `authorization_note`, and `usage_note` must
+  match the registered document exactly. Stored evidence references without declaration fields are accepted only when
+  the registered document also has no declarations, and validation never backfills stored metadata.
+- **Graph and retrieval:** versioned extraction profiles, strict entity-context resolution, admin-only merge records,
+  append-only relation endpoint corrections (`split`/`merge`/`restore`) with revision and raw-evidence SHA-256 guards
+  and document dependencies, and bounded hybrid retrieval. Neo4j ordering is deterministic (`score DESC, uuid ASC`).
+  Admin-only RRF details and a per-process query-vector cache are available; cache hits re-check sources, reviews,
+  corrections, and scopes. Graph retrieval and stored sample/export evidence revalidate each referenced chunk's
+  unique identity, ownership, non-empty text, and digest.
+- **Single-turn datasets:** versioned scenario templates and immutable snapshots feed single-turn question, optional
+  `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
+  Alpaca/ShareGPT/GRPO/DPO exports. Exports revalidate schema, approval, evidence, reviews, dependencies, and source
+  policy; archive downloads check manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without
+  re-running sample validation. When generation produces no supported samples, the `dataset_generation` job still ends
+  `succeeded` with a diagnostic result (`status=failed`, `sample_ids=[]`, and stop reason
+  `no_verified_graph_evidence`, `no_usable_questions`, or `no_supported_samples`); the task is marked failed, no
+  samples are stored or sent to review, and configured-goal coverage is retained without candidate fact labels while
+  the UI shows the mapped reason and metrics.
+
+### Chunking and document integrity
+
+- **Chunk strategies and defaults:** the default `recursive-boundaries-v2` is newline-first (paragraph → line break →
+  sentence); `recursive-sentence-first-v1` is sentence-first (paragraph → sentence → line break) for text with soft line
+  breaks. The selected strategy version is stored on the document, chunks, graph episodes, and evidence. The UI upload
+  form defaults to minimum/maximum/overlap `800/4000/400`, while the API defaults to `0/4000/400` (validation requires
+  `min + overlap < max`). The document page loads the stored values and strategy. Use
+  `POST /api/v1/documents/{document_id}/chunk-preview` before graph ingestion starts to preview a proposed profile, then
+  `PUT /api/v1/documents/{document_id}/chunk-profile` to apply it; parameter, strategy, or source changes and ingestion
+  start invalidate previews.
+- **Ingestion snapshot and resubmission:** queueing `POST /api/v1/documents/{document_id}/ingest` pins
+  `source_snapshot_sha256` (plus the embedding and extraction profiles). While the document remains `not_started`
+  (queued but not yet claimed), changing a chunk profile or enriching pages is still allowed, but it invalidates that
+  queued snapshot: resubmit a new ingestion job, because the old job is rejected instead of rewriting the current
+  document. Legacy queued payloads that omit `source_snapshot_sha256` keep unpinned behavior; a present null, empty, or
+  malformed digest fails rather than being treated as legacy.
+- **Document responses and integrity:** `GET /api/v1/documents/{document_id}` and
+  `PUT /api/v1/documents/{document_id}/chunk-profile` return the public `DocumentResponse` without internal
+  `storage_key` or `ingest_lease_token`. Document detail validates stored page and source-block identities and every
+  chunk's identity, scope, non-empty text, source attribution, and `text_sha256`; chunk lookup validates only the
+  requested matching chunks. Neither reads the stored original file. Page images and single/batch OCR enrichment read the stored original
+  PDF only when needed and verify it against the registered SHA-256: on the HTTP path a missing original returns 410 and
+  a digest mismatch returns 409, while a worker batch enrichment job reports failure instead of HTTP 410/409.
+  Unauthorized scope/role access returns 403, missing documents/chunks/pages return 404, invalid request parameters
+  return 422, and stored-integrity or stale-profile/preview conflicts return 409 without exposing source text or
+  mutating stored data. Page images use `Cache-Control: private, no-store`.
+- **Compatibility and OCR updates:** requests that omit `chunking_strategy_version` keep a current supported stored
+  value, while legacy `unversioned-legacy` resolves to the default; explicit null or unsupported versions return 422.
+  Single-page and batch OCR/page enrichment rebuild chunks inside the same transaction (a batch rebuilds once) and
+  preserve the stored supported strategy, migrating legacy records to the default.
+- **Ingestion cancellation and failure reconciliation:** cancellation and terminal failure reconcile the job queue
+  and document metadata in separate SQLite transactions via `domain_reconciled=0` and worker retries, not one global
+  transaction. Queued/retry-wait cancellation cancels immediately and marks a source-matching unclaimed `not_started`
+  document failed (a first cancellation may also replace an earlier `failed` state); running cancellation records a
+  request that the worker enforces at checkpoints. A `processing` document is released only when still owned by the
+  same job ID (including after same-job lease replacement); later jobs, completed documents, repeated/terminal
+  reconciliations of failed documents, changed source snapshots, and out-of-scope documents are preserved. If a
+  `document_ingest` job ends `failed` (including final-attempt lease expiry), worker reconciliation releases only the
+  matching `processing` document still owned by that job, marks it `failed`, preserves stored pages, source blocks, and
+  chunks, allows a new ingestion submission, and does not auto-retry.
+
+## Roles and API
+
+Login uses username/password with scrypt-hashed passwords and returns a bearer `access_token` (`token_type: bearer`)
+and `expires_at`. The server stores only a SHA-256 digest of session tokens; sessions expire and can be revoked. Access
+is enforced server-side with assigned corpus and graph scopes; `system_admin` manages users. Credential values and
+secrets must not be placed in documentation, source files, settings/job snapshots, export manifests, or logs.
+
+Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_admin`:
+
+- `data_admin` and `system_admin` access all scopes and administer extraction profiles, relation corrections, export
+  policies, and revocation.
+- `data_admin`, `data_preparer`, and `system_admin` handle ingestion, scenarios, generation, teacher scoring, export
+  preview/export, and archive downloads.
+- `reviewer`, `data_admin`, and `system_admin` review samples and relation evidence. Sample reads are available to all
+  roles; `read_only` sees approved samples only within visible scopes (other status filters return empty and unapproved
+  details return 404).
+- Export listing is visible to all roles within visible scopes; archive download is restricted as above.
+
+All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
+`GET /healthcheck` is unauthenticated process liveness; `GET /api/v1/health` checks database readiness and requires a
+bearer session.
+
+- **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
+- **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk
+  lookup/preview/profile endpoints, page image and enrichment endpoints and page-enrichment jobs,
+  `POST /documents/{document_id}/ingest`, and `GET/PUT /documents/{document_id}/export-policy`.
+- **Scenarios/tasks/jobs:** `/scenarios/templates` create/list/get, version create/diff, submit/review/publish/
+  deactivate, instantiate; `/scenarios/instances` snapshot creation/read and instantiation reads; `/tasks` create/
+  list/get and `PATCH /tasks/{task_id}`; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and
+  `POST /jobs/{job_id}/cancel`.
+- **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
+  `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
+- **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
+  `POST /datasets/export/preview`, `POST /datasets/export`, `GET /datasets/exports`,
+  `GET /datasets/exports/{export_id}/download`, and `POST /datasets/exports/{export_id}/revoke`.
+
+Module boundaries, current dependency exceptions, and the `/api/v1/jobs` v1 contract are documented in
+[spec/business_module_contracts.md](spec/business_module_contracts.md). Frontend workflow and interaction details
+are in [frontend/README.md](frontend/README.md).
+
+## Develop and test in containers
+
+Use `app-dev` for Python checks/tests and `web-dev` for frontend checks. Do not run project Python services or tests
+with host Python/`uv`, and do not test against development or production Compose projects, volumes, or databases. The
+test override (`docker-compose.test.yml`) resets `env_file` and ports and uses project-scoped test volumes, so real
+`.llm_config` is not injected as container environment variables. It still bind-mounts the whole repository at
+`.:/workspace`, so `.llm_config`, `.env*`, local PDFs, and databases inside the repository remain visible to
+containers; that mount is **not a secrecy boundary**. Tests must not read, print, or depend on real configs or
+credentials, and no credential belongs in shell history, source files, or fixtures.
+
+Run this isolated script from the repository root. The subshell scopes the `EXIT` trap and cleanup removes only this
+unique project's containers, network, and test volumes; cleanup failures propagate. It builds only `app-dev`, starts
+only project-scoped Neo4j with `--wait`, checks the lockfile, runs lint and tests in `app-dev`, and runs `npm ci`,
+`npm test`, and `npm run build` in `web-dev` with anonymous volumes for `node_modules` and `dist` so a running
+development frontend is not overwritten.
 
 ```sh
-mkdir -p "$HOME/.config/graphiti"
-cp .env.business.example "$HOME/.config/graphiti/.env.business"
-chmod 600 "$HOME/.config/graphiti/.env.business"
-# Edit the file with deployment values before starting the services.
-docker compose --env-file "$HOME/.config/graphiti/.env.business" \
+(
+  set -eu
+  TEST_PROJECT="graphiti-test-$(date +%s)-$$"
+  case "$TEST_PROJECT" in graphiti-test-*) ;; *) echo "unexpected project name" >&2; exit 1;; esac
+  compose() { docker compose -p "$TEST_PROJECT" -f docker-compose.dev.yml -f docker-compose.test.yml --profile integration "$@"; }
+  cleanup() {
+    rc=$?
+    compose down --volumes --remove-orphans || rc=$?
+    exit "$rc"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  compose build app-dev
+  compose up -d --wait neo4j
+  compose run --rm -T --no-deps app-dev sh -ec 'cd /workspace && uv lock --check'
+  compose run --rm -T --no-deps app-dev make lint
+  compose run --rm -T --no-deps app-dev make test
+  compose run --rm -T --no-deps \
+    -v /workspace/frontend/node_modules -v /workspace/frontend/dist \
+    web-dev sh -ec 'npm ci && npm test && npm run build'
+)
+```
+
+`make lint` runs Ruff and Pyright. `make test` runs core tests with `/opt/venv`, server tests under `/workspace/server`
+with `/opt/server-venv`, and PyArrow dataset tests with `/opt/server-venv`; it also runs the real PDF corpus tests when
+local PDFs are present. To rerun a single module, replace the `make test` line in the same subshell before cleanup, for
+example:
+
+```sh
+compose run --rm -T --no-deps app-dev sh -lc \
+  'cd /workspace/server && PYTHONPATH=/workspace:/workspace/server /opt/server-venv/bin/python -m pytest tests/test_business_traceability.py -q'
+```
+
+For core tests, run `/opt/venv/bin/python -m pytest tests/... -q` from `/workspace` with `PYTHONPATH=/workspace`; for
+PyArrow dataset tests, use `/opt/server-venv`. Live reference server/MCP `integration` suites self-skip without
+`OPENAI_API_KEY`, which is not an end-to-end pass.
+
+Real-data core tests read local PDFs from the gitignored `spec/舰队战术合集/` directory; obtain the public source books
+legitimately, place them there, and verify SHA-256 prefixes against
+[spec/document_graph_validation.md](spec/document_graph_validation.md). Do not commit PDFs, OCR/visual output,
+extracted or generated datasets, business databases, `.llm_config`, deployment env files, or credentials.
+
+## Deploy the business application
+
+Create a deployment env file outside the repository from `.env.business.example`. If the target file already exists,
+leave it untouched and edit it in place — it may contain real deployment credentials. Keep it secret and never commit
+it.
+
+```sh
+set -eu
+BUSINESS_ENV="$HOME/.config/graphiti/.env.business"
+mkdir -p "$(dirname "$BUSINESS_ENV")"
+if [ ! -e "$BUSINESS_ENV" ]; then
+  cp .env.business.example "$BUSINESS_ENV"
+  chmod 600 "$BUSINESS_ENV"
+fi
+```
+
+Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials, the
+initial administrator account, and `BUSINESS_CODE_VERSION` (the actual release or source revision; formal export
+rejects missing or `unknown`).
+
+New deployments use the explicit isolated project `-p graphiti-business` and this protected env file outside the
+repository. Business deployments must not share a project name with the development (`graphiti`) or reference stack.
+Existing deployments upgrading in place must keep their existing project name and volumes; do not blindly switch
+project names, recreate containers, or delete volumes. If an existing deployment still shares a name with the
+development or reference stack, back it up and plan an isolated migration instead of renaming or deleting volumes.
+
+```sh
+set -eu
+docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.business" \
   -f docker-compose.business.yml up --build -d
 ```
 
-The web container listens on `0.0.0.0:8080` by default and can be changed with `BUSINESS_WEB_PORT`. The web, API,
-worker, and Neo4j run in separate containers. The SQLite user/job database and uploaded files are stored on persistent
-volumes. Put the web service behind a TLS-terminating proxy and restrict network access at the host firewall. See
-[the business deployment notes](spec/business_deployment.md) for configuration and data-handling details.
+The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
+non-root with read-only root filesystems and declared writable storage/tmpfs; Neo4j is not included in the read-only
+root scope. Web, API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API
+publishes no host port, and Neo4j is only on the internal `graph` network. Put the web service behind a
+TLS-terminating proxy and restrict network access at the host firewall. Credential and deployment details are in
+[spec/business_deployment.md](spec/business_deployment.md).
 
-The document chunker groups source structure and paragraphs, splits oversized text on sentence and clause boundaries,
-and carries page or block locators into graph evidence. Per-document minimum and maximum lengths and overlap are
-configurable during upload and stored with the source snapshot, so later OCR updates reuse the same settings. Overlap
-is trimmed to the configured character budget, short tails are rebalanced where possible, and document details expose
-each chunk with its source locator, actual length, and actual overlap. Its strategy follows the structure-recursive approach described in
-[EasyDataset document processing](https://docs.easy-dataset.com/ed/en/basic/publish-your-docs/document-processing)
-and [EasyDataset text splitting](https://docs.easy-dataset.com/ed/en/advanced/editor), with parameters and validation
-chosen for Graphiti episode extraction and provenance. Non-PDF parsers use an extension-keyed adapter registry shared
-with the upload allowlist. Parser paths are implemented for PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM. DOC conversion
-depends on `antiword` in the application container and cannot guarantee page or table
-layout. Short chunk cores use less overlap so repeated text does not exceed newly contributed text. DOCX currently
-extracts document body text, headings, lists, and table rows but omits images, headers, footers,
-and footnotes. Complex PDF layouts, including some multi-column and table layouts, are not fully covered. Real-file
-verification for DOC and DOCX and chunk boundary quality remains incomplete.
+## Limits and validation status
 
-Graph administrators can define versioned entity and relation types, identity properties, structured attributes,
-endpoint mappings, and extraction instructions in the graph workspace. An ingestion job records the exact profile
-version and hash it uses. The first accepted ingestion job pins its profile before queueing, so concurrently accepted
-jobs cannot depend on worker scheduling to choose a schema. Later schema changes require a new graph scope. Existing
-legacy scopes with graph data but no recorded profile can continue using the default Graphiti extraction profile,
-but cannot adopt a custom profile; create a new graph scope to use one. Graphiti uses endpoint mappings as extraction
-guidance and does not guarantee that every extracted relation conforms to them. Human review and evidence-based
-quality evaluation remain necessary.
+Full first-phase acceptance is not complete. Open sign-off items and technical decisions are in
+[spec/business_decisions.md](spec/business_decisions.md), remaining work in
+[spec/business_implementation_todo.md](spec/business_implementation_todo.md), validation boundaries, measurements, and
+report paths in [spec/document_graph_validation.md](spec/document_graph_validation.md), and the annotation contract in
+[spec/graph_gold_set_format.md](spec/graph_gold_set_format.md). Recorded checks are small diagnostics, not full-corpus
+or accuracy acceptance, and none supplies human approval, verified gold labels, or fact-level precision/recall.
+Multi-turn Q&A generation and aggregate dataset quality evaluation are future-phase work, not first-phase acceptance
+failures.
 
-The business application is in active development. Its user and job metadata currently use SQLite and the deployment
-configuration is intended for single-node evaluation, without high availability. Multi-turn generation and
-dataset-wide quality evaluation are future work. Retrieval reports evidence returned for a query and does not claim
-complete graph coverage. Real-book testing includes cross-document retrieval from selected excerpts and completed
-text extraction and graph ingestion for a 170-page book across 27 of 27 chunks, with 25 verified relation evidence
-items returned by a graph query. A separate 437-page scanned PDF completed visual recognition for all pages and graph
-ingestion for all 140 chunks. A graph search returned 10 relations with 11 source references and no unverifiable
-sources. Relation wording has not received fact-by-fact human review, so these results validate pipeline completion
-and provenance checks rather than extraction precision or recall. The integrity report for this legacy document marks
-its page count unverified because it was rebuilt during migration. Direct inspection with two PDF readers confirmed
-437 pages. Four nearly blank pages repeat only the short OCR watermark `USN`, which triggered the duplicate-text
-warning. OCR-level review found one overbroad claim that a ship acted as a decoy. Its cited chunk covers later battle
-events, while the stated intent appears on an earlier page outside that citation. A few other returned relations
-summarize broad naval study of three conflicts without identifying specific tactics learned. The source-page images
-for relation claims have not been reviewed one by one. These checks do not establish accuracy across the full corpus
-or other formats. The
-`docker-compose.yml` at the repository root starts the reference Graphiti services, not this authenticated business
-application.
+- **Parsing and enrichment:** DOC conversion depends on `antiword`; DOCX omits images, headers, footers, and footnotes;
+  complex PDF layouts remain partial; real-file DOC/DOCX/HTML and chunk-boundary acceptance are incomplete. The offline
+  comparison of the two chunk strategies measures structural boundaries, lengths, and coverage only, not semantic
+  quality or strategy preference. Full-corpus OCR/visual enrichment and graph ingestion are not complete; many scanned
+  pages still need visual enrichment.
+- **Extraction and review:** extraction profiles pin version/hash before queueing; legacy scopes with graph data but no
+  recorded profile use the default profile and cannot adopt a custom one. Endpoint mappings are guidance, not a
+  guarantee that every extracted relation conforms. Manual review is required for OCR/visual quality, relation facts,
+  citation boundaries, evidence entailment, entity disambiguation, and source/export approvals; locators, OCR text,
+  teacher scores, or support flags do not prove correctness.
+- **Storage and scale:** SQLite, local volumes, and the single-node worker are evaluation storage, not high availability
+  or production backup/recovery. Exports are SQLite BLOB archives with seven-day expiry and hourly cleanup; archive
+  downloads recheck manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without re-running
+  sample validation. Coverage diagnostics are not exhaustive; target-framework reader round trips, large-scale
+  queues/storage, and backup/recovery remain incomplete.
+- **Frontend and remaining scope:** the frontend uses pinned OpenUI components in standard React pages, including
+  generation; the OpenUI Lang `Renderer` is not mounted or required (the API returns no OpenUI Lang messages). Job
+  tracking stays in session memory: after identity confirmation it fetches the latest up to 100 authorized server jobs;
+  new jobs tracked during the current login do not push known `queued`/`running`/`retry_wait` jobs out of the retained
+  list, terminal jobs beyond that window are pruned, and refresh does not guarantee restoring jobs outside the API
+  window or local temporary context. The legacy `graphitiBusinessJobs` local cache is removed. Recorded browser checks
+  cover the document list at 1440/390/320/760 and isolated queue/cancel/requeue flows, not full-site or cross-device
+  acceptance. Multi-turn generation, deletion/retention workflows, and explicit graph replacement/retirement are not
+  implemented.
+
+---
+
+## Upstream Graphiti Framework
+
+Graphiti is an upstream open-source framework developed by [Zep](https://www.getzep.com) and contributors at
+[getzep/graphiti](https://github.com/getzep/graphiti). Use the upstream
+[repository](https://github.com/getzep/graphiti), [documentation](https://help.getzep.com/graphiti), and
+[paper](https://arxiv.org/abs/2501.13956) for framework-level guidance. The framework material below is retained for
+reference and is separate from the authenticated B/S application; the root `docker-compose.yml` and reference
+REST/MCP servers below are not part of its runtime topology.
 
 &nbsp;
 
