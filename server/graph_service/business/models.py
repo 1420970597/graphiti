@@ -305,6 +305,7 @@ class ScenarioSnapshot(BusinessModel):
     snapshot_version: int
     graph_scope: str | None = Field(default=None, min_length=1, max_length=200)
     data: dict[str, Any]
+    has_instantiation: bool
     created_at: datetime
 
 

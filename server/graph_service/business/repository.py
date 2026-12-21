@@ -32,6 +32,15 @@ SCENARIO_OVERRIDABLE_FIELDS = {
     'constraints',
     'parameters',
 }
+SCENARIO_INSTANTIATION_COLUMNS = (
+    'input_parameters',
+    'overrides',
+    'instantiation_diff',
+)
+
+
+def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
+    return all(row[column] is not None for column in SCENARIO_INSTANTIATION_COLUMNS)
 
 
 class IdempotencyConflictError(ValueError):
@@ -876,10 +885,7 @@ class BusinessRepository:
             'SELECT * FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
             (str(scenario_id), version),
         ).fetchone()
-        if row is None or any(
-            row[column] is None
-            for column in ('input_parameters', 'overrides', 'instantiation_diff')
-        ):
+        if row is None or not _has_persisted_instantiation(row):
             return None
         snapshot = self._snapshot_from_row(row)
         return ScenarioInstance(
@@ -916,6 +922,7 @@ class BusinessRepository:
             snapshot_version=row['snapshot_version'],
             graph_scope=row['graph_scope'],
             data=data,
+            has_instantiation=_has_persisted_instantiation(row),
             created_at=datetime.fromisoformat(row['created_at']),
         )
 

@@ -1702,3 +1702,115 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         },
     )
     assert cross_scope_snapshot_create.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_scenario_snapshot_api_reports_explicit_instantiation_availability(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Availability flag', 'description': 'Base'},
+    )
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+
+    response = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'overrides': {'description': 'Instance copy'},
+        },
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body['has_instantiation'] is True
+    assert 'has_instantiation' not in body['data']
+
+    snapshot = await client.get(f'/api/v1/scenarios/instances/{body["scenario_id"]}/snapshots/1')
+    assert snapshot.status_code == 200
+    assert snapshot.json() == body
+
+    instantiation = await client.get(
+        f'/api/v1/scenarios/instances/{body["scenario_id"]}/snapshots/1/instantiation'
+    )
+    assert instantiation.status_code == 200
+    assert instantiation.json()['snapshot']['has_instantiation'] is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_snapshot_missing_instantiation_metadata_reports_unavailable(
+    client, repository
+):
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Legacy availability', description='Template copy')
+    )
+    publish_template(repository, template)
+    source = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='public-books',
+            input_parameters={'round': 1},
+            overrides={'description': 'Legacy instance copy'},
+        )
+    )
+    source_row = repository._connection.execute(
+        'SELECT template_id, template_version, graph_scope, payload, created_at, '
+        'input_parameters, overrides, instantiation_diff '
+        'FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+        (str(source.scenario_id), source.snapshot_version),
+    ).fetchone()
+    original_payload = source_row['payload']
+    legacy_ids: list[tuple[UUID, str]] = []
+    for missing_column in ('input_parameters', 'overrides', 'instantiation_diff'):
+        legacy_id = uuid4()
+        values = {
+            'input_parameters': source_row['input_parameters'],
+            'overrides': source_row['overrides'],
+            'instantiation_diff': source_row['instantiation_diff'],
+        }
+        values[missing_column] = None
+        repository._connection.execute(
+            'INSERT INTO scenario_snapshots '
+            '(scenario_id, snapshot_version, template_id, template_version, graph_scope, '
+            'payload, input_parameters, overrides, instantiation_diff, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(legacy_id),
+                1,
+                source_row['template_id'],
+                source_row['template_version'],
+                source_row['graph_scope'],
+                original_payload,
+                values['input_parameters'],
+                values['overrides'],
+                values['instantiation_diff'],
+                source_row['created_at'],
+            ),
+        )
+        legacy_ids.append((legacy_id, missing_column))
+    repository._connection.commit()
+
+    for legacy_id, missing_column in legacy_ids:
+        snapshot = await client.get(f'/api/v1/scenarios/instances/{legacy_id}/snapshots/1')
+        assert snapshot.status_code == 200, missing_column
+        body = snapshot.json()
+        assert body['has_instantiation'] is False, missing_column
+        assert body['data'] == json.loads(original_payload)
+        assert 'has_instantiation' not in body['data']
+        assert repository.get_instance(legacy_id, 1) is None
+        missing_instance = await client.get(
+            f'/api/v1/scenarios/instances/{legacy_id}/snapshots/1/instantiation'
+        )
+        assert missing_instance.status_code == 404
+        assert missing_instance.json()['detail'] == 'scenario instance not found'
+
+    persisted_payload = repository._connection.execute(
+        'SELECT payload FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+        (str(source.scenario_id), source.snapshot_version),
+    ).fetchone()['payload']
+    assert persisted_payload == original_payload
+    assert (
+        await client.get(f'/api/v1/scenarios/instances/{uuid4()}/snapshots/1')
+    ).status_code == 404
