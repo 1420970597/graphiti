@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from business_core.documents import EvidenceRef, SourceLocator
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchResults, SearchScope
 from pydantic import BaseModel, Field, model_validator
@@ -17,6 +17,10 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import GraphExtractionProfileState
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
+from graph_service.business.graph_resolution import (
+    EpisodeResolutionResponse,
+    build_episode_resolution_response,
+)
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.retrieval import authorization_search_candidate_limits
@@ -462,6 +466,67 @@ async def create_graph_extraction_profile(
         return _extraction_profile_response(result)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.get(
+    '/graph/episodes/{episode_uuid}/resolution',
+    response_model=EpisodeResolutionResponse,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def get_graph_episode_resolution(
+    episode_uuid: Annotated[str, Path(min_length=1, max_length=300)],
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    graphiti: ZepGraphitiDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> EpisodeResolutionResponse:
+    require_graph_scope(principal, graph_scope)
+    try:
+        episode = await graphiti.nodes.episode.get_by_uuid(episode_uuid, graph_scope)
+    except NodeNotFoundError as error:
+        raise HTTPException(status_code=404, detail='graph episode not found') from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='graph episode resolution is unavailable'
+        ) from error
+    if (
+        getattr(episode, 'uuid', None) != episode_uuid
+        or getattr(episode, 'group_id', None) != graph_scope
+    ):
+        raise HTTPException(status_code=404, detail='graph episode not found')
+
+    allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
+    try:
+        reference = verified_episode_reference(
+            episode,
+            document_store=document_store,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='graph episode source is unavailable'
+        ) from error
+    if (
+        reference is None
+        or not isinstance(reference.document_id, str)
+        or not reference.document_id
+        or not isinstance(reference.chunk_id, str)
+        or not reference.chunk_id
+    ):
+        raise HTTPException(status_code=409, detail='graph episode source is unavailable')
+
+    try:
+        return build_episode_resolution_response(
+            episode_id=episode.uuid,
+            document_id=reference.document_id,
+            chunk_id=reference.chunk_id,
+            metadata=getattr(episode, 'episode_metadata', None),
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=409, detail='graph episode resolution record is invalid'
+        ) from error
 
 
 def _extraction_profile_response(value: GraphExtractionProfileState) -> dict[str, object]:

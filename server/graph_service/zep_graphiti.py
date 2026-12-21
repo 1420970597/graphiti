@@ -21,6 +21,7 @@ from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.nodes import EntityNode  # type: ignore
 
 from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
+from graph_service.business.graph_resolution import record_business_graph_resolution
 from graph_service.config import ZepEnvDep
 from graph_service.dto import FactResult
 
@@ -124,6 +125,7 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             concurrent_ingestion=ConcurrentIngestionConfig(
                 window=settings.business_graph_ingestion_window,
                 state_store=SQLiteIngestionStateStore(ingestion_state_path),
+                before_commit_write=record_business_graph_resolution,
             ),
         )  # type: ignore
     else:
@@ -151,6 +153,7 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             concurrent_ingestion=ConcurrentIngestionConfig(
                 window=settings.business_graph_ingestion_window,
                 state_store=SQLiteIngestionStateStore(ingestion_state_path),
+                before_commit_write=record_business_graph_resolution,
             ),
         )
 
