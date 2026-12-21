@@ -93,15 +93,16 @@ def _locator(
     *,
     file_sha256: str = FILE_A,
     kind: Literal['pdf_page', 'table_row'] = 'pdf_page',
-    page_start: int = 5,
-    page_end: int = 5,
-    block_start: int = 10,
-    block_end: int = 10,
-    char_start: int = 30,
-    char_end: int = 40,
+    page_start: int | None = 5,
+    page_end: int | None = 5,
+    block_start: int | None = 10,
+    block_end: int | None = 10,
+    char_start: int | None = 30,
+    char_end: int | None = 40,
     table_index: int | None = None,
     row_index: int | None = None,
     section_path: tuple[str, ...] = (),
+    enrichment_model_ids: tuple[str, ...] = (),
 ) -> EvidenceLocator:
     return EvidenceLocator(
         file_sha256=file_sha256,
@@ -116,6 +117,7 @@ def _locator(
             table_index=table_index,
             row_index=row_index,
             section_path=section_path,
+            enrichment_model_ids=enrichment_model_ids,
         ),
     )
 
@@ -1772,3 +1774,652 @@ def test_gold_set_rejects_example_referencing_unknown_document() -> None:
     values['examples'][0]['document_ids'] = ['doc-a', 'doc-missing']
     with pytest.raises(ValueError, match='references an unknown document'):
         GraphGoldSet.model_validate(values)
+
+
+def _multi_file_entity_gold_set() -> GraphGoldSet:
+    base = _reviewed_gold_set()
+    documents = (
+        *base.source_documents,
+        GoldSourceDocument(
+            document_id='doc-b',
+            title='Synthetic second source',
+            file_sha256=FILE_B,
+            source_format='pdf',
+        ),
+    )
+    example = base.examples[0].model_copy(
+        update={
+            'document_ids': ('doc-a', 'doc-b'),
+            'entities': (
+                GoldEntityAnnotation(
+                    entity_id='entity-a',
+                    name='Alpha',
+                    entity_type='Unit',
+                    aliases=(),
+                    evidence=(
+                        _locator(file_sha256=FILE_A),
+                        _locator(file_sha256=FILE_B),
+                    ),
+                ),
+            ),
+            'relations': (),
+            'retrieval_queries': (),
+        }
+    )
+    return base.model_copy(update={'source_documents': documents, 'examples': (example,)})
+
+
+def _multi_file_relation_gold_set(*, duplicate_relations: bool = False) -> GraphGoldSet:
+    base = _reviewed_gold_set()
+    documents = (
+        *base.source_documents,
+        GoldSourceDocument(
+            document_id='doc-b',
+            title='Synthetic second source',
+            file_sha256=FILE_B,
+            source_format='pdf',
+        ),
+    )
+    relation = GoldRelationAnnotation(
+        relation_id='relation-a',
+        subject_entity_id='entity-a',
+        predicate='supports',
+        object_entity_id='entity-b',
+        evidence=(
+            _locator(file_sha256=FILE_A),
+            _locator(file_sha256=FILE_B),
+        ),
+    )
+    relations = (
+        (relation, relation.model_copy(update={'relation_id': 'relation-b'}))
+        if duplicate_relations
+        else (relation,)
+    )
+    example = base.examples[0].model_copy(
+        update={
+            'document_ids': ('doc-a', 'doc-b'),
+            'relations': relations,
+            'retrieval_queries': (),
+        }
+    )
+    return base.model_copy(update={'source_documents': documents, 'examples': (example,)})
+
+
+def test_relation_source_metrics_require_complete_single_prediction_and_exact_all_files() -> None:
+    gold_a = _locator(file_sha256=FILE_A)
+    gold_b = _locator(file_sha256=FILE_B)
+    wide_b = _locator(
+        file_sha256=FILE_B,
+        page_start=4,
+        page_end=6,
+        char_start=28,
+        char_end=45,
+    )
+    gold = RelationTriple('Alpha', 'supports', 'Beta', (gold_a, gold_b))
+    partial_report = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[gold],
+        predicted_relations=[RelationTriple('Alpha', 'supports', 'Beta', (gold_a,))],
+    )
+    wide_report = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[gold],
+        predicted_relations=[RelationTriple('Alpha', 'supports', 'Beta', (gold_a, wide_b))],
+    )
+    exact_report = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[gold],
+        predicted_relations=[RelationTriple('Alpha', 'supports', 'Beta', (gold_a, gold_b))],
+    )
+
+    for report in (partial_report, wide_report, exact_report):
+        assert report.evidence_locators.hits == 1
+        assert report.evidence_locators.evaluated_relations == 1
+        assert report.evidence_locators.hit_rate == 1.0
+        metrics = report.evidence_locator_sources
+        assert metrics is not None
+        assert metrics.evaluated_items == 1
+        assert metrics.multi_file_evaluated_items == 1
+
+    partial = partial_report.evidence_locator_sources
+    assert partial is not None
+    assert partial.full_source_hits == 0
+    assert partial.full_source_hit_rate == 0.0
+    assert partial.exact_hits == 0
+    assert partial.exact_hit_rate == 0.0
+    assert partial.multi_file_full_source_hits == 0
+    assert partial.multi_file_full_source_hit_rate == 0.0
+    assert partial.multi_file_exact_hits == 0
+    assert partial.multi_file_exact_hit_rate == 0.0
+
+    wide = wide_report.evidence_locator_sources
+    assert wide is not None
+    assert wide.full_source_hits == 1
+    assert wide.full_source_hit_rate == 1.0
+    assert wide.exact_hits == 0
+    assert wide.exact_hit_rate == 0.0
+    assert wide.multi_file_full_source_hit_rate == 1.0
+    assert wide.multi_file_exact_hit_rate == 0.0
+
+    exact = exact_report.evidence_locator_sources
+    assert exact is not None
+    assert exact.full_source_hits == 1
+    assert exact.exact_hits == 1
+    assert exact.multi_file_full_source_hit_rate == 1.0
+    assert exact.multi_file_exact_hit_rate == 1.0
+
+
+def test_relation_source_metrics_no_stitching_or_same_file_multi_file() -> None:
+    gold_a = _locator(file_sha256=FILE_A)
+    gold_b = _locator(file_sha256=FILE_B)
+    stitched = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[RelationTriple('Alpha', 'supports', 'Beta', (gold_a, gold_b))],
+        predicted_relations=[
+            RelationTriple('Alpha', 'supports', 'Beta', (gold_a,)),
+            RelationTriple('Alpha', 'supports', 'Beta', (gold_b,)),
+        ],
+    )
+
+    assert stitched.evidence_locators.hits == 1
+    stitched_metrics = stitched.evidence_locator_sources
+    assert stitched_metrics is not None
+    assert stitched_metrics.evaluated_items == 1
+    assert stitched_metrics.full_source_hits == 0
+    assert stitched_metrics.exact_hits == 0
+    assert stitched_metrics.multi_file_evaluated_items == 1
+    assert stitched_metrics.multi_file_full_source_hits == 0
+    assert stitched_metrics.multi_file_exact_hits == 0
+    assert stitched_metrics.multi_file_full_source_hit_rate == 0.0
+    assert stitched_metrics.multi_file_exact_hit_rate == 0.0
+
+    same_file = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[
+            RelationTriple(
+                'Alpha',
+                'supports',
+                'Beta',
+                (
+                    _locator(file_sha256=FILE_A, page_start=5, page_end=5),
+                    _locator(file_sha256=FILE_A, page_start=8, page_end=9),
+                ),
+            )
+        ],
+        predicted_relations=[
+            RelationTriple(
+                'Alpha',
+                'supports',
+                'Beta',
+                (_locator(file_sha256=FILE_A, page_start=5, page_end=5),),
+            )
+        ],
+    )
+    same_file_metrics = same_file.evidence_locator_sources
+    assert same_file_metrics is not None
+    assert same_file_metrics.evaluated_items == 1
+    assert same_file_metrics.full_source_hits == 1
+    assert same_file_metrics.exact_hits == 1
+    assert same_file_metrics.multi_file_evaluated_items == 0
+    assert same_file_metrics.multi_file_full_source_hits == 0
+    assert same_file_metrics.multi_file_full_source_hit_rate is None
+    assert same_file_metrics.multi_file_exact_hits == 0
+    assert same_file_metrics.multi_file_exact_hit_rate is None
+
+
+def test_relation_source_metrics_keep_duplicate_multi_source_facts_distinct() -> None:
+    gold_set = _multi_file_relation_gold_set(duplicate_relations=True)
+    evidence = (_locator(file_sha256=FILE_A), _locator(file_sha256=FILE_B))
+    entities = (
+        EntityPrediction('Alpha', 'Unit', entity_id='entity-a'),
+        EntityPrediction('Beta', 'Event', entity_id='entity-b'),
+    )
+    prediction = RelationTriple(
+        'Alpha',
+        'supports',
+        'Beta',
+        evidence,
+        subject_entity_id='entity-a',
+        object_entity_id='entity-b',
+    )
+    one_prediction = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(entities=entities, relations=(prediction,))
+        },
+        ranked_retrieval_ids={},
+    )
+    two_predictions = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=entities,
+                relations=(prediction, prediction),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert one_prediction.metrics.relations.gold == 2
+    assert one_prediction.metrics.relations.true_positive == 1
+    assert one_prediction.metrics.evidence_locators.evaluated_items == 2
+    assert one_prediction.metrics.evidence_locators.hits == 1
+    metrics = one_prediction.metrics.evidence_locator_sources
+    assert metrics is not None
+    assert metrics.evaluated_items == 2
+    assert metrics.full_source_hits == 1
+    assert metrics.exact_hits == 1
+    assert metrics.multi_file_evaluated_items == 2
+    assert metrics.multi_file_full_source_hits == 1
+    assert metrics.multi_file_full_source_hit_rate == 0.5
+    assert metrics.multi_file_exact_hits == 1
+    assert metrics.multi_file_exact_hit_rate == 0.5
+
+    two_metrics = two_predictions.metrics.evidence_locator_sources
+    assert two_metrics is not None
+    assert two_metrics.full_source_hits == 2
+    assert two_metrics.exact_hits == 2
+    assert two_metrics.multi_file_full_source_hit_rate == 1.0
+    assert two_metrics.multi_file_exact_hit_rate == 1.0
+
+
+def test_exact_locator_metrics_check_declared_gold_dimensions() -> None:
+    page_only_gold = EvidenceLocator(
+        file_sha256=FILE_A,
+        locator=SourceLocator(kind='pdf_page', page_start=5, page_end=5),
+    )
+    extra_dimension_prediction = _locator(
+        file_sha256=FILE_A,
+        page_start=5,
+        page_end=5,
+        block_start=11,
+        block_end=11,
+        char_start=30,
+        char_end=45,
+        table_index=2,
+        row_index=3,
+        section_path=('Chapter 1',),
+    )
+
+    def report_for(gold: EvidenceLocator, predicted: EvidenceLocator):
+        return evaluate_graph(
+            gold_entities=[],
+            predicted_entities=[],
+            gold_relations=[RelationTriple('Alpha', 'supports', 'Beta', (gold,))],
+            predicted_relations=[RelationTriple('Alpha', 'supports', 'Beta', (predicted,))],
+        )
+
+    relaxed = report_for(page_only_gold, extra_dimension_prediction)
+    assert relaxed.evidence_locators.hits == 1
+    relaxed_metrics = relaxed.evidence_locator_sources
+    assert relaxed_metrics is not None
+    assert relaxed_metrics.full_source_hits == 1
+    assert relaxed_metrics.exact_hits == 1
+    assert relaxed_metrics.multi_file_evaluated_items == 0
+    assert relaxed_metrics.multi_file_full_source_hit_rate is None
+    assert relaxed_metrics.multi_file_exact_hit_rate is None
+
+    structured_gold = _locator(
+        file_sha256=FILE_A,
+        kind='table_row',
+        table_index=2,
+        row_index=4,
+        section_path=('Chapter 1', 'Evidence'),
+    )
+    matching = _locator(
+        file_sha256=FILE_A,
+        kind='table_row',
+        table_index=2,
+        row_index=4,
+        section_path=('Chapter 1', 'Evidence'),
+    )
+    wrong_section = _locator(
+        file_sha256=FILE_A,
+        kind='table_row',
+        table_index=2,
+        row_index=4,
+        section_path=('Chapter 1', 'Appendix'),
+    )
+    wrong_row = _locator(
+        file_sha256=FILE_A,
+        kind='table_row',
+        table_index=2,
+        row_index=3,
+        section_path=('Chapter 1', 'Evidence'),
+    )
+
+    def exact_hits_for(gold: EvidenceLocator, predicted: EvidenceLocator) -> int:
+        report = report_for(gold, predicted)
+        metrics = report.evidence_locator_sources
+        assert metrics is not None
+        return metrics.exact_hits
+
+    assert exact_hits_for(structured_gold, matching) == 1
+    assert exact_hits_for(structured_gold, wrong_section) == 0
+    assert exact_hits_for(structured_gold, wrong_row) == 0
+
+    modeled_gold = _locator(enrichment_model_ids=('vision-model',))
+    modeled_match = _locator(enrichment_model_ids=('vision-model',))
+    modeled_mismatch = _locator(enrichment_model_ids=('other-model',))
+    unmodeled_prediction = _locator()
+    assert exact_hits_for(modeled_gold, modeled_match) == 1
+    assert exact_hits_for(modeled_gold, modeled_mismatch) == 0
+    assert exact_hits_for(modeled_gold, unmodeled_prediction) == 0
+
+
+def test_entity_source_metrics_require_complete_single_prediction_and_exact_all_files() -> None:
+    gold_set = _multi_file_entity_gold_set()
+    exact_evidence = (_locator(file_sha256=FILE_A), _locator(file_sha256=FILE_B))
+    wide_evidence = (
+        _locator(file_sha256=FILE_A),
+        _locator(
+            file_sha256=FILE_B,
+            page_start=4,
+            page_end=6,
+            char_start=28,
+            char_end=45,
+        ),
+    )
+
+    def report_for(evidence: tuple[EvidenceLocator, ...]):
+        return evaluate_graph_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': GraphExamplePrediction(
+                    entities=(
+                        EntityPrediction(
+                            'Alpha',
+                            'Unit',
+                            entity_id='entity-a',
+                            evidence=evidence,
+                        ),
+                    ),
+                )
+            },
+            ranked_retrieval_ids={},
+        )
+
+    partial_report = report_for((_locator(file_sha256=FILE_A),))
+    wide_report = report_for(wide_evidence)
+    exact_report = report_for(exact_evidence)
+    for report in (partial_report, wide_report, exact_report):
+        assert report.metrics.entity_evidence_locators.evaluated_items == 1
+        assert report.metrics.entity_evidence_locators.hits == 1
+        metrics = report.metrics.entity_evidence_locator_sources
+        assert metrics is not None
+        assert metrics.evaluated_items == 1
+        assert metrics.multi_file_evaluated_items == 1
+
+    partial = partial_report.metrics.entity_evidence_locator_sources
+    assert partial is not None
+    assert partial.full_source_hits == 0
+    assert partial.full_source_hit_rate == 0.0
+    assert partial.exact_hits == 0
+    assert partial.exact_hit_rate == 0.0
+    assert partial.multi_file_full_source_hit_rate == 0.0
+    assert partial.multi_file_exact_hit_rate == 0.0
+
+    wide = wide_report.metrics.entity_evidence_locator_sources
+    assert wide is not None
+    assert wide.full_source_hits == 1
+    assert wide.full_source_hit_rate == 1.0
+    assert wide.exact_hits == 0
+    assert wide.exact_hit_rate == 0.0
+    assert wide.multi_file_full_source_hit_rate == 1.0
+    assert wide.multi_file_exact_hit_rate == 0.0
+
+    exact = exact_report.metrics.entity_evidence_locator_sources
+    assert exact is not None
+    assert exact.full_source_hits == 1
+    assert exact.exact_hits == 1
+    assert exact.full_source_hit_rate == 1.0
+    assert exact.exact_hit_rate == 1.0
+    assert exact.multi_file_full_source_hit_rate == 1.0
+    assert exact.multi_file_exact_hit_rate == 1.0
+
+
+def test_entity_source_metrics_do_not_stitch_predictions_and_follow_identity() -> None:
+    gold_set = _multi_file_entity_gold_set()
+    stitched = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction(
+                        'Alpha',
+                        'Unit',
+                        entity_id='entity-a',
+                        evidence=(_locator(file_sha256=FILE_A),),
+                    ),
+                    EntityPrediction(
+                        'Alpha',
+                        'Unit',
+                        entity_id='entity-a',
+                        evidence=(_locator(file_sha256=FILE_B),),
+                    ),
+                )
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+    wrong_identity = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction(
+                        'Alpha',
+                        'Unit',
+                        entity_id='wrong-entity',
+                        evidence=(_locator(file_sha256=FILE_A), _locator(file_sha256=FILE_B)),
+                    ),
+                )
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert stitched.metrics.entity_evidence_locators.hits == 1
+    stitched_metrics = stitched.metrics.entity_evidence_locator_sources
+    assert stitched_metrics is not None
+    assert stitched_metrics.full_source_hits == 0
+    assert stitched_metrics.exact_hits == 0
+    assert stitched_metrics.multi_file_evaluated_items == 1
+    assert stitched_metrics.multi_file_full_source_hit_rate == 0.0
+    assert stitched_metrics.multi_file_exact_hit_rate == 0.0
+
+    assert wrong_identity.metrics.entity_evidence_locators.hits == 0
+    wrong_metrics = wrong_identity.metrics.entity_evidence_locator_sources
+    assert wrong_metrics is not None
+    assert wrong_metrics.evaluated_items == 1
+    assert wrong_metrics.full_source_hits == 0
+    assert wrong_metrics.exact_hits == 0
+    assert wrong_metrics.multi_file_evaluated_items == 1
+    assert wrong_metrics.multi_file_full_source_hit_rate == 0.0
+    assert wrong_metrics.multi_file_exact_hit_rate == 0.0
+
+
+def test_source_metrics_use_relation_identity_conventions() -> None:
+    gold_set = _gold_set_with_duplicate_names()
+    entities = (
+        EntityPrediction('Alpha', 'Unit', entity_id='entity-a'),
+        EntityPrediction('Beta', 'Event', entity_id='entity-b'),
+        EntityPrediction('Alpha', 'Unit', entity_id='entity-a2'),
+        EntityPrediction('Beta', 'Event', entity_id='entity-b2'),
+    )
+    wrong_identity = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=entities,
+                relations=(
+                    RelationTriple(
+                        'Alpha',
+                        'supports',
+                        'Beta',
+                        (_locator(),),
+                        subject_entity_id='wrong-entity',
+                        object_entity_id='entity-b',
+                    ),
+                ),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+    right_identity = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=entities,
+                relations=(
+                    RelationTriple(
+                        'Alpha',
+                        'supports',
+                        'Beta',
+                        (_locator(),),
+                        subject_entity_id='entity-a',
+                        object_entity_id='entity-b',
+                    ),
+                ),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    wrong_metrics = wrong_identity.metrics.evidence_locator_sources
+    assert wrong_metrics is not None
+    assert wrong_metrics.evaluated_items == 3
+    assert wrong_metrics.full_source_hits == 0
+    assert wrong_metrics.exact_hits == 0
+    assert wrong_metrics.full_source_hit_rate == 0.0
+    right_metrics = right_identity.metrics.evidence_locator_sources
+    assert right_metrics is not None
+    assert right_metrics.evaluated_items == 3
+    assert right_metrics.full_source_hits == 1
+    assert right_metrics.exact_hits == 1
+    assert right_metrics.multi_file_evaluated_items == 0
+    assert right_metrics.multi_file_full_source_hit_rate is None
+    assert right_metrics.multi_file_exact_hit_rate is None
+
+
+def test_legacy_evaluate_graph_populates_entity_source_metrics() -> None:
+    evidence = (_locator(file_sha256=FILE_A), _locator(file_sha256=FILE_B))
+    full = evaluate_graph(
+        gold_entities=['Alpha'],
+        predicted_entities=['Alpha'],
+        gold_relations=[],
+        predicted_relations=[],
+        gold_entity_evidence={'Alpha': evidence},
+        predicted_entity_evidence={'Alpha': evidence},
+    )
+    partial = evaluate_graph(
+        gold_entities=['Alpha'],
+        predicted_entities=['Alpha'],
+        gold_relations=[],
+        predicted_relations=[],
+        gold_entity_evidence={'Alpha': evidence},
+        predicted_entity_evidence={'Alpha': (_locator(file_sha256=FILE_A),)},
+    )
+
+    assert full.entity_evidence_locators.hits == 1
+    full_metrics = full.entity_evidence_locator_sources
+    assert full_metrics is not None
+    assert full_metrics.evaluated_items == 1
+    assert full_metrics.full_source_hits == 1
+    assert full_metrics.exact_hits == 1
+    assert full_metrics.multi_file_evaluated_items == 1
+    assert full_metrics.multi_file_full_source_hit_rate == 1.0
+    assert full_metrics.multi_file_exact_hit_rate == 1.0
+    partial_metrics = partial.entity_evidence_locator_sources
+    assert partial_metrics is not None
+    assert partial_metrics.full_source_hits == 0
+    assert partial_metrics.exact_hits == 0
+    assert partial_metrics.multi_file_full_source_hit_rate == 0.0
+    assert partial_metrics.multi_file_exact_hit_rate == 0.0
+
+
+def test_multi_file_source_metrics_aggregate_per_example_and_serialize_null_denominators() -> None:
+    base = _multi_file_entity_gold_set()
+    first = base.examples[0]
+    second = first.model_copy(
+        update={
+            'example_id': 'example-b',
+            'entities': (
+                first.entities[0].model_copy(update={'entity_id': 'entity-c', 'aliases': ()}),
+            ),
+        }
+    )
+    gold_set = base.model_copy(update={'examples': (first, second)})
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction(
+                        'Alpha',
+                        'Unit',
+                        entity_id='entity-a',
+                        evidence=(_locator(file_sha256=FILE_A), _locator(file_sha256=FILE_B)),
+                    ),
+                )
+            ),
+            'example-b': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction(
+                        'Alpha',
+                        'Unit',
+                        entity_id='entity-c',
+                        evidence=(_locator(file_sha256=FILE_A),),
+                    ),
+                )
+            ),
+        },
+        ranked_retrieval_ids={},
+    )
+
+    metrics = report.metrics.entity_evidence_locator_sources
+    assert metrics is not None
+    assert metrics.evaluated_items == 2
+    assert metrics.full_source_hits == 1
+    assert metrics.full_source_hit_rate == 0.5
+    assert metrics.exact_hits == 1
+    assert metrics.exact_hit_rate == 0.5
+    assert metrics.multi_file_evaluated_items == 2
+    assert metrics.multi_file_full_source_hits == 1
+    assert metrics.multi_file_full_source_hit_rate == 0.5
+    assert metrics.multi_file_exact_hits == 1
+    assert metrics.multi_file_exact_hit_rate == 0.5
+    serialized = json.loads(json.dumps(graph_evaluation_report_to_dict(report)))
+    serialized_metrics = serialized['metrics']
+    assert isinstance(serialized_metrics, dict)
+    assert 'evidence_locators' in serialized_metrics
+    assert 'entity_evidence_locators' in serialized_metrics
+    assert serialized_metrics['entity_evidence_locator_sources'] == {
+        'full_source_hits': 1,
+        'evaluated_items': 2,
+        'full_source_hit_rate': 0.5,
+        'exact_hits': 1,
+        'exact_hit_rate': 0.5,
+        'multi_file_evaluated_items': 2,
+        'multi_file_full_source_hits': 1,
+        'multi_file_full_source_hit_rate': 0.5,
+        'multi_file_exact_hits': 1,
+        'multi_file_exact_hit_rate': 0.5,
+    }
+    assert serialized_metrics['evidence_locator_sources'] == {
+        'full_source_hits': 0,
+        'evaluated_items': 0,
+        'full_source_hit_rate': None,
+        'exact_hits': 0,
+        'exact_hit_rate': None,
+        'multi_file_evaluated_items': 0,
+        'multi_file_full_source_hits': 0,
+        'multi_file_full_source_hit_rate': None,
+        'multi_file_exact_hits': 0,
+        'multi_file_exact_hit_rate': None,
+    }

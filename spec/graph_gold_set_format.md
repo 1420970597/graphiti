@@ -67,15 +67,50 @@ a predicted range containing every page/block/char range annotated on the gold
 locator, matching table-row fields when specified, and an identical `section_path`
 when the gold locator specifies one.
 
-Locator rates measure **containment coverage**, not exact localization. A wider
-predicted page/block/character range that encloses the gold range counts as a
-coverage hit; exact localization (equal spans) is not what these metrics claim.
+Locator rates in `evidence_locators` and `entity_evidence_locators` measure
+**containment coverage**, not exact localization. A wider predicted
+page/block/character range that encloses the gold range counts as a coverage hit,
+and one prediction can match a gold annotation by covering only one of several
+annotated source files. Those original `hits`, `evaluated_items`, `hit_rate`, and
+compatibility-property semantics remain unchanged.
+
+The separate `evidence_locator_sources` (relations) and
+`entity_evidence_locator_sources` (entities) metrics close those two blind spots.
+They use the same entity/relation identity rules and one-to-one maximum matching per
+example as the other metrics, so one prediction cannot be scored more than once
+against duplicate gold annotations, and two different predictions cannot be
+stitched together to satisfy one gold annotation. Each metric reports:
+
+- `full_source_hits` and `full_source_hit_rate`: a single matched prediction has
+  at least one locator satisfying the original containment rule for a gold locator
+  in **every** distinct source-file SHA-256 annotated on the gold item.
+- `exact_hits` and `exact_hit_rate`: a single matched prediction has at least one
+  locator in every distinct annotated source file with the same file hash and kind,
+  strictly equal range on each gold-specified page/block/character dimension, and
+  equal gold-specified structural fields such as `section_path`, `table_index`,
+  `row_index`, and other declared locator fields. Dimensions the gold locator does
+  not specify are not penalized.
+- `multi_file_evaluated_items`, `multi_file_full_source_hits`,
+  `multi_file_full_source_hit_rate`, `multi_file_exact_hits`, and
+  `multi_file_exact_hit_rate`: the explicit subset of gold annotations whose
+  evidence spans at least two distinct file SHA-256 values. Multiple pages or
+  locators within one file hash are not multi-file, and distinct annotations remain
+  distinct even when they share an identity key or source UUID. Counts are
+  aggregated per example and undefined rates are reported as `None` (`null` in
+  serialized JSON) when their denominator is zero.
+
+These source-completeness and exact-localization metrics only test locator
+localization and annotated source coverage under caller-supplied labels. They do not
+establish semantic correctness, fact correctness, evidence entailment, or the
+existence of a real manually reviewed gold corpus.
+
 Entity evidence coverage requires the entity to have been predicted; evidence for
 an unpredicted entity is not a hit and remains in the denominator. All undefined
 rates and averages are reported as `None` (`null` in serialized JSON) rather than
 zero: Recall@k/MRR when no query is answerable, no-answer empty-return rate when
-there are no complete no-answer queries, locator coverage when no evidence item is
-evaluated, and endpoint coverage when there are no predicted endpoints.
+there are no complete no-answer queries, locator coverage or source metrics when no
+evidence item is evaluated, and endpoint coverage when there are no predicted
+endpoints.
 
 The separate `metrics.entity_types` result contains:
 
@@ -104,9 +139,13 @@ zero: Recall@k and MRR are `None` when `scored_query_count` is zero, and
 
 The report includes the gold-set content hash, selected split/modality/scope, name-
 and type-level entity metrics, relation metrics, entity and relation evidence-locator
-containment coverage, retrieval metrics, duplicate-edge counts, self-loop counts, and
-relation-endpoint coverage. Duplicate relation detection keeps distinct supplied
-endpoint identities separate, and self-loop/endpoint checks compare supplied endpoint
+containment coverage, the separate source-completeness and exact-localization
+locator metrics, retrieval metrics, duplicate-edge counts, self-loop counts, and
+relation-endpoint coverage. The serialized report retains the existing keys and
+adds `metrics.evidence_locator_sources` and
+`metrics.entity_evidence_locator_sources`. Duplicate relation detection keeps
+distinct supplied endpoint identities separate, and self-loop/endpoint checks
+compare supplied endpoint
 IDs when available so two same-name entities with distinct IDs are not treated as the
 same endpoint. A self-loop absent from the labels is reported as unmatched to gold,
 not automatically as a false positive when annotations are targeted. When no retrieval

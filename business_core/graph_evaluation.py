@@ -169,6 +169,49 @@ class LocatorHitMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceLocatorMetrics:
+    """One-to-one source completeness and exact localization across annotated files.
+
+    ``full_source_*`` require one matched prediction to contain at least one gold
+    locator in every distinct source file annotated on the gold item. ``exact_*``
+    require one matched prediction to have an exact locator in every annotated source
+    file, matching file, kind, every gold-specified page/block/character interval, and
+    gold-specified structural fields. Gold-unspecified dimensions are not penalized.
+    ``multi_file_*`` restrict the denominator to annotations spanning at least two
+    distinct file SHA-256 values. Undefined rates are ``None`` (serialized as null).
+    These metrics measure locator localization and source completeness only; they do
+    not establish semantic correctness or real manually reviewed gold labels.
+    """
+
+    full_source_hits: int
+    evaluated_items: int
+    full_source_hit_rate: float | None
+    exact_hits: int
+    exact_hit_rate: float | None
+    multi_file_evaluated_items: int
+    multi_file_full_source_hits: int
+    multi_file_full_source_hit_rate: float | None
+    multi_file_exact_hits: int
+    multi_file_exact_hit_rate: float | None
+
+    @property
+    def evaluated_relations(self) -> int:
+        return self.evaluated_items
+
+    @property
+    def evaluated_entities(self) -> int:
+        return self.evaluated_items
+
+    @property
+    def full_hit_rate(self) -> float | None:
+        return self.full_source_hit_rate
+
+    @property
+    def multi_file_full_hit_rate(self) -> float | None:
+        return self.multi_file_full_source_hit_rate
+
+
+@dataclass(frozen=True, slots=True)
 class RetrievalMetrics:
     """Ranked retrieval metrics.
 
@@ -200,6 +243,8 @@ class GraphEvaluationReport:
     entity_evidence_locators: LocatorHitMetrics
     retrieval: RetrievalMetrics
     entity_types: EntityTypeMetrics | None = None
+    evidence_locator_sources: SourceLocatorMetrics | None = None
+    entity_evidence_locator_sources: SourceLocatorMetrics | None = None
 
     @property
     def evidence_locator_coverage(self) -> LocatorHitMetrics:
@@ -241,6 +286,8 @@ class _ExampleMetrics:
     relations: ClassificationMetrics
     evidence_locators: LocatorHitMetrics
     entity_evidence_locators: LocatorHitMetrics
+    evidence_locator_sources: SourceLocatorMetrics
+    entity_evidence_locator_sources: SourceLocatorMetrics
     entity_types: EntityTypeMetrics | None
     gold_relation_keys: tuple[_RelationKey, ...]
     predicted_relation_keys: tuple[_RelationKey, ...]
@@ -528,11 +575,18 @@ def evaluate_graph_gold_set(
     checks). On duplicate same-name gold entities, a prediction
     without an ``entity_id`` is ambiguous and cannot match an arbitrary duplicate;
     legacy predictions without an identity remain matchable by name only for
-    unambiguous gold names, and allocations remain one-to-one. Locator metrics
-    measure containment coverage, not exact localization. Entity evidence-locator
-    coverage only counts an entity that was predicted; unpredicted entities remain
-    in the denominator as misses, and one predicted entity can match at most one
-    gold entity. Retrieval recall is complete
+    unambiguous gold names, and allocations remain one-to-one. The original
+    ``evidence_locators`` and ``entity_evidence_locators`` metrics measure
+    containment coverage, not exact localization. The separate
+    ``evidence_locator_sources`` and ``entity_evidence_locator_sources`` metrics
+    require one matched prediction to cover every distinct annotated source file
+    under containment, report strict exact-localization rates across all annotated
+    files, and expose explicit multi-file-annotation subset evaluated counts and
+    full/exact rates. Those metrics measure locator localization and source
+    completeness only; they do not establish semantic correctness or real reviewed
+    gold labels. Entity evidence-locator coverage only counts an entity that was
+    predicted; unpredicted entities remain in the denominator as misses, and one
+    predicted entity can match at most one gold entity. Retrieval recall is complete
     only when every query marks its relevant relation set complete. Ranked IDs must
     use the relation annotation IDs recorded in the gold set and must be sequences,
     never strings. Predictions are required for every selected example, including
@@ -581,6 +635,8 @@ def evaluate_graph_gold_set(
     relation_metrics: list[ClassificationMetrics] = []
     relation_locator_metrics: list[LocatorHitMetrics] = []
     entity_locator_metrics: list[LocatorHitMetrics] = []
+    relation_source_locator_metrics: list[SourceLocatorMetrics] = []
+    entity_source_locator_metrics: list[SourceLocatorMetrics] = []
     predicted_relation_count = 0
     duplicate_relation_count = 0
     self_loop_count = 0
@@ -634,6 +690,8 @@ def evaluate_graph_gold_set(
         relation_metrics.append(example_metrics.relations)
         relation_locator_metrics.append(example_metrics.evidence_locators)
         entity_locator_metrics.append(example_metrics.entity_evidence_locators)
+        relation_source_locator_metrics.append(example_metrics.evidence_locator_sources)
+        entity_source_locator_metrics.append(example_metrics.entity_evidence_locator_sources)
 
         structural_relation_keys = [
             _structural_relation_key(relation, entity_normalizer, predicate_normalizer)
@@ -706,6 +764,10 @@ def evaluate_graph_gold_set(
         entity_evidence_locators=_aggregate_locator_metrics(entity_locator_metrics),
         retrieval=_retrieval_metrics(retrieval_cases, cutoffs),
         entity_types=_aggregate_entity_type_metrics(entity_type_metrics),
+        evidence_locator_sources=_aggregate_source_locator_metrics(relation_source_locator_metrics),
+        entity_evidence_locator_sources=_aggregate_source_locator_metrics(
+            entity_source_locator_metrics
+        ),
     )
     classification_metrics_are_valid = all(
         example.annotation_completeness == 'exhaustive' for example in selected_examples
@@ -769,6 +831,16 @@ def graph_evaluation_report_to_dict(
             'relations': asdict(metrics.relations),
             'evidence_locators': asdict(metrics.evidence_locators),
             'entity_evidence_locators': asdict(metrics.entity_evidence_locators),
+            'evidence_locator_sources': (
+                asdict(metrics.evidence_locator_sources)
+                if metrics.evidence_locator_sources is not None
+                else None
+            ),
+            'entity_evidence_locator_sources': (
+                asdict(metrics.entity_evidence_locator_sources)
+                if metrics.entity_evidence_locator_sources is not None
+                else None
+            ),
             'retrieval': {
                 'query_count': metrics.retrieval.query_count,
                 'scored_query_count': metrics.retrieval.scored_query_count,
@@ -812,9 +884,13 @@ def evaluate_graph(
     Locator coverage requires an identical source-file hash and a predicted locator that
     contains every page, block, and character span annotated on the gold locator, plus
     an identical section_path when the gold locator specifies one; wider containing
-    ranges count as coverage and are not exact localization. Entity evidence hits
-    require the entity to be predicted and use 1:1 matching so one predicted entity
-    cannot cover multiple duplicate gold annotations.
+    ranges count as coverage and are not exact localization. The separate source-locator
+    metrics require one matched prediction to cover every distinct annotated source file
+    under containment and report exact-localization hits across all annotated files plus
+    explicit multi-file subset counts and rates; they measure localization and source
+    completeness only, not semantic correctness or real reviewed gold labels. Entity
+    evidence hits require the entity to be predicted and use 1:1 matching so one
+    predicted entity cannot cover multiple duplicate gold annotations.
     """
     cutoffs = _validate_recall_at(recall_at)
     if len({case.query_id for case in retrieval_cases}) != len(retrieval_cases):
@@ -850,6 +926,8 @@ def evaluate_graph(
         entity_evidence_locators=metrics.entity_evidence_locators,
         retrieval=_retrieval_metrics(retrieval_cases, cutoffs),
         entity_types=None,
+        evidence_locator_sources=metrics.evidence_locator_sources,
+        entity_evidence_locator_sources=metrics.entity_evidence_locator_sources,
     )
 
 
@@ -1216,6 +1294,17 @@ def _evaluate_example_metrics(
             predicted_entities,
             gold_entities,
         ),
+        evidence_locator_sources=_relation_source_locator_metrics(
+            gold_relations,
+            predicted_relations,
+            gold_relation_keys,
+            predicted_relation_keys,
+        ),
+        entity_evidence_locator_sources=_entity_source_locator_metrics(
+            gold_evidence_entities,
+            predicted_entities,
+            gold_entities,
+        ),
         entity_types=entity_types,
         gold_relation_keys=gold_relation_keys,
         predicted_relation_keys=predicted_relation_keys,
@@ -1244,40 +1333,195 @@ def _aggregate_locator_metrics(metrics: Sequence[LocatorHitMetrics]) -> LocatorH
     )
 
 
+def _aggregate_source_locator_metrics(
+    metrics: Sequence[SourceLocatorMetrics],
+) -> SourceLocatorMetrics:
+    full_source_hits = sum(item.full_source_hits for item in metrics)
+    evaluated_items = sum(item.evaluated_items for item in metrics)
+    exact_hits = sum(item.exact_hits for item in metrics)
+    multi_file_evaluated_items = sum(item.multi_file_evaluated_items for item in metrics)
+    multi_file_full_source_hits = sum(item.multi_file_full_source_hits for item in metrics)
+    multi_file_exact_hits = sum(item.multi_file_exact_hits for item in metrics)
+    return SourceLocatorMetrics(
+        full_source_hits=full_source_hits,
+        evaluated_items=evaluated_items,
+        full_source_hit_rate=full_source_hits / evaluated_items if evaluated_items else None,
+        exact_hits=exact_hits,
+        exact_hit_rate=exact_hits / evaluated_items if evaluated_items else None,
+        multi_file_evaluated_items=multi_file_evaluated_items,
+        multi_file_full_source_hits=multi_file_full_source_hits,
+        multi_file_full_source_hit_rate=(
+            multi_file_full_source_hits / multi_file_evaluated_items
+            if multi_file_evaluated_items
+            else None
+        ),
+        multi_file_exact_hits=multi_file_exact_hits,
+        multi_file_exact_hit_rate=(
+            multi_file_exact_hits / multi_file_evaluated_items
+            if multi_file_evaluated_items
+            else None
+        ),
+    )
+
+
+def _relation_identity_candidates(
+    gold_relation_keys: Sequence[_RelationKey],
+    predicted_relation_keys: Sequence[_RelationKey],
+) -> list[tuple[int, ...]]:
+    gold_indices_by_key: dict[_RelationKey, list[int]] = {}
+    for index, key in enumerate(gold_relation_keys):
+        gold_indices_by_key.setdefault(key, []).append(index)
+    return [tuple(gold_indices_by_key.get(key, ())) for key in predicted_relation_keys]
+
+
+def _entity_identity_candidates(
+    gold_evidence_entities: Sequence[_EntityRecord],
+    predicted_entities: Sequence[_EntityRecord],
+    gold_reference_entities: Sequence[_EntityRecord],
+) -> list[tuple[int, ...]]:
+    gold_has_ids = any(record.entity_id is not None for record in gold_reference_entities)
+    gold_entity_name_counts, _ = _gold_identity_index(gold_reference_entities)
+    return [
+        tuple(
+            gold_index
+            for gold_index, gold in enumerate(gold_evidence_entities)
+            if _entity_identity_compatible(
+                gold,
+                predicted,
+                gold_has_ids=gold_has_ids,
+                gold_entity_name_counts=gold_entity_name_counts,
+            )
+        )
+        for predicted in predicted_entities
+    ]
+
+
+def _locator_hits(
+    *,
+    gold_evidence: Sequence[Sequence[EvidenceLocator]],
+    predicted_evidence: Sequence[Sequence[EvidenceLocator]],
+    candidate_gold_indices_by_predicted: Sequence[Sequence[int]],
+    matches: Callable[
+        [Sequence[EvidenceLocator], Sequence[EvidenceLocator]],
+        bool,
+    ],
+    gold_indices: Sequence[int] | None = None,
+) -> tuple[int, int]:
+    if gold_indices is None:
+        evaluated_indices = tuple(index for index, evidence in enumerate(gold_evidence) if evidence)
+    else:
+        evaluated_indices = tuple(index for index in gold_indices if gold_evidence[index])
+    evaluated = set(evaluated_indices)
+    adjacency: list[list[int]] = []
+    for predicted_index, evidence in enumerate(predicted_evidence):
+        candidates: list[int] = []
+        if evidence:
+            for gold_index in candidate_gold_indices_by_predicted[predicted_index]:
+                if gold_index in evaluated and matches(evidence, gold_evidence[gold_index]):
+                    candidates.append(gold_index)
+        adjacency.append(candidates)
+    hits = _maximum_bipartite_matching(
+        len(predicted_evidence),
+        len(gold_evidence),
+        adjacency,
+    )
+    return hits, len(evaluated_indices)
+
+
+def _source_locator_metrics(
+    *,
+    gold_evidence: Sequence[Sequence[EvidenceLocator]],
+    predicted_evidence: Sequence[Sequence[EvidenceLocator]],
+    candidate_gold_indices_by_predicted: Sequence[Sequence[int]],
+) -> SourceLocatorMetrics:
+    multi_file_indices = tuple(
+        index
+        for index, evidence in enumerate(gold_evidence)
+        if len({locator.file_sha256 for locator in evidence}) > 1
+    )
+    full_source_hits, evaluated_items = _locator_hits(
+        gold_evidence=gold_evidence,
+        predicted_evidence=predicted_evidence,
+        candidate_gold_indices_by_predicted=candidate_gold_indices_by_predicted,
+        matches=_covers_all_gold_files,
+    )
+    exact_hits, _ = _locator_hits(
+        gold_evidence=gold_evidence,
+        predicted_evidence=predicted_evidence,
+        candidate_gold_indices_by_predicted=candidate_gold_indices_by_predicted,
+        matches=_exactly_matches_all_gold_files,
+    )
+    multi_file_full_source_hits, multi_file_evaluated_items = _locator_hits(
+        gold_evidence=gold_evidence,
+        predicted_evidence=predicted_evidence,
+        candidate_gold_indices_by_predicted=candidate_gold_indices_by_predicted,
+        matches=_covers_all_gold_files,
+        gold_indices=multi_file_indices,
+    )
+    multi_file_exact_hits, _ = _locator_hits(
+        gold_evidence=gold_evidence,
+        predicted_evidence=predicted_evidence,
+        candidate_gold_indices_by_predicted=candidate_gold_indices_by_predicted,
+        matches=_exactly_matches_all_gold_files,
+        gold_indices=multi_file_indices,
+    )
+    return SourceLocatorMetrics(
+        full_source_hits=full_source_hits,
+        evaluated_items=evaluated_items,
+        full_source_hit_rate=full_source_hits / evaluated_items if evaluated_items else None,
+        exact_hits=exact_hits,
+        exact_hit_rate=exact_hits / evaluated_items if evaluated_items else None,
+        multi_file_evaluated_items=multi_file_evaluated_items,
+        multi_file_full_source_hits=multi_file_full_source_hits,
+        multi_file_full_source_hit_rate=(
+            multi_file_full_source_hits / multi_file_evaluated_items
+            if multi_file_evaluated_items
+            else None
+        ),
+        multi_file_exact_hits=multi_file_exact_hits,
+        multi_file_exact_hit_rate=(
+            multi_file_exact_hits / multi_file_evaluated_items
+            if multi_file_evaluated_items
+            else None
+        ),
+    )
+
+
 def _relation_locator_metrics(
     gold_relations: Sequence[RelationTriple],
     predicted_relations: Sequence[RelationTriple],
     gold_relation_keys: Sequence[_RelationKey],
     predicted_relation_keys: Sequence[_RelationKey],
 ) -> LocatorHitMetrics:
-    evaluated = sum(bool(relation.evidence) for relation in gold_relations)
-    gold_indices_by_key: dict[_RelationKey, list[int]] = {}
-    for index, key in enumerate(gold_relation_keys):
-        if gold_relations[index].evidence:
-            gold_indices_by_key.setdefault(key, []).append(index)
-    adjacency: list[list[int]] = []
-    for index, key in enumerate(predicted_relation_keys):
-        relation = predicted_relations[index]
-        candidates: list[int] = []
-        if relation.evidence:
-            for gold_index in gold_indices_by_key.get(key, ()):
-                gold_relation = gold_relations[gold_index]
-                if any(
-                    _locator_covers(predicted_locator, gold_locator)
-                    for predicted_locator in relation.evidence
-                    for gold_locator in gold_relation.evidence
-                ):
-                    candidates.append(gold_index)
-        adjacency.append(candidates)
-    hits = _maximum_bipartite_matching(
-        len(predicted_relations),
-        len(gold_relations),
-        adjacency,
+    hits, evaluated = _locator_hits(
+        gold_evidence=[relation.evidence for relation in gold_relations],
+        predicted_evidence=[relation.evidence for relation in predicted_relations],
+        candidate_gold_indices_by_predicted=_relation_identity_candidates(
+            gold_relation_keys,
+            predicted_relation_keys,
+        ),
+        matches=_has_containment_match,
     )
     return LocatorHitMetrics(
         hits=hits,
         evaluated_items=evaluated,
         hit_rate=hits / evaluated if evaluated else None,
+    )
+
+
+def _relation_source_locator_metrics(
+    gold_relations: Sequence[RelationTriple],
+    predicted_relations: Sequence[RelationTriple],
+    gold_relation_keys: Sequence[_RelationKey],
+    predicted_relation_keys: Sequence[_RelationKey],
+) -> SourceLocatorMetrics:
+    return _source_locator_metrics(
+        gold_evidence=[relation.evidence for relation in gold_relations],
+        predicted_evidence=[relation.evidence for relation in predicted_relations],
+        candidate_gold_indices_by_predicted=_relation_identity_candidates(
+            gold_relation_keys,
+            predicted_relation_keys,
+        ),
     )
 
 
@@ -1286,39 +1530,36 @@ def _entity_locator_metrics(
     predicted_entities: Sequence[_EntityRecord],
     gold_reference_entities: Sequence[_EntityRecord],
 ) -> LocatorHitMetrics:
-    evaluated = sum(bool(record.evidence) for record in gold_evidence_entities)
-    gold_has_ids = any(record.entity_id is not None for record in gold_reference_entities)
-    gold_entity_name_counts, _ = _gold_identity_index(gold_reference_entities)
-    adjacency: list[list[int]] = []
-    for predicted in predicted_entities:
-        candidates: list[int] = []
-        if predicted.evidence:
-            for gold_index, gold in enumerate(gold_evidence_entities):
-                if not gold.evidence:
-                    continue
-                if not _entity_identity_compatible(
-                    gold,
-                    predicted,
-                    gold_has_ids=gold_has_ids,
-                    gold_entity_name_counts=gold_entity_name_counts,
-                ):
-                    continue
-                if any(
-                    _locator_covers(predicted_locator, gold_locator)
-                    for predicted_locator in predicted.evidence
-                    for gold_locator in gold.evidence
-                ):
-                    candidates.append(gold_index)
-        adjacency.append(candidates)
-    hits = _maximum_bipartite_matching(
-        len(predicted_entities),
-        len(gold_evidence_entities),
-        adjacency,
+    hits, evaluated = _locator_hits(
+        gold_evidence=[record.evidence for record in gold_evidence_entities],
+        predicted_evidence=[record.evidence for record in predicted_entities],
+        candidate_gold_indices_by_predicted=_entity_identity_candidates(
+            gold_evidence_entities,
+            predicted_entities,
+            gold_reference_entities,
+        ),
+        matches=_has_containment_match,
     )
     return LocatorHitMetrics(
         hits=hits,
         evaluated_items=evaluated,
         hit_rate=hits / evaluated if evaluated else None,
+    )
+
+
+def _entity_source_locator_metrics(
+    gold_evidence_entities: Sequence[_EntityRecord],
+    predicted_entities: Sequence[_EntityRecord],
+    gold_reference_entities: Sequence[_EntityRecord],
+) -> SourceLocatorMetrics:
+    return _source_locator_metrics(
+        gold_evidence=[record.evidence for record in gold_evidence_entities],
+        predicted_evidence=[record.evidence for record in predicted_entities],
+        candidate_gold_indices_by_predicted=_entity_identity_candidates(
+            gold_evidence_entities,
+            predicted_entities,
+            gold_reference_entities,
+        ),
     )
 
 
@@ -1411,6 +1652,105 @@ def _locator_covers(predicted: EvidenceLocator, gold: EvidenceLocator) -> bool:
                 return False
             compared = True
     return compared
+
+
+def _locator_matches_exact(predicted: EvidenceLocator, gold: EvidenceLocator) -> bool:
+    """Return whether predicted locator equals every dimension declared by gold.
+
+    File hash and kind must match. Gold-specified page/block/character intervals must
+    be strictly equal, and gold-specified structural fields such as
+    section_path/table/row and enrichment model IDs must match. Dimensions omitted by
+    the gold locator do not penalize extra predicted fields.
+    """
+    if predicted.file_sha256 != gold.file_sha256:
+        return False
+    if predicted.locator.kind != gold.locator.kind:
+        return False
+    compared = False
+    for start_name, end_name in (
+        ('page_start', 'page_end'),
+        ('block_start', 'block_end'),
+        ('char_start', 'char_end'),
+    ):
+        gold_start = getattr(gold.locator, start_name)
+        gold_end = getattr(gold.locator, end_name)
+        if gold_start is None and gold_end is None:
+            continue
+        if (
+            getattr(predicted.locator, start_name) != gold_start
+            or getattr(predicted.locator, end_name) != gold_end
+        ):
+            return False
+        compared = True
+    if gold.locator.section_path:
+        if predicted.locator.section_path != gold.locator.section_path:
+            return False
+        compared = True
+    for name in ('table_index', 'row_index'):
+        gold_value = getattr(gold.locator, name)
+        if gold_value is not None:
+            if getattr(predicted.locator, name) != gold_value:
+                return False
+            compared = True
+    if gold.locator.enrichment_model_ids:
+        if predicted.locator.enrichment_model_ids != gold.locator.enrichment_model_ids:
+            return False
+        compared = True
+    return compared
+
+
+def _locators_by_file(
+    locators: Sequence[EvidenceLocator],
+) -> dict[str, tuple[EvidenceLocator, ...]]:
+    grouped: dict[str, list[EvidenceLocator]] = {}
+    for locator in locators:
+        grouped.setdefault(locator.file_sha256, []).append(locator)
+    return {file_sha256: tuple(group) for file_sha256, group in grouped.items()}
+
+
+def _has_containment_match(
+    predicted: Sequence[EvidenceLocator],
+    gold: Sequence[EvidenceLocator],
+) -> bool:
+    return any(
+        _locator_covers(predicted_locator, gold_locator)
+        for predicted_locator in predicted
+        for gold_locator in gold
+    )
+
+
+def _covers_all_gold_files(
+    predicted: Sequence[EvidenceLocator],
+    gold: Sequence[EvidenceLocator],
+) -> bool:
+    if not predicted or not gold:
+        return False
+    predicted_by_file = _locators_by_file(predicted)
+    return all(
+        any(
+            _locator_covers(predicted_locator, gold_locator)
+            for predicted_locator in predicted_by_file.get(file_sha256, ())
+            for gold_locator in gold_locators
+        )
+        for file_sha256, gold_locators in _locators_by_file(gold).items()
+    )
+
+
+def _exactly_matches_all_gold_files(
+    predicted: Sequence[EvidenceLocator],
+    gold: Sequence[EvidenceLocator],
+) -> bool:
+    if not predicted or not gold:
+        return False
+    predicted_by_file = _locators_by_file(predicted)
+    return all(
+        any(
+            _locator_matches_exact(predicted_locator, gold_locator)
+            for predicted_locator in predicted_by_file.get(file_sha256, ())
+            for gold_locator in gold_locators
+        )
+        for file_sha256, gold_locators in _locators_by_file(gold).items()
+    )
 
 
 def _structural_relation_key(
