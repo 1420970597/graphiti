@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -96,6 +97,7 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
+PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
 
 
 class DocumentSummary(BaseModel):
@@ -108,6 +110,10 @@ class DocumentSummary(BaseModel):
     text_encoding: str | None = None
     file_sha256: str
     title: str
+    author: str = ''
+    source_url: str = ''
+    authorization_note: str = ''
+    usage_note: str = ''
     page_count: int
     chunk_count: int
     chunk_min_characters: int
@@ -218,6 +224,10 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         text_encoding=document.text_encoding,
         file_sha256=document.file_sha256,
         title=document.title,
+        author=document.author,
+        source_url=document.source_url,
+        authorization_note=document.authorization_note,
+        usage_note=document.usage_note,
         page_count=document.page_count,
         chunk_count=len(document.chunks),
         chunk_min_characters=document.chunk_min_characters,
@@ -252,6 +262,7 @@ async def register_document(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     authorization_note: Annotated[str, Query(max_length=2_000)] = '',
+    usage_note: Annotated[str, Query(max_length=2_000)] = '',
     title: Annotated[str, Query(max_length=500)] = '',
     author: Annotated[str, Query(max_length=500)] = '',
     source_url: Annotated[str, Query(max_length=2_000)] = '',
@@ -343,6 +354,7 @@ async def register_document(
         author=author,
         source_url=source_url,
         authorization_note=authorization_note,
+        usage_note=usage_note,
         source_format=source_format,
         content_type=content_type,
         text_encoding=text_encoding,
@@ -703,6 +715,14 @@ async def create_page_enrichment_job(
     )
 
 
+@dataclass
+class _PageEnrichmentOutcome:
+    page_number: int
+    state: Literal['completed', 'failed', 'skipped']
+    expected_page: PageContent | None = None
+    page: PageContent | None = None
+
+
 async def enrich_document_pages_work(
     document_id: str,
     page_numbers: list[int],
@@ -747,14 +767,14 @@ async def enrich_document_pages_work(
     )
     total = len(selected_pages)
 
-    async def process_page(page_number: int) -> tuple[int, str]:
+    async def process_page(page_number: int) -> _PageEnrichmentOutcome:
         check_cancelled()
         current_document = repository.get(document_id)
         if current_document is None or current_document.ingest_status != 'not_started':
             raise ValueError('document is unavailable for page enrichment')
         previous_page = current_document.pages[page_number - 1]
         if not page_needs_enrichment(previous_page):
-            return page_number, 'skipped'
+            return _PageEnrichmentOutcome(page_number=page_number, state='skipped')
 
         try:
             extracted_text, page_png, has_embedded_images = await run_in_threadpool(
@@ -790,56 +810,85 @@ async def enrich_document_pages_work(
                     ),
                 }
             )
-            _, persisted = repository.update_page_for_job(
-                document_id=document_id,
+            return _PageEnrichmentOutcome(
+                page_number=page_number,
+                state='failed',
                 expected_page=previous_page,
                 page=failed_page,
-                job_id=job_id,
-                lease_token=lease_token,
             )
-            return page_number, 'failed' if persisted else 'skipped'
-        else:
-            _, persisted = repository.update_page_for_job(
-                document_id=document_id,
-                expected_page=previous_page,
-                page=result,
-                job_id=job_id,
-                lease_token=lease_token,
-            )
-            return page_number, 'completed' if persisted else 'skipped'
+        return _PageEnrichmentOutcome(
+            page_number=page_number,
+            state='completed',
+            expected_page=previous_page,
+            page=result,
+        )
 
     results: list[tuple[int, str]] = []
     completed_count = 0
-    next_page_index = 0
 
-    async def process_pages() -> None:
-        nonlocal completed_count, next_page_index
-        while next_page_index < total:
-            page_number = selected_pages[next_page_index]
-            next_page_index += 1
-            result = await process_page(page_number)
-            results.append(result)
+    for batch_start in range(0, total, PAGE_ENRICHMENT_PERSIST_BATCH_SIZE):
+        batch_pages = selected_pages[batch_start : batch_start + PAGE_ENRICHMENT_PERSIST_BATCH_SIZE]
+        batch_results: list[_PageEnrichmentOutcome] = []
+        next_page_index = 0
+
+        async def process_batch_pages(
+            pages: list[int], outcomes: list[_PageEnrichmentOutcome]
+        ) -> None:
+            nonlocal next_page_index
+            while next_page_index < len(pages):
+                page_number = pages[next_page_index]
+                next_page_index += 1
+                outcomes.append(await process_page(page_number))
+
+        tasks = [
+            asyncio.create_task(process_batch_pages(batch_pages, batch_results))
+            for _ in range(min(page_concurrency, len(batch_pages)))
+        ]
+        try:
+            if tasks:
+                await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        updates = [
+            (outcome.expected_page, outcome.page)
+            for outcome in batch_results
+            if outcome.state in {'completed', 'failed'}
+            and outcome.expected_page is not None
+            and outcome.page is not None
+        ]
+        if updates:
+            check_cancelled()
+            _, persisted_page_numbers = repository.update_pages_for_job(
+                document_id=document_id,
+                updates=updates,
+                job_id=job_id,
+                lease_token=lease_token,
+            )
+            persisted = set(persisted_page_numbers)
+            for outcome in batch_results:
+                if (
+                    outcome.state in {'completed', 'failed'}
+                    and outcome.page_number not in persisted
+                ):
+                    outcome.state = 'skipped'
+
+        for outcome in batch_results:
+            results.append((outcome.page_number, outcome.state))
             completed_count += 1
             on_progress(
                 'page_enrichment',
                 max(1, completed_count * 99 // max(total, 1)),
                 {
-                    'page_number': page_number,
+                    'page_number': outcome.page_number,
                     'page_index': completed_count,
                     'page_count': total,
-                    'page_status': result[1],
+                    'page_status': outcome.state,
                 },
             )
-
-    tasks = [asyncio.create_task(process_pages()) for _ in range(min(page_concurrency, total))]
-    try:
-        if tasks:
-            await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
 
     processed = sorted(page for page, state in results if state == 'completed')
     skipped = sorted(page for page, state in results if state == 'skipped')

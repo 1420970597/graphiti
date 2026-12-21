@@ -83,64 +83,75 @@ class DocumentStore:
         self.storage_path.mkdir(parents=True, exist_ok=True)
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(database_path, check_same_thread=False)
+        self._connection = sqlite3.connect(
+            database_path,
+            check_same_thread=False,
+            timeout=30.0,
+        )
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA foreign_keys = ON')
-        self._connection.execute(
-            """CREATE TABLE IF NOT EXISTS business_documents (
-                document_id TEXT PRIMARY KEY,
-                corpus_id TEXT NOT NULL,
-                group_id TEXT NOT NULL,
-                file_sha256 TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(corpus_id, file_sha256)
-            )"""
-        )
-        self._connection.execute(
-            """CREATE TABLE IF NOT EXISTS business_graph_embedding_profiles (
-                group_id TEXT PRIMARY KEY,
-                profile_id TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                dimension INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        self._connection.execute(
-            """CREATE TABLE IF NOT EXISTS business_graph_extraction_profiles (
-                group_id TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                profile_hash TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY(group_id, version)
-            )"""
-        )
-        self._migrate_graph_extraction_profile_hash_uniqueness()
-        self._connection.execute(
-            """CREATE TABLE IF NOT EXISTS business_graph_extraction_profile_pins (
-                group_id TEXT PRIMARY KEY,
-                version INTEGER,
-                profile_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        self._connection.execute(
-            """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_update
-            BEFORE UPDATE ON business_graph_extraction_profiles
-            BEGIN
-                SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
-            END"""
-        )
-        self._connection.execute(
-            """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_delete
-            BEFORE DELETE ON business_graph_extraction_profiles
-            BEGIN
-                SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
-            END"""
-        )
-        self._migrate_integrity_reports()
-        self._connection.commit()
+        needs_profile_hash_migration = self._has_unique_profile_hash_index()
+        self._connection.execute('BEGIN IMMEDIATE')
+        try:
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS business_documents (
+                    document_id TEXT PRIMARY KEY,
+                    corpus_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    file_sha256 TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(corpus_id, file_sha256)
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS business_graph_embedding_profiles (
+                    group_id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS business_graph_extraction_profiles (
+                    group_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    profile_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(group_id, version)
+                )"""
+            )
+            if needs_profile_hash_migration:
+                self._migrate_graph_extraction_profile_hash_uniqueness()
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS business_graph_extraction_profile_pins (
+                    group_id TEXT PRIMARY KEY,
+                    version INTEGER,
+                    profile_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_update
+                BEFORE UPDATE ON business_graph_extraction_profiles
+                BEGIN
+                    SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
+                END"""
+            )
+            self._connection.execute(
+                """CREATE TRIGGER IF NOT EXISTS immutable_graph_extraction_profiles_delete
+                BEFORE DELETE ON business_graph_extraction_profiles
+                BEGIN
+                    SELECT RAISE(ABORT, 'graph extraction profile versions are immutable');
+                END"""
+            )
+            self._migrate_integrity_reports()
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
 
     def _migrate_integrity_reports(self) -> None:
         rows = self._connection.execute(
@@ -331,23 +342,7 @@ class DocumentStore:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 if job_id is not None and lease_token is not None:
-                    job = self._connection.execute(
-                        'SELECT status, lease_token, lease_expires_at, cancellation_requested '
-                        'FROM business_jobs WHERE job_id = ?',
-                        (job_id,),
-                    ).fetchone()
-                    if (
-                        job is None
-                        or job['status'] != 'running'
-                        or job['lease_token'] != lease_token
-                        or job['lease_expires_at'] is None
-                        or job['lease_expires_at'] <= current
-                    ):
-                        raise LeaseLostError('job execution lease was lost before page persistence')
-                    if job['cancellation_requested']:
-                        raise JobCancelledError(
-                            'job cancellation requested before page persistence'
-                        )
+                    self._require_active_job_lease(job_id, lease_token, current)
 
                 row = self._connection.execute(
                     'SELECT payload FROM business_documents WHERE document_id = ?',
@@ -373,52 +368,10 @@ class DocumentStore:
                         return document, False
                     raise RuntimeError('page changed while enrichment was running; retry available')
 
-                if page.text != current_page.text:
-                    layout_updates = {}
-                    if page.text_blocks == current_page.text_blocks:
-                        layout_updates['text_blocks'] = ()
-                    if page.layout_regions == current_page.layout_regions:
-                        layout_updates['layout_regions'] = ()
-                    if page.layout_items == current_page.layout_items or not page.layout_items:
-                        layout_updates['layout_items'] = ()
-                    if layout_updates:
-                        page = page.model_copy(update=layout_updates)
-
+                page = self._page_for_storage(current_page, page)
                 pages = list(document.pages)
                 pages[page_index] = page
-                scope = CorpusScope(
-                    corpus_id=document.corpus_id,
-                    group_id=document.group_id,
-                    display_name=document.corpus_id,
-                )
-                source_blocks = source_blocks_from_pages(pages)
-                updated = document.model_copy(
-                    update={
-                        'pages': pages,
-                        'source_blocks': source_blocks,
-                        'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
-                        'integrity_report': build_document_integrity_report(
-                            document.integrity_report.declared_page_count
-                            if document.integrity_report
-                            else document.page_count,
-                            pages,
-                            declared_page_count_verified=(
-                                document.integrity_report.declared_page_count_verified
-                                if document.integrity_report
-                                else False
-                            ),
-                        ),
-                        'chunks': chunk_source_blocks(
-                            source_blocks,
-                            scope=scope,
-                            parser_version=document.parser_version,
-                            max_characters=document.chunk_max_characters,
-                            overlap_characters=document.chunk_overlap_characters,
-                            min_characters=document.chunk_min_characters,
-                            chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
-                        ),
-                    }
-                )
+                updated = self._rebuild_document_with_pages(document, pages)
                 self._connection.execute(
                     'UPDATE business_documents SET payload = ? WHERE document_id = ?',
                     (updated.model_dump_json(), document_id),
@@ -428,6 +381,142 @@ class DocumentStore:
             except BaseException:
                 self._connection.rollback()
                 raise
+
+    def update_pages_for_job(
+        self,
+        *,
+        document_id: str,
+        updates: list[tuple[PageContent, PageContent]],
+        job_id: str,
+        lease_token: str,
+    ) -> tuple[StoredDocument, list[int]]:
+        """Apply bounded page updates in one fenced transaction and rebuild once."""
+
+        current = datetime.now(UTC).isoformat(timespec='microseconds')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                self._require_active_job_lease(job_id, lease_token, current)
+                row = self._connection.execute(
+                    'SELECT payload FROM business_documents WHERE document_id = ?',
+                    (document_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError('document not found')
+                document = StoredDocument.model_validate_json(row['payload'])
+                if document.ingest_status != 'not_started':
+                    raise ValueError(
+                        'page enrichment is only allowed before graph ingestion starts'
+                    )
+
+                pages = list(document.pages)
+                applied_pages: list[int] = []
+                seen_pages: set[int] = set()
+                for expected_page, page in updates:
+                    if (
+                        page.document_id != document_id
+                        or page.page_number != expected_page.page_number
+                    ):
+                        raise ValueError('page enrichment result does not match its source page')
+                    if page.page_number in seen_pages:
+                        raise ValueError('page enrichment batch contains duplicate page numbers')
+                    seen_pages.add(page.page_number)
+                    page_index = expected_page.page_number - 1
+                    if page_index >= len(pages):
+                        raise ValueError(
+                            'page enrichment page number is outside the stored document'
+                        )
+                    current_page = pages[page_index]
+                    if current_page != expected_page:
+                        if not page_needs_enrichment(current_page):
+                            continue
+                        raise RuntimeError(
+                            'page changed while enrichment was running; retry available'
+                        )
+                    pages[page_index] = self._page_for_storage(current_page, page)
+                    applied_pages.append(page.page_number)
+
+                if not applied_pages:
+                    self._connection.commit()
+                    return document, []
+
+                updated = self._rebuild_document_with_pages(document, pages)
+                self._connection.execute(
+                    'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+                    (updated.model_dump_json(), document_id),
+                )
+                self._connection.commit()
+                return updated, applied_pages
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def _require_active_job_lease(self, job_id: str, lease_token: str, current: str) -> None:
+        job = self._connection.execute(
+            'SELECT status, lease_token, lease_expires_at, cancellation_requested '
+            'FROM business_jobs WHERE job_id = ?',
+            (job_id,),
+        ).fetchone()
+        if (
+            job is None
+            or job['status'] != 'running'
+            or job['lease_token'] != lease_token
+            or job['lease_expires_at'] is None
+            or job['lease_expires_at'] <= current
+        ):
+            raise LeaseLostError('job execution lease was lost before page persistence')
+        if job['cancellation_requested']:
+            raise JobCancelledError('job cancellation requested before page persistence')
+
+    @staticmethod
+    def _page_for_storage(current_page: PageContent, page: PageContent) -> PageContent:
+        if page.text == current_page.text:
+            return page
+        layout_updates: dict[str, object] = {}
+        if page.text_blocks == current_page.text_blocks:
+            layout_updates['text_blocks'] = ()
+        if page.layout_regions == current_page.layout_regions:
+            layout_updates['layout_regions'] = ()
+        if page.layout_items == current_page.layout_items or not page.layout_items:
+            layout_updates['layout_items'] = ()
+        return page.model_copy(update=layout_updates) if layout_updates else page
+
+    def _rebuild_document_with_pages(
+        self, document: StoredDocument, pages: list[PageContent]
+    ) -> StoredDocument:
+        scope = CorpusScope(
+            corpus_id=document.corpus_id,
+            group_id=document.group_id,
+            display_name=document.corpus_id,
+        )
+        source_blocks = source_blocks_from_pages(pages)
+        return document.model_copy(
+            update={
+                'pages': pages,
+                'source_blocks': source_blocks,
+                'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
+                'integrity_report': build_document_integrity_report(
+                    document.integrity_report.declared_page_count
+                    if document.integrity_report
+                    else document.page_count,
+                    pages,
+                    declared_page_count_verified=(
+                        document.integrity_report.declared_page_count_verified
+                        if document.integrity_report
+                        else False
+                    ),
+                ),
+                'chunks': chunk_source_blocks(
+                    source_blocks,
+                    scope=scope,
+                    parser_version=document.parser_version,
+                    max_characters=document.chunk_max_characters,
+                    overlap_characters=document.chunk_overlap_characters,
+                    min_characters=document.chunk_min_characters,
+                    chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+                ),
+            }
+        )
 
     def read_pdf(self, document_id: str) -> bytes | None:
         """Read the original file for a registered PDF document."""
@@ -671,45 +760,50 @@ class DocumentStore:
             for row in rows
         )
 
+    def _has_unique_profile_hash_index(self, *, recheck: bool = False) -> bool:
+        if recheck:
+            indexes = self._connection.execute(
+                'SELECT name, "unique", origin '
+                "FROM pragma_index_list('business_graph_extraction_profiles')"
+            ).fetchall()
+        else:
+            indexes = self._connection.execute(
+                "PRAGMA index_list('business_graph_extraction_profiles')"
+            ).fetchall()
+        return any(index['unique'] and index['origin'] == 'u' for index in indexes)
+
     def _migrate_graph_extraction_profile_hash_uniqueness(self) -> None:
-        indexes = self._connection.execute(
-            "PRAGMA index_list('business_graph_extraction_profiles')"
-        ).fetchall()
-        if not any(index['unique'] and index['origin'] == 'u' for index in indexes):
+        # The caller holds the schema write transaction. Recheck after acquiring the
+        # write lock so a concurrent constructor that already migrated is a no-op.
+        if not self._has_unique_profile_hash_index(recheck=True):
             return
 
-        self._connection.execute('BEGIN IMMEDIATE')
-        try:
-            self._connection.execute(
-                'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_update'
-            )
-            self._connection.execute(
-                'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_delete'
-            )
-            self._connection.execute(
-                'ALTER TABLE business_graph_extraction_profiles '
-                'RENAME TO business_graph_extraction_profiles_legacy'
-            )
-            self._connection.execute(
-                """CREATE TABLE business_graph_extraction_profiles (
-                    group_id TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    profile_hash TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY(group_id, version)
-                )"""
-            )
-            self._connection.execute(
-                'INSERT INTO business_graph_extraction_profiles '
-                'SELECT group_id, version, profile_hash, payload, created_at '
-                'FROM business_graph_extraction_profiles_legacy'
-            )
-            self._connection.execute('DROP TABLE business_graph_extraction_profiles_legacy')
-            self._connection.commit()
-        except BaseException:
-            self._connection.rollback()
-            raise
+        self._connection.execute(
+            'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_update'
+        )
+        self._connection.execute(
+            'DROP TRIGGER IF EXISTS immutable_graph_extraction_profiles_delete'
+        )
+        self._connection.execute(
+            'ALTER TABLE business_graph_extraction_profiles '
+            'RENAME TO business_graph_extraction_profiles_legacy'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_graph_extraction_profiles (
+                group_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                profile_hash TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(group_id, version)
+            )"""
+        )
+        self._connection.execute(
+            'INSERT INTO business_graph_extraction_profiles '
+            'SELECT group_id, version, profile_hash, payload, created_at '
+            'FROM business_graph_extraction_profiles_legacy'
+        )
+        self._connection.execute('DROP TABLE business_graph_extraction_profiles_legacy')
 
     def _scope_is_locked(self, group_id: str) -> bool:
         pin = self._connection.execute(
