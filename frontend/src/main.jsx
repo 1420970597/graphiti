@@ -73,6 +73,18 @@ import {
   updateScenarioInstanceFormDraft,
 } from './scenario-instance-state.js'
 import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
+import {
+  buildGenerationTaskRequest,
+  describeGenerationCoverageSummary,
+  describeGenerationCoverageTableEmpty,
+  describeGenerationInstantiation,
+  describeGenerationMetric,
+  describeGenerationStopReason,
+  describeGenerationUncoveredGoals,
+  generationThinkTemplateControlProps,
+  resolveGenerationRestoreAction,
+  shouldLoadGenerationInstantiation,
+} from './generation-results-state.js'
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -675,6 +687,7 @@ function App() {
   const [generationResult, setGenerationResult] = useState(null)
   const [generationSnapshotState, setGenerationSnapshotState] = useState({ loading: false, error: '' })
   const [generationInstantiationState, setGenerationInstantiationState] = useState({ loading: false, error: '' })
+  const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const sessionTokenInitiallyPresent = Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY))
@@ -1141,8 +1154,13 @@ function App() {
     return Boolean(result?.task_id && Array.isArray(result.sample_ids))
   }
 
-  async function loadGenerationInstantiation(result, task = null) {
+  async function loadGenerationInstantiation(result, task = null, snapshot = result?.snapshot) {
     if (!result?.task_id) return
+    if (!shouldLoadGenerationInstantiation(snapshot)) {
+      generationInstantiationRequest.current += 1
+      setGenerationInstantiationState({ loading: false, error: '' })
+      return
+    }
     const epoch = sessionEpoch.current
     const requestId = ++generationInstantiationRequest.current
     setGenerationInstantiationState({ loading: true, error: '' })
@@ -1176,11 +1194,17 @@ function App() {
       if (generationSnapshotRequest.current !== requestId || sessionEpoch.current !== epoch) return
       const snapshot = await scenariosApi.getSnapshot(task.scenario_id, task.scenario_snapshot_version)
       if (generationSnapshotRequest.current !== requestId || sessionEpoch.current !== epoch) return
+      const hasInstantiation = shouldLoadGenerationInstantiation(snapshot)
       setGenerationResult((current) => current?.task_id === result.task_id
-        ? { ...current, snapshot, graphScope: task.graph_scope }
+        ? {
+          ...current,
+          snapshot,
+          graphScope: task.graph_scope,
+          ...(hasInstantiation ? {} : { instantiation: null }),
+        }
         : current)
       setGenerationSnapshotState({ loading: false, error: '' })
-      void loadGenerationInstantiation(result, task)
+      if (hasInstantiation) void loadGenerationInstantiation(result, task, snapshot)
     } catch (error) {
       if (generationSnapshotRequest.current !== requestId || sessionEpoch.current !== epoch) return
       setGenerationSnapshotState({ loading: false, error: `读取场景快照失败：${error.message}` })
@@ -1192,10 +1216,12 @@ function App() {
     if (!result?.task_id || !Array.isArray(result.sample_ids)) return false
 
     const snapshot = job.snapshot ?? null
+    const restoreAction = resolveGenerationRestoreAction(snapshot)
     setGenerationResult({
       ...result,
-      snapshot,
+      snapshot: restoreAction === 'reload-snapshot' ? null : snapshot,
       graphScope: job.graphScope ?? job.graph_scope ?? '',
+      instantiation: null,
     })
     setGenerationTab('results')
     setGenerationError('')
@@ -1203,8 +1229,8 @@ function App() {
     generationInstantiationRequest.current += 1
     setGenerationSnapshotState({ loading: false, error: '' })
     setGenerationInstantiationState({ loading: false, error: '' })
-    if (!snapshot) void loadGenerationSnapshot(result)
-    else void loadGenerationInstantiation(result)
+    if (restoreAction === 'reload-snapshot') void loadGenerationSnapshot(result)
+    else if (restoreAction === 'load-instantiation') void loadGenerationInstantiation(result, null, snapshot)
     return true
   }
 
@@ -1975,8 +2001,17 @@ function App() {
       setGenerationError('选择已发布场景、填写图谱范围，并将问题数量设为 1 至 50。')
       return
     }
-    if (!coverageGoals.length || !thinkTemplate || !thinkTemplateVersion || !answerTemplate || !answerTemplateVersion) {
-      setGenerationError('请填写至少一个覆盖目标以及带版本号的思维过程和答案模板。')
+    const includeThinkValue = generationIncludeThink
+    const requiredThinkFieldsMissing = !thinkTemplate || !thinkTemplateVersion
+    if (
+      !coverageGoals.length
+      || (includeThinkValue && requiredThinkFieldsMissing)
+      || !answerTemplate
+      || !answerTemplateVersion
+    ) {
+      setGenerationError(includeThinkValue
+        ? '请填写至少一个覆盖目标以及带版本号的思维过程和答案模板。'
+        : '请填写至少一个覆盖目标以及带版本号的答案模板。')
       return
     }
     if (coverageGoals.length > questionCount) {
@@ -2003,7 +2038,22 @@ function App() {
       setGenerationError(`实例参数或覆盖无效：${error.message}`)
       return
     }
-    const includeThinkValue = form.get('include_think') === 'on'
+    let generationRequest
+    try {
+      generationRequest = buildGenerationTaskRequest({
+        questionCount,
+        coverageGoals,
+        thinkTemplate: includeThinkValue ? thinkTemplate : '',
+        thinkTemplateVersion: includeThinkValue ? thinkTemplateVersion : '',
+        answerTemplate,
+        answerTemplateVersion,
+        instruction: String(form.get('instruction') ?? '').trim(),
+        includeThink: includeThinkValue,
+      })
+    } catch (error) {
+      setGenerationError(error.message)
+      return
+    }
     if (!window.confirm(
       `即将基于已发布的场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条单轮训练样本。` +
       (scenarioInstanceChanges.length ? `\n\n实例将保存 ${scenarioInstanceChanges.length} 项字段差异。` : '') +
@@ -2031,14 +2081,7 @@ function App() {
       const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
-        question_count: questionCount,
-        coverage_goals: coverageGoals,
-        think_template: thinkTemplate,
-        think_template_version: thinkTemplateVersion,
-        answer_template: answerTemplate,
-        answer_template_version: answerTemplateVersion,
-        instruction: String(form.get('instruction') ?? '').trim(),
-        include_think: includeThinkValue,
+        ...generationRequest,
       }, makeIdempotencyKey(`generation-${task.task_id}`))
       trackJob(accepted, { snapshot, graphScope })
       setToast('生成任务已排队，可在任务状态中查看进度')
@@ -2554,6 +2597,7 @@ function App() {
     setGenerationResult(null)
     setGenerationSnapshotState({ loading: false, error: '' })
     setGenerationInstantiationState({ loading: false, error: '' })
+    setGenerationIncludeThink(true)
     setScenarioInstanceFormState(createScenarioInstanceFormState())
     setGenerationTab('configure')
     setSampleFilter('')
@@ -3127,14 +3171,15 @@ function App() {
               </div>
               <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
               <div className="form-two-col">
-                <Field label="思维过程模板版本"><Input name="think_template_version" required maxLength={100} defaultValue="think.v1" /></Field>
+                <Field label="思维过程模板版本"><Input name="think_template_version" {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={100} defaultValue="think.v1" /></Field>
                 <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
               </div>
               <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
-                <Field label="思维过程模板"><TextArea name="think_template" rows={4} required maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
+                <Field label="思维过程模板"><TextArea name="think_template" rows={4} {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
                 <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
               </div></details>
-              <label className="checkbox-row"><input name="include_think" type="checkbox" defaultChecked />在本批生成样本中保留模板生成的 think 字段</label>
+              <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
+              {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
               {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
               <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
             </form>}
@@ -3143,21 +3188,22 @@ function App() {
         <TabsContent value="results" forceMount>
         {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{generationResult.question_count}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{generationResult.retrieved_evidence_count}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{generationResult.duplicate_question_count ?? 0}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{generationResult.unsupported_question_count ?? 0}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{generationResult.sample_ids.length}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>问题数量</span><strong>{describeGenerationMetric(generationResult.question_count)}</strong><small>本次返回</small></div><div className="metric"><span>检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>服务端统计</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>样本 ID</span><strong>{describeGenerationMetric(Array.isArray(generationResult.sample_ids) ? generationResult.sample_ids.length : null)}</strong><small>已持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
         {snapshotPanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景快照读取失败" description={generationSnapshotState.error || '服务端未返回场景快照'} /><Button variant="secondary" size="small" onClick={() => loadGenerationSnapshot(generationResult)}>重试读取快照</Button></div>}
         {snapshotPanelState === 'idle' && <p className="secondary-text">任务未返回场景快照，无法展示固定的模板版本。</p>}
         {snapshotPanelState === 'ready' && <details className="generation-coverage-details">
-          <summary>实例差异 · {generationInstantiationState.loading ? '读取中…' : generationInstantiationState.error ? '读取失败' : `${generationResult.instantiation?.diff?.length ?? 0} 项`}</summary>
-          {generationInstantiationState.error && <Callout variant="warning" title="实例差异不可用" description={generationInstantiationState.error} />}
-          {generationResult.instantiation && <ScenarioInstanceChangeList changes={generationResult.instantiation.diff ?? []} emptyText="该快照与模板字段一致，无实例覆盖差异。" />}
-          {!generationInstantiationState.loading && !generationInstantiationState.error && !generationResult.instantiation && <p className="secondary-text">尚未读取到已保存的实例差异。</p>}
+          <summary>实例差异 · {describeGenerationInstantiation(generationResult, generationInstantiationState)}</summary>
+          {generationResult.snapshot?.has_instantiation === true && generationInstantiationState.error && <Callout variant="warning" title="实例差异不可用" description={generationInstantiationState.error} />}
+          {generationResult.snapshot?.has_instantiation === true && generationResult.instantiation && <ScenarioInstanceChangeList changes={generationResult.instantiation.diff ?? []} emptyText="该快照与模板字段一致，无实例覆盖差异。" />}
+          {generationResult.snapshot?.has_instantiation === true && !generationInstantiationState.loading && !generationInstantiationState.error && !generationResult.instantiation && <p className="secondary-text">尚未读取到已保存的实例差异。</p>}
+          {generationResult.snapshot?.has_instantiation !== true && <p className="secondary-text">历史快照未记录实例差异。</p>}
         </details>}
         <details className="generation-coverage-details">
-          <summary>覆盖详情 · {generationResult.covered_coverage_unit_ids?.length ?? 0} / {generationResult.candidate_coverage_units?.length ?? 0} 个关系单元，{generationResult.uncovered_coverage_unit_ids?.length ?? 0} 个未覆盖</summary>
-          <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明未返回。请勿据此宣称图谱内容已穷尽。'} />
-          <div className="provenance-line">停止原因：{generationResult.stop_reason || '服务端未返回'} · 未覆盖配置目标：{generationResult.uncovered_goals?.length ? generationResult.uncovered_goals.join('、') : '无'}</div>
+          <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
+          <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
+          <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
           <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
-          {!!generationResult.uncovered_coverage_unit_ids?.length && <div className="coverage-uncovered">
+          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <div className="coverage-uncovered">
             <h3>未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</h3>
             <ul>{generationResult.uncovered_coverage_unit_ids.map((unitId) => {
               const unit = generationResult.candidate_coverage_units?.find((candidate) => candidate.unit_id === unitId)
@@ -3165,17 +3211,17 @@ function App() {
             })}</ul>
           </div>}
           <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
-            {(generationResult.coverage ?? []).map((item) => <TableRow key={item.goal}>
+            {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
               <TableCell>{item.matched ? '是' : '否'}</TableCell>
-              <TableCell>{item.evidence_count}</TableCell>
-              <TableCell>{item.generated_question_count}</TableCell>
-              <TableCell>{item.duplicate_question_count ?? 0}</TableCell>
-              <TableCell>{item.unsupported_question_count ?? 0}</TableCell>
-              <TableCell>{item.supported_sample_count}</TableCell>
+              <TableCell>{describeGenerationMetric(item.evidence_count)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.generated_question_count)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.duplicate_question_count)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.unsupported_question_count)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.supported_sample_count)}</TableCell>
               <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
             </TableRow>)}
-            {!generationResult.coverage?.length && <EmptyRow colSpan={8}>服务端未返回覆盖目标结果。</EmptyRow>}
+            {!generationResult.coverage?.length && <EmptyRow colSpan={8}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
           </DataTable>
           {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
         </details>
