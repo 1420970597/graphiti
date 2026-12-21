@@ -19,7 +19,9 @@ async function request(path, options = {}) {
     } catch {
       // Keep the HTTP status message when the response isn't JSON.
     }
-    throw new Error(message)
+    const requestError = new Error(message)
+    requestError.status = response.status
+    throw requestError
   }
 
   return response.status === 204 ? null : response.json()
@@ -363,6 +365,17 @@ export const graphApi = {
   reviewRelation(edgeUuid, graphScope, values) {
     const parameters = new URLSearchParams({ graph_scope: graphScope })
     return request(`/graph/relations/${encodeURIComponent(edgeUuid)}/review?${parameters}`, {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    })
+  },
+  getRelationCorrections(edgeUuid, graphScope) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope })
+    return request(`/graph/relations/${encodeURIComponent(edgeUuid)}/corrections?${parameters}`)
+  },
+  updateRelationCorrection(edgeUuid, graphScope, values) {
+    const parameters = new URLSearchParams({ graph_scope: graphScope })
+    return request(`/graph/relations/${encodeURIComponent(edgeUuid)}/corrections?${parameters}`, {
       method: 'PUT',
       body: JSON.stringify(values),
     })

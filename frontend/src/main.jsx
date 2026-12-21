@@ -29,10 +29,20 @@ import {
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
 import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
+import {
+  CorrectionStatusTag,
+  GraphEndpointCorrection,
+  canCorrectGraphEndpoints,
+  isRelationCorrectionStale,
+  relationCorrectionState,
+  selectGraphRelationAfterSearch,
+} from './GraphEndpointCorrection.jsx'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
+  GRAPH_RETRIEVAL_NOTICE,
   deriveGraphScopeOptions,
   formatGraphSearchError,
+  graphRelationRetrievalMeta,
   graphScopeOptionLabel,
   isCurrentGraphSearchRequest,
   selectGraphScope,
@@ -235,7 +245,14 @@ export function pageNumbersForEvidence(evidence = {}) {
   return Array.from({ length: lastPage - evidence.page_start + 1 }, (_, index) => evidence.page_start + index)
 }
 
-export function canSubmitGraphReview({ saving, evidenceState = {}, sourceStates = {}, evidence = [] }) {
+export function canSubmitGraphReview({
+  saving,
+  evidenceState = {},
+  sourceStates = {},
+  evidence = [],
+  correctionStale = false,
+}) {
+  if (correctionStale) return false
   if (saving || evidenceState.loading || evidenceState.error) return false
   return evidence.every((item) => {
     if (!pageNumbersForEvidence(item).length) return true
@@ -647,6 +664,7 @@ function App() {
   extractionProfileScope.current = graphScope
   const [graphQuery, setGraphQuery] = useState('')
   const [graphResults, setGraphResults] = useState(null)
+  const [graphSearchEpoch, setGraphSearchEpoch] = useState(0)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
   const [selectedGraphRelationId, setSelectedGraphRelationId] = useState('')
   const [graphReviewDialog, setGraphReviewDialog] = useState(null)
@@ -1347,6 +1365,7 @@ function App() {
   function clearGraphSearchState() {
     graphSearchRequest.current += 1
     graphReviewRequest.current += 1
+    setGraphSearchEpoch((current) => current + 1)
     setGraphResults(null)
     setGraphState({ loading: false, error: '' })
     setSelectedGraphRelationId('')
@@ -1365,18 +1384,9 @@ function App() {
     setGraphScope(nextScope)
   }
 
-  async function searchGraph(event) {
-    event.preventDefault()
-    clearGraphSearchState()
+  async function runGraphSearch({ scope, query, preserveRelationId = '' }) {
     const requestId = ++graphSearchRequest.current
     const epoch = sessionEpoch.current
-    const scope = graphScope.trim()
-    const query = graphQuery.trim()
-    if (!scope || query.length < 2) {
-      setGraphState({ loading: false, error: '请填写图谱范围和至少 2 个字符的检索主题。' })
-      return
-    }
-    graphScopeManual.current = true
     setGraphState({ loading: true, error: '' })
     try {
       const result = await graphApi.search(scope, query)
@@ -1385,19 +1395,60 @@ function App() {
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
-      })) return
+      })) return null
       setGraphResults(result)
-      setSelectedGraphRelationId(result.relations?.[0]?.uuid ?? '')
+      setSelectedGraphRelationId(selectGraphRelationAfterSearch(
+        result.relations ?? [],
+        preserveRelationId,
+      ))
       setGraphState({ loading: false, error: '' })
+      return result
     } catch (error) {
       if (!isCurrentGraphSearchRequest({
         requestId,
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
-      })) return
+      })) return null
       setGraphState({ loading: false, error: formatGraphSearchError(error) })
+      return null
     }
+  }
+
+  async function searchGraph(event) {
+    event.preventDefault()
+    clearGraphSearchState()
+    const scope = graphScope.trim()
+    const query = graphQuery.trim()
+    if (!scope || query.length < 2) {
+      setGraphState({ loading: false, error: '请填写图谱范围和至少 2 个字符的检索主题。' })
+      return
+    }
+    graphScopeManual.current = true
+    await runGraphSearch({ scope, query })
+  }
+
+  async function rerunGraphSearch({ preserveRelationId = selectedGraphRelationId } = {}) {
+    if (!graphResults) return null
+    const scope = graphResults.graph_scope ?? ''
+    const query = graphResults.query ?? ''
+    if (!scope || !query) return null
+    clearGraphSearchState()
+    return runGraphSearch({ scope, query, preserveRelationId })
+  }
+
+  async function handleEndpointCorrectionSaved(_result, context = {}) {
+    if (context.sessionKey && context.sessionKey !== identityKey) return
+    if (context.graphScope && graphResults?.graph_scope && context.graphScope !== graphResults.graph_scope) {
+      return
+    }
+    const scope = graphResults?.graph_scope ?? context.graphScope ?? ''
+    const query = graphResults?.query ?? ''
+    const preserveRelationId = context.relationUuid || selectedGraphRelationId || ''
+    setToast('实体修订已保存，须重新复核当前关系证据')
+    clearGraphSearchState()
+    if (!scope || !query) return
+    await runGraphSearch({ scope, query, preserveRelationId })
   }
 
   function applyExtractionProfileResponse(response) {
@@ -1502,6 +1553,7 @@ function App() {
 
   async function openGraphReview(relation) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).graphReview) return
+    if (isRelationCorrectionStale(relation)) return
     const requestId = ++graphReviewRequest.current
     setGraphReviewDialog(relation)
     setGraphReviewStatus(relation.evidence_review?.status ?? 'supported')
@@ -1536,11 +1588,30 @@ function App() {
       return
     }
     if (!graphReviewDialog || !graphResults) return
+    const currentRelation = graphResults.relations.find(
+      (relation) => relation.uuid === graphReviewDialog.uuid,
+    )
+    if (
+      isRelationCorrectionStale(graphReviewDialog)
+      || !currentRelation
+      || isRelationCorrectionStale(currentRelation)
+    ) {
+      setGraphReviewError('关系修订已过期，不能复核。请重新检索刷新后再复核。')
+      return
+    }
+    if (
+      relationCorrectionState(currentRelation).revision
+      !== relationCorrectionState(graphReviewDialog).revision
+    ) {
+      setGraphReviewError('关系修订版本已变化，请重新打开复核。')
+      return
+    }
     if (!canSubmitGraphReview({
       saving: graphReviewSaving,
       evidenceState: graphReviewEvidenceState,
       sourceStates: graphReviewSourceStates,
       evidence: graphReviewDialog.evidence ?? [],
+      correctionStale: isRelationCorrectionStale(currentRelation),
     })) {
       setGraphReviewError('请等待完整来源与原始页面核对完成后再保存复核。')
       return
@@ -2887,13 +2958,25 @@ function App() {
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     const canReviewGraph = capabilities.graphReview
     const canInspectResolution = canViewGraphResolution(identity?.roles ?? [])
+    const canCorrectEndpoints = canCorrectGraphEndpoints(identity?.roles ?? [])
     const canManageGraphProfile = capabilities.graphProfileWrites
     const graphProfileLocked = Boolean(extractionProfileMeta?.locked)
+    const selectedGraphRelationIndex = graphResults?.relations?.findIndex(
+      (relation) => relation.uuid === selectedGraphRelation?.uuid,
+    ) ?? -1
+    const selectedGraphRetrieval = graphRelationRetrievalMeta(
+      selectedGraphRelation,
+      selectedGraphRelationIndex,
+      identity?.roles ?? [],
+    )
+    const selectedGraphCorrectionState = relationCorrectionState(selectedGraphRelation)
+    const selectedGraphCorrectionStale = selectedGraphCorrectionState.stale
     const graphReviewReady = canSubmitGraphReview({
       saving: graphReviewSaving,
       evidenceState: graphReviewEvidenceState,
       sourceStates: graphReviewSourceStates,
       evidence: graphReviewDialog?.evidence ?? [],
+      correctionStale: Boolean(graphReviewDialog && isRelationCorrectionStale(graphReviewDialog)),
     })
     return (
       <>
@@ -2961,29 +3044,68 @@ function App() {
                   <div className="graph-section-heading"><h2>关系证据</h2><span>选择一条查看来源</span></div>
                   {graphResults.relations.length > 0 ? <div className="graph-relation-workspace">
                     <div className="graph-relation-list" role="group" aria-label="检索关系">
-                      {graphResults.relations.map((relation) => <button
-                        type="button"
-                        className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
-                        aria-pressed={selectedGraphRelation?.uuid === relation.uuid}
-                        key={relation.uuid}
-                        onClick={() => setSelectedGraphRelationId(relation.uuid)}
-                      >
-                        <strong>{relation.name}</strong>
-                        <span>{relation.source_name || relation.source_node_uuid} → {relation.target_name || relation.target_node_uuid}</span>
-                        <small>{relation.evidence.length} 条来源证据</small>
-                        {relation.evidence_review && <StatusTag status={relation.evidence_review.status} />}
-                      </button>)}
+                      {graphResults.relations.map((relation, relationIndex) => {
+                        const retrieval = graphRelationRetrievalMeta(
+                          relation,
+                          relationIndex,
+                          identity?.roles ?? [],
+                        )
+                        return <button
+                          type="button"
+                          className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
+                          aria-pressed={selectedGraphRelation?.uuid === relation.uuid}
+                          key={relation.uuid}
+                          onClick={() => setSelectedGraphRelationId(relation.uuid)}
+                        >
+                          <strong>{relation.name}</strong>
+                          <span>{relation.source_name || relation.source_node_uuid} → {relation.target_name || relation.target_node_uuid}</span>
+                          <small>{relation.evidence.length} 条来源证据{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>
+                          {relation.evidence_review && <StatusTag status={relation.evidence_review.status} />}
+                          <CorrectionStatusTag relation={relation} />
+                        </button>
+                      })}
                     </div>
                     {selectedGraphRelation && <article id={`graph-relation-${selectedGraphRelation.uuid}`} className="graph-relation-detail">
                       <div className="graph-relation-heading"><span>{selectedGraphRelation.source_name || selectedGraphRelation.source_node_uuid}</span><ArrowRight size={15} /><strong>{selectedGraphRelation.name}</strong><ArrowRight size={15} /><span>{selectedGraphRelation.target_name || selectedGraphRelation.target_node_uuid}</span></div>
+                      {selectedGraphRetrieval.rank !== null && <div className="graph-review-status">
+                        <span>{selectedGraphRetrieval.rankLabel}（本次授权可见结果）</span>
+                        {selectedGraphRetrieval.scoreLabel && <span title="原始 RRF 融合分数，仅用于本次排序">{selectedGraphRetrieval.scoreLabel}</span>}
+                        <span>{GRAPH_RETRIEVAL_NOTICE}</span>
+                      </div>}
                       <p>{selectedGraphRelation.fact}</p>
                       {selectedGraphRelation.fact_truncated && <Callout variant="warning" title="关系事实已截断" description="完整事实未载入，不能对其作出完整性复核。" />}
                       <div className="graph-review-row">
-                        {selectedGraphRelation.evidence_review && <div className="graph-review-status"><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {new Date(selectedGraphRelation.evidence_review.updated_at).toLocaleString('zh-CN')}</span></div>}
-                        {canReviewGraph && selectedGraphRelation.evidence.length > 0 && !selectedGraphRelation.fact_truncated && <Button variant="secondary" size="small" onClick={() => openGraphReview(selectedGraphRelation)}>{selectedGraphRelation.evidence_review ? '更新复核' : '复核证据'}</Button>}
+                        <div className="graph-review-status">
+                          <CorrectionStatusTag relation={selectedGraphRelation} showOriginal />
+                          {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {new Date(selectedGraphRelation.evidence_review.updated_at).toLocaleString('zh-CN')}</span></>}
+                          {selectedGraphCorrectionState.revision > 0 && !selectedGraphCorrectionStale && (!selectedGraphRelation.evidence_review || selectedGraphRelation.evidence_review.stale) && <span className="graph-correction-review-hint">实体端点已修订，需重新复核</span>}
+                        </div>
+                        {canReviewGraph && selectedGraphCorrectionStale && <span className="graph-correction-review-blocked" role="status">修订已过期，暂不可复核</span>}
+                        {canReviewGraph && !selectedGraphCorrectionStale && selectedGraphRelation.evidence.length > 0 && !selectedGraphRelation.fact_truncated && <Button variant="secondary" size="small" onClick={() => openGraphReview(selectedGraphRelation)}>{selectedGraphRelation.evidence_review ? '更新复核' : '复核证据'}</Button>}
                       </div>
+                      {selectedGraphCorrectionStale && <Callout
+                        variant="warning"
+                        title="修订已过期"
+                        description={canCorrectEndpoints
+                          ? '当前关系修订已过期，禁止复核。请先还原原始识别，再重新检索并复核。'
+                          : '当前关系修订已过期，禁止复核。请联系数据管理员或系统管理员还原原始识别。'}
+                      />}
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
                       {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
+                      {canCorrectEndpoints && <GraphEndpointCorrection
+                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
+                        relation={selectedGraphRelation}
+                        relations={graphResults.relations}
+                        graphScope={graphResults.graph_scope}
+                        roles={identity?.roles ?? []}
+                        sessionKey={identityKey}
+                        searchKey={graphSearchEpoch}
+                        onSaved={handleEndpointCorrectionSaved}
+                        onRefreshRequested={() => {
+                          void rerunGraphSearch({ preserveRelationId: selectedGraphRelation.uuid })
+                        }}
+                      />}
+                      {canInspectResolution && <p className="graph-correction-origin-note">来源片段下的「归并记录」为入图时的原始归并记录，不随实体修订改变。</p>}
                       {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}>
                         <div>
                           <FileText size={13} />
@@ -3512,6 +3634,14 @@ function App() {
             <li><strong>生成并审核</strong><p>选择发布版本、图谱范围及覆盖目标。检查检索证据与样本内容，再评分并人工批准。</p></li>
             <li><strong>导出数据</strong><p>选择已批准样本、任务和 schema。导出清单记录格式、版本、来源与文件哈希。</p></li>
           </ol>
+        </section>
+        <section className="manual-section">
+          <h2>图谱检索排名与修订</h2>
+          <ul>
+            <li>关系结果由全文与向量检索结果按名次融合排序，只显示通过来源权限核验的关系；数据管理员或系统管理员可看到原始 RRF 排序分，排名与分数仅用于本次排序，不代替人工复核。</li>
+            <li>多书共享同一实体只说明实体被复用，不等于同一事实获得多书佐证；不同书籍的独立关系需分别核对来源。</li>
+            <li>来源片段下的「归并记录」是入图时的原始记录。管理员修订实体仅影响当前一条关系，不会替换全图，修订后须重新复核。</li>
+          </ul>
         </section>
         <section className="manual-section">
           <h2>数据格式</h2>

@@ -65,6 +65,44 @@ export function selectGraphScope({
   return normalizeScope(preferred?.value)
 }
 
+export const GRAPH_RETRIEVAL_SCORE_ROLES = ['data_admin', 'system_admin']
+export const GRAPH_RETRIEVAL_NOTICE = '仅用于本次检索排序，不代替人工复核'
+
+export function canViewGraphRetrievalScore(roles = []) {
+  const safeRoles = Array.isArray(roles) ? roles : []
+  return GRAPH_RETRIEVAL_SCORE_ROLES.some((role) => safeRoles.includes(role))
+}
+
+export function graphRelationRetrievalRank(relation = {}, visibleIndex = -1) {
+  const rank = relation?.retrieval_rank
+  if (Number.isInteger(rank) && rank >= 1) return rank
+  return Number.isInteger(visibleIndex) && visibleIndex >= 0 ? visibleIndex + 1 : null
+}
+
+export function graphRelationRrfScore(relation = {}, roles = []) {
+  if (!canViewGraphRetrievalScore(roles)) return null
+  const score = relation?.rrf_score
+  if (typeof score !== 'number' || !Number.isFinite(score) || score <= 0) return null
+  return score
+}
+
+export function formatGraphRelationRrfScore(score) {
+  if (typeof score !== 'number' || !Number.isFinite(score) || score <= 0) return ''
+  return String(score)
+}
+
+export function graphRelationRetrievalMeta(relation = {}, visibleIndex = -1, roles = []) {
+  const rank = graphRelationRetrievalRank(relation, visibleIndex)
+  const score = graphRelationRrfScore(relation, roles)
+  const formattedScore = formatGraphRelationRrfScore(score)
+  return {
+    rank,
+    rankLabel: rank === null ? '' : `第 ${rank} 名`,
+    score,
+    scoreLabel: formattedScore ? `RRF 排序分 ${formattedScore}` : '',
+  }
+}
+
 export function isCurrentGraphSearchRequest({
   requestId,
   activeRequestId,
