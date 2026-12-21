@@ -24,7 +24,12 @@ from pydantic import (
 DOCUMENT_INTEGRITY_REPORT_VERSION = '2'
 MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
 LEGACY_CHUNKING_STRATEGY_VERSION = 'unversioned-legacy'
-CHUNKING_STRATEGY_VERSION = 'recursive-boundaries-v2'
+ChunkingStrategyVersion = Literal[
+    'recursive-boundaries-v2',
+    'recursive-sentence-first-v1',
+]
+CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
+SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
 
 
@@ -673,17 +678,49 @@ def _pdf_heading_level(text: str, *, has_parent: bool) -> int:
     return 2
 
 
-_RECURSIVE_SPLIT_SEPARATORS = (
-    re.compile(r'\n[ \t]*\n+'),
-    re.compile(r'\n'),
-    re.compile(r'[。！？!?；;]+|\.(?=\s|$)'),
-    re.compile(r'[，、：,:]+'),
-    re.compile(r'\s+'),
-)
+_PARAGRAPH_SPLIT_SEPARATOR = re.compile(r'\n[ \t]*\n+')
+_SOFT_LINE_BREAK_SEPARATOR = re.compile(r'\n')
+_SENTENCE_SPLIT_SEPARATOR = re.compile(r'[。！？!?；;]+|\.(?=\s|$)')
+_CLAUSE_SPLIT_SEPARATOR = re.compile(r'[，、：,:]+')
+_WHITESPACE_SPLIT_SEPARATOR = re.compile(r'\s+')
+_CHUNK_BOUNDARY_PROFILES: dict[str, tuple[tuple[re.Pattern[str], ...], int]] = {
+    CHUNKING_STRATEGY_VERSION: (
+        (
+            _PARAGRAPH_SPLIT_SEPARATOR,
+            _SOFT_LINE_BREAK_SEPARATOR,
+            _SENTENCE_SPLIT_SEPARATOR,
+            _CLAUSE_SPLIT_SEPARATOR,
+            _WHITESPACE_SPLIT_SEPARATOR,
+        ),
+        3,
+    ),
+    SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: (
+        (
+            _PARAGRAPH_SPLIT_SEPARATOR,
+            _SENTENCE_SPLIT_SEPARATOR,
+            _SOFT_LINE_BREAK_SEPARATOR,
+            _CLAUSE_SPLIT_SEPARATOR,
+            _WHITESPACE_SPLIT_SEPARATOR,
+        ),
+        2,
+    ),
+}
+_RECURSIVE_SPLIT_SEPARATORS = _CHUNK_BOUNDARY_PROFILES[CHUNKING_STRATEGY_VERSION][0]
+
+
+def _chunk_boundary_profile(version: str) -> tuple[tuple[re.Pattern[str], ...], int]:
+    profile = _CHUNK_BOUNDARY_PROFILES.get(version)
+    if profile is None:
+        raise ValueError(f'unsupported chunking_strategy_version: {version!r}')
+    return profile
 
 
 def _recursive_split_spans(
-    text: str, max_characters: int, min_characters: int
+    text: str,
+    max_characters: int,
+    min_characters: int,
+    separators: tuple[re.Pattern[str], ...] = _RECURSIVE_SPLIT_SEPARATORS,
+    short_separator_count: int = 3,
 ) -> list[tuple[int, int]]:
     """Split text by boundary priority until each range fits its character budget."""
     minimum = min(min_characters, max_characters // 2)
@@ -692,7 +729,7 @@ def _recursive_split_spans(
     while pending:
         start, end = pending.pop()
         if end - start <= max_characters:
-            for separator in _RECURSIVE_SPLIT_SEPARATORS[:3]:
+            for separator in separators[:short_separator_count]:
                 candidates = [
                     match.end()
                     for match in separator.finditer(text, start, end)
@@ -722,7 +759,7 @@ def _recursive_split_spans(
         safe_end = min(start + max_characters, end - minimum_piece)
         preferred_start = start + max(1, max_characters // 2)
         boundary: int | None = None
-        for separator in _RECURSIVE_SPLIT_SEPARATORS:
+        for separator in separators:
             candidates = [
                 match.end()
                 for match in separator.finditer(text, start, safe_end)
@@ -742,11 +779,18 @@ def _recursive_split_spans(
 
 
 def _split_source_block(
-    block: DocumentSourceBlock, max_characters: int, min_characters: int = 0
+    block: DocumentSourceBlock,
+    max_characters: int,
+    min_characters: int = 0,
+    *,
+    chunking_strategy_version: ChunkingStrategyVersion = CHUNKING_STRATEGY_VERSION,
 ) -> list[tuple[str, SourceLocator]]:
     text = block.text
+    separators, short_separator_count = _chunk_boundary_profile(chunking_strategy_version)
     result: list[tuple[str, SourceLocator]] = []
-    for start, end in _recursive_split_spans(text, max_characters, min_characters):
+    for start, end in _recursive_split_spans(
+        text, max_characters, min_characters, separators, short_separator_count
+    ):
         raw_part = text[start:end]
         leading = len(raw_part) - len(raw_part.lstrip())
         trailing = len(raw_part.rstrip())
@@ -782,7 +826,7 @@ def chunk_source_blocks(
     max_characters: int = 4_000,
     overlap_characters: int = 400,
     min_characters: int = 0,
-    chunking_strategy_version: str = CHUNKING_STRATEGY_VERSION,
+    chunking_strategy_version: ChunkingStrategyVersion = CHUNKING_STRATEGY_VERSION,
 ) -> list[DocumentChunk]:
     """Build bounded, section-aware windows while preserving source locators.
 
@@ -801,6 +845,7 @@ def chunk_source_blocks(
         raise ValueError(
             'min_characters plus overlap_characters must be smaller than max_characters'
         )
+    separators, _ = _chunk_boundary_profile(chunking_strategy_version)
     if not blocks:
         return []
 
@@ -877,7 +922,12 @@ def chunk_source_blocks(
             effective_overlap = min(overlap_characters, max(0, max_characters - prefix_cost - 2))
             core_budget = max_characters - effective_overlap - (1 if effective_overlap else 0)
             fragment_limit = max(1, core_budget - prefix_cost)
-            fragments = _split_source_block(block, fragment_limit, min_characters)
+            fragments = _split_source_block(
+                block,
+                fragment_limit,
+                min_characters,
+                chunking_strategy_version=chunking_strategy_version,
+            )
             if pending_section is None:
                 pending_section = section
                 pending_structure = structure
@@ -944,7 +994,7 @@ def chunk_source_blocks(
                 desired_cut = max(1, len(previous_text) - needed)
                 natural_boundaries = [
                     match.end()
-                    for separator in _RECURSIVE_SPLIT_SEPARATORS
+                    for separator in separators
                     for match in separator.finditer(previous_text)
                     if desired_cut <= match.end() < len(previous_text)
                 ]
@@ -1184,6 +1234,7 @@ def chunk_pages(
     max_characters: int = 4_000,
     overlap_characters: int = 400,
     min_characters: int = 0,
+    chunking_strategy_version: ChunkingStrategyVersion = CHUNKING_STRATEGY_VERSION,
 ) -> list[DocumentChunk]:
     """Chunk PDF page paragraphs on sentence boundaries with exact page locators."""
 
@@ -1194,4 +1245,5 @@ def chunk_pages(
         max_characters=max_characters,
         overlap_characters=overlap_characters,
         min_characters=min_characters,
+        chunking_strategy_version=chunking_strategy_version,
     )
