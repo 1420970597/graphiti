@@ -258,10 +258,15 @@ test('unresolved-page ingest confirmation and queue toast describe extracted-tex
     /这些待识别页中已提取的文字也会写入图谱，尚未识别的内容不纳入。是否仅用已提取的文本继续？/,
   )
   assert.match(block, /allowUnresolved = window\.confirm\(/)
+  const confirmIndex = block.indexOf('allowUnresolved = window.confirm(')
+  const cancelIndex = block.indexOf('if (!allowUnresolved) return')
+  const ingestIndex = block.indexOf('documentsApi.ingest(')
+  assert.ok(confirmIndex > 0, 'confirmation prompt should be present')
   assert.ok(
-    block.indexOf('if (!allowUnresolved) return') < block.indexOf('documentsApi.ingest('),
+    cancelIndex > confirmIndex,
     'cancelling confirmation should return before submitting the ingest request',
   )
+  assert.ok(ingestIndex > cancelIndex, 'ingest request should follow confirmation handling')
   assert.match(block, /documentsApi\.ingest\(\s*document\.document_id,\s*allowUnresolved,/)
   assert.match(
     block,
