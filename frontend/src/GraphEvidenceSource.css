@@ -1,0 +1,182 @@
+.graph-evidence-source-meta {
+  display: flex;
+  flex: 1 1 180px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.graph-evidence-source-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.graph-evidence-source-pages,
+.graph-evidence-source-structure,
+.graph-evidence-locator-single,
+.graph-evidence-locator-fallback {
+  min-width: 0;
+  color: #586669;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.graph-evidence-source-meta .graph-evidence-locators {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 2px 0 0;
+}
+.graph-evidence-source-meta .graph-evidence-locators summary {
+  width: fit-content;
+  max-width: 100%;
+  color: #3d5f59;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.graph-evidence-source-meta .graph-evidence-locators summary:focus-visible,
+.graph-evidence-full-toggle:focus-visible,
+.graph-evidence-retry:focus-visible,
+.graph-review-evidence summary:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+.graph-evidence-locator-list {
+  display: grid;
+  gap: 3px;
+  max-height: 210px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 5px 0 0;
+  padding: 6px 0 0 18px;
+  border-top: 1px solid #edf1ee;
+  color: #526164;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.graph-evidence-locator-list li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.evidence-item > div.graph-evidence-excerpt-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+.graph-evidence-excerpt-block .graph-evidence-excerpt {
+  margin: 6px 0 0;
+  color: #526164;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.graph-evidence-excerpt-block .graph-evidence-excerpt-note {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.graph-evidence-full-toggle {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 5px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: #086c65;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.graph-evidence-full-toggle:hover {
+  text-decoration: underline;
+}
+.graph-evidence-full-panel {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  margin-top: 5px;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #fbfcfb;
+}
+.graph-evidence-full-panel .graph-evidence-full-state,
+.graph-evidence-full-panel .graph-evidence-full-error p,
+.graph-evidence-full-panel .graph-evidence-full-stale p,
+.graph-evidence-full-panel .graph-evidence-full-text {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.graph-evidence-full-panel .graph-evidence-full-state {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.graph-evidence-full-panel .graph-evidence-full-error p,
+.graph-evidence-full-panel .graph-evidence-full-stale p {
+  color: #a64034;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.graph-evidence-full-panel .graph-evidence-full-text {
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: #364346;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.graph-evidence-retry {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: #086c65;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.evidence-item > div.graph-evidence-heading {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+.graph-review-source-heading {
+  margin-bottom: 0;
+}
+.graph-review-evidence .graph-evidence-source-meta {
+  margin-top: 0;
+}
+@media (max-width: 760px) {
+  .graph-evidence-locator-list {
+    max-height: 160px;
+  }
+  .graph-evidence-full-panel .graph-evidence-full-text {
+    max-height: 260px;
+  }
+}

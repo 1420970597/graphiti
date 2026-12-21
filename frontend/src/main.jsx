@@ -29,6 +29,7 @@ import {
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
 import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
+import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
 import {
   CorrectionStatusTag,
   GraphEndpointCorrection,
@@ -445,26 +446,6 @@ function describeJobStage(job) {
   if (job.status === 'retry_wait') return '等待自动重试'
   if (job.status === 'running') return '正在处理'
   return ''
-}
-
-function sourceLocatorLabel(locators = []) {
-  return locators.map((locator) => {
-    const parts = []
-    if (locator.section_path?.length) parts.push(locator.section_path.join(' / '))
-    if (locator.page_start) {
-      parts.push(locator.page_start === locator.page_end
-        ? `第 ${locator.page_start} 页`
-        : `第 ${locator.page_start}-${locator.page_end} 页`)
-    }
-    if (locator.table_index != null && locator.row_index != null) {
-      parts.push(`表 ${locator.table_index + 1} · 行 ${locator.row_index + 1}`)
-    } else if (locator.block_start != null) {
-      parts.push(locator.block_start === locator.block_end
-        ? `块 ${locator.block_start + 1}`
-        : `块 ${locator.block_start + 1}-${locator.block_end + 1}`)
-    }
-    return parts.join(' · ')
-  }).filter(Boolean).join('；')
 }
 
 function documentContentCount(document) {
@@ -3107,9 +3088,14 @@ function App() {
                       />}
                       {canInspectResolution && <p className="graph-correction-origin-note">来源片段下的「归并记录」为入图时的原始归并记录，不随实体修订改变。</p>}
                       {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}>
-                        <div>
+                        <div className="evidence-heading">
                           <FileText size={13} />
-                          <span>{evidence.source_title || evidence.document_id || '未关联文档'}{evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}{evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}</span>
+                          <GraphEvidenceSourceMeta
+                            title={evidence.source_title || evidence.document_id || '未关联文档'}
+                            pageStart={evidence.page_start}
+                            pageEnd={evidence.page_end}
+                            locators={evidence.source_locators}
+                          />
                           {evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}
                         </div>
                         {canInspectResolution && <GraphResolutionDetails
@@ -3120,7 +3106,14 @@ function App() {
                           roles={identity?.roles ?? []}
                           sessionKey={identityKey}
                         />}
-                        {evidence.excerpt && <p>{evidence.excerpt}</p>}
+                        <GraphEvidenceExcerpt
+                          evidence={evidence}
+                          sessionKey={identityKey}
+                          roles={identity?.roles ?? []}
+                          graphScope={graphResults.graph_scope}
+                          relationKey={selectedGraphRelation.uuid}
+                          getChunks={documentsApi.getChunks}
+                        />
                       </div>)}
                       {selectedGraphRelation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
                     </article>}
@@ -3453,7 +3446,7 @@ function App() {
             <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
             {selectedSample.think && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
             <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
-            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><span>{ref.source_title || ref.document_id || ref.source_id}{ref.page_start ? ` · p.${ref.page_start}${ref.page_end && ref.page_end !== ref.page_start ? `–${ref.page_end}` : ''}` : ''}{ref.source_locators?.length ? ` · ${sourceLocatorLabel(ref.source_locators)}` : ''}</span></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p>{(ref.authorization_note || ref.usage_note) && <div className="source-declaration-line">{ref.authorization_note ? `授权说明：${ref.authorization_note}` : ''}{ref.authorization_note && ref.usage_note ? ' · ' : ''}{ref.usage_note ? `用途说明：${ref.usage_note}` : ''}</div>}</article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
+            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><GraphEvidenceSourceMeta title={ref.source_title || ref.document_id || ref.source_id} pageStart={ref.page_start} pageEnd={ref.page_end} locators={ref.source_locators} /></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p>{(ref.authorization_note || ref.usage_note) && <div className="source-declaration-line">{ref.authorization_note ? `授权说明：${ref.authorization_note}` : ''}{ref.authorization_note && ref.usage_note ? ' · ' : ''}{ref.usage_note ? `用途说明：${ref.usage_note}` : ''}</div>}</article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
             <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
             {selectedSample.metadata?.preference_reason && <div className="detail-block preference-summary">
               <h3>偏好选择理由</h3>
@@ -3990,11 +3983,14 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
 
   const selectedPageIndex = pageNumbers.indexOf(selectedPageNumber)
   return <article className="graph-review-source">
-    <strong>
-      {evidence.source_title || evidence.document_id || '未关联文档'}
-      {evidence.page_start ? ` · 第 ${evidence.page_start}${evidence.page_end && evidence.page_end !== evidence.page_start ? `-${evidence.page_end}` : ''} 页` : ''}
-      {evidence.source_locators?.length ? ` · ${sourceLocatorLabel(evidence.source_locators)}` : ''}
-    </strong>
+    <GraphEvidenceSourceMeta
+      className="graph-review-source-heading"
+      title={evidence.source_title || evidence.document_id || '未关联文档'}
+      pageStart={evidence.page_start}
+      pageEnd={evidence.page_end}
+      locators={evidence.source_locators}
+      titleTag="strong"
+    />
     {(evidence.author || evidence.source_url || evidence.authorization_note || evidence.usage_note) && <div className="source-declaration-line">
       {evidence.author ? `作者：${evidence.author}` : ''}
       {evidence.author && evidence.source_url ? ' · ' : ''}
@@ -4455,7 +4451,7 @@ function DocumentDetailView({
       <div className="panel-heading"><div><h3>文档结构</h3></div><span className="toolbar-count">{sourceBlocks.length} 个来源块</span></div>
       <DataTable headers={['来源位置', '类型', '内容']}>
         {visibleSourceBlocks.map((block) => <TableRow key={block.block_id}>
-          <TableCell>{sourceLocatorLabel([block.locator]) || `块 ${block.sequence + 1}`}</TableCell>
+          <TableCell><GraphEvidenceSourceMeta showTitle={false} locators={[block.locator]} fallbackLabel={`块 ${block.sequence + 1}`} /></TableCell>
           <TableCell><Tag size="sm" variant="neutral" text={block.block_type} /></TableCell>
           <TableCell className="source-block-text"><details><summary>{block.text.length > 260 ? `${block.text.slice(0, 260)}…` : block.text}</summary><pre>{block.text}</pre></details></TableCell>
         </TableRow>)}
@@ -4493,7 +4489,7 @@ function DocumentDetailView({
           <TableCell>{chunk.sequence + 1}</TableCell>
           <TableCell>{chunk.text.length}</TableCell>
           <TableCell>{chunk.overlap_characters ?? 0}</TableCell>
-          <TableCell>{sourceLocatorLabel(chunk.source_locators) || '来源定位不可用'}</TableCell>
+          <TableCell><GraphEvidenceSourceMeta showTitle={false} pageStart={chunk.page_start} pageEnd={chunk.page_end} locators={chunk.source_locators} fallbackLabel="来源定位不可用" /></TableCell>
           <TableCell className="source-block-text"><details><summary>{chunk.text.length > 260 ? `${chunk.text.slice(0, 260)}…` : chunk.text}</summary><pre>{chunk.text}</pre></details></TableCell>
         </TableRow>)}
         {!displayedChunks.length && <EmptyRow colSpan={5}>当前文档没有生成分块。</EmptyRow>}
