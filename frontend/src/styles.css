@@ -195,6 +195,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .modal-heading h2 { margin: 0; font-size: 16px; }
 .modal-heading p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .detail-error-row { display: grid; gap: 9px; justify-items: start; }
+.workspace-error-panel { display: grid; gap: 12px; }
+.workspace-error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .document-detail-content { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; flex: 1 1 auto; gap: 17px; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 3px; }
 .document-detail-content > * { min-width: 0; }
 .document-detail-tabs { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 12px; }
