@@ -84,6 +84,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     exportPreview: false,
     exportDownload: false,
     exportRevoke: false,
+    systemSettings: false,
   })
 
   const reviewer = getWorkspaceCapabilities(['reviewer'])
@@ -93,6 +94,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
   assert.equal(reviewer.teacherScoring, false)
   assert.equal(reviewer.exportPreview, false)
   assert.equal(reviewer.exportDownload, false)
+  assert.equal(reviewer.systemSettings, false)
 
   for (const role of ['data_preparer']) {
     const capabilities = getWorkspaceCapabilities([role])
@@ -104,6 +106,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.graphReview, false)
     assert.equal(capabilities.graphProfileWrites, false)
     assert.equal(capabilities.exportRevoke, false)
+    assert.equal(capabilities.systemSettings, false)
   }
 
   for (const role of ['data_admin', 'system_admin']) {
@@ -116,12 +119,14 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.sampleReview, true)
     assert.equal(capabilities.graphReview, true)
     assert.equal(capabilities.graphProfileWrites, true)
+    assert.equal(capabilities.systemSettings, role === 'system_admin')
   }
 
   const combined = getWorkspaceCapabilities(['read_only', 'reviewer', 'data_preparer'])
   assert.equal(combined.sampleReview, true)
   assert.equal(combined.documentWrites, true)
   assert.equal(combined.exportRevoke, false)
+  assert.equal(combined.systemSettings, false)
 })
 
 test('new sample details default both DPO selectors to no selection', () => {
