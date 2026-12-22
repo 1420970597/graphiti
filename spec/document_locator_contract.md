@@ -25,6 +25,16 @@ document-relative line spans that included markup, fences and line endings.
 Stored v1 documents keep that parser version and are not silently reinterpreted;
 re-parsing produces v2 block-local locators.
 
+Markdown v2 table parsing emits the header row with `row_index=0` and numbers
+data rows sequentially from `1`, matching HTML and DOCX; the delimiter row is not
+emitted. Single-column tables, short delimiter cells (`-`, `--`, and optional
+alignment colons) and escaped pipes (`\|`) within cells are supported, with
+escaped pipes rendered as literal cell text. These table fixes preserve the
+Markdown v2 block-local offset contract, so the parser version stays
+`markdown-structure-v2`. Stored manifests and source-block snapshots keep their
+recorded parser version and are not rewritten; only newly parsed or re-parsed
+Markdown documents use the corrected table behavior.
+
 Document position for normalized formats remains explicit through `sequence`,
 `block_start`/`block_end`, `section_path`, `table_index` and `row_index`. No page
 numbers are fabricated for non-PDF formats.
