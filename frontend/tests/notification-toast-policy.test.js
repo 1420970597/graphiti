@@ -78,13 +78,13 @@ function renderDocumentRow(document, jobs = []) {
 
 test('successful login restores session UI without a duplicate workspace-connected toast', () => {
   const loginBody = sourceBetween('async function login(event)', 'function openUserForm(')
-  assert.match(loginBody, /const result = await authApi\.login\(username, password\)/)
+  assert.match(loginBody, /result = await authApi\.login\(username, password, \{/)
   assert.match(loginBody, /resetPrivateWorkspaceState\(\)/)
-  assert.match(loginBody, /setIdentity\(result\)/)
+  assert.match(loginBody, /setIdentity\(normalizeIdentity\(result\)\)/)
   assert.match(loginBody, /setTokenPresent\(true\)/)
   assert.match(loginBody, /setLoginOpen\(false\)/)
   assert.match(loginBody, /setLoginError\(''\)/)
-  assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(formatLoginFailure\(error\)\)/)
+  assert.match(loginBody, /if \(sessionEpoch\.current === epoch\) setLoginError\(formatLoginFailure\(error\)\)/)
   assert.doesNotMatch(loginBody, /setLoginError\(error\.message\)/)
   assert.doesNotMatch(loginBody, /notify\(|已连接业务工作区/)
 
@@ -158,13 +158,14 @@ test('in-page graph, scoring, review, export, policy, and user actions have visi
 
   const scoreBody = sourceBetween('async function scoreSelectedSample(event)', 'async function submitSampleReview(status)')
   assert.doesNotMatch(scoreBody, /notify/)
-  assert.match(scoreBody, /setSelectedSample\(result\)/)
+  assert.match(scoreBody, /const sample = normalizeSample\(result\)/)
+  assert.match(scoreBody, /setSelectedSample\(sample\)/)
   assert.match(scoreBody, /await reloadSamples\(\)/)
   assert.match(mainSource, /<h4>已保存评分<\/h4>/)
 
   const sampleReviewBody = sourceBetween('async function submitSampleReview(status)', 'function clearExportPreflight()')
   assert.doesNotMatch(sampleReviewBody, /notify/)
-  assert.match(sampleReviewBody, /setSelectedSample\(result\)/)
+  assert.match(sampleReviewBody, /setSelectedSample\(sample\)/)
   assert.match(sampleReviewBody, /await reloadSamples\(\)/)
   assert.match(mainSource, /<StatusTag status=\{selectedSample\.status\} \/>/)
 

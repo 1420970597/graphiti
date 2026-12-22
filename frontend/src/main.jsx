@@ -44,12 +44,28 @@ import {
   GRAPH_RETRIEVAL_NOTICE,
   deriveGraphScopeOptions,
   formatGraphSearchError,
+  graphRelationMutationId,
   graphRelationRetrievalMeta,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
   isCurrentGraphSearchRequest,
+  normalizeGraphRelation,
+  normalizeGraphSearchResult,
   selectGraphScope,
 } from './graph-search-state.js'
+import {
+  documentSourceFormatLabel,
+  formatBestCompletionReward,
+  formatRewardScore,
+  isVerifiedSessionIdentity,
+  normalizeIdentity,
+  normalizeRecordList,
+  normalizeRoleList,
+  normalizeSample,
+  normalizeSampleList,
+  normalizeUserList,
+  readUserScopeField,
+} from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import {
@@ -140,7 +156,11 @@ import {
 } from './scenario-editor-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
-import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
+import {
+  WorkspacePageContent,
+  WorkspacePageErrorBoundary,
+  WorkspaceRootErrorBoundary,
+} from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
 import { dismissWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
 import {
@@ -266,7 +286,10 @@ const GRAPH_PROFILE_WRITE_ROLES = ['data_admin', 'system_admin']
 const SYSTEM_SETTINGS_ROLES = ['system_admin']
 
 function includesAnyRole(roles, allowedRoles) {
-  return allowedRoles.some((role) => roles.includes(role))
+  // A malformed identity must not gain a role through coercion or substring
+  // matching: only exact strings inside a real array are considered.
+  const safeRoles = normalizeRoleList(roles)
+  return allowedRoles.some((role) => safeRoles.includes(role))
 }
 
 export function getWorkspaceCapabilities(roles = []) {
@@ -313,21 +336,6 @@ export function resolveAuthView({
   return 'login'
 }
 
-function isStringArray(value) {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string')
-}
-
-export function isVerifiedSessionIdentity(identity) {
-  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
-  if (typeof identity.subject !== 'string' || identity.subject.trim() === '') return false
-  if (identity.user_id !== null && typeof identity.user_id !== 'string') return false
-  if (!Array.isArray(identity.roles) || identity.roles.length === 0) return false
-  if (!identity.roles.every((role) => typeof role === 'string')) return false
-  if (identity.corpus_ids !== null && !isStringArray(identity.corpus_ids)) return false
-  if (identity.graph_scopes !== null && !isStringArray(identity.graph_scopes)) return false
-  return true
-}
-
 function isWorkspaceRoute(route) {
   return navigation.some((item) => item.id === route) || route === 'settings'
 }
@@ -352,11 +360,21 @@ export function buildSampleReviewUpdate({ status, reason, chosen, rejected, comp
     if (trimmedReason) values.reason = trimmedReason
     return values
   }
-  if (!chosen || !rejected) throw new Error('DPO 偏好对必须同时选择 chosen 和 rejected 两个候选。')
-  if (chosen === rejected) throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
-  const candidates = Array.isArray(completions) ? completions : []
-  const chosenCandidate = candidates.find((item) => item.completion_id === chosen)
-  const rejectedCandidate = candidates.find((item) => item.completion_id === rejected)
+  const chosenId = typeof chosen === 'string' ? chosen.trim() : ''
+  const rejectedId = typeof rejected === 'string' ? rejected.trim() : ''
+  if (!chosenId || !rejectedId) throw new Error('DPO 偏好对必须同时选择 chosen 和 rejected 两个候选。')
+  if (chosenId === rejectedId) throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
+  const candidates = Array.isArray(completions)
+    ? completions.filter((item) => (
+      item
+      && typeof item.completion_id === 'string'
+      && item.completion_id
+      && typeof item.answer === 'string'
+      && item.answer
+    ))
+    : []
+  const chosenCandidate = candidates.find((item) => item.completion_id === chosenId)
+  const rejectedCandidate = candidates.find((item) => item.completion_id === rejectedId)
   if (!chosenCandidate || !rejectedCandidate || chosenCandidate.answer === rejectedCandidate.answer) {
     throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
   }
@@ -953,7 +971,7 @@ export function DocumentListRow({
   return <TableRow>
     <TableCell><div className="document-name"><FileText size={16} /><div><strong>{title || fileName}</strong><div className="secondary-text">{showFileName ? `${fileName} · ` : ''}SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
     <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
-    <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
+    <TableCell>{documentSourceFormatLabel(document.source_format)}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
     <TableCell>{document.chunk_count}</TableCell>
     <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
       ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={ingestionDiagnosticJob?.job_id} />
@@ -986,7 +1004,7 @@ export function OverviewRecentDocuments({
       return <TableRow key={item.document_id}>
         <TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell>
         <TableCell>{item.corpus_id}</TableCell>
-        <TableCell>{String(item.source_format ?? '').toUpperCase()} · {documentContentCount(item)}</TableCell>
+        <TableCell>{documentSourceFormatLabel(item.source_format)} · {documentContentCount(item)}</TableCell>
         <TableCell><StatusTag status={documentDisplayStatus(item, jobs)} /></TableCell>
         <TableCell className="row-actions">
           {canRetry && <Button variant="primary" size="small" disabled={submitting} onClick={() => onRetry?.(item)}>{submitting ? '正在提交…' : '重试写入图谱'}</Button>}
@@ -1015,7 +1033,7 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
   >{label}</Button>
 }
 
-function App() {
+function AppContent({ sessionEpoch }) {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
   const pageRef = useRef(page)
   const pageFocusRequest = useRef(null)
@@ -1166,7 +1184,6 @@ function App() {
   const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
   const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
-  const sessionEpoch = React.useRef(0)
   const authVerificationRequest = useRef(0)
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
@@ -1272,7 +1289,7 @@ function App() {
           return
         }
         retrySessionVerificationRef.current = () => {}
-        setIdentity(result)
+        setIdentity(normalizeIdentity(result))
         setTokenPresent(true)
         setAuthChecking(false)
         setAuthVerificationError('')
@@ -1477,8 +1494,9 @@ function App() {
     setSampleState({ loading: true, error: '' })
     samplesApi.list({ status: sampleFilter }).then((result) => {
       if (active) {
-        setSamples(result)
-        setSelectedSampleId((current) => preserveReviewSampleSelection(result, current))
+        const normalizedSamples = normalizeSampleList(result)
+        setSamples(normalizedSamples)
+        setSelectedSampleId((current) => preserveReviewSampleSelection(normalizedSamples, current))
         setSampleState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -1516,11 +1534,12 @@ function App() {
     setSampleDetailState({ loading: true, error: '' })
     samplesApi.get(selectedSampleId).then((result) => {
       if (!active || sampleDetailRequest.current !== requestId) return
-      setSelectedSample(result)
-      setCandidateInputs(result.completions?.length
-        ? result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
+      const sample = normalizeSample(result)
+      setSelectedSample(sample)
+      setCandidateInputs(sample.completions.length
+        ? sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
         : [
-          { completion_id: 'candidate-a', answer: result.answer ?? '', think: result.think ?? '' },
+          { completion_id: 'candidate-a', answer: sample.answer ?? '', think: sample.think ?? '' },
           { completion_id: 'candidate-b', answer: '', think: '' },
         ])
       setPreferenceSelection(createEmptyPreferenceSelection())
@@ -1546,7 +1565,7 @@ function App() {
     setSampleState({ loading: true, error: '' })
     samplesApi.list().then((result) => {
       if (active) {
-        setSamples(result)
+        setSamples(normalizeSampleList(result))
         setSampleState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -1579,7 +1598,7 @@ function App() {
     setDocumentState({ loading: true, error: '' })
     documentsApi.list(page === 'exports' ? '' : documentCorpus.trim()).then((result) => {
       if (active) {
-        setDocuments(Array.isArray(result) ? result : [])
+        setDocuments(normalizeRecordList(result))
         setDocumentState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -1597,7 +1616,7 @@ function App() {
     setUsersState({ loading: true, error: '' })
     usersApi.list().then((result) => {
       if (active) {
-        setUsers(result)
+        setUsers(normalizeUserList(result))
         setUsersState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -1644,7 +1663,7 @@ function App() {
     setDocumentState({ loading: true, error: '' })
     documentsApi.list(documentCorpus.trim()).then((result) => {
       if (sessionEpoch.current !== epoch) return
-      setDocuments(Array.isArray(result) ? result : [])
+      setDocuments(normalizeRecordList(result))
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
       if (sessionEpoch.current === epoch) {
@@ -1662,7 +1681,7 @@ function App() {
     setUsersState({ loading: true, error: '' })
     usersApi.list().then((result) => {
       if (sessionEpoch.current !== epoch) return
-      setUsers(result)
+      setUsers(normalizeUserList(result))
       setUsersState({ loading: false, error: '' })
     }).catch((error) => {
       if (sessionEpoch.current === epoch) setUsersState({ loading: false, error: error.message })
@@ -1931,9 +1950,10 @@ function App() {
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
       })) return null
-      setGraphResults(result)
+      const normalizedGraphResult = normalizeGraphSearchResult(result)
+      setGraphResults(normalizedGraphResult)
       setSelectedGraphRelationId(selectGraphRelationAfterSearch(
-        result.relations ?? [],
+        normalizedGraphResult.relations,
         preserveRelationId,
       ))
       setGraphState({ loading: false, error: '' })
@@ -2144,6 +2164,10 @@ function App() {
 
   async function openGraphReview(relation) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).graphReview) return
+    if (!graphRelationMutationId(relation)) {
+      setGraphState((current) => ({ ...current, error: '该关系记录缺少有效标识，无法复核。' }))
+      return
+    }
     if (isRelationCorrectionStale(relation)) return
     const requestId = ++graphReviewRequest.current
     setGraphReviewDialog(relation)
@@ -2179,8 +2203,13 @@ function App() {
       return
     }
     if (!graphReviewDialog || !graphResults) return
+    const relationUuid = graphRelationMutationId(graphReviewDialog)
+    if (!relationUuid) {
+      setGraphReviewError('该关系记录缺少有效标识，无法复核。')
+      return
+    }
     const currentRelation = graphResults.relations.find(
-      (relation) => relation.uuid === graphReviewDialog.uuid,
+      (relation) => graphRelationMutationId(relation) === relationUuid,
     )
     if (
       isRelationCorrectionStale(graphReviewDialog)
@@ -2215,7 +2244,6 @@ function App() {
     }
     const epoch = sessionEpoch.current
     const searchRequestId = graphSearchRequest.current
-    const relationUuid = graphReviewDialog.uuid
     const reviewScope = graphResults.graph_scope
     const expectedEvidenceSha256 = graphReviewDialog.evidence_sha256
     const isCurrent = () => sessionEpoch.current === epoch
@@ -2236,7 +2264,7 @@ function App() {
       setGraphResults((current) => current ? {
         ...current,
         relations: current.relations.map((relation) => relation.uuid === relationUuid
-          ? { ...relation, evidence_review: review }
+          ? normalizeGraphRelation({ ...relation, evidence_review: review })
           : relation),
       } : current)
       closeGraphReview()
@@ -2889,7 +2917,7 @@ function App() {
     try {
       const result = await samplesApi.list({ status: page === 'review' ? sampleFilter : '' })
       if (sessionEpoch.current !== epoch) return
-      setSamples(result)
+      setSamples(normalizeSampleList(result))
       setSampleState({ loading: false, error: '' })
     } catch (error) {
       if (sessionEpoch.current === epoch) {
@@ -2908,6 +2936,11 @@ function App() {
     if (!selectedSample || !isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)) return
     if (!getWorkspaceCapabilities(identity?.roles ?? []).teacherScoring) {
       setScoreError('当前账号无教师评分权限。')
+      return
+    }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setScoreError('样本缺少有效标识，无法评分。')
       return
     }
     const form = new FormData(event.currentTarget)
@@ -2947,7 +2980,6 @@ function App() {
     const epoch = sessionEpoch.current
     const detailToken = sampleDetailRequest.current
     const requestId = ++sampleScoreRequest.current
-    const sampleId = selectedSample.sample_id
     setScoreSaving(true)
     setScoreError('')
     try {
@@ -2962,8 +2994,9 @@ function App() {
       })
       if (sessionEpoch.current !== epoch) return
       if (sampleDetailRequest.current === detailToken && sampleScoreRequest.current === requestId) {
-        setSelectedSample(result)
-        setCandidateInputs(result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
+        const sample = normalizeSample(result)
+        setSelectedSample(sample)
+        setCandidateInputs(sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
         setPreferenceSelection(createEmptyPreferenceSelection())
         await reloadSamples()
       }
@@ -2980,6 +3013,11 @@ function App() {
     if (!selectedSample || !isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)) return
     if (!getWorkspaceCapabilities(identity?.roles ?? []).sampleReview) {
       setReviewError('当前账号无样本审核权限。')
+      return
+    }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setReviewError('样本缺少有效标识，无法审核。')
       return
     }
     const actionLabel = status === 'approved' ? '批准并允许进入合规导出候选集' : '拒绝样本'
@@ -3000,14 +3038,14 @@ function App() {
     if (!window.confirm(`确认${actionLabel}${preferenceNote}？操作将写入审核状态并保留样本的证据与来源信息。`)) return
     const epoch = sessionEpoch.current
     const detailToken = sampleDetailRequest.current
-    const sampleId = selectedSample.sample_id
     setReviewSaving(true)
     setReviewError('')
     try {
       const result = await samplesApi.review(sampleId, values)
       if (sessionEpoch.current !== epoch) return
       if (sampleDetailRequest.current === detailToken) {
-        setSelectedSample(result)
+        const sample = normalizeSample(result)
+        setSelectedSample(sample)
         setReviewReason('')
         setPreferenceSelection(createEmptyPreferenceSelection())
         await reloadSamples()
@@ -3193,25 +3231,39 @@ function App() {
     const formData = new FormData(event.currentTarget)
     const username = String(formData.get('username') ?? '').trim()
     const password = String(formData.get('password') ?? '')
+    const epoch = ++sessionEpoch.current
     setLoginSaving(true)
     setLoginError('')
+    let result
     try {
-      const result = await authApi.login(username, password)
-      resetPrivateWorkspaceState()
-      setIdentity(result)
-      setTokenPresent(true)
-      setAuthVerificationError('')
-      setLoginOpen(false)
-      setLoginError('')
+      result = await authApi.login(username, password, {
+        shouldApply: () => sessionEpoch.current === epoch,
+      })
     } catch (error) {
-      setLoginError(formatLoginFailure(error))
+      if (sessionEpoch.current === epoch) setLoginError(formatLoginFailure(error))
+      return
     } finally {
-      setLoginSaving(false)
+      if (sessionEpoch.current === epoch) setLoginSaving(false)
     }
+    if (sessionEpoch.current !== epoch || !result) return
+    resetPrivateWorkspaceState()
+    setIdentity(normalizeIdentity(result))
+    setTokenPresent(true)
+    setAuthVerificationError('')
+    setLoginOpen(false)
   }
 
   function openUserForm(user = null) {
-    setUserDialog(user ? { ...user } : {
+    if (user && !user.mutationSafe) {
+      setUsersState((current) => ({ ...current, error: '该账户记录字段不完整，只能查看，无法编辑。' }))
+      return
+    }
+    setUserDialog(user ? {
+      ...user,
+      roles: normalizeRoleList(user.roles),
+      corpus_ids: Array.isArray(user.corpus_ids) ? user.corpus_ids : null,
+      graph_scopes: Array.isArray(user.graph_scopes) ? user.graph_scopes : null,
+    } : {
       username: '',
       roles: ['data_preparer'],
       corpus_ids: null,
@@ -3226,36 +3278,37 @@ function App() {
       setUserError('当前账号无用户管理权限。')
       return
     }
+    const editingUserId = typeof userDialog?.user_id === 'string' ? userDialog.user_id.trim() : ''
+    if (userDialog?.user_id !== undefined && !editingUserId) {
+      setUserError('账户记录不完整，无法保存修改。')
+      return
+    }
     const formData = new FormData(event.currentTarget)
     const roles = formData.getAll('roles').map(String)
     if (!roles.length) {
       setUserError('请选择至少一个角色。')
       return
     }
-    const parseScopes = (value) => {
-      const items = String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
-      return items.length ? items : null
-    }
     const password = String(formData.get('password') ?? '')
-    const corpusIds = parseScopes(formData.get('corpus_ids'))
-    const graphScopes = parseScopes(formData.get('graph_scopes'))
+    const existingCorpusIds = editingUserId ? userDialog.corpus_ids : undefined
+    const existingGraphScopes = editingUserId ? userDialog.graph_scopes : undefined
+    const corpusIds = readUserScopeField(formData.get('corpus_ids'), existingCorpusIds)
+    const graphScopes = readUserScopeField(formData.get('graph_scopes'), existingGraphScopes)
     const hasUnrestrictedScopeRole = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
-    if (!hasUnrestrictedScopeRole && (!corpusIds || !graphScopes)) {
+    if (!hasUnrestrictedScopeRole && (!corpusIds?.length || !graphScopes?.length)) {
       setUserError('非管理员账户必须分配语料范围和图谱范围。')
       return
     }
-    const payload = {
-      roles,
-      corpus_ids: corpusIds,
-      graph_scopes: graphScopes,
-    }
+    const payload = { roles }
+    if (corpusIds !== existingCorpusIds) payload.corpus_ids = corpusIds
+    if (graphScopes !== existingGraphScopes) payload.graph_scopes = graphScopes
     if (password) payload.password = password
     const epoch = sessionEpoch.current
     setUserSaving(true)
     setUserError('')
     try {
-      if (userDialog.user_id) {
-        await usersApi.update(userDialog.user_id, payload)
+      if (editingUserId) {
+        await usersApi.update(editingUserId, payload)
       } else {
         await usersApi.create({
           ...payload,
@@ -3277,6 +3330,10 @@ function App() {
   async function toggleUserActive(user) {
     if (resolveSettingsAccess(identity) !== 'granted') {
       setUsersState({ loading: false, error: '当前账号无用户管理权限。' })
+      return
+    }
+    if (!user?.mutationSafe) {
+      setUsersState((current) => ({ ...current, error: '该账户记录字段不完整，只能查看，无法变更状态。' }))
       return
     }
     const epoch = sessionEpoch.current
@@ -3528,7 +3585,7 @@ function App() {
   }
 
   function renderScenarios() {
-    const roles = identity?.roles ?? []
+    const roles = normalizeRoleList(identity?.roles)
     const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
     const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
     const scenarioDeactivatePending = Boolean(
@@ -3779,7 +3836,7 @@ function App() {
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
                   <summary>命中实体 · {graphResults.entities.length}</summary>
-                  <div className="graph-entity-list">{graphResults.entities.map((entity) => <article className="graph-entity" key={entity.uuid}><div><strong>{entity.name}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
+                  <div className="graph-entity-list">{graphResults.entities.map((entity, entityIndex) => <article className="graph-entity" key={entity.uuid || `entity-${entityIndex}`}><div><strong>{entity.name || '未命名实体'}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
                 </details>}
                 <section className="graph-section graph-relations-section">
                   <div className="graph-section-heading"><h2>关系证据</h2><span>选择一条查看来源</span></div>
@@ -3796,7 +3853,7 @@ function App() {
                           type="button"
                           className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
                           aria-pressed={selectedGraphRelation?.uuid === relation.uuid}
-                          key={relation.uuid}
+                          key={relation.uuid || `relation-${relationIndex}`}
                           onClick={() => setSelectedGraphRelationId(relation.uuid)}
                         >
                           <strong>{relation.name}</strong>
@@ -3848,7 +3905,7 @@ function App() {
                         }}
                       />}
                       {canInspectResolution && <p className="graph-correction-origin-note">来源片段下的「归并记录」为入图时的原始归并记录，不随实体修订改变。</p>}
-                      {selectedGraphRelation.evidence.map((evidence) => <div className="evidence-item" key={evidence.episode_id}>
+                      {selectedGraphRelation.evidence.map((evidence, evidenceIndex) => <div className="evidence-item" key={evidence.episode_id || `evidence-${evidenceIndex}`}>
                         <div className="evidence-heading">
                           <FileText size={13} />
                           <GraphEvidenceSourceMeta
@@ -4141,7 +4198,11 @@ function App() {
   function renderReview() {
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
-    const candidateOptions = selectedDetailReady ? selectedSample.completions ?? [] : []
+    // Placeholder completion IDs are display-only: a preference pair must be
+    // backed by real, answered candidates or it would submit an ambiguous write.
+    const candidateOptions = selectedDetailReady
+      ? (selectedSample.completions ?? []).filter((item) => item.completion_id && item.answer)
+      : []
     const preferenceSelected = Boolean(preferenceSelection.chosen || preferenceSelection.rejected)
     let preferenceProblem = ''
     if (preferenceSelected) {
@@ -4150,8 +4211,8 @@ function App() {
       } else if (preferenceSelection.chosen === preferenceSelection.rejected) {
         preferenceProblem = 'chosen 与 rejected 必须选择不同候选。'
       } else {
-        const chosen = (selectedSample?.completions ?? []).find((item) => item.completion_id === preferenceSelection.chosen)
-        const rejected = (selectedSample?.completions ?? []).find((item) => item.completion_id === preferenceSelection.rejected)
+        const chosen = candidateOptions.find((item) => item.completion_id === preferenceSelection.chosen)
+        const rejected = candidateOptions.find((item) => item.completion_id === preferenceSelection.rejected)
         if (!chosen || !rejected) preferenceProblem = '请选择两个已评分候选。'
         else if (chosen.answer === rejected.answer) preferenceProblem = 'chosen 与 rejected 的答案文本必须不同。'
       }
@@ -4160,7 +4221,7 @@ function App() {
       }
     }
     const scoreList = selectedDetailReady && selectedSample.rubric
-      ? <div className="score-list"><h4>已保存评分</h4>{selectedSample.completions?.map((item) => <article key={item.completion_id}><div><strong>{item.completion_id}</strong><Tag size="sm" variant="info" text={item.reward.total.toFixed(3)} /></div><p>{item.reward.rationale || '未提供评分说明'}</p><small>{item.reward.reward_model_version} · {JSON.stringify(item.reward.dimensions)}</small></article>)}</div>
+      ? <div className="score-list"><h4>已保存评分</h4>{selectedSample.completions?.map((item, index) => <article key={item.completion_id || `completion-${index}`}><div><strong>{item.completion_id || '未命名候选'}</strong><Tag size="sm" variant="info" text={formatRewardScore(item.reward)} /></div><p>{item.reward?.rationale || '未提供评分说明'}</p><small>{item.reward?.reward_model_version || '未记录模型版本'} · {item.reward?.dimensions ? JSON.stringify(item.reward.dimensions) : '未提供维度详情'}</small></article>)}</div>
       : null
     return <>
       <PageHeader eyebrow="质量控制" title="审核与评分" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
@@ -4171,11 +4232,12 @@ function App() {
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
-          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample) => {
-            const bestScore = sample.completions?.length ? Math.max(...sample.completions.map((item) => item.reward.total)) : null
-            return <button type="button" aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
+          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample, sampleIndex) => {
+            const bestScoreLabel = formatBestCompletionReward(sample.completions)
+            const selectable = Boolean(sample.sample_id)
+            return <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id || `sample-${sampleIndex}`} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
               <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
-              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScore === null ? '未评分' : `最高分 ${bestScore.toFixed(3)}`}</span>
+              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
             </button>
           })}
           {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
@@ -4348,15 +4410,15 @@ function App() {
         {usersState.error && <div className="graph-feedback"><Callout variant="danger" title="用户读取失败" description={usersState.error} /></div>}
         <DataTable headers={['账户', '角色', '语料范围', '图谱范围', '状态', '操作']}>
           {usersState.loading && <EmptyRow colSpan={6}>正在读取用户…</EmptyRow>}
-          {!usersState.loading && users.map((user) => <TableRow key={user.user_id}>
-            <TableCell><strong>{user.username}</strong><div className="secondary-text">{user.user_id}</div></TableCell>
-            <TableCell>{user.roles.map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ')}</TableCell>
+          {!usersState.loading && users.map((user, userIndex) => <TableRow key={user.user_id || user.username || `user-${userIndex}`}>
+            <TableCell><strong>{user.username || '未命名账户'}</strong><div className="secondary-text">{user.user_id || '未提供账户 ID'}</div></TableCell>
+            <TableCell>{normalizeRoleList(user.roles).map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ') || '未分配'}</TableCell>
             <TableCell>{user.corpus_ids?.join(' · ') || '未分配'}</TableCell>
             <TableCell>{user.graph_scopes?.join(' · ') || '未分配'}</TableCell>
             <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
             <TableCell className="row-actions">
-              <Button variant="secondary" size="small" disabled={userSaving} onClick={() => openUserForm(user)}>编辑</Button>
-              <Button variant="tertiary" size="small" disabled={userSaving || (user.username === identity?.subject && user.is_active)} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
+              <Button variant="secondary" size="small" disabled={userSaving || !user.mutationSafe} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => openUserForm(user)}>编辑</Button>
+              <Button variant="tertiary" size="small" disabled={userSaving || !user.mutationSafe || (user.username === identity?.subject && user.is_active)} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
             </TableCell>
           </TableRow>)}
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
@@ -4366,7 +4428,7 @@ function App() {
         <form className="form-grid" onSubmit={saveUser}>
           <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
           <Field label={userDialog.user_id ? '重设密码（可留空）' : '初始密码'}><Input name="password" type="password" autoComplete="new-password" minLength={12} required={!userDialog.user_id} /></Field>
-          <fieldset className="role-field"><legend>角色</legend><div className="user-role-grid">{USER_ROLES.map(([value, label]) => <label className="checkbox-row" key={value}><input type="checkbox" name="roles" value={value} defaultChecked={userDialog.roles?.includes(value)} />{label}</label>)}</div></fieldset>
+          <fieldset className="role-field"><legend>角色</legend><div className="user-role-grid">{USER_ROLES.map(([value, label]) => <label className="checkbox-row" key={value}><input type="checkbox" name="roles" value={value} defaultChecked={normalizeRoleList(userDialog.roles).includes(value)} />{label}</label>)}</div></fieldset>
           <Field label="语料范围 ID"><Input name="corpus_ids" defaultValue={userDialog.corpus_ids?.join(', ') ?? ''} placeholder="多个 ID 用逗号分隔" /></Field>
           <Field label="图谱范围 ID"><Input name="graph_scopes" defaultValue={userDialog.graph_scopes?.join(', ') ?? ''} placeholder="多个 ID 用逗号分隔" /></Field>
           {userError && <Callout variant="danger" title="保存失败" description={userError} />}
@@ -4524,7 +4586,7 @@ function App() {
         <WorkspaceIdentityMark />
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
-        <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
+        <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{(typeof identity?.subject === 'string' && identity.subject.slice(0, 1)) || '访'}</span><div><strong>{(typeof identity?.subject === 'string' && identity.subject) || '未连接'}</strong><small>{normalizeRoleList(identity?.roles).join(' · ') || '未登录'}</small></div></div></div>
         <div className="toast-region"><WorkspaceToast toast={toast} onDismiss={dismissToast} /></div>
       </aside>
       <main className="main-area" tabIndex={-1}>
@@ -5575,7 +5637,7 @@ export function DocumentDetailView({
         <span>{document.author || '作者未登记'}</span>
         <span>解析器 {document.parser_version || '未知'}</span>
         <span>切片策略 {formatChunkStrategyLabel(chunkView.profile)}</span>
-        <span>{document.source_format.toUpperCase()} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {chunkCount} 个片段</span>
+        <span>{documentSourceFormatLabel(document.source_format)} · {document.page_count > 0 ? `${document.page_count} 页` : `${sourceBlocks.length} 个结构块`} · {chunkCount} 个片段</span>
         <span>分块来源 <strong className={chunkView.profile.isPreview ? 'chunk-source-preview' : 'chunk-source-saved'}>{chunkView.profile.sourceLabel}</strong></span>
         <span>{formatChunkTargetLabel(chunkView.profile)}</span>
         {document.text_encoding && <span>{document.text_encoding}</span>}
@@ -5779,6 +5841,45 @@ export function DocumentDetailView({
 
 function PlaceholderPanel({ title, description }) {
   return <section className="panel placeholder-panel"><AlertCircle size={20} /><div><h2>{title}</h2><p>{description}</p></div></section>
+}
+
+// Root-boundary logout must start the authenticated server revocation while the
+// old token is still readable, clear the same client state as an ordinary
+// logout, and never wait for a stalled response before showing the login view.
+export function beginWorkspaceRootLogout({
+  sessionEpoch,
+  logout = authApi.logout,
+  clear = clearSessionBrowserData,
+  storage = sessionStorage,
+} = {}) {
+  if (sessionEpoch) sessionEpoch.current += 1
+  let pending
+  try {
+    pending = logout()
+  } catch {
+    pending = null
+  }
+  clear(undefined, storage)
+  return pending && typeof pending.catch === 'function'
+    ? pending.catch(() => null)
+    : Promise.resolve(null)
+}
+
+function App() {
+  const sessionEpoch = React.useRef(0)
+  const invalidateSession = React.useCallback(() => {
+    sessionEpoch.current += 1
+  }, [])
+  const rootLogout = React.useCallback(() => {
+    beginWorkspaceRootLogout({ sessionEpoch })
+  }, [sessionEpoch])
+  return <WorkspaceRootErrorBoundary
+    onHome={() => { window.location.hash = '#overview' }}
+    onLogout={rootLogout}
+    onSessionInvalidate={invalidateSession}
+  >
+    <AppContent sessionEpoch={sessionEpoch} />
+  </WorkspaceRootErrorBoundary>
 }
 
 clearLegacyJobStorage()

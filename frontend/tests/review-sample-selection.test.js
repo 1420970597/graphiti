@@ -18,6 +18,17 @@ test('clears review selection when no samples match the filter', () => {
   assert.equal(preserveReviewSampleSelection([], 'sample-1'), '')
 })
 
+test('never selects a sample with a placeholder identity', () => {
+  const samples = [
+    { sample_id: '' },
+    { sample_id: 42 },
+    { sample_id: 'sample-2' },
+  ]
+  assert.equal(preserveReviewSampleSelection(samples, ''), 'sample-2')
+  assert.equal(preserveReviewSampleSelection([{ sample_id: '' }], ''), '')
+  assert.equal(preserveReviewSampleSelection('dirty', 'sample-1'), '')
+})
+
 test('filters review samples by question and identifiers without changing status results', () => {
   const samples = [
     { sample_id: 'sample-1', task_id: 'task-a', question: '分析甲舰与乙舰的关系' },

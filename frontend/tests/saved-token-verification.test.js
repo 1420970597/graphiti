@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
 import { authApi } from '../src/api.js'
+import { isVerifiedSessionIdentity } from '../src/api-data.js'
 import {
   formatSessionVerificationFailure,
   isSessionCredentialRejection,
@@ -14,7 +15,6 @@ const RAW_SERVER_MARKER = 'RAW_SERVER_VERIFICATION_MARKER'
 const RAW_NETWORK_MARKER = 'RAW_NETWORK_VERIFICATION_MARKER'
 
 let vite
-let isVerifiedSessionIdentity
 let resolveAuthView
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
@@ -37,7 +37,7 @@ before(async () => {
     server: { middlewareMode: true, watch: null, hmr: false },
     ssr: { noExternal: ['@openuidev/react-ui'] },
   })
-  ;({ isVerifiedSessionIdentity, resolveAuthView } = await vite.ssrLoadModule('/src/main.jsx'))
+  ;({ resolveAuthView } = await vite.ssrLoadModule('/src/main.jsx'))
 })
 
 after(async () => {
@@ -325,7 +325,7 @@ test('saved-token startup wiring retains token on unverifiable failures and guar
   assert.match(authEffect, /if \(!isVerifiedSessionIdentity\(result\)\) \{/)
   assert.match(authEffect, /setAuthVerificationError\(formatSessionVerificationFailure\(null\)\)/)
   assert.match(authEffect, /setAuthVerificationError\(''\)/)
-  assert.match(authEffect, /setIdentity\(result\)/)
+  assert.match(authEffect, /setIdentity\(normalizeIdentity\(result\)\)/)
   assert.match(authEffect, /setTokenPresent\(true\)/)
   assert.match(authEffect, /setAuthChecking\(false\)/)
 

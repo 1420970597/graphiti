@@ -1,0 +1,176 @@
+// Small normalizers for API payloads. They keep every valid legacy field and
+// only default the values the UI dereferences, so one malformed record cannot
+// crash a whole page.
+
+export function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function normalizeRecordList(value) {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function strictStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function nullableStrictStringArray(value) {
+  return value === null || strictStringArray(value)
+}
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []
+}
+
+// Roles only grant capabilities when they arrive as exact strings in an array.
+// Never coerce a scalar, object, or substring into a role.
+export function normalizeRoleList(value) {
+  return stringList(value)
+}
+
+export function isVerifiedSessionIdentity(identity) {
+  return isRecord(identity)
+    && typeof identity.subject === 'string'
+    && identity.subject.trim() !== ''
+    && (identity.user_id === null || typeof identity.user_id === 'string')
+    && strictStringArray(identity.roles)
+    && identity.roles.length > 0
+    && nullableStrictStringArray(identity.corpus_ids)
+    && nullableStrictStringArray(identity.graph_scopes)
+}
+
+export function normalizeIdentity(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    subject: typeof value.subject === 'string' ? value.subject : '',
+    roles: normalizeRoleList(value.roles),
+    corpus_ids: Array.isArray(value.corpus_ids)
+      ? value.corpus_ids.filter((item) => typeof item === 'string')
+      : null,
+    graph_scopes: Array.isArray(value.graph_scopes)
+      ? value.graph_scopes.filter((item) => typeof item === 'string')
+      : null,
+  }
+}
+
+export function documentSourceFormatLabel(value) {
+  if (typeof value !== 'string') return '未知格式'
+  const format = value.trim()
+  return format ? format.toUpperCase() : '未知格式'
+}
+
+export function normalizeRewardTotal(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+// Keep only display fields that React can safely render. A missing or dirty
+// total becomes null, and dimensions are dropped when they cannot be
+// serialized (circular values, BigInt) so rendering never throws.
+export function normalizeReward(value) {
+  if (!isRecord(value)) return null
+  let dimensions = null
+  if (isRecord(value.dimensions)) {
+    try {
+      if (typeof JSON.stringify(value.dimensions) === 'string') dimensions = value.dimensions
+    } catch {
+      dimensions = null
+    }
+  }
+  return {
+    ...value,
+    total: normalizeRewardTotal(value.total),
+    rationale: typeof value.rationale === 'string' ? value.rationale : '',
+    reward_model_version: typeof value.reward_model_version === 'string'
+      ? value.reward_model_version
+      : '',
+    dimensions,
+  }
+}
+
+export function formatRewardScore(reward) {
+  const total = normalizeRewardTotal(isRecord(reward) ? reward.total : null)
+  return total === null ? '未评分' : total.toFixed(3)
+}
+
+export function bestCompletionRewardTotal(completions) {
+  if (!Array.isArray(completions)) return null
+  const totals = completions
+    .map((completion) => normalizeRewardTotal(isRecord(completion?.reward) ? completion.reward.total : null))
+    .filter((total) => total !== null)
+  return totals.length ? Math.max(...totals) : null
+}
+
+export function formatBestCompletionReward(completions) {
+  const total = bestCompletionRewardTotal(completions)
+  return total === null ? '未评分' : `最高分 ${total.toFixed(3)}`
+}
+
+export function normalizeCompletionList(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter(isRecord).map((item) => ({
+    ...item,
+    completion_id: typeof item.completion_id === 'string' ? item.completion_id : '',
+    answer: typeof item.answer === 'string' ? item.answer : '',
+    think: typeof item.think === 'string' ? item.think : '',
+    reward: normalizeReward(item.reward),
+  }))
+}
+
+export function normalizeSample(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    sample_id: typeof value.sample_id === 'string' ? value.sample_id : '',
+    completions: normalizeCompletionList(value.completions),
+    evidence: Array.isArray(value.evidence) ? value.evidence.filter(isRecord) : [],
+  }
+}
+
+export function normalizeSampleList(value) {
+  return Array.isArray(value) ? value.map(normalizeSample).filter(Boolean) : []
+}
+
+// Display values stay readable for every record. mutationSafe is the separate
+// gate for edit/toggle requests: a row with a missing user_id, mixed role or
+// scope arrays, or non-nullable dirty scopes must never submit a mutation with
+// a synthetic identity or a silent scope/role default.
+export function normalizeUser(value) {
+  if (!isRecord(value)) return null
+  const userId = typeof value.user_id === 'string' ? value.user_id.trim() : ''
+  return {
+    ...value,
+    user_id: userId,
+    username: typeof value.username === 'string' ? value.username : '',
+    roles: normalizeRoleList(value.roles),
+    corpus_ids: Array.isArray(value.corpus_ids) ? stringList(value.corpus_ids) : null,
+    graph_scopes: Array.isArray(value.graph_scopes) ? stringList(value.graph_scopes) : null,
+    mutationSafe: Boolean(userId)
+      && userId === value.user_id
+      && typeof value.is_active === 'boolean'
+      && strictStringArray(value.roles)
+      && value.roles.length > 0
+      && nullableStrictStringArray(value.corpus_ids)
+      && nullableStrictStringArray(value.graph_scopes),
+  }
+}
+
+export function normalizeUserList(value) {
+  return Array.isArray(value) ? value.map(normalizeUser).filter(Boolean) : []
+}
+
+export function readUserScopeField(value, existing) {
+  const text = String(value ?? '')
+  // Single-line inputs strip CR/LF. Preserve the original array when the
+  // displayed value is unchanged, including commas within a scope ID.
+  if (existing !== undefined && text === (existing?.join(', ') ?? '').replace(/[\r\n]/g, '')) {
+    return existing
+  }
+  const items = text.split(',').map((item) => item.trim()).filter(Boolean)
+  return items.length ? items : null
+}

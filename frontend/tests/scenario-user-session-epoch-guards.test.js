@@ -145,7 +145,7 @@ test('user save guards the create/update settlement before closing or reloading'
   const body = flowBody('async function saveUser(event)', 'async function toggleUserActive(')
   assertSessionScopedSettlement(body, {
     label: 'saveUser',
-    awaitCall: 'await usersApi.update(userDialog.user_id, payload)',
+    awaitCall: 'await usersApi.update(editingUserId, payload)',
     followUpCall: 'reloadUsers()',
     staleWrites: ['setUserDialog(null)'],
     staleCatchWrites: ['setUserError(error.message)'],
