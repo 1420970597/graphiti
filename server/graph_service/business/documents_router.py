@@ -665,15 +665,29 @@ async def list_documents(
 ) -> list[DocumentSummary]:
     if corpus_id is not None:
         require_corpus_scope(principal, corpus_id)
-    documents = repository.list(corpus_id)
+    if principal.can_access_all_scopes:
+        corpus_ids = None
+        group_ids = None
+    else:
+        corpus_ids = set(principal.corpus_ids or set())
+        group_ids = set(principal.graph_scopes or set())
+        if not corpus_ids or not group_ids:
+            return []
+    summaries = repository.list_summaries(
+        corpus_id,
+        corpus_ids=corpus_ids,
+        group_ids=group_ids,
+    )
+    documents = [DocumentSummary.model_validate(summary) for summary in summaries]
     if not principal.can_access_all_scopes:
+        allowed_corpora = set(principal.corpus_ids or set())
+        allowed_graph_scopes = set(principal.graph_scopes or set())
         documents = [
             document
             for document in documents
-            if document.corpus_id in (principal.corpus_ids or set())
-            and document.group_id in (principal.graph_scopes or set())
+            if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
         ]
-    return [_summary(document) for document in documents]
+    return documents
 
 
 @router.get('/documents/{document_id}', response_model=DocumentResponse)

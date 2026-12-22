@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Literal, TypeGuard
 from uuid import UUID
 
@@ -238,6 +239,21 @@ def _sample_matches_corpora(
     return all(document.corpus_id in requested_corpora for document in documents.values())
 
 
+def _document_sources_share_sqlite(
+    document_store: DocumentStore, business_repository: BusinessRepository
+) -> bool:
+    if not isinstance(document_store, DocumentStore):
+        return False
+    repository_path = business_repository.database_path
+    document_path = document_store.database_path
+    if repository_path == ':memory:' or document_path == ':memory:':
+        return False
+    try:
+        return Path(repository_path).resolve() == Path(document_path).resolve()
+    except OSError:
+        return repository_path == document_path
+
+
 async def _matching_export_samples(
     request: ExportRequest,
     *,
@@ -248,7 +264,6 @@ async def _matching_export_samples(
     graphiti: ZepGraphitiDep,
 ) -> list[DatasetSample]:
     del graphiti
-    samples = repository.list(task_id=request.task_id, status=DatasetStatus.APPROVED)
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
     for corpus_id in requested_corpora:
@@ -256,6 +271,34 @@ async def _matching_export_samples(
     requested_graph_scopes = set(request.graph_scopes)
     for graph_scope in requested_graph_scopes:
         require_graph_scope(principal, graph_scope)
+    can_access_all_scopes = principal.can_access_all_scopes
+    allowed_graph_scopes = None if can_access_all_scopes else set(principal.graph_scopes or set())
+    allowed_corpus_ids = None if can_access_all_scopes else set(principal.corpus_ids or set())
+    document_corpus_ids = allowed_corpus_ids
+    if requested_corpora:
+        document_corpus_ids = (
+            set(requested_corpora)
+            if document_corpus_ids is None
+            else document_corpus_ids.intersection(requested_corpora)
+        )
+    samples = repository.list(
+        task_id=request.task_id,
+        status=DatasetStatus.APPROVED,
+        sample_ids=request.sample_ids or None,
+        scenario_id=str(request.scenario_id) if request.scenario_id is not None else None,
+        scenario_version=(
+            str(request.scenario_snapshot_version)
+            if request.scenario_snapshot_version is not None
+            else None
+        ),
+        coverage_units=set(request.coverage_units) if request.coverage_units else None,
+        graph_scopes=requested_graph_scopes or None,
+        allowed_graph_scopes=allowed_graph_scopes,
+        allowed_corpus_ids=document_corpus_ids,
+        filter_document_sources=_document_sources_share_sqlite(document_store, business_repository),
+        require_graph_scope=True,
+        require_evidence=True,
+    )
     if sample_ids:
         samples = [sample for sample in samples if sample.sample_id in sample_ids]
     if requested_graph_scopes:
@@ -1119,7 +1162,21 @@ async def list_samples(
         if sample_status not in (None, DatasetStatus.APPROVED):
             return []
         sample_status = DatasetStatus.APPROVED
-    samples = repository.list(task_id=task_id, status=sample_status)
+    can_access_all_scopes = principal.can_access_all_scopes
+    allowed_graph_scopes = None if can_access_all_scopes else set(principal.graph_scopes or set())
+    allowed_corpus_ids = None if can_access_all_scopes else set(principal.corpus_ids or set())
+    if not can_access_all_scopes and not allowed_graph_scopes:
+        return []
+    samples = repository.list(
+        task_id=task_id,
+        status=sample_status,
+        allowed_graph_scopes=allowed_graph_scopes,
+        allowed_corpus_ids=allowed_corpus_ids,
+        filter_document_sources=_document_sources_share_sqlite(document_store, business_repository),
+        require_graph_scope=True,
+        require_evidence=True,
+        require_document_group_match=True,
+    )
     visible: list[DatasetSample] = []
     for sample in samples:
         if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
@@ -1633,12 +1690,13 @@ async def list_dataset_exports(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[DatasetExportManifest]:
-    visible = [
-        manifest
-        for manifest in export_repository.list()
-        if _dataset_export_visible(manifest, principal)
-    ]
-    return visible[offset : offset + limit]
+    return export_repository.list(
+        can_access_all_scopes=principal.can_access_all_scopes,
+        graph_scopes=principal.graph_scopes,
+        corpus_ids=principal.corpus_ids,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(
