@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ipaddress
-from contextlib import suppress
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -24,6 +23,7 @@ from graph_service.business.identity import (
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     BusinessAuditPersistenceError,
+    BusinessLoginThrottled,
     BusinessPasswordPolicyError,
     BusinessSessionInvalidError,
     BusinessUserStore,
@@ -141,6 +141,38 @@ def _invalid_credentials_error() -> HTTPException:
     )
 
 
+def _login_throttled_error(retry_after_seconds: int) -> HTTPException:
+    """The fixed 429 shared by every throttled login, known account or not."""
+
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail='too many login attempts',
+        headers={'Retry-After': str(retry_after_seconds)},
+    )
+
+
+def _login_source_address(http_request: Request) -> str:
+    """Resolve the client identity only at the configured proxy boundary.
+
+    The direct peer is the source by default. When the operator declares that
+    this API is reached through the fronting proxy, that proxy overwrites
+    ``X-Real-IP`` with the client address, so this single validated value is
+    used instead. No other forwarding header is read, and a malformed value
+    falls back to the peer rather than being trusted.
+    """
+
+    peer_address = http_request.client.host if http_request.client is not None else 'unknown'
+    if not get_settings().business_trust_proxy_headers:
+        return peer_address
+    forwarded_address = http_request.headers.get('x-real-ip')
+    if not forwarded_address:
+        return peer_address
+    try:
+        return str(ipaddress.ip_address(forwarded_address.strip()))
+    except ValueError:
+        return peer_address
+
+
 def _audit_persistence_error() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -170,22 +202,19 @@ async def _record_login_audit(
 async def login(
     request: LoginRequest, user_store: UserStoreDep, http_request: Request
 ) -> LoginResponse:
-    remote_address = http_request.client.host if http_request.client is not None else 'unknown'
-    forwarded_address = http_request.headers.get('x-real-ip')
-    if get_settings().business_trust_proxy_headers and forwarded_address:
-        with suppress(ValueError):
-            remote_address = str(ipaddress.ip_address(forwarded_address.strip()))
-    reservation = await run_in_threadpool(
-        user_store.begin_login_attempt, request.username, remote_address
-    )
-    if reservation is None:
+    source_address = _login_source_address(http_request)
+    try:
+        reservation = await run_in_threadpool(
+            user_store.begin_login_attempt, request.username, source_address
+        )
+    except BusinessLoginThrottled as throttled:
         await _record_login_audit(
             user_store,
             actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
             outcome=LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         )
-        raise _invalid_credentials_error()
+        raise _login_throttled_error(throttled.retry_after_seconds) from None
     session = None
     attempt_succeeded: bool | None = None
 

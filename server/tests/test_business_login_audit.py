@@ -190,7 +190,7 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         corpus_ids=set(),
         graph_scopes=set(),
     )
-    for _ in range(users._LOGIN_USER_IP_LIMIT):
+    for _ in range(users._LOGIN_ACCOUNT_SOURCE_LIMIT):
         failed = await client.post(
             '/api/v1/auth/login',
             json={'username': throttle_username, 'password': INVALID_PASSWORD},
@@ -198,7 +198,7 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         assert failed.status_code == 401
         assert failed.json() == invalid_body
         assert failed.headers['www-authenticate'] == 'Bearer'
-    assert len(_login_events(repository)) == 2 + users._LOGIN_USER_IP_LIMIT
+    assert len(_login_events(repository)) == 2 + users._LOGIN_ACCOUNT_SOURCE_LIMIT
 
     before_rate_limit = len(_login_events(repository))
     rate_limited = await client.post(
@@ -206,16 +206,16 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         headers={'X-Real-IP': HEADER_MARKER, 'User-Agent': USER_AGENT_MARKER},
         json={'username': throttle_username, 'password': throttle_password},
     )
-    assert rate_limited.status_code == invalid.status_code
-    assert rate_limited.json() == invalid_body
-    assert rate_limited.headers['www-authenticate'] == 'Bearer'
+    assert rate_limited.status_code == 429
+    assert rate_limited.json() == {'detail': 'too many login attempts'}
+    assert 1 <= int(rate_limited.headers['retry-after']) <= users._LOGIN_RETRY_AFTER_MAX
     events = _login_events(repository)
     assert len(events) == before_rate_limit + 1
     _assert_login_event(
         events[-1],
         actor='anonymous',
         outcome='rate_limited',
-        status_code=401,
+        status_code=429,
     )
     serialized = _serialized_audit_rows(repository)
     for sensitive in (
@@ -278,8 +278,8 @@ async def test_login_audit_failure_rolls_back_session_and_returns_fixed_sanitize
         corpus_ids=set(),
         graph_scopes=set(),
     )
-    for index in range(users._LOGIN_ACCOUNT_LIMIT):
-        reservation = users.begin_login_attempt(limited_username, f'192.0.2.{index + 1}')
+    for _ in range(users._LOGIN_ACCOUNT_SOURCE_LIMIT):
+        reservation = users.begin_login_attempt(limited_username, '127.0.0.1')
         assert reservation is not None
         users.finish_login_attempt(reservation, succeeded=False)
 
@@ -329,33 +329,36 @@ async def test_login_audit_failure_rolls_back_session_and_returns_fixed_sanitize
     ).fetchall()
     assert all(row['pending_attempts'] == 0 for row in login_buckets)
 
-    admin_account = users._login_bucket_hash('account', ADMIN_USERNAME)
+    admin_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{ADMIN_USERNAME}')
     admin_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (admin_account,),
+        (admin_pair,),
     ).fetchone()
     assert admin_row['failed_attempts'] == 0
     assert admin_row['pending_attempts'] == 0
 
-    invalid_account = users._login_bucket_hash('account', invalid_username)
+    invalid_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{invalid_username}')
     invalid_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (invalid_account,),
+        (invalid_pair,),
     ).fetchone()
     assert invalid_row['failed_attempts'] == 1
     assert invalid_row['pending_attempts'] == 0
 
-    limited_account = users._login_bucket_hash('account', limited_username)
+    limited_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{limited_username}')
     limited_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (limited_account,),
+        (limited_pair,),
     ).fetchone()
-    assert limited_row['failed_attempts'] == users._LOGIN_ACCOUNT_LIMIT
+    assert limited_row['failed_attempts'] == users._LOGIN_ACCOUNT_SOURCE_LIMIT
     assert limited_row['pending_attempts'] == 0
-    assert users.begin_login_attempt(limited_username, '203.0.113.5') is None
+    # The throttled pair does not lock the account for another source.
+    reservation = users.begin_login_attempt(limited_username, '203.0.113.5')
+    assert reservation is not None
+    users.finish_login_attempt(reservation, succeeded=True)
 
     monkeypatch.setattr(repository, 'record_audit', original_record_audit)
     recovered = await client.post(

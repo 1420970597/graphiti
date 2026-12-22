@@ -26,7 +26,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -140,6 +142,29 @@ def _normalize_username_display(username: str) -> str:
     return unicodedata.normalize('NFKC', username).strip()
 
 
+def _normalize_login_source(source_address: str) -> str:
+    """Return one stable identity for a verified client address.
+
+    The caller resolves the address at the trusted proxy boundary before
+    calling the store; forwarding headers are never read here. IPv4-mapped
+    IPv6 addresses collapse to their IPv4 form and IPv6 text is compressed, so
+    equivalent spellings share one bucket. Anything that is not an address
+    maps to the shared ``unknown`` bucket instead of becoming an unbounded
+    caller-controlled key.
+    """
+
+    candidate = source_address.strip()
+    if not candidate:
+        return 'unknown'
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return 'unknown'
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
 def _has_disallowed_username_characters(value: str) -> bool:
     return any(
         unicodedata.category(character) in _DISALLOWED_USERNAME_CATEGORIES for character in value
@@ -212,6 +237,19 @@ class BusinessPasswordPolicyError(ValueError):
     """
 
 
+class BusinessLoginThrottled(RuntimeError):
+    """The verified login source has exhausted its bounded attempt budget.
+
+    ``retry_after_seconds`` is always a positive integer bounded by the login
+    window, so the API can return it as a numeric ``Retry-After`` without
+    exposing bucket identities or window start times.
+    """
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__('too many login attempts')
+        self.retry_after_seconds = retry_after_seconds
+
+
 class BusinessUserStore:
     """Persistent account and revocable bearer-session storage.
 
@@ -232,6 +270,16 @@ class BusinessUserStore:
     self-service write also re-checks the caller's session inside its write
     transaction, because the request dependency's check can be stale by the
     time the queued threadpool work runs.
+
+    Login attempts are bounded per verified source address and per canonical
+    account plus source address. There is deliberately no account-only
+    bucket, so failures from other sources can never lock the real owner out.
+    A shared source (NAT or one outer proxy that hides client addresses)
+    shares the source budget; the account-plus-source budget still isolates
+    each account. Rejected attempts raise ``BusinessLoginThrottled`` with a
+    bounded retry delay, and bucket rows are capped, hashed and expired on a
+    fixed cadence so a request can neither grow storage without bound nor
+    choose its own source identity through a forwarding header.
     """
 
     _SCRYPT_N = 2**14
@@ -240,11 +288,15 @@ class BusinessUserStore:
     _SCRYPT_LENGTH = 64
     _MAX_ACTIVE_SESSIONS_PER_USER: int = 10
     _LOGIN_WINDOW = timedelta(minutes=15)
-    _LOGIN_USER_IP_LIMIT: int = 10
-    _LOGIN_IP_LIMIT: int = 30
-    _LOGIN_ACCOUNT_LIMIT: int = 30
+    # One verified source address may start this many login attempts per
+    # window, across every username. A shared NAT egress is one source.
+    _LOGIN_SOURCE_LIMIT: int = 30
+    # One canonical account from one verified source may start this many
+    # attempts per window. A successful login clears this pair.
+    _LOGIN_ACCOUNT_SOURCE_LIMIT: int = 10
     _LOGIN_BUCKET_CLEANUP_INTERVAL: int = 64
     _LOGIN_BUCKET_MAX_ROWS: int = 10_000
+    _LOGIN_RETRY_AFTER_MAX: int = int(_LOGIN_WINDOW.total_seconds())
 
     def __init__(
         self,
@@ -421,7 +473,11 @@ class BusinessUserStore:
             raise ValueError('unsupported business login audit outcome')
         if not actor:
             raise ValueError('business login audit actor must be non-empty')
-        expected_status = 200 if outcome == LOGIN_AUDIT_OUTCOME_SUCCESS else 401
+        expected_status = {
+            LOGIN_AUDIT_OUTCOME_SUCCESS: 200,
+            LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS: 401,
+            LOGIN_AUDIT_OUTCOME_RATE_LIMITED: 429,
+        }[outcome]
         if status_code != expected_status:
             raise ValueError('business login audit status does not match outcome')
         event: dict[str, Any] = {
@@ -866,14 +922,50 @@ class BusinessUserStore:
     def _login_bucket_hash(kind: str, value: str) -> str:
         return hashlib.sha256(f'{kind}\0{value}'.encode()).hexdigest()
 
-    def begin_login_attempt(
-        self, username: str, remote_address: str
-    ) -> LoginAttemptReservation | None:
-        """Reserve capacity before password verification to bound concurrent checks."""
+    @classmethod
+    def _login_retry_after_seconds(cls, window_started_at: str, now: datetime) -> int:
+        """Return the bounded whole-second wait until one bucket window ends.
+
+        Stored timestamps are normally written by this class, but a legacy or
+        corrupt value must not produce an unbounded or non-numeric header, so
+        an unparseable value waits the whole window. A naive timestamp is
+        interpreted as UTC, matching every writer here.
+        """
+
+        try:
+            started = datetime.fromisoformat(window_started_at)
+        except (TypeError, ValueError):
+            return cls._LOGIN_RETRY_AFTER_MAX
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        remaining = (started + cls._LOGIN_WINDOW - now).total_seconds()
+        return min(max(math.ceil(remaining), 1), cls._LOGIN_RETRY_AFTER_MAX)
+
+    def begin_login_attempt(self, username: str, source_address: str) -> LoginAttemptReservation:
+        """Reserve capacity before password verification to bound concurrent checks.
+
+        ``source_address`` is the identity the caller has already established
+        at the trusted proxy boundary; forwarding headers are never read here.
+        Two buckets are checked in one ``BEGIN IMMEDIATE`` transaction:
+
+        - the verified source address, which bounds password-hash work and
+          bucket-row growth from one client, and
+        - the canonical account plus source address, which bounds guessing one
+          account from one client while a successful login clears the pair.
+
+        There is no account-only bucket: unauthenticated failures from other
+        sources must never deny the real owner, so distributed guessing is
+        bounded only by the per-source budget instead of locking the account.
+        At the row cap, new buckets are refused with a bounded retry instead
+        of growing storage; buckets that already exist keep working. Rejected
+        attempts raise :class:`BusinessLoginThrottled`; the caller releases a
+        reservation through :meth:`finish_login_attempt`.
+        """
+
         now = datetime.now(UTC)
         now_text = now.isoformat()
         cutoff_text = (now - self._LOGIN_WINDOW).isoformat()
-        normalized_address = remote_address.strip() or 'unknown'
+        normalized_source = _normalize_login_source(source_address)
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
@@ -884,33 +976,34 @@ class BusinessUserStore:
                     )
                     self._login_attempts_since_cleanup = 0
                 normalized_username = normalize_username(username)
+                # The kind strings stay stable with the previous schema so
+                # unexpired source and source/account rows keep applying
+                # across an upgrade; legacy account-only rows are ignored and
+                # expire through the same cleanup.
                 buckets = (
                     (
-                        self._login_bucket_hash('address', normalized_address),
-                        self._LOGIN_IP_LIMIT,
+                        self._login_bucket_hash('address', normalized_source),
+                        self._LOGIN_SOURCE_LIMIT,
                         False,
                     ),
                     (
                         self._login_bucket_hash(
-                            'address-user', f'{normalized_address}\0{normalized_username}'
+                            'address-user', f'{normalized_source}\0{normalized_username}'
                         ),
-                        self._LOGIN_USER_IP_LIMIT,
-                        True,
-                    ),
-                    (
-                        self._login_bucket_hash('account', normalized_username),
-                        self._LOGIN_ACCOUNT_LIMIT,
+                        self._LOGIN_ACCOUNT_SOURCE_LIMIT,
                         True,
                     ),
                 )
+                bucket_hashes = tuple(bucket_hash for bucket_hash, _, _ in buckets)
                 rows = {
                     row['bucket_hash']: row
                     for row in self._connection.execute(
                         'SELECT bucket_hash, window_started_at, failed_attempts, pending_attempts '
-                        'FROM business_login_attempts WHERE bucket_hash IN (?, ?, ?)',
-                        tuple(bucket_hash for bucket_hash, _, _ in buckets),
+                        'FROM business_login_attempts WHERE bucket_hash IN (?, ?)',
+                        bucket_hashes,
                     ).fetchall()
                 }
+                retry_after = 0
                 for bucket_hash, limit, _ in buckets:
                     row = rows.get(bucket_hash)
                     if (
@@ -918,22 +1011,41 @@ class BusinessUserStore:
                         and row['window_started_at'] >= cutoff_text
                         and row['failed_attempts'] + row['pending_attempts'] >= limit
                     ):
-                        self._connection.rollback()
-                        return None
+                        retry_after = max(
+                            retry_after,
+                            self._login_retry_after_seconds(row['window_started_at'], now),
+                        )
+                if retry_after:
+                    raise BusinessLoginThrottled(retry_after)
 
                 missing_buckets = sum(
                     1
-                    for bucket_hash, _, _ in buckets
+                    for bucket_hash in bucket_hashes
                     if bucket_hash not in rows
                     or rows[bucket_hash]['window_started_at'] < cutoff_text
                 )
-                active_bucket_count = self._connection.execute(
-                    'SELECT COUNT(*) FROM business_login_attempts WHERE window_started_at >= ?',
+                active = self._connection.execute(
+                    'SELECT COUNT(*), MIN(window_started_at) FROM business_login_attempts '
+                    'WHERE window_started_at >= ?',
                     (cutoff_text,),
-                ).fetchone()[0]
-                if active_bucket_count + missing_buckets > self._LOGIN_BUCKET_MAX_ROWS:
-                    self._connection.rollback()
-                    return None
+                ).fetchone()
+                if active[0] + missing_buckets > self._LOGIN_BUCKET_MAX_ROWS:
+                    # Force one bounded expiry pass before refusing: the row
+                    # cap is a storage guard, not an account lock.
+                    self._connection.execute(
+                        'DELETE FROM business_login_attempts WHERE window_started_at < ?',
+                        (cutoff_text,),
+                    )
+                    self._login_attempts_since_cleanup = 0
+                    active = self._connection.execute(
+                        'SELECT COUNT(*), MIN(window_started_at) FROM business_login_attempts '
+                        'WHERE window_started_at >= ?',
+                        (cutoff_text,),
+                    ).fetchone()
+                    if active[0] + missing_buckets > self._LOGIN_BUCKET_MAX_ROWS:
+                        raise BusinessLoginThrottled(
+                            self._login_retry_after_seconds(active[1] or now_text, now)
+                        )
 
                 reserved_buckets: list[tuple[str, str, bool]] = []
                 for bucket_hash, _, reset_on_success in buckets:
