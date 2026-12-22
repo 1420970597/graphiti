@@ -1,3 +1,26 @@
+"""Persistent business accounts, sessions and login attempt limits.
+
+Usernames have two representations:
+
+- the display name stored in ``business_users.username`` (NFKC normalized and stripped,
+  original case preserved), and
+- the canonical identity key stored in ``business_users.username_key``
+  (NFKC normalized and stripped, then casefolded).
+
+The key is the uniqueness and lookup identity. SQLite's ``NOCASE`` collation
+only folds ASCII, so it cannot keep ``Äbcdef`` and ``äbcdef`` apart. The key
+column has a unique index; the legacy ``username COLLATE NOCASE UNIQUE``
+constraint is kept so existing databases and APIs keep working.
+
+Existing databases are upgraded in place. Every legacy row keeps its
+``user_id``, ``username``, password hash and sessions. Rows whose normalized
+names are unique receive their key. Rows that would collide keep
+``username_key = NULL`` and are never merged, renamed or assigned to each
+other: each can still authenticate with its exact stored spelling, while an
+ambiguous equivalent spelling fails closed. New accounts cannot take a key
+that any legacy row (keyed or ambiguous) would normalize to.
+"""
+
 from __future__ import annotations
 
 import base64
@@ -8,7 +31,9 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+import unicodedata
+from collections import Counter
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,9 +42,19 @@ from uuid import uuid4
 
 from graph_service.business.repository import BusinessRepository
 
-_SQLITE_NOCASE_TRANSLATION = str.maketrans(
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'
-)
+USERNAME_MIN_LENGTH = 3
+USERNAME_MAX_LENGTH = 64
+# Scope assignments are identifiers, not display names: entries are bounded
+# but never stripped, casefolded or otherwise rewritten. The entry bound
+# matches document corpus/group identifiers, and the count matches the other
+# business scope filters.
+MAX_USER_SCOPE_ENTRIES = 100
+MAX_USER_SCOPE_ENTRY_LENGTH = 200
+# Control, format, surrogate, private-use and unassigned code points have no
+# place in a new account name; they are the classic confusable/invisible
+# characters. Historical rows are never re-validated against this set.
+_DISALLOWED_USERNAME_CATEGORIES = frozenset({'Cc', 'Cf', 'Cs', 'Co', 'Cn'})
+
 LOGIN_AUDIT_ACTION = 'business_login'
 LOGIN_AUDIT_OBJECT_REF = '/api/v1/auth/login'
 LOGIN_AUDIT_METHOD = 'POST'
@@ -45,6 +80,7 @@ _SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS business_users (
         user_id TEXT PRIMARY KEY,
         username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        username_key TEXT,
         password_hash TEXT NOT NULL,
         roles_json TEXT NOT NULL,
         corpus_ids_json TEXT,
@@ -85,6 +121,72 @@ _SCHEMA_STATEMENTS = (
 @dataclass(frozen=True)
 class LoginAttemptReservation:
     buckets: tuple[tuple[str, str, bool], ...]
+
+
+def normalize_username(username: str) -> str:
+    """Return the canonical identity key for a username.
+
+    NFKC folds compatibility equivalents (full-width forms, ligatures and
+    combining sequences) and casefold folds case in every script, so
+    ``Straße`` and ``STRASSE`` share one key. The key is internal: the API
+    keeps exposing the stored display name.
+    """
+
+    return _normalize_username_display(username).casefold()
+
+
+def _normalize_username_display(username: str) -> str:
+    return unicodedata.normalize('NFKC', username).strip()
+
+
+def _has_disallowed_username_characters(value: str) -> bool:
+    return any(
+        unicodedata.category(character) in _DISALLOWED_USERNAME_CATEGORIES for character in value
+    )
+
+
+def validate_new_username(username: str) -> str:
+    """Validate a username being created and return its NFKC display form.
+
+    Only new rows go through this: historical accounts are never
+    re-validated, so stored names with legacy characters stay readable and
+    usable.
+    """
+
+    if _has_disallowed_username_characters(username):
+        raise ValueError('username must not contain control or formatting characters')
+    display_name = _normalize_username_display(username)
+    if _has_disallowed_username_characters(display_name):
+        raise ValueError('username must not contain control or formatting characters')
+    if not USERNAME_MIN_LENGTH <= len(display_name) <= USERNAME_MAX_LENGTH:
+        raise ValueError(
+            f'username must be between {USERNAME_MIN_LENGTH} and {USERNAME_MAX_LENGTH} characters'
+        )
+    return display_name
+
+
+def validate_scope_assignment(values: Collection[object] | None, *, field_name: str) -> None:
+    """Bound a new corpus/graph scope assignment without rewriting identifiers."""
+
+    if values is None:
+        return
+    if len(values) > MAX_USER_SCOPE_ENTRIES:
+        raise ValueError(f'{field_name} must contain at most {MAX_USER_SCOPE_ENTRIES} entries')
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError(f'{field_name} entries must be strings')
+        if not value:
+            raise ValueError(f'{field_name} entries must be non-empty')
+        if len(value) > MAX_USER_SCOPE_ENTRY_LENGTH:
+            raise ValueError(
+                f'{field_name} entries must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters'
+            )
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f'{field_name} entries must contain only valid Unicode text'
+            ) from error
 
 
 class BusinessAuditPersistenceError(RuntimeError):
@@ -159,6 +261,7 @@ class BusinessUserStore:
             try:
                 for statement in _SCHEMA_STATEMENTS:
                     self._connection.execute(statement)
+                self._migrate_username_keys()
                 login_attempt_columns = {
                     row['name']
                     for row in self._connection.execute(
@@ -171,6 +274,38 @@ class BusinessUserStore:
             except Exception:
                 self._connection.rollback()
                 raise
+
+    def _migrate_username_keys(self) -> None:
+        """Add and populate the canonical username key for an existing database.
+
+        Runs inside the schema transaction so concurrent initializers serialize.
+        The backfill never changes a stored username, user id, password hash or
+        session; equivalent legacy names simply keep a NULL key.
+        """
+
+        user_columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_users)').fetchall()
+        }
+        if 'username_key' not in user_columns:
+            self._connection.execute('ALTER TABLE business_users ADD COLUMN username_key TEXT')
+            self._backfill_username_keys()
+        self._connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS business_users_username_key '
+            'ON business_users(username_key)'
+        )
+
+    def _backfill_username_keys(self) -> None:
+        rows = self._connection.execute('SELECT user_id, username FROM business_users').fetchall()
+        keys = {row['user_id']: normalize_username(row['username']) for row in rows}
+        key_counts = Counter(keys.values())
+        self._connection.executemany(
+            'UPDATE business_users SET username_key = ? WHERE user_id = ?',
+            [
+                (key if key and key_counts[key] == 1 else None, user_id)
+                for user_id, key in keys.items()
+            ],
+        )
 
     def _migrate_legacy_login_attempts(self) -> None:
         self._connection.execute('DROP INDEX IF EXISTS business_login_attempts_window')
@@ -336,9 +471,7 @@ class BusinessUserStore:
         # secrets, existing users, and stored password hashes are never touched.
         if password == _LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD:
             raise ValueError(_LEGACY_EXAMPLE_BOOTSTRAP_MESSAGE)
-        normalized_username = username.strip()
-        if len(normalized_username) < 3 or len(normalized_username) > 64:
-            raise ValueError('username must be between 3 and 64 characters')
+        normalized_username = validate_new_username(username)
         if len(password) < 12 or len(password) > 1024:
             raise ValueError('password must be between 12 and 1024 characters')
         now = datetime.now(UTC).isoformat()
@@ -355,12 +488,13 @@ class BusinessUserStore:
                     return
                 self._connection.execute(
                     'INSERT INTO business_users '
-                    '(user_id, username, password_hash, roles_json, corpus_ids_json, '
-                    'graph_scopes_json, is_active, created_at, updated_at) '
-                    'VALUES (?, ?, ?, ?, NULL, NULL, 1, ?, ?)',
+                    '(user_id, username, username_key, password_hash, roles_json, '
+                    'corpus_ids_json, graph_scopes_json, is_active, created_at, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?)',
                     (
                         user_id,
                         normalized_username,
+                        normalize_username(normalized_username),
                         password_hash,
                         json.dumps(['system_admin']),
                         now,
@@ -382,9 +516,10 @@ class BusinessUserStore:
         graph_scopes: set[str] | None,
         audit_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        normalized_username = username.strip()
-        if len(normalized_username) < 3 or len(normalized_username) > 64:
-            raise ValueError('username must be between 3 and 64 characters')
+        normalized_username = validate_new_username(username)
+        username_key = normalize_username(normalized_username)
+        validate_scope_assignment(corpus_ids, field_name='corpus_ids')
+        validate_scope_assignment(graph_scopes, field_name='graph_scopes')
         if len(password) < 12 or len(password) > 1024:
             raise ValueError('password must be between 12 and 1024 characters')
         if not roles:
@@ -395,15 +530,18 @@ class BusinessUserStore:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                self._reject_legacy_username_collision(username_key)
                 try:
                     self._connection.execute(
                         'INSERT INTO business_users '
-                        '(user_id, username, password_hash, roles_json, corpus_ids_json, '
-                        'graph_scopes_json, is_active, created_at, updated_at) '
-                        'VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+                        '(user_id, username, username_key, password_hash, roles_json, '
+                        'corpus_ids_json, graph_scopes_json, is_active, created_at, '
+                        'updated_at) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
                         (
                             user_id,
                             normalized_username,
+                            username_key,
                             password_hash,
                             json.dumps(sorted(set(roles))),
                             json.dumps(sorted(corpus_ids)) if corpus_ids is not None else None,
@@ -425,6 +563,20 @@ class BusinessUserStore:
                 self._connection.rollback()
                 raise
         return user
+
+    def _reject_legacy_username_collision(self, username_key: str) -> None:
+        """Refuse a key that an ambiguous legacy row would also normalize to.
+
+        Ambiguous rows keep ``username_key = NULL`` so the unique index cannot
+        cover them. A new row must not make one of them reachable through the
+        canonical key (that would implicitly pick one account).
+        """
+
+        legacy_rows = self._connection.execute(
+            'SELECT username FROM business_users WHERE username_key IS NULL'
+        ).fetchall()
+        if any(normalize_username(row['username']) == username_key for row in legacy_rows):
+            raise ValueError('username already exists')
 
     def list_users(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -454,6 +606,10 @@ class BusinessUserStore:
             raise ValueError('at least one role is required')
         if 'password' in updates and not 12 <= len(updates['password']) <= 1024:
             raise ValueError('password must be between 12 and 1024 characters')
+        if 'corpus_ids' in updates:
+            validate_scope_assignment(updates['corpus_ids'], field_name='corpus_ids')
+        if 'graph_scopes' in updates:
+            validate_scope_assignment(updates['graph_scopes'], field_name='graph_scopes')
         assignments: list[str] = []
         values: list[Any] = []
         for key, column in (
@@ -526,6 +682,29 @@ class BusinessUserStore:
                 raise
         return user
 
+    def _find_login_user(self, username: str) -> sqlite3.Row | None:
+        """Resolve a login name without guessing between equivalent legacy rows.
+
+        Exact (ASCII-case-insensitive) stored names win, which keeps every
+        historical account usable with its own spelling. The canonical key
+        then resolves any NFKC/casefold equivalent for accounts that have one.
+        Ambiguous legacy rows have no key, so an equivalent spelling that does
+        not exactly match one stored name fails closed instead of choosing an
+        account.
+        """
+
+        candidate = username.strip()
+        row = self._connection.execute(
+            'SELECT * FROM business_users WHERE username = ? COLLATE NOCASE',
+            (candidate,),
+        ).fetchone()
+        if row is not None:
+            return row
+        return self._connection.execute(
+            'SELECT * FROM business_users WHERE username_key = ?',
+            (normalize_username(username),),
+        ).fetchone()
+
     def create_session(
         self,
         username: str,
@@ -534,12 +713,8 @@ class BusinessUserStore:
         ttl_seconds: int = 43200,
         audit_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, datetime] | None:
-        normalized_username = username.strip()
         with self._lock:
-            row = self._connection.execute(
-                'SELECT * FROM business_users WHERE username = ? COLLATE NOCASE',
-                (normalized_username,),
-            ).fetchone()
+            row = self._find_login_user(username)
         dummy_hash = getattr(self, '_dummy_password_hash', None)
         if dummy_hash is None:
             self._dummy_password_hash = self._password_hash(secrets.token_urlsafe(32))
@@ -605,15 +780,7 @@ class BusinessUserStore:
                         (cutoff_text,),
                     )
                     self._login_attempts_since_cleanup = 0
-                account = self._connection.execute(
-                    'SELECT username FROM business_users WHERE username = ? COLLATE NOCASE',
-                    (username.strip(),),
-                ).fetchone()
-                normalized_username = (
-                    account['username']
-                    if account
-                    else username.strip().translate(_SQLITE_NOCASE_TRANSLATION)
-                )
+                normalized_username = normalize_username(username)
                 buckets = (
                     (
                         self._login_bucket_hash('address', normalized_address),
