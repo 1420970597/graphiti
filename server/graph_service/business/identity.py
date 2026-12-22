@@ -28,6 +28,11 @@ LOGIN_AUDIT_ANONYMOUS_ACTOR = 'anonymous'
 LOGIN_AUDIT_OUTCOME_SUCCESS = 'success'
 LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS = 'invalid_credentials'
 LOGIN_AUDIT_OUTCOME_RATE_LIMITED = 'rate_limited'
+_LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD = 'replace-with-a-unique-password-at-least-12-characters'
+_LEGACY_EXAMPLE_BOOTSTRAP_MESSAGE = (
+    'the example bootstrap password is a published placeholder; configure a unique '
+    'BUSINESS_AUTH_BOOTSTRAP_PASSWORD before first start'
+)
 _LOGIN_AUDIT_OUTCOMES = frozenset(
     {
         LOGIN_AUDIT_OUTCOME_SUCCESS,
@@ -326,6 +331,11 @@ class BusinessUserStore:
             raise ValueError('both bootstrap username and password must be configured')
         if not username or not password or self.has_users():
             return
+        # Older copies of the deployment template shipped this published value.
+        # Reject only that exact placeholder on an empty user table: ordinary
+        # secrets, existing users, and stored password hashes are never touched.
+        if password == _LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD:
+            raise ValueError(_LEGACY_EXAMPLE_BOOTSTRAP_MESSAGE)
         normalized_username = username.strip()
         if len(normalized_username) < 3 or len(normalized_username) > 64:
             raise ValueError('username must be between 3 and 64 characters')

@@ -73,13 +73,27 @@ env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
 count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
 count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
 
-# The tracked example must stay complete and valid.
+# The tracked example is intentionally incomplete: secrets and first-run admin
+# inputs stay empty, so an unedited copy must fail closed with a fixed message.
 grep -q '^BUSINESS_WORKER_CONCURRENCY=4$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_WINDOW=4$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_STATE_PATH=$' .env.business.example
-env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+grep -q '^NEO4J_PASSWORD=$' .env.business.example
+grep -q '^BUSINESS_AUTH_BOOTSTRAP_USERNAME=$' .env.business.example
+grep -q '^BUSINESS_AUTH_BOOTSTRAP_PASSWORD=$' .env.business.example
+if env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   docker compose -p graphiti-business-example-check \
-    --env-file .env.business.example -f docker-compose.business.yml config --quiet
+    --env-file .env.business.example -f docker-compose.business.yml config --quiet \
+    > "$work/example.stdout" 2> "$work/example.stderr"; then
+  printf 'the unedited .env.business.example must not configure the business stack\n' >&2
+  exit 1
+fi
+expected_diagnostic='required variable NEO4J_PASSWORD is missing a value: provide NEO4J_PASSWORD through the deployment secret manager'
+if ! grep -F -q -- "$expected_diagnostic" "$work/example.stderr"; then
+  cat "$work/example.stderr" >&2
+  printf 'unexpected diagnostic for the unedited .env.business.example\n' >&2
+  exit 1
+fi
 
 # Development Compose with the isolated test override resets env_file.
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \

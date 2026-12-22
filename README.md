@@ -310,6 +310,16 @@ Edit `$BUSINESS_ENV` with deployment values before starting the services, includ
 initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
 `VCS_REF` when building the shared backend image.
 
+The tracked example is intentionally incomplete: `NEO4J_PASSWORD`, `BUSINESS_AUTH_BOOTSTRAP_USERNAME`, and
+`BUSINESS_AUTH_BOOTSTRAP_PASSWORD` are empty, so a freshly copied, unedited file cannot start the business stack.
+Compose refuses to render while `NEO4J_PASSWORD` is empty, and the API refuses to start on an empty user database
+until an administrator exists. For the first start, set `NEO4J_PASSWORD` to a unique secret and set both bootstrap
+values together to a unique administrator username and password. Once the administrator exists, empty both bootstrap
+values again; existing user databases ignore them and restart without them. An older copy of the template that still
+contains the published example bootstrap password is rejected at first start with a fixed message and creates no
+account. Existing deployment env files and databases are preserved as they are: this template change never rotates
+secrets or migrates stored users.
+
 ### Environment values, quoting, and optional settings
 
 Compose reads `$BUSINESS_ENV` through `--env-file` with its dotenv parser, not as a shell script. In unquoted or
@@ -335,9 +345,10 @@ expand `$` and `$$` is the process ID, so do not copy `$$` escaping into shell a
 
 The env file configures only values explicitly forwarded by `docker-compose.business.yml`. `LLM_API_KEY` and
 `NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
-`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set for first startup and can be
-emptied after the first administrator exists. Formal export uses `BUSINESS_CODE_VERSION`, falling back to the image's
-`VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set together for first startup and
+can be emptied after the first administrator exists; the tracked example leaves both empty. Setting only one of them
+fails startup, and the published example password is rejected even when a username is supplied. Formal export uses
+`BUSINESS_CODE_VERSION`, falling back to the image's `VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
 remain available. The remaining settings are optional because Compose supplies defaults or the application derives
 persistent defaults:
 
