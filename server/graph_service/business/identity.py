@@ -107,6 +107,14 @@ _SCHEMA_STATEMENTS = (
         ON business_sessions(user_id, expires_at)
     """,
     """
+    CREATE INDEX IF NOT EXISTS business_sessions_expires_at
+        ON business_sessions(expires_at, token_hash)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS business_sessions_revoked_at
+        ON business_sessions(revoked_at, token_hash) WHERE revoked_at IS NOT NULL
+    """,
+    """
     CREATE TABLE IF NOT EXISTS business_login_attempts (
         bucket_hash TEXT PRIMARY KEY,
         window_started_at TEXT NOT NULL,

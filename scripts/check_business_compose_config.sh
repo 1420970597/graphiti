@@ -73,6 +73,7 @@ count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_CONCURRENCY": "5"'
 count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY": "2"'
 count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT": "11"'
 count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS": "120"'
+count_config "$work/business.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "1.0"'
 count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
 count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
 # API and worker keep sharing one backend image and one persistent /data volume.
@@ -108,10 +109,14 @@ count_config "$work/business.json" 1 '"pids": 2048'
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   LLM_API_KEY='shell$value # x' \
   NEO4J_PASSWORD='shell$$value # y' \
+  BUSINESS_AUDIT_READ_SAMPLE_RATE=0 \
   docker compose -p graphiti-business-shell-check --env-file "$work/business.env" \
     -f docker-compose.business.yml config --format json > "$work/shell.json"
 count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
 count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
+# An explicit 0 skips eligible read audits on the API's allowlisted endpoint.
+# The unset default above keeps full audit coverage.
+count_config "$work/shell.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "0"'
 
 # The tracked example is intentionally incomplete: secrets and first-run admin
 # inputs stay empty, so an unedited copy must fail closed with a fixed message.

@@ -50,6 +50,7 @@ PURE_BUSINESS_MODULES = (
     'page_enrichment',
     'provider_config',
     'model_admission',
+    'retention',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',

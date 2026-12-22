@@ -162,7 +162,14 @@ class DatasetExportRepository:
                     continue
                 if _export_request_sha256(manifest) == request_sha256:
                     return True
-        return False
+        # Archived manifests are represented by replay tombstones. A revoked
+        # request stays unavailable after its manifest is archived.
+        tombstone = self.connection.execute(
+            'SELECT 1 FROM dataset_export_manifest_tombstones '
+            'WHERE request_sha256 = ? AND revoked_at IS NOT NULL LIMIT 1',
+            (request_sha256,),
+        ).fetchone()
+        return tombstone is not None
 
     def _replacement_export_id(self, manifest: DatasetExportManifest, request_sha256: str) -> UUID:
         seed = (
@@ -172,8 +179,11 @@ class DatasetExportRepository:
         while True:
             candidate = uuid5(_EXPORT_ID_NAMESPACE, seed if attempt == 0 else f'{seed}:{attempt}')
             exists = self.connection.execute(
-                'SELECT 1 FROM dataset_exports WHERE export_id = ?',
-                (str(candidate),),
+                'SELECT 1 FROM dataset_exports WHERE export_id = ? '
+                'UNION ALL '
+                'SELECT 1 FROM dataset_export_manifest_tombstones WHERE export_id = ? '
+                'LIMIT 1',
+                (str(candidate), str(candidate)),
             ).fetchone()
             if exists is None:
                 return candidate
@@ -225,6 +235,53 @@ class DatasetExportRepository:
                 f'{MAX_RETAINED_EXPORT_BYTES_PER_ACTOR} retained bytes per account'
             )
 
+    def _resolve_replay(
+        self,
+        *,
+        manifest: DatasetExportManifest,
+        content: bytes,
+        request_sha256: str,
+        now: datetime,
+        revoked: bool = False,
+    ) -> DatasetExportManifest:
+        """Resolve a replay whose stored export is archived or tombstoned.
+
+        Both replay paths share this policy: a revoked request stays unavailable,
+        an equivalent live export is returned without consuming quota, an expired
+        request stays expired, and only a still-valid request is issued a fresh id
+        after the baseline quota check. The caller runs inside ``BEGIN IMMEDIATE``
+        so counting, insertion and audits are one transaction.
+        """
+
+        if revoked:
+            raise ValueError('dataset export request is no longer available: revoked')
+        active = self._active_equivalent(request_sha256, now=now)
+        if active is not None:
+            active_manifest, active_content = active
+            if active_content != content:
+                raise ValueError('export request content differs from the archived content')
+            return active_manifest
+        if self._has_revoked_equivalent(request_sha256):
+            raise ValueError('dataset export request is no longer available: revoked')
+        if manifest.expires_at <= now:
+            raise ValueError('dataset export request is no longer available: expired')
+        replacement = manifest.model_copy(
+            update={'export_id': self._replacement_export_id(manifest, request_sha256)}
+        )
+        self._check_quota(replacement.actor, len(content), now=now)
+        self.connection.execute(
+            'INSERT INTO dataset_exports (export_id, created_at, payload, content) '
+            'VALUES (?, ?, ?, ?)',
+            (
+                str(replacement.export_id),
+                replacement.created_at.isoformat(),
+                replacement.model_dump_json(),
+                content,
+            ),
+        )
+        self._record_initial_audits(replacement)
+        return replacement
+
     def create(
         self,
         manifest: DatasetExportManifest,
@@ -264,19 +321,38 @@ class DatasetExportRepository:
                     (str(manifest.export_id),),
                 ).fetchone()
                 if row is None:
-                    stored = manifest
-                    self._check_quota(stored.actor, len(content), now=now)
-                    self.connection.execute(
-                        'INSERT INTO dataset_exports (export_id, created_at, payload, content) '
-                        'VALUES (?, ?, ?, ?)',
-                        (
-                            str(stored.export_id),
-                            stored.created_at.isoformat(),
-                            stored.model_dump_json(),
-                            content,
-                        ),
-                    )
-                    self._record_initial_audits(stored)
+                    tombstone = self.connection.execute(
+                        'SELECT request_sha256, revoked_at '
+                        'FROM dataset_export_manifest_tombstones WHERE export_id = ?',
+                        (str(manifest.export_id),),
+                    ).fetchone()
+                    if tombstone is None:
+                        stored = manifest
+                        self._check_quota(stored.actor, len(content), now=now)
+                        self.connection.execute(
+                            'INSERT INTO dataset_exports '
+                            '(export_id, created_at, payload, content) '
+                            'VALUES (?, ?, ?, ?)',
+                            (
+                                str(stored.export_id),
+                                stored.created_at.isoformat(),
+                                stored.model_dump_json(),
+                                content,
+                            ),
+                        )
+                        self._record_initial_audits(stored)
+                    else:
+                        if tombstone['request_sha256'] != request_sha256:
+                            raise ValueError(
+                                'export ID is already bound to a different export request'
+                            )
+                        stored = self._resolve_replay(
+                            manifest=manifest,
+                            content=content,
+                            request_sha256=request_sha256,
+                            now=now,
+                            revoked=tombstone['revoked_at'] is not None,
+                        )
                 else:
                     stored = DatasetExportManifest.model_validate_json(row['payload'])
                     if _export_request_sha256(stored) != request_sha256:
@@ -296,43 +372,12 @@ class DatasetExportRepository:
                                 now,
                                 record_purge_audit=True,
                             )
-                        active = self._active_equivalent(request_sha256, now=now)
-                        if active is not None:
-                            active_manifest, active_content = active
-                            if active_content != content:
-                                raise ValueError(
-                                    'export request content differs from the archived content'
-                                )
-                            stored = active_manifest
-                        else:
-                            if self._has_revoked_equivalent(request_sha256):
-                                raise ValueError(
-                                    'dataset export request is no longer available: revoked'
-                                )
-                            if manifest.expires_at <= now:
-                                raise ValueError(
-                                    'dataset export request is no longer available: expired'
-                                )
-                            stored = manifest.model_copy(
-                                update={
-                                    'export_id': self._replacement_export_id(
-                                        manifest, request_sha256
-                                    )
-                                }
-                            )
-                            self._check_quota(stored.actor, len(content), now=now)
-                            self.connection.execute(
-                                'INSERT INTO dataset_exports '
-                                '(export_id, created_at, payload, content) '
-                                'VALUES (?, ?, ?, ?)',
-                                (
-                                    str(stored.export_id),
-                                    stored.created_at.isoformat(),
-                                    stored.model_dump_json(),
-                                    content,
-                                ),
-                            )
-                            self._record_initial_audits(stored)
+                        stored = self._resolve_replay(
+                            manifest=manifest,
+                            content=content,
+                            request_sha256=request_sha256,
+                            now=now,
+                        )
                 self.connection.commit()
                 return stored
             except BaseException:
