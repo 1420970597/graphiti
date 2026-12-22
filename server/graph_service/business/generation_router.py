@@ -18,6 +18,8 @@ from business_core.datasets import (
     LlamaFactorySftExporter,
     SftAlpacaExporter,
     SftShareGptExporter,
+    duplicate_training_content_groups,
+    duplicate_training_content_message,
     validate_dpo_preference,
     validate_export_content,
     validate_sample,
@@ -716,6 +718,9 @@ def _sample_export_filter_errors(
 
 
 def _serialize_export_samples(samples: list[DatasetSample], request: ExportRequest) -> bytes:
+    duplicates = duplicate_training_content_groups(samples)
+    if duplicates:
+        raise DatasetValidationError(duplicate_training_content_message(duplicates))
     if request.format == 'alpaca':
         content: str | bytes = SftAlpacaExporter.to_jsonl(
             samples, include_think=request.include_think
@@ -1017,10 +1022,9 @@ async def preview_dataset_export(
         principal=principal,
         graphiti=graphiti,
     )
-    issues: list[DatasetExportSampleIssue] = []
-    eligible_count = 0
+    issues_by_sample: dict[str, DatasetExportSampleIssue] = {}
+    eligible_samples: list[DatasetSample] = []
     invalid_count = 0
-    issues_truncated = False
     for sample in samples:
         try:
             errors = _validate_export_sample_for_preview(sample, request)
@@ -1037,18 +1041,33 @@ async def preview_dataset_export(
         if errors:
             invalid_count += 1
         else:
-            eligible_count += 1
+            eligible_samples.append(sample)
         if errors or sample_warnings:
-            if len(issues) < MAX_EXPORT_PREVIEW_ISSUES:
-                issues.append(
-                    DatasetExportSampleIssue(
-                        sample_id=sample.sample_id,
-                        errors=errors,
-                        warnings=sample_warnings,
-                    )
+            issues_by_sample[sample.sample_id] = DatasetExportSampleIssue(
+                sample_id=sample.sample_id,
+                errors=errors,
+                warnings=sample_warnings,
+            )
+    for digest, duplicate_ids in duplicate_training_content_groups(eligible_samples):
+        first_sample_id = duplicate_ids[0]
+        for sample_id in duplicate_ids[1:]:
+            invalid_count += 1
+            issue = issues_by_sample.get(sample_id)
+            if issue is None:
+                issue = DatasetExportSampleIssue(sample_id=sample_id)
+                issues_by_sample[sample_id] = issue
+            if len(issue.errors) < 20:
+                issue.errors.append(
+                    f'duplicate training content with sample {first_sample_id!r} (sha256 {digest})'
                 )
-            else:
-                issues_truncated = True
+    eligible_count = len(samples) - invalid_count
+    issues = [
+        issues_by_sample[sample.sample_id]
+        for sample in samples
+        if sample.sample_id in issues_by_sample
+    ]
+    issues_truncated = len(issues) > MAX_EXPORT_PREVIEW_ISSUES
+    issues = issues[:MAX_EXPORT_PREVIEW_ISSUES]
     _, code_version_issue = _production_code_version()
     warnings = ['Only approved samples within the caller’s accessible scopes are considered.']
     if code_version_issue:

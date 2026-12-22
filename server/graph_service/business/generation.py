@@ -4,8 +4,11 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -55,6 +58,7 @@ JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
+QUESTION_DUPLICATE_THRESHOLD = 0.92
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 
@@ -1202,6 +1206,7 @@ class GenerationService:
         goals = request.coverage_goals or ['scenario-relevant graph evidence']
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
+        existing_scope_questions = self._existing_scope_questions(scope)
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
@@ -1361,7 +1366,8 @@ class GenerationService:
                 questions = _parse_questions(await self.llm_call(question_prompt))
                 self._check_cancelled()
                 unique_questions, duplicate_count = _unique_questions(
-                    questions, existing_questions=accepted_questions
+                    questions,
+                    existing_questions=[*existing_scope_questions, *accepted_questions],
                 )
                 goal_questions[goal] = unique_questions[:budget]
                 accepted_questions.extend(goal_questions[goal])
@@ -1843,6 +1849,67 @@ class GenerationService:
             allowed_corpus_ids=self.allowed_corpus_ids,
         )
 
+    def _existing_scope_questions(self, graph_scope: str) -> list[str]:
+        """Collect questions from existing samples in the same authorized scope.
+
+        Every status is compared because a question that already exists in the
+        dataset is a duplicate regardless of its review outcome. Only samples with
+        a persisted graph scope and evidence are considered, so legacy rows whose
+        scope cannot be verified are skipped rather than compared across scopes.
+
+        When the caller is corpus-restricted, every document referenced by a
+        sample must resolve to an allowed corpus in the document store before its
+        question is used; samples whose corpus cannot be verified are skipped.
+        Scenario-field evidence carries no corpus, so such samples are scoped by
+        graph only. Samples from other graph scopes or corpora therefore neither
+        block a generated question nor reveal that they exist.
+        """
+
+        samples = self.sample_repository.list(
+            graph_scopes={graph_scope},
+            require_graph_scope=True,
+            require_evidence=True,
+        )
+        if self.allowed_corpus_ids is None:
+            return [sample.question for sample in samples]
+        document_corpora: dict[str, tuple[str | None, str | None]] = {}
+        return [
+            sample.question
+            for sample in samples
+            if self._sample_corpus_authorized(sample, graph_scope, document_corpora)
+        ]
+
+    def _sample_corpus_authorized(
+        self,
+        sample: DatasetSample,
+        graph_scope: str,
+        document_corpora: dict[str, tuple[str | None, str | None]],
+    ) -> bool:
+        if self.allowed_corpus_ids is None:
+            return True
+        for reference in sample.evidence:
+            if reference.kind == 'scenario_field':
+                continue
+            document_id = reference.document_id
+            if document_id is None:
+                return False
+            cached = document_corpora.get(document_id)
+            if cached is None:
+                document = self.document_store.get(document_id)
+                cached = (
+                    (None, None)
+                    if document is None
+                    else (
+                        getattr(document, 'group_id', None),
+                        getattr(document, 'corpus_id', None),
+                    )
+                )
+                document_corpora[document_id] = cached
+            group_id, corpus_id = cached
+            if group_id != graph_scope or corpus_id not in self.allowed_corpus_ids:
+                return False
+        return True
+
     def _validate_scope(
         self, task: DatasetTask, request: GenerationRequest
     ) -> tuple[ScenarioSnapshot, str]:
@@ -2008,34 +2075,79 @@ def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
 
 
+@dataclass(frozen=True)
+class _QuestionSignature:
+    text: str
+    bigrams: frozenset[str]
+    characters: Counter[str]
+    numbers: tuple[str, ...]
+
+
+def _question_signature(question: str) -> _QuestionSignature:
+    text = _normalize_question(question)
+    return _QuestionSignature(
+        text=text,
+        bigrams=frozenset(text[index : index + 2] for index in range(len(text) - 1)),
+        characters=Counter(text),
+        numbers=tuple(re.findall(r'\d+', text)),
+    )
+
+
 def _unique_questions(
     questions: list[str], *, existing_questions: list[str] | None = None
 ) -> tuple[list[str], int]:
-    seen = [_normalize_question(question) for question in existing_questions or []]
+    seen = [_question_signature(question) for question in existing_questions or []]
     unique: list[str] = []
     duplicate_count = 0
     for question in questions:
-        normalized = _normalize_question(question)
-        if not normalized or any(_question_similarity(normalized, prior) >= 0.92 for prior in seen):
+        signature = _question_signature(question)
+        if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
             duplicate_count += 1
             continue
-        seen.append(normalized)
+        seen.append(signature)
         unique.append(question)
     return unique, duplicate_count
 
 
 def _normalize_question(question: str) -> str:
-    return ''.join(character for character in question.casefold() if character.isalnum())
+    normalized = unicodedata.normalize('NFKC', question).casefold()
+    return ''.join(character for character in normalized if character.isalnum())
 
 
-def _question_similarity(left: str, right: str) -> float:
-    if left == right:
+def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
+    """Decide whether two questions express the same request.
+
+    Normalized equality is always a duplicate. Near matches must also keep the
+    same number tokens and may only add characters to the shorter question, so a
+    shared stem with different numbers or entities is never merged.
+    """
+
+    if not left.text or not right.text:
+        return left.text == right.text
+    if left.text == right.text:
+        return True
+    if left.numbers != right.numbers:
+        return False
+    if sum(left.characters.values()) <= sum(right.characters.values()):
+        shorter, longer = left.characters, right.characters
+    else:
+        shorter, longer = right.characters, left.characters
+    if any(count > longer[character] for character, count in shorter.items()):
+        return False
+    return _question_similarity(left, right) >= QUESTION_DUPLICATE_THRESHOLD
+
+
+def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
+    if left.text == right.text:
         return 1.0
-    left_pairs = {left[index : index + 2] for index in range(len(left) - 1)}
-    right_pairs = {right[index : index + 2] for index in range(len(right) - 1)}
-    if not left_pairs or not right_pairs:
-        return 0.0
-    return len(left_pairs & right_pairs) / len(left_pairs | right_pairs)
+    if left.bigrams and right.bigrams:
+        bigram_overlap = len(left.bigrams & right.bigrams) / len(left.bigrams | right.bigrams)
+    else:
+        bigram_overlap = 0.0
+    # SequenceMatcher stays meaningful for very short questions where bigram
+    # overlap collapses, while the caller's guards keep distinct facts apart.
+    sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()
+    return max(bigram_overlap, sequence_overlap)
 
 
 def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:

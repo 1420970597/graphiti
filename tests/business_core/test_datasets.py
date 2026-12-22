@@ -27,6 +27,8 @@ from business_core.datasets import (
     Rubric,
     SftAlpacaExporter,
     SftShareGptExporter,
+    duplicate_training_content_groups,
+    duplicate_training_content_message,
     read_alpaca_jsonl,
     read_dpo_jsonl,
     read_grpo_parquet,
@@ -988,6 +990,45 @@ def test_exporters_keep_nonempty_iterator_and_approval_contracts() -> None:
     without_evidence = _sample(evidence=[])
     with pytest.raises(DatasetValidationError, match='evidence reference is required'):
         SftAlpacaExporter.to_records(iter([without_evidence]))
+
+
+def test_duplicate_training_content_groups_name_samples_in_export_order() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'task_id': 'task-2'})
+    third = first.model_copy(update={'sample_id': 'sample-3'})
+    distinct = first.model_copy(update={'sample_id': 'sample-4', 'answer': '另一个答案。'})
+
+    groups = duplicate_training_content_groups([first, distinct, second, third])
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2', 'sample-3']]
+    message = duplicate_training_content_message(groups)
+    assert message.count('sha256') == 1
+    for sample_id in ('sample-1', 'sample-2', 'sample-3'):
+        assert f"'{sample_id}'" in message
+    assert 'sample-4' not in message
+
+
+def test_duplicate_training_content_ignores_identity_and_generation_metadata() -> None:
+    first = _sample()
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'task_id': 'task-2',
+            'metadata': {'generated_at': '2026-12-22T00:00:00+00:00'},
+            'review_reason': '已复核。',
+        }
+    )
+
+    groups = duplicate_training_content_groups([first, second])
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_exporters_keep_samples_with_distinct_training_content() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'answer': '另一个答案。'})
+
+    assert len(SftAlpacaExporter.to_records([first, second])) == 2
 
 
 def _non_finite_dpo_sample(value: float) -> DatasetSample:

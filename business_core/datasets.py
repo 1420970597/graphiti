@@ -7,6 +7,7 @@ version in every result so a downstream training job can reproduce its input.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import zlib
@@ -1300,6 +1301,77 @@ def validate_dpo_preference(sample: DatasetSample) -> None:
     """Require a human-selected pair of distinct, teacher-scored completions."""
 
     _resolve_dpo_preference(sample)
+
+
+def _training_content_sha256(sample: DatasetSample) -> str:
+    """Hash the model-visible content that every first-release exporter shares.
+
+    Identity, review state, provenance, evidence, and generation metadata are
+    excluded because rows that differ only there still produce the same training
+    example. The digest is format-neutral, so it can miss samples that only become
+    identical after a format-specific projection (for example DPO metadata that is
+    not part of the exported record).
+    """
+
+    payload = {
+        'question': sample.question,
+        'scenario_context': sample.scenario_context,
+        'instruction': sample.instruction,
+        'think': sample.think,
+        'answer': sample.answer,
+        'completions': [completion.model_dump(mode='json') for completion in sample.completions],
+        'rubric': sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+        'chosen': sample.chosen,
+        'rejected': sample.rejected,
+    }
+    # ``json.dumps`` keeps the fingerprint total for values that format-specific
+    # validation rejects later (for example non-finite rubric scores); the
+    # serialization stays deterministic for the same input.
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def duplicate_training_content_groups(
+    samples: Iterable[DatasetSample],
+) -> list[tuple[str, list[str]]]:
+    """Return ``(content sha256, sample ids)`` groups that export identical content.
+
+    Groups keep first-occurrence order and contain at least two sample IDs. The
+    digest covers only model-visible content, so rows that differ solely in
+    identity, review state, provenance, evidence, or generation metadata are
+    reported together.
+    """
+
+    sample_ids_by_content: dict[str, list[str]] = {}
+    for sample in samples:
+        sample_ids_by_content.setdefault(_training_content_sha256(sample), []).append(
+            sample.sample_id
+        )
+    return [
+        (digest, sample_ids)
+        for digest, sample_ids in sample_ids_by_content.items()
+        if len(sample_ids) > 1
+    ]
+
+
+def duplicate_training_content_message(
+    duplicates: list[tuple[str, list[str]]],
+) -> str:
+    reported = '; '.join(
+        f'sha256 {digest}: ' + ', '.join(repr(sample_id) for sample_id in sample_ids)
+        for digest, sample_ids in duplicates[:10]
+    )
+    if len(duplicates) > 10:
+        reported += f'; and {len(duplicates) - 10} more groups'
+    return (
+        'duplicate training content across exported samples: '
+        f'{reported}. Reject or revise all but one sample in each group.'
+    )
 
 
 def _checked_samples(

@@ -671,6 +671,47 @@ def test_question_deduplication_normalizes_punctuation_and_compares_across_goals
     assert duplicate_count == 2
 
 
+def test_question_deduplication_applies_nfkc_before_comparison():
+    unique, duplicate_count = _unique_questions(
+        ['１＋１等于几？', '1+1等于几', '1+2等于几', '甲是谁', '甲是谁。']
+    )
+
+    assert unique == ['１＋１等于几？', '1+2等于几', '甲是谁']
+    assert duplicate_count == 2
+
+
+def test_question_deduplication_does_not_merge_similar_stems_with_different_entities():
+    unique, duplicate_count = _unique_questions(
+        ['甲公司与乙公司的合作关系是什么？', '甲公司与丙公司的合作关系是什么？']
+    )
+
+    assert unique == ['甲公司与乙公司的合作关系是什么？', '甲公司与丙公司的合作关系是什么？']
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_does_not_merge_questions_with_different_numbers():
+    unique, duplicate_count = _unique_questions(
+        ['第1章讲了什么？', '第2章讲了什么？', '1+1', '1+2']
+    )
+
+    assert unique == ['第1章讲了什么？', '第2章讲了什么？', '1+1', '1+2']
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_threshold_merges_filler_variants_only():
+    unique, duplicate_count = _unique_questions(
+        [
+            '甲乙之间有什么关系',
+            '甲乙之间有什么关系呢',
+            '甲与乙的关系是什么',
+            '甲与乙的关系有哪些',
+        ]
+    )
+
+    assert unique == ['甲乙之间有什么关系', '甲与乙的关系是什么', '甲与乙的关系有哪些']
+    assert duplicate_count == 1
+
+
 def test_question_parser_requires_structured_json():
     with pytest.raises(ValueError, match='invalid JSON'):
         _parse_questions('问题一？\n问题二？')
@@ -778,6 +819,130 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         ref.source_title == 'Public book' for ref in sample.evidence if ref.kind != 'scenario_field'
     )
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+
+@pytest.mark.asyncio
+async def test_generation_compares_existing_questions_in_the_authorized_scope(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    samples.create_many([approved_sample('earlier-task', snapshot=snapshot)])
+    outputs = iter(['["模拟问题？", "新的问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 1
+    assert result.question_count == 1
+    stored = samples.get(result.sample_ids[0])
+    assert stored is not None
+    assert stored.question == '新的问题？'
+
+
+@pytest.mark.asyncio
+async def test_generation_ignores_existing_questions_from_other_corpora(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+
+    class OtherCorpusDocumentStore(FakeDocumentStore):
+        def get(self, document_id):
+            if document_id == 'book-2':
+                return SimpleNamespace(
+                    document_id='book-2', group_id='books-graph', corpus_id='other'
+                )
+            return super().get(document_id)
+
+    other_corpus_store = OtherCorpusDocumentStore()
+    save_relation_review_for_test(repository, graphiti, other_corpus_store)
+    existing = approved_sample('earlier-task', snapshot=snapshot)
+    samples.create_many(
+        [
+            existing.model_copy(
+                update={
+                    'evidence': [
+                        reference.model_copy(update={'document_id': 'book-2'})
+                        if reference.document_id == 'book-1'
+                        else reference
+                        for reference in existing.evidence
+                    ],
+                }
+            )
+        ]
+    )
+    outputs = iter(['["模拟问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, other_corpus_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 0
+    assert result.question_count == 1
+    stored = samples.get(result.sample_ids[0])
+    assert stored is not None
+    assert stored.question == '模拟问题？'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'metadata_update',
+    [
+        pytest.param({'graph_scope': 'other-graph'}, id='other-graph-scope'),
+        pytest.param({}, id='legacy-without-graph-scope'),
+    ],
+)
+async def test_generation_ignores_unverifiable_existing_sample_scopes(app_state, metadata_update):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    existing = approved_sample('earlier-task', snapshot=snapshot)
+    metadata = {**existing.metadata, **metadata_update}
+    if not metadata_update:
+        metadata.pop('graph_scope', None)
+    samples.create_many([existing.model_copy(update={'metadata': metadata})])
+    outputs = iter(['["模拟问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 0
+    assert result.question_count == 1
 
 
 @pytest.mark.asyncio
@@ -4207,7 +4372,12 @@ async def test_export_preview_reports_missing_parquet_dependency_as_service_unav
 @pytest.mark.asyncio
 async def test_export_preview_reports_think_omission_and_bounds_issue_details(client, app_state):
     repository, samples, snapshot, task = app_state
-    visible_samples = [approved_sample(str(task.task_id), snapshot=snapshot) for _ in range(101)]
+    visible_samples = [
+        approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+            update={'answer': f'模拟训练答案 {index}。'}
+        )
+        for index in range(101)
+    ]
     for sample in visible_samples:
         save_supported_reviews_for_sample(repository, sample)
     samples.create_many(visible_samples)

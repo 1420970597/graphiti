@@ -216,6 +216,56 @@ async def test_graph_scope_filter_is_explicit_authorized_and_recorded(export_sta
 
 
 @pytest.mark.asyncio
+async def test_preview_and_export_report_duplicate_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    second = persist_valid_sample(export_state)
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 2
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert len(result.sample_issues) == 1
+    issue = result.sample_issues[0]
+    assert issue.sample_id in {first.sample_id, second.sample_id}
+    assert any('duplicate training content' in message for message in issue.errors)
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+    export_state.samples.update_review(
+        second.model_copy(update={'status': DatasetStatus.REJECTED}),
+        expected_status=DatasetStatus.APPROVED,
+    )
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_count == 1
+    assert manifest.sample_ids == [first.sample_id]
+
+
+@pytest.mark.asyncio
+async def test_export_keeps_samples_with_distinct_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    distinct = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'answer': '另一个可区分的训练答案。'})
+    export_state.samples.create_many([distinct])
+
+    result = await preview(export_state, export_request(export_state))
+    response = await formal_export(export_state, export_request(export_state))
+
+    assert result.eligible_sample_count == 2
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [first.sample_id, distinct.sample_id]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('configured', [None, ' unknown '])
 async def test_code_version_gate_rejects_export_but_preview_reports_issue(
     export_state, monkeypatch, configured
