@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validate business Compose interpolation and env_file delivery using synthetic,
+# secret-free values only. This script never reads or modifies repository .env
+# or .llm_config files.
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/graphiti-business-compose-check.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+chmod 700 "$work"
+
+count_config() {
+  local file="$1"
+  local expected="$2"
+  local pattern="$3"
+  local actual
+  actual="$(grep -F -c -- "$pattern" "$file" || true)"
+  if [ "$actual" -ne "$expected" ]; then
+    printf 'expected %s occurrence(s) of %s in %s, got %s\n' \
+      "$expected" "$pattern" "$file" "$actual" >&2
+    exit 1
+  fi
+}
+
+cat > "$work/business.env" <<'EOF'
+VCS_REF=ci-placeholder-ref
+LLM_API_KEY='ci-$-key # with spaces'
+LLM_BASE_URL=https://example.invalid/v1
+LLM_MODEL_ID='ci-$$-model'
+EMBEDDING_MODEL_ID=
+EMBEDDING_API_KEY=
+EMBEDDING_BASE_URL=
+EMBEDDING_DIM=4096
+GRAPHITI_EMBEDDING_MODEL=ci-$$-embedding
+NEO4J_USER=neo4j
+NEO4J_PASSWORD='ci-$-neo4j # pass'
+BUSINESS_AUTH_BOOTSTRAP_USERNAME="ci-\$-admin # x"
+BUSINESS_AUTH_BOOTSTRAP_PASSWORD='ci-$-bootstrap # pass'
+BUSINESS_GRAPH_INGESTION_STATE_PATH=
+BUSINESS_GRAPH_INGESTION_WINDOW=9
+BUSINESS_WORKER_CONCURRENCY=7
+BUSINESS_PAGE_ENRICHMENT_CONCURRENCY=3
+BUSINESS_CODE_VERSION=ci-placeholder
+BUSINESS_WEB_PORT=8080
+EOF
+
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  docker compose -p graphiti-business-config-check --env-file "$work/business.env" \
+    -f docker-compose.business.yml config --format json > "$work/business.json"
+
+# Compose config output escapes each literal $ as $$ for round-tripping.
+count_config "$work/business.json" 2 '"LLM_API_KEY": "ci-$$-key # with spaces"'
+count_config "$work/business.json" 2 '"LLM_MODEL_ID": "ci-$$$$-model"'
+count_config "$work/business.json" 2 '"GRAPHITI_EMBEDDING_MODEL": "ci-$$-embedding"'
+count_config "$work/business.json" 2 '"NEO4J_PASSWORD": "ci-$$-neo4j # pass"'
+count_config "$work/business.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_USERNAME": "ci-$$-admin # x"'
+count_config "$work/business.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_PASSWORD": "ci-$$-bootstrap # pass"'
+count_config "$work/business.json" 2 '"BUSINESS_GRAPH_INGESTION_WINDOW": "9"'
+count_config "$work/business.json" 2 '"BUSINESS_GRAPH_INGESTION_STATE_PATH": ""'
+count_config "$work/business.json" 1 '"BUSINESS_WORKER_CONCURRENCY": "7"'
+count_config "$work/business.json" 1 '"BUSINESS_PAGE_ENRICHMENT_CONCURRENCY": "3"'
+count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
+count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
+
+# Shell environment overrides --env-file and is inserted without dotenv expansion.
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  LLM_API_KEY='shell$value # x' \
+  NEO4J_PASSWORD='shell$$value # y' \
+  docker compose -p graphiti-business-shell-check --env-file "$work/business.env" \
+    -f docker-compose.business.yml config --format json > "$work/shell.json"
+count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
+count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
+
+# The tracked example must stay complete and valid.
+grep -q '^BUSINESS_WORKER_CONCURRENCY=4$' .env.business.example
+grep -q '^BUSINESS_GRAPH_INGESTION_WINDOW=4$' .env.business.example
+grep -q '^BUSINESS_GRAPH_INGESTION_STATE_PATH=$' .env.business.example
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  docker compose -p graphiti-business-example-check \
+    --env-file .env.business.example -f docker-compose.business.yml config --quiet
+
+# Development Compose with the isolated test override resets env_file.
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  docker compose -p graphiti-business-dev-test-check --env-file "$work/business.env" \
+    -f docker-compose.dev.yml -f docker-compose.test.yml --profile integration \
+    config --format json > "$work/dev-test.json"
+count_config "$work/dev-test.json" 1 '"BUSINESS_WORKER_CONCURRENCY": "7"'
+count_config "$work/dev-test.json" 1 '"BUSINESS_PAGE_ENRICHMENT_CONCURRENCY": "3"'
+count_config "$work/dev-test.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_USERNAME": "ci-$$-admin # x"'
+count_config "$work/dev-test.json" 3 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
+
+# Development Compose env_file delivery from synthetic files in a temporary project copy.
+mkdir -p "$work/dev/frontend"
+cp docker-compose.dev.yml "$work/dev/docker-compose.dev.yml"
+cat > "$work/dev/.llm_config" <<'EOF'
+LLM_BASE_URL=https://example.invalid/v1
+LLM_API_KEY='dev-$-key # with spaces'
+LLM_MODEL_ID='dev-$$-model'
+EMBEDDING_MODEL_ID=
+EMBEDDING_API_KEY=
+EMBEDDING_BASE_URL=
+EOF
+cat > "$work/dev/.env" <<'EOF'
+BUSINESS_AUTH_BOOTSTRAP_USERNAME='dev-$-admin # spaces'
+BUSINESS_AUTH_BOOTSTRAP_PASSWORD="dev-\$-bootstrap # spaces"
+BUSINESS_WORKER_CONCURRENCY=7
+BUSINESS_PAGE_ENRICHMENT_CONCURRENCY=3
+BUSINESS_CODE_VERSION=ci-placeholder
+EOF
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  docker compose -p graphiti-business-dev-check -f "$work/dev/docker-compose.dev.yml" \
+    --profile integration config --format json > "$work/dev.json"
+count_config "$work/dev.json" 3 '"LLM_API_KEY": "dev-$$-key # with spaces"'
+count_config "$work/dev.json" 3 '"LLM_MODEL_ID": "dev-$$$$-model"'
+count_config "$work/dev.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_USERNAME": "dev-$$-admin # spaces"'
+count_config "$work/dev.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_PASSWORD": "dev-$$-bootstrap # spaces"'
+count_config "$work/dev.json" 1 '"BUSINESS_WORKER_CONCURRENCY": "7"'
+count_config "$work/dev.json" 1 '"BUSINESS_PAGE_ENRICHMENT_CONCURRENCY": "3"'
+count_config "$work/dev.json" 3 '"GRAPHITI_TELEMETRY_ENABLED": "false"'

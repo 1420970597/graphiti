@@ -1,5 +1,9 @@
+# Compose reads this env_file with its dotenv parser, not as a shell script.
+# Single-quote values containing $, #, spaces, or quotes; inside single quotes
+# every character is literal, so do not also double $ to $$. See README
+# "Environment values, quoting, and optional settings".
 LLM_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=replace-with-secret
+LLM_API_KEY='replace-with-secret'
 LLM_MODEL_ID=replace-with-supported-model
 EMBEDDING_MODEL_ID=
 EMBEDDING_API_KEY=

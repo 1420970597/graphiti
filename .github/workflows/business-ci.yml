@@ -98,31 +98,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate Compose configs with synthetic values
-        run: |
-          set -euo pipefail
-          synthetic_env="$(mktemp)"
-          trap 'rm -f "$synthetic_env"' EXIT
-          cat > "$synthetic_env" <<'EOF'
-          LLM_API_KEY=ci-placeholder
-          LLM_BASE_URL=https://example.invalid/v1
-          LLM_MODEL_ID=ci-placeholder-model
-          EMBEDDING_MODEL_ID=
-          EMBEDDING_API_KEY=
-          EMBEDDING_BASE_URL=
-          EMBEDDING_DIM=4096
-          GRAPHITI_EMBEDDING_MODEL=ci-placeholder-embedding
-          NEO4J_USER=neo4j
-          NEO4J_PASSWORD=ci-placeholder-password
-          BUSINESS_AUTH_BOOTSTRAP_USERNAME=ci-placeholder-admin
-          BUSINESS_AUTH_BOOTSTRAP_PASSWORD=ci-placeholder-password
-          BUSINESS_CODE_VERSION=ci-placeholder
-          BUSINESS_PAGE_ENRICHMENT_CONCURRENCY=2
-          BUSINESS_WEB_PORT=8080
-          EOF
-          env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
-            docker compose --env-file "$synthetic_env" \
-              -f docker-compose.business.yml config --quiet
-          env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
-            docker compose --env-file "$synthetic_env" \
-              -f docker-compose.dev.yml -f docker-compose.test.yml \
-              --profile integration config --quiet
+        run: bash scripts/check_business_compose_config.sh
