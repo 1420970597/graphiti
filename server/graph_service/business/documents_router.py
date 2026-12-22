@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1086,14 +1087,6 @@ async def ingest_document(
     extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
         document.group_id
     )
-    try:
-        repository.claim_graph_extraction_profile(
-            group_id=document.group_id,
-            version=extraction_profile_snapshot['version'],
-            profile_hash=extraction_profile_snapshot['sha256'],
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
     payload = {
         'document_id': document.document_id,
         'allow_unresolved_pages': allow_unresolved_pages,
@@ -1110,11 +1103,24 @@ async def ingest_document(
         ).hexdigest(),
         'graph_extraction_profile': extraction_profile_snapshot,
     }
+
+    def pin_extraction_profile(connection: sqlite3.Connection) -> None:
+        try:
+            repository.claim_graph_extraction_profile(
+                group_id=document.group_id,
+                version=extraction_profile_snapshot['version'],
+                profile_hash=extraction_profile_snapshot['sha256'],
+                connection=connection,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     try:
         job = queue.enqueue(
             'document_ingest',
             payload,
             idempotency_key=idempotency_key,
+            transaction_hook=pin_extraction_profile,
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
