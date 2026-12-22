@@ -46,8 +46,11 @@ services:
       NEO4J_USER: neo4j
       NEO4J_PASSWORD: testpass
       DB_BACKEND: neo4j
+    # Uvicorn must not parse X-Forwarded-For/Proto itself: the app trusts only
+    # the single X-Real-IP that the dev Vite proxy sets, and this keeps
+    # 0.0.0.0 as the container listen address.
     command:
-      ["/opt/server-venv/bin/python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+      ["/opt/server-venv/bin/python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--reload"]
     ports:
       - "127.0.0.1:8010:8000"
     depends_on:

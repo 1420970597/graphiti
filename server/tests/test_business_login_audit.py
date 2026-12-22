@@ -18,6 +18,23 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
+
+@pytest.fixture(autouse=True)
+def _isolate_fixed_window_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these tests on the fixed-window limits.
+
+    The progressive account-plus-source cooldown has dedicated coverage in
+    test_business_login_throttle.py; here every attempt must keep reaching the
+    15-minute window limits and their audit outcomes.
+    """
+
+    monkeypatch.setattr(
+        BusinessUserStore,
+        '_LOGIN_COOLDOWN_START_FAILURES',
+        BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT + 1,
+    )
+
+
 ADMIN_USERNAME = 'synthetic-login-admin'
 ADMIN_PASSWORD = 'synthetic-login-admin-password'
 INVALID_SUBMITTED_USERNAME = 'SUBMITTED-UNKNOWN-ACCOUNT-7f3c'
@@ -460,6 +477,7 @@ async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
     for headers in (
         {'X-Real-IP': '203.0.113.7, 198.51.100.9'},
         {'X-Real-IP': 'not-an-ip'},
+        {'X-Real-IP': 'fe80::1%eth0'},
         {'X-Real-IP': ''},
         {'X-Forwarded-For': '198.51.100.9'},
     ):

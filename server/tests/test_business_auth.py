@@ -23,6 +23,22 @@ from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
 
+@pytest.fixture(autouse=True)
+def _isolate_fixed_window_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these tests on the fixed-window limits.
+
+    The progressive account-plus-source cooldown has dedicated coverage in
+    test_business_login_throttle.py; here every attempt must keep reaching the
+    15-minute window limits.
+    """
+
+    monkeypatch.setattr(
+        BusinessUserStore,
+        '_LOGIN_COOLDOWN_START_FAILURES',
+        BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT + 1,
+    )
+
+
 def test_user_password_and_session_storage_are_hashed_and_revocable(tmp_path):
     database_path = str(tmp_path / 'identity.db')
     store = BusinessUserStore(

@@ -72,6 +72,7 @@ def test_concurrent_initializers_serialize_clean_database_setup(tmp_path: Path) 
             'window_started_at',
             'failed_attempts',
             'pending_attempts',
+            'cooldown_until',
         ]
         assert connection.execute('SELECT COUNT(*) FROM business_users').fetchone()[0] == 1
         assert (
@@ -121,6 +122,7 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
             'window_started_at',
             'failed_attempts',
             'pending_attempts',
+            'cooldown_until',
         ]
         tables = {
             row[0]

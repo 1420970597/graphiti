@@ -158,7 +158,10 @@ def _login_source_address(http_request: Request) -> str:
     this API is reached through the fronting proxy, that proxy overwrites
     ``X-Real-IP`` with the client address, so this single validated value is
     used instead. No other forwarding header is read, and a malformed value
-    falls back to the peer rather than being trusted.
+    (including a list, a non-address, or an IPv6 zone id) falls back to the peer
+    rather than being trusted. The store then normalizes the value: mapped
+    IPv6 collapses to IPv4, IPv6 text is compressed, and every client behind
+    one NAT or proxy shares that source bucket.
     """
 
     peer_address = http_request.client.host if http_request.client is not None else 'unknown'
@@ -168,9 +171,12 @@ def _login_source_address(http_request: Request) -> str:
     if not forwarded_address:
         return peer_address
     try:
-        return str(ipaddress.ip_address(forwarded_address.strip()))
+        address = ipaddress.ip_address(forwarded_address.strip())
     except ValueError:
         return peer_address
+    if getattr(address, 'scope_id', None) is not None:
+        return peer_address
+    return str(address)
 
 
 def _audit_persistence_error() -> HTTPException:
