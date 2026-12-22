@@ -84,7 +84,8 @@ test('successful login restores session UI without a duplicate workspace-connect
   assert.match(loginBody, /setTokenPresent\(true\)/)
   assert.match(loginBody, /setLoginOpen\(false\)/)
   assert.match(loginBody, /setLoginError\(''\)/)
-  assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(error\.message\)/)
+  assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(formatLoginFailure\(error\)\)/)
+  assert.doesNotMatch(loginBody, /setLoginError\(error\.message\)/)
   assert.doesNotMatch(loginBody, /setToast|已连接业务工作区/)
 
   const modalStart = mainSource.indexOf('{loginOpen && <Modal title="登录"')
@@ -239,7 +240,8 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   const ingestBody = sourceBetween('async function ingestDocument(document)', 'async function refreshGenerationTasks()')
   assert.doesNotMatch(ingestBody, /setToast\(allowUnresolved|入图任务已排队|文档图谱入库任务已排队/)
   assert.ok(ingestBody.includes("setToast('当前账号无文档图谱入库权限。')"))
-  assert.ok(ingestBody.includes('setToast(`图谱入库失败：${error.message}`)'))
+  assert.ok(ingestBody.includes('setToast(formatIngestionSubmitFailure(error))'))
+  assert.doesNotMatch(ingestBody, /setToast\(`图谱入库失败：\$\{error\.message\}`\)/)
   assert.match(ingestBody, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
 
   const queuedIngestMarkup = renderDocumentRow({
@@ -282,7 +284,6 @@ test('background terminal completions and actionable permission or failure toast
     '生成任务已完成，样本已写入服务端',
     '生成任务 ${job.task_id} 已取消',
     '文档内容已写入图谱',
-    '图谱入库失败：${job.error || \'服务端未提供错误详情\'}',
     '文档图谱入库已取消',
     '视觉识别任务完成，本轮识别 ${processed} 页',
     '页面视觉识别失败：${job.error || \'服务端未提供错误详情\'}',
@@ -290,6 +291,8 @@ test('background terminal completions and actionable permission or failure toast
   ]) {
     assert.ok(terminalBody.includes(message), `missing background completion message: ${message}`)
   }
+  assert.ok(terminalBody.includes("if (job.status === 'failed') setToast(formatIngestionFailureToast(job))"))
+  assert.doesNotMatch(terminalBody, /setToast\(`图谱入库失败：\$\{job\.error/)
   assert.match(terminalBody, /refreshGenerationTasks\(\)/)
   assert.match(terminalBody, /reloadDocuments\(\)/)
   assert.match(terminalBody, /refreshDocumentDetails\(job\.document_id\)/)
@@ -301,6 +304,7 @@ test('background terminal completions and actionable permission or failure toast
   for (const line of outsideBackground.split('\n')) {
     if (!line.includes('setToast(')) continue
     if (line.includes("setToast('')")) continue
+    if (line.includes('setToast(formatIngestionSubmitFailure(')) continue
     assert.match(line, /失败|权限/, `unexpected non-error success toast: ${line.trim()}`)
   }
 })
