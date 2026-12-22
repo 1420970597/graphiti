@@ -348,6 +348,10 @@ class SQLiteJobQueue:
                     ON business_job_events(job_id, event_id)
                     """,
                     """
+                    CREATE INDEX IF NOT EXISTS business_job_events_occurred_at
+                    ON business_job_events(occurred_at, event_id)
+                    """,
+                    """
                     CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
                         migration TEXT PRIMARY KEY,
                         applied_at TEXT NOT NULL

@@ -315,6 +315,52 @@ class BusinessRepository:
                         SELECT RAISE(ABORT, 'audit events are append-only');
                     END
                     """,
+                    """
+                    CREATE INDEX IF NOT EXISTS audit_events_created_at
+                        ON audit_events(created_at, event_id)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS audit_events_action_object
+                        ON audit_events(action, object_ref, event_id DESC)
+                    """,
+                    # Operator maintenance in retention.py. Archive metadata and
+                    # export replay tombstones survive after archived export
+                    # manifests leave dataset_exports; the archive files keep
+                    # the full manifests for restore.
+                    """
+                    CREATE TABLE IF NOT EXISTS business_retention_archives (
+                        archive_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        cutoff TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        row_count INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        restored_at TEXT
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_retention_archives_kind
+                        ON business_retention_archives(kind, created_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_export_manifest_tombstones (
+                        export_id TEXT PRIMARY KEY,
+                        request_sha256 TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        archived_at TEXT NOT NULL,
+                        revoked_at TEXT,
+                        revoked_by TEXT,
+                        revocation_reason TEXT,
+                        archive_id TEXT NOT NULL
+                            REFERENCES business_retention_archives(archive_id)
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_export_manifest_tombstones_request
+                        ON dataset_export_manifest_tombstones(request_sha256, revoked_at)
+                    """,
                 ):
                     self._connection.execute(statement)
                 export_columns = {
@@ -325,6 +371,13 @@ class BusinessRepository:
                     self._connection.execute(
                         'ALTER TABLE dataset_exports ADD COLUMN archived_at TEXT'
                     )
+                # After the column migration so a legacy database without
+                # archived_at can start; retention only scans archived rows.
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS dataset_exports_archived_at '
+                    'ON dataset_exports(archived_at, export_id) '
+                    'WHERE archived_at IS NOT NULL'
+                )
                 audit_columns = {
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(audit_events)')

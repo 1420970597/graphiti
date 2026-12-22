@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     business_model_call_actor_window_limit: int = Field(default=30, ge=1)
     # The receipt window is one day, so a longer rolling window would be trimmed early.
     business_model_call_actor_window_seconds: int = Field(default=900, ge=1, le=86400)
+    business_retention_archive_path: str | None = Field(None)
+    business_session_retention_days: int = Field(default=30, ge=1)
+    business_job_event_retention_days: int = Field(default=90, ge=1)
+    business_export_manifest_retention_days: int = Field(default=365, ge=1)
+    business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
+    business_retention_max_batches: int = Field(default=5, ge=1, le=100)
 
     @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
     @classmethod

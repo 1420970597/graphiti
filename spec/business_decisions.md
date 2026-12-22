@@ -116,11 +116,15 @@
 
 **状态**：文档来源、授权与用途声明保留，系统不自动判断权利。`data_admin`/`system_admin` 可带原因禁用或启用来源导出。禁用在同一事务内撤销并清空引用该文档的既有导出，且不可复活；重新启用不恢复旧归档。导出 7 天到期后清空内容并保留 manifest 历史。管理员可带原因撤销导出。下载时重新校验来源策略、manifest 与哈希。审计为追加式哈希链，并由触发器禁止更新和删除。
 
-**边界**：来源禁用只阻断或撤销导出，不删除原文件、页面、抽取文本、图谱或样本。无保留期限配置、删除请求 API/后台流程、处理副本删除或图谱事实退役。数据库管理员直接篡改 SQLite 文件未防护。正式导出仅做角色授权：`data_preparer`/`data_admin`/`system_admin` 可导出，导出列表对 `reviewer`/`read_only` 可见但受范围过滤；无具名审批人流程。保留期限、删除流程与审批责任人均未确认，当前 7 天导出清理不等于完整保留策略。
+**有界保留（运维执行，不自动调度）**：[retention.py](../server/graph_service/business/retention.py) 的 `python -m graph_service.business.retention plan|run` 固定一次运行时间并派生显式截止时间（`cutoff = now - retention`），行时间戳小于等于截止时间才符合条件，恰好等于也符合。`run` 每类最多 `BUSINESS_RETENTION_MAX_BATCHES` 批、每批 `BUSINESS_RETENTION_BATCH_SIZE` 行，重复运行幂等。默认窗口：已过期/已撤销会话 30 天、已对账终态任务的旧事件 90 天、已归档导出 manifest 365 天；设置见 `.env.business.example`。会话只删除已不可用行且不归档（避免延长 bearer 摘要的磁盘生命）；任务事件只在任务终态且 `domain_reconciled=1` 时归档后删除，并保留每个任务最新一条事件，活动/重试/未对账任务与 `business_jobs` 载荷、状态、结果、幂等别名不变；导出只处理 `archived_at` 已到期且 manifest 可解析的行，压缩为保留导出 ID、请求身份摘要与撤销状态的墓碑，因此稳定导出 ID 重放、等价请求查找与已撤销重放阻断保持原答案，完整 manifest 留在归档文件中可恢复。审计事件不删除，只增加 `created_at` 与 `(action, object_ref)` 索引；`archive-audit` 只复制有界前缀到校验文件，不清理，链完整性仍由追加式哈希链和触发器保护。
+
+**归档与回滚**：归档先写 `<name>.partial`、flush/fsync 后原子改名，旁车 manifest 记录 SHA-256 与行数；回读校验通过后，源行删除、归档元数据、墓碑和维护审计在同一 `BEGIN IMMEDIATE` 事务内提交。任一步失败回滚数据库，已验证文件成为无引用孤儿，不会被当作已提交归档；`restore --archive-id` 重新校验文件，只补齐缺失行，已存在行优先，残缺父行跳过，重复恢复幂等。生产 SQLite 上的并发运行由 `BEGIN IMMEDIATE` 串行化，批内重新检查保护条件。
+
+**边界**：来源禁用只阻断或撤销导出，不删除原文件、页面、抽取文本、图谱或样本。保留操作目前由运维命令行执行，没有自动调度器、删除请求 API/前台流程、处理副本删除或图谱事实退役；归档目录必须放在持久卷并在备份范围内，否则无法恢复。数据库管理员直接篡改 SQLite 文件未防护。正式导出仅做角色授权：`data_preparer`/`data_admin`/`system_admin` 可导出，导出列表对 `reviewer`/`read_only` 可见但受范围过滤；无具名审批人流程。保留期限、删除流程与审批责任人仍需业务确认；当前 7 天导出清理加运维保留不等于完整保留策略。
 
 **待确认**：业务负责人、数据治理/法务建议与安全负责人共同确认原文件、页面、文本、提示、样本、导出与审计的保留期限，删除请求流程与责任人，导出批准责任人和声明合规口径。
 
-**核对**：[source_policy.py](../server/graph_service/business/source_policy.py)、[exports.py](../server/graph_service/business/exports.py)、[test_business_source_policy.py](../server/tests/test_business_source_policy.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)。
+**核对**：[source_policy.py](../server/graph_service/business/source_policy.py)、[exports.py](../server/graph_service/business/exports.py)、[retention.py](../server/graph_service/business/retention.py)、[test_business_source_policy.py](../server/tests/test_business_source_policy.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)、[test_business_retention.py](../server/tests/test_business_retention.py)。
 
 ## 0.11 模块边界、API/事件契约与部署单元
 
