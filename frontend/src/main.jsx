@@ -803,6 +803,7 @@ function App() {
   const [scenarioAction, setScenarioAction] = useState('')
   const [scenarioDeactivateTarget, setScenarioDeactivateTarget] = useState(null)
   const scenarioDeactivateReturnFocus = useRef(null)
+  const scenarioDeactivateInFlight = useRef(false)
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
   const [scenarioReviewError, setScenarioReviewError] = useState('')
@@ -2085,21 +2086,37 @@ function App() {
       setScenarioDeactivateTarget((current) => current ? { ...current, error: '当前账号无场景模板管理权限。' } : current)
       return
     }
-    if (scenarioAction) return
+    if (scenarioAction || scenarioDeactivateInFlight.current) return
+    const epoch = sessionEpoch.current
     const actionKey = `${target.templateId}:${target.version}:deactivate`
+    scenarioDeactivateInFlight.current = true
     setScenarioAction(actionKey)
     setScenarioDeactivateTarget((current) => current ? { ...current, error: '' } : current)
     try {
+      if (sessionEpoch.current !== epoch) return
       await scenariosApi.deactivate(target.templateId, target.version)
-      const result = await scenariosApi.list(scenarioSearch.trim())
-      setScenarios(result.items ?? [])
+      if (sessionEpoch.current !== epoch) return
       setScenarioDeactivateTarget(null)
       setToast(`v${target.version} 已停用`)
+      if (sessionEpoch.current !== epoch) return
+      try {
+        const result = await scenariosApi.list(scenarioSearch.trim())
+        if (sessionEpoch.current !== epoch) return
+        setScenarios(result.items ?? [])
+        setScenarioState({ loading: false, error: '' })
+      } catch (error) {
+        if (sessionEpoch.current !== epoch) return
+        setScenarioState({ loading: false, error: `场景列表刷新失败：${error.message}` })
+      }
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setScenarioDeactivateTarget((current) => current ? { ...current, error: error.message } : current)
       setToast(`停用失败：${error.message}`)
     } finally {
-      setScenarioAction('')
+      if (sessionEpoch.current === epoch) {
+        scenarioDeactivateInFlight.current = false
+        setScenarioAction('')
+      }
     }
   }
 
@@ -2844,6 +2861,7 @@ function App() {
     setScenarioAction('')
     setScenarioDeactivateTarget(null)
     scenarioDeactivateReturnFocus.current = null
+    scenarioDeactivateInFlight.current = false
     setScenarioReviewDialog(null)
     setScenarioReviewNote('')
     setScenarioReviewError('')

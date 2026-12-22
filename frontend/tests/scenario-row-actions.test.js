@@ -266,6 +266,8 @@ test('deactivate confirmation names the target and version before any request', 
   assert.match(modalSource, /停用影响/)
   assert.match(modalSource, /buttonType="destructive"/)
   assert.match(modalSource, /onClick=\{\(\) => confirmDeactivateScenario\(\)\}/)
+  assert.match(modalSource, /onClose=\{\(\) => setScenarioDeactivateTarget\(null\)\}/)
+  assert.match(modalSource, /onClick=\{\(\) => setScenarioDeactivateTarget\(null\)\}>取消<\/Button>/)
   assert.match(modalSource, /closeDisabled=\{scenarioDeactivatePending\}/)
   assert.match(modalSource, /onCloseAutoFocus=\{\(event\) => \{[\s\S]*?trigger\.focus\(\)/)
   assert.match(requestBody, /scenarioDeactivateReturnFocus\.current = triggerElement/)
@@ -273,6 +275,79 @@ test('deactivate confirmation names the target and version before any request', 
   assert.match(mainSource, /<ScenarioRowActions[\s\S]*?onDeactivate=\{requestDeactivateScenario\}/)
   assert.match(rowActionsSource, /buttonType=\{action\.destructive \? 'destructive' : 'normal'\}/)
   assert.match(rowActionsCss, /scenario-row-menu-item--danger/)
+})
+
+test('deactivate flow guards each session epoch settlement and closes confirmation before refresh', () => {
+  const start = mainSource.indexOf('async function confirmDeactivateScenario()')
+  const end = mainSource.indexOf('async function openDocumentDialog()', start)
+  assert.notEqual(start, -1)
+  assert.notEqual(end, -1)
+  const body = mainSource.slice(start, end)
+  assert.match(body, /const epoch = sessionEpoch\.current/)
+  assert.match(body, /if \(scenarioAction \|\| scenarioDeactivateInFlight\.current\) return/)
+  assert.match(body, /scenarioDeactivateInFlight\.current = true/)
+
+  const deactivateAt = body.indexOf('await scenariosApi.deactivate(target.templateId, target.version)')
+  assert.ok(deactivateAt > 0)
+  assert.match(body.slice(0, deactivateAt), /if \(sessionEpoch\.current !== epoch\) return/)
+
+  const afterDeactivate = body.slice(deactivateAt)
+  const postGuardAt = afterDeactivate.indexOf('if (sessionEpoch.current !== epoch) return')
+  const closeModalAt = afterDeactivate.indexOf('setScenarioDeactivateTarget(null)')
+  const successToastAt = afterDeactivate.indexOf('setToast(`v${target.version} 已停用`)')
+  const preListGuardAt = afterDeactivate.indexOf('if (sessionEpoch.current !== epoch) return', postGuardAt + 1)
+  const listAt = afterDeactivate.indexOf('await scenariosApi.list(scenarioSearch.trim())')
+  assert.ok(postGuardAt >= 0)
+  assert.ok(postGuardAt < closeModalAt)
+  assert.ok(closeModalAt < successToastAt)
+  assert.ok(successToastAt < preListGuardAt)
+  assert.ok(preListGuardAt < listAt)
+
+  const afterList = afterDeactivate.slice(listAt)
+  const listGuardAt = afterList.indexOf('if (sessionEpoch.current !== epoch) return')
+  const setScenariosAt = afterList.indexOf('setScenarios(result.items ?? [])')
+  assert.ok(listGuardAt >= 0)
+  assert.ok(listGuardAt < setScenariosAt)
+
+  const listCatchAt = body.indexOf('catch (error)', listAt)
+  const outerCatchAt = body.indexOf('catch (error)', listCatchAt + 1)
+  assert.ok(listCatchAt > listAt)
+  assert.ok(outerCatchAt > listCatchAt)
+  const listCatchBody = body.slice(listCatchAt, outerCatchAt)
+  assert.match(listCatchBody, /if \(sessionEpoch\.current !== epoch\) return/)
+  assert.match(listCatchBody, /场景列表刷新失败/)
+  assert.doesNotMatch(listCatchBody, /setScenarioDeactivateTarget|停用失败|setToast/)
+
+  const outerCatchEnd = body.indexOf('finally', outerCatchAt)
+  const outerCatchBody = body.slice(outerCatchAt, outerCatchEnd)
+  assert.match(outerCatchBody, /if \(sessionEpoch\.current !== epoch\) return/)
+  assert.match(outerCatchBody, /setScenarioDeactivateTarget\(\(current\) => current \? \{ \.\.\.current, error: error\.message \} : current\)/)
+  assert.match(outerCatchBody, /setToast\(`停用失败：\$\{error\.message\}`\)/)
+
+  assert.match(
+    body.slice(outerCatchEnd),
+    /finally \{\s*if \(sessionEpoch\.current === epoch\) \{\s*scenarioDeactivateInFlight\.current = false\s*setScenarioAction\(''\)\s*\}\s*\}/,
+  )
+})
+
+test('deferred secondary menu callbacks cancel on unmount and before rescheduling', () => {
+  const hookAt = rowActionsSource.indexOf('useEffect(')
+  const earlyReturnAt = rowActionsSource.indexOf('if (!primary && secondaryActions.length === 0) return null')
+  assert.ok(hookAt >= 0)
+  assert.ok(hookAt < earlyReturnAt)
+  assert.match(rowActionsSource, /const pendingActionRef = useRef\(null\)/)
+  assert.match(
+    rowActionsSource,
+    /useEffect\(\(\) => \(\) => \{\s*if \(pendingActionRef\.current === null\) return\s*window\.clearTimeout\(pendingActionRef\.current\)\s*pendingActionRef\.current = null\s*\}, \[\]\)/,
+  )
+  assert.match(
+    rowActionsSource,
+    /if \(pendingActionRef\.current !== null\) window\.clearTimeout\(pendingActionRef\.current\)/,
+  )
+  assert.match(
+    rowActionsSource,
+    /pendingActionRef\.current = window\.setTimeout\(\(\) => \{\s*pendingActionRef\.current = null/,
+  )
 })
 
 test('loading labels and disabled states stay scoped to the matching row action', () => {
@@ -331,4 +406,5 @@ test('logout reset clears pending deactivate confirmation state', () => {
   assert.notEqual(resetEnd, -1)
   const resetBody = mainSource.slice(resetStart, resetEnd)
   assert.match(resetBody, /setScenarioDeactivateTarget\(null\)/)
+  assert.match(resetBody, /scenarioDeactivateInFlight\.current = false/)
 })

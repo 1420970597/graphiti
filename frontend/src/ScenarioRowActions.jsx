@@ -1,4 +1,4 @@
-import React, { useRef } from 'react'
+import React, { useEffect, useRef } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Button } from '@openuidev/react-ui/Button'
 import { IconButton } from '@openuidev/react-ui/IconButton'
@@ -107,6 +107,12 @@ export function ScenarioRowActions({
   onViewDiff,
 }) {
   const triggerRef = useRef(null)
+  const pendingActionRef = useRef(null)
+  useEffect(() => () => {
+    if (pendingActionRef.current === null) return
+    window.clearTimeout(pendingActionRef.current)
+    pendingActionRef.current = null
+  }, [])
   const primary = scenarioPrimaryAction(scenario, { canManageScenarios, canReviewScenarios })
   const secondaryActions = scenarioSecondaryActions(scenario, {
     canManageScenarios,
@@ -137,7 +143,9 @@ export function ScenarioRowActions({
   function handleSecondary(actionKey) {
     // Wait for the menu to close and restore trigger focus before a follow-up modal opens.
     const triggerElement = triggerRef.current
-    window.setTimeout(() => {
+    if (pendingActionRef.current !== null) window.clearTimeout(pendingActionRef.current)
+    pendingActionRef.current = window.setTimeout(() => {
+      pendingActionRef.current = null
       if (actionKey === 'clone') {
         onClone?.(scenario)
       } else if (actionKey === 'deactivate') {
