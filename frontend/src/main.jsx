@@ -119,6 +119,7 @@ import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioIn
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
+  createWorkspaceFocusRequest,
   focusWorkspacePage,
   navigateWorkspaceRoute,
 } from './workspace-history.js'
@@ -900,7 +901,10 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
 function App() {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
   const pageRef = useRef(page)
-  const pendingPageFocus = useRef(false)
+  const pageFocusRequest = useRef(null)
+  if (pageFocusRequest.current === null) {
+    pageFocusRequest.current = createWorkspaceFocusRequest()
+  }
   pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
   const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
@@ -1202,14 +1206,14 @@ function App() {
       const route = window.location.hash.slice(1)
       if (!isWorkspaceRoute(route) || route === pageRef.current) return
       pageRef.current = route
-      pendingPageFocus.current = true
+      pageFocusRequest.current.request(route)
       setPage(route)
     }
     window.addEventListener('hashchange', handleHash)
     window.addEventListener('popstate', handleHash)
     const initialRoute = workspaceRouteFromHash(window.location.hash)
     pageRef.current = initialRoute
-    pendingPageFocus.current = true
+    pageFocusRequest.current.request(initialRoute)
     setPage(initialRoute)
     window.history.replaceState(null, '', `#${initialRoute}`)
     return () => {
@@ -1220,11 +1224,10 @@ function App() {
 
   useEffect(() => {
     if (authView !== 'workspace') {
-      pendingPageFocus.current = false
+      pageFocusRequest.current.clear()
       return
     }
-    if (!pendingPageFocus.current) return
-    pendingPageFocus.current = false
+    if (!pageFocusRequest.current.consume(page)) return
     focusWorkspacePage()
   }, [authView, page])
 
@@ -1450,7 +1453,7 @@ function App() {
     })
     if (!navigated) return
     pageRef.current = route
-    pendingPageFocus.current = true
+    pageFocusRequest.current.request(route)
     setPage(route)
   }
 

@@ -17,6 +17,23 @@ export function navigateWorkspaceRoute({
   return true
 }
 
+export function createWorkspaceFocusRequest() {
+  let pendingRoute = null
+  return {
+    request(route) {
+      pendingRoute = typeof route === 'string' && route ? route : null
+    },
+    clear() {
+      pendingRoute = null
+    },
+    consume(committedRoute) {
+      if (pendingRoute === null || pendingRoute !== committedRoute) return false
+      pendingRoute = null
+      return true
+    },
+  }
+}
+
 export function focusWorkspacePage(root = globalThis.document) {
   if (!root || typeof root.querySelector !== 'function') return null
   const target = root.querySelector(WORKSPACE_PAGE_TITLE_SELECTOR)
