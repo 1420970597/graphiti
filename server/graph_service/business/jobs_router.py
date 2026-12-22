@@ -22,6 +22,7 @@ from graph_service.business.jobs import (
     JobNotFoundError,
     JobStatus,
     SQLiteJobQueue,
+    generation_task_id,
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.repository import BusinessRepository
@@ -215,18 +216,20 @@ async def cancel_job(
             JobStatus.CANCELLED,
         }
         cancelled = queue.request_cancel(job_id)
-        if cancelled.status.value == 'cancelled':
-            if not was_terminal:
-                task_id = cancelled.payload.get('task_id')
-                if isinstance(task_id, str):
-                    task = repository.get_task(UUID(task_id))
-                    if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
-                        repository.update_task(
-                            task.task_id,
-                            TaskStatus.CANCELLED,
-                            task.progress,
-                            'Cancelled by user',
-                        )
+        if cancelled.status is JobStatus.CANCELLED:
+            # The same atomic path as the worker: it re-checks the task and job
+            # ownership in one repository transaction and preserves committed
+            # review/completed output or a newer job's progress. A repeated
+            # cancel still synchronizes a job an earlier DB error left pending.
+            if cancelled.job_type == 'dataset_generation':
+                task_id = generation_task_id(cancelled)
+                if task_id is not None:
+                    repository.reconcile_generation_task(
+                        task_id,
+                        job_id=cancelled.job_id,
+                        task_status=TaskStatus.CANCELLED,
+                        error=cancelled.error or 'Cancelled by user',
+                    )
             if cancelled.job_type == 'document_ingest':
                 document_store.reconcile_cancelled_ingestion(
                     str(cancelled.job_id),
