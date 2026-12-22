@@ -29,6 +29,20 @@ def all_step_names(job: dict) -> str:
     return '\n'.join(step.get('name', '') for step in job['steps'])
 
 
+def secret_mount_run_blocks(text: str) -> list[str]:
+    run_blocks = re.findall(r'(?ms)^RUN\b.*?(?=^[A-Z]+\b|\Z)', text)
+    return [block for block in run_blocks if '--mount=type=secret' in block]
+
+
+def assert_no_shell_tracing(script: str) -> None:
+    assert 'xtrace' not in script
+    for match in re.finditer(r'(?m)(?:^|[;&|])\s*set\s+([^\n;]+)', script):
+        words = match.group(1).split()
+        for word in words:
+            if word.startswith('-') and not word.startswith('--'):
+                assert 'x' not in word, f'shell tracing enabled by set {word}'
+
+
 def test_workflow_uses_standard_github_hosted_ubuntu_24_04_runners():
     document = load_workflow()
 
@@ -164,9 +178,22 @@ def test_guard_dockerfile_is_shared_and_keeps_public_path_independent_of_socket(
     assert 'if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]' in download_block
     assert 'sfw-linux-${SFW_ARCH}' in download_block
     assert 'curl -fsSL' in download_block
-    assert download_block.index('if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]') < download_block.index(
-        'curl -fsSL'
-    )
+    assert download_block.index(
+        'if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]'
+    ) < download_block.index('curl -fsSL')
+
+
+def test_guard_dockerfile_secret_mount_runs_disable_shell_tracing():
+    blocks = secret_mount_run_blocks(GUARD_DOCKERFILE.read_text())
+
+    assert len(blocks) == 2
+    for block in blocks:
+        assert 'set -eu;' in block
+        assert_no_shell_tracing(block)
+        assert 'if [ ! -s /run/secrets/socket_api_key ]' in block
+        assert 'ERROR: SOCKET_FIREWALL_ENABLED=true but socket_api_key is missing' in block
+        assert 'exit 1' in block
+    assert 'public-fallback' in blocks[1]
 
 
 def test_setup_action_retains_no_secret_soft_skip_and_secret_wrapper_behavior():

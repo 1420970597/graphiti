@@ -15,7 +15,7 @@ ARG SOCKET_SCAN_ID=
 # Fetch sfw only for enforced builds so the public no-secret path has no
 # dependency on Socket release downloads or credentials.
 RUN --mount=type=secret,id=socket_api_key \
-    set -eux; \
+    set -eu; \
     if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]; then \
       if [ ! -s /run/secrets/socket_api_key ]; then \
         echo "ERROR: SOCKET_FIREWALL_ENABLED=true but socket_api_key is missing" >&2; \
