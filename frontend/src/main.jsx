@@ -105,6 +105,7 @@ import {
   replaceObjectField,
 } from './scenario-editor-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
+import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
   buildScenarioInstanceRequest,
   createScenarioInstanceFormState,
@@ -3759,7 +3760,8 @@ function App() {
     exports: renderExports,
     help: renderHelp,
     settings: renderSettings,
-  }[page]?.() ?? renderOverview()
+  }
+  const renderCurrentPage = () => (pageBody[page] ?? renderOverview)()
 
   return (
     <div className="app-shell">
@@ -3772,7 +3774,11 @@ function App() {
       </aside>
       <main className="main-area">
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
-        <div className="page-content">{pageBody}</div>
+        <div className="page-content">
+          <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
+            <WorkspacePageContent renderPage={renderCurrentPage} />
+          </WorkspacePageErrorBoundary>
+        </div>
         <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => { event.preventDefault(); navigate('help') }}>帮助手册</a></footer>
       </main>
       {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
