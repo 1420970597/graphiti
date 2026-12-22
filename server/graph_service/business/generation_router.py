@@ -83,6 +83,11 @@ from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
     verified_stored_episode_reference,
 )
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_INVALID_ERROR,
+    ProviderConfigInvalidError,
+    bind_provider_config,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.source_policy import disabled_export_sources
@@ -1044,7 +1049,12 @@ async def generate_task_samples(
             status_code=422,
             detail='scenario snapshot graph scope must match task graph scope',
         )
-    payload = {
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+    request_fields = {
         'task_id': str(task_id),
         'request': request.model_dump(mode='json'),
         'graph_scope': task.graph_scope,
@@ -1052,18 +1062,22 @@ async def generate_task_samples(
         if not principal.can_access_all_scopes
         else [],
         'all_scopes': principal.can_access_all_scopes,
-        'model_id': settings.model_name,
         'generation_parameters': GenerationModelParameters().model_dump(mode='json'),
-        'base_url': settings.openai_base_url,
         'actor': principal.subject,
     }
-    validate_idempotency_key_header(idempotency_key)
+    payload = {**request_fields, **provider_config.payload_fields()}
+    request_identity_payload = {
+        **request_fields,
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+    }
     try:
         job = queue.enqueue(
             'dataset_generation',
             payload,
             idempotency_key=idempotency_key,
             resource_key=f'dataset-generation:{task_id}',
+            request_identity_payload=request_identity_payload,
         )
     except ActiveResourceConflictError as error:
         raise HTTPException(

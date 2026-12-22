@@ -788,6 +788,7 @@ async def test_worker_passes_requested_document_id_to_work_and_preserves_guards(
             'graph_scope': SCOPE.group_id,
             'page_numbers': [1],
             'model_id': 'test-model',
+            'base_url': 'https://llm.example/v1',
         },
     )
     received = {}

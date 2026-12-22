@@ -330,7 +330,8 @@
         "frontend/src/main.jsx",
         "frontend/src/job-session-state.js",
         "graphiti_core/driver/neo4j/operations/graph_ops.py",
-        "frontend/src/recent-job-display.js"
+        "frontend/src/recent-job-display.js",
+        "server/graph_service/business/provider_config.py"
       ],
       "tests": [
         "server/tests/test_business_jobs.py",
@@ -350,7 +351,8 @@
         "frontend/tests/recent-job-display.test.js",
         "frontend/tests/job-session-state.test.js",
         "frontend/tests/auth-logout.test.js",
-        "frontend/tests/document-list-row.test.js"
+        "frontend/tests/document-list-row.test.js",
+        "server/tests/test_business_provider_config_binding.py"
       ],
       "gaps": "解析、评分、导出及直接单页增强仍为同步执行，未成为可恢复队列阶段；隔离 API 排队取消/重提与跨账号只读恢复已验证，仍缺生产环境多副本高可用队列、真实故障恢复演练、完整角色及跨设备浏览器验收。"
     },
