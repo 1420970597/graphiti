@@ -87,7 +87,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .ops-table .openui-table-row:last-child .openui-table-cell { border-bottom: 0; }
 .ops-table .openui-table-row:hover .openui-table-cell { background: #fbfcfb; }
 .empty-cell { height: 104px; color: #748183 !important; text-align: center; }
-.table-footer { display: flex; justify-content: space-between; gap: 14px; padding: 10px 14px; border-top: 1px solid var(--line); color: #667477; font-size: 11px; }
+.table-footer { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 10px 14px; border-top: 1px solid var(--line); color: #667477; font-size: 11px; }
+.page-navigation { display: flex; align-items: center; gap: 6px; }
 .table-scroll-hint { margin: 0 0 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #f8faf9; color: #526164; font-size: 11px; line-height: 1.45; }
 .overview-recent-documents .openui-table-container:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
 .secondary-text { margin-top: 3px; color: #667477; font-size: 12px; overflow-wrap: anywhere; }

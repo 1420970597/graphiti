@@ -88,3 +88,14 @@ export function summarizeOverviewWork({ documents = [], jobs = [], pendingReview
 export function countPendingReviewSamples(samples = []) {
   return samples.filter((sample) => REVIEW_STATUSES.has(sample.status)).length
 }
+
+// The server counts by status so the overview never downloads every sample.
+export function countPendingReviewStatusCounts(byStatus = {}) {
+  if (!byStatus || typeof byStatus !== 'object') return 0
+  let total = 0
+  for (const [status, count] of Object.entries(byStatus)) {
+    if (!REVIEW_STATUSES.has(status) || !Number.isInteger(count) || count < 0) continue
+    total += count
+  }
+  return total
+}

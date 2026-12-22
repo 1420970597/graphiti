@@ -17,10 +17,26 @@ from graph_service.business.auth import (
     require_corpus_scope,
     require_graph_scope,
 )
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import BusinessLoginThrottled, BusinessUserStore
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fixed_window_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these tests on the fixed-window limits.
+
+    The progressive account-plus-source cooldown has dedicated coverage in
+    test_business_login_throttle.py; here every attempt must keep reaching the
+    15-minute window limits.
+    """
+
+    monkeypatch.setattr(
+        BusinessUserStore,
+        '_LOGIN_COOLDOWN_START_FAILURES',
+        BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT + 1,
+    )
 
 
 def test_user_password_and_session_storage_are_hashed_and_revocable(tmp_path):
@@ -318,43 +334,50 @@ def test_password_reset_wins_against_a_login_verifying_an_old_hash(tmp_path):
         store.close()
 
 
-def test_login_attempt_limiter_has_user_and_address_limits_and_resets(tmp_path):
+def test_login_attempt_limiter_scopes_to_source_and_account_source(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'login-limits.db'))
+    source = '192.0.2.1'
 
-    def fail_attempt(username, address):
+    def fail_attempt(username, address=source):
         reservation = store.begin_login_attempt(username, address)
-        assert reservation is not None
         store.finish_login_attempt(reservation, succeeded=False)
 
     try:
-        for _ in range(store._LOGIN_USER_IP_LIMIT):
-            fail_attempt('analyst', '192.0.2.1')
-        assert store.begin_login_attempt('ANALYST', '192.0.2.1') is None
+        for _ in range(store._LOGIN_ACCOUNT_SOURCE_LIMIT):
+            fail_attempt('analyst')
+        with pytest.raises(BusinessLoginThrottled) as throttled:
+            store.begin_login_attempt('ANALYST', source)
+        assert 1 <= throttled.value.retry_after_seconds <= store._LOGIN_RETRY_AFTER_MAX
 
-        reservation = store.begin_login_attempt('analyst', '192.0.2.1')
-        assert reservation is None
+        # Another account from the same source keeps its own pair budget.
+        reservation = store.begin_login_attempt('another-user', source)
+        store.finish_login_attempt(reservation, succeeded=True)
 
-        for index in range(store._LOGIN_IP_LIMIT - store._LOGIN_USER_IP_LIMIT):
-            fail_attempt(f'user-{index}', '192.0.2.1')
-        assert store.begin_login_attempt('another-user', '192.0.2.1') is None
+        # The same account from another source is not locked by this source.
+        reservation = store.begin_login_attempt('analyst', '192.0.2.2')
+        store.finish_login_attempt(reservation, succeeded=True)
+
+        # The source budget is shared across usernames and is the outer bound.
+        for index in range(store._LOGIN_SOURCE_LIMIT - store._LOGIN_ACCOUNT_SOURCE_LIMIT):
+            fail_attempt(f'rotated-{index}')
+        with pytest.raises(BusinessLoginThrottled):
+            store.begin_login_attempt('yet-another', source)
 
         expired_at = (datetime.now(UTC) - store._LOGIN_WINDOW - timedelta(seconds=1)).isoformat()
         with store._lock:
             store._connection.execute(
-                'UPDATE business_login_attempts SET window_started_at = ?, '
-                'failed_attempts = ?, pending_attempts = 0',
-                (expired_at, store._LOGIN_IP_LIMIT),
+                'UPDATE business_login_attempts SET window_started_at = ?',
+                (expired_at,),
             )
             store._connection.commit()
-        reservation = store.begin_login_attempt('another-user', '192.0.2.1')
-        assert reservation is not None
+        reservation = store.begin_login_attempt('another-user', source)
         store.finish_login_attempt(reservation, succeeded=True)
 
-        user_ip_hash = store._login_bucket_hash('address-user', '192.0.2.1\0another-user')
+        pair_hash = store._login_bucket_hash('address-user', f'{source}\0another-user')
         row = store._connection.execute(
             'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
             'WHERE bucket_hash = ?',
-            (user_ip_hash,),
+            (pair_hash,),
         ).fetchone()
         assert row['failed_attempts'] == 0
         assert row['pending_attempts'] == 0
@@ -365,63 +388,76 @@ def test_login_attempt_limiter_has_user_and_address_limits_and_resets(tmp_path):
 def test_login_attempt_failures_survive_store_restart(tmp_path):
     database_path = str(tmp_path / 'persistent-login-limits.db')
     store = BusinessUserStore(database_path)
-    for _ in range(store._LOGIN_USER_IP_LIMIT // 2):
+    limit = store._LOGIN_ACCOUNT_SOURCE_LIMIT
+    for _ in range(limit // 2):
         reservation = store.begin_login_attempt('restart-user', '192.0.2.2')
-        assert reservation is not None
         store.finish_login_attempt(reservation, succeeded=False)
     store.close()
 
     reopened = BusinessUserStore(database_path)
     try:
-        for _ in range(store._LOGIN_USER_IP_LIMIT // 2):
+        for _ in range(limit // 2):
             reservation = reopened.begin_login_attempt('restart-user', '192.0.2.2')
-            assert reservation is not None
             reopened.finish_login_attempt(reservation, succeeded=False)
-        assert reopened.begin_login_attempt('restart-user', '192.0.2.2') is None
+        with pytest.raises(BusinessLoginThrottled):
+            reopened.begin_login_attempt('restart-user', '192.0.2.2')
     finally:
         reopened.close()
 
 
-def test_account_login_limit_persists_across_source_addresses_and_restart(tmp_path):
-    database_path = str(tmp_path / 'account-login-limit.db')
+def test_account_source_limit_persists_but_other_sources_are_not_locked(tmp_path):
+    database_path = str(tmp_path / 'account-source-login-limit.db')
     store = BusinessUserStore(database_path)
-    account_hash = store._login_bucket_hash('account', 'distributed-user')
+    source = '192.0.2.5'
+    pair_hash = store._login_bucket_hash('address-user', f'{source}\0distributed-user')
     try:
-        for index in range(store._LOGIN_ACCOUNT_LIMIT):
-            reservation = store.begin_login_attempt('Distributed-User', f'192.0.2.{index + 1}')
-            assert reservation is not None
+        for _ in range(store._LOGIN_ACCOUNT_SOURCE_LIMIT):
+            reservation = store.begin_login_attempt('Distributed-User', source)
             store.finish_login_attempt(reservation, succeeded=False)
 
         row = store._connection.execute(
             'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
             'WHERE bucket_hash = ?',
-            (account_hash,),
+            (pair_hash,),
         ).fetchone()
-        assert row['failed_attempts'] == store._LOGIN_ACCOUNT_LIMIT
+        assert row['failed_attempts'] == store._LOGIN_ACCOUNT_SOURCE_LIMIT
         assert row['pending_attempts'] == 0
-        assert store.begin_login_attempt('distributed-user', '198.51.100.200') is None
+        with pytest.raises(BusinessLoginThrottled):
+            store.begin_login_attempt('distributed-user', source)
+
+        # There is no account-only bucket, so this source cannot lock the
+        # account for every other source.
+        reservation = store.begin_login_attempt('distributed-user', '198.51.100.200')
+        store.finish_login_attempt(reservation, succeeded=True)
     finally:
         store.close()
 
     reopened = BusinessUserStore(database_path)
     try:
-        assert reopened.begin_login_attempt('distributed-user', '203.0.113.200') is None
+        with pytest.raises(BusinessLoginThrottled):
+            reopened.begin_login_attempt('distributed-user', source)
+        reservation = reopened.begin_login_attempt('distributed-user', '203.0.113.200')
+        assert reservation is not None
+        reopened.finish_login_attempt(reservation, succeeded=True)
     finally:
         reopened.close()
 
 
 def test_login_bucket_capacity_preserves_active_limit_state(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'bounded-login-limits.db'))
-    store._LOGIN_BUCKET_MAX_ROWS = 3
+    store._LOGIN_BUCKET_MAX_ROWS = 2
     store._LOGIN_BUCKET_CLEANUP_INTERVAL = 1
     try:
-        for _ in range(store._LOGIN_USER_IP_LIMIT):
-            reservation = store.begin_login_attempt('locked-user', '192.0.2.8')
-            assert reservation is not None
-            store.finish_login_attempt(reservation, succeeded=False)
+        reservation = store.begin_login_attempt('locked-user', '192.0.2.8')
+        store.finish_login_attempt(reservation, succeeded=False)
 
-        assert store.begin_login_attempt('locked-user', '192.0.2.8') is None
-        assert store.begin_login_attempt('new-user', '192.0.2.8') is None
+        # Existing buckets keep working at the cap; only new rows are refused.
+        reservation = store.begin_login_attempt('locked-user', '192.0.2.8')
+        store.finish_login_attempt(reservation, succeeded=False)
+
+        with pytest.raises(BusinessLoginThrottled) as throttled:
+            store.begin_login_attempt('new-user', '192.0.2.9')
+        assert 1 <= throttled.value.retry_after_seconds <= store._LOGIN_RETRY_AFTER_MAX
         assert (
             store._connection.execute('SELECT COUNT(*) FROM business_login_attempts').fetchone()[0]
             == store._LOGIN_BUCKET_MAX_ROWS
@@ -432,7 +468,7 @@ def test_login_bucket_capacity_preserves_active_limit_state(tmp_path):
 
 def test_unicode_equivalent_usernames_share_login_limits(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'unicode-login-limits.db'))
-    store._LOGIN_ACCOUNT_LIMIT = 1
+    store._LOGIN_ACCOUNT_SOURCE_LIMIT = 1
     store.create_user(
         username='Straße',
         password='a-long-password-for-sharp-s',
@@ -442,16 +478,17 @@ def test_unicode_equivalent_usernames_share_login_limits(tmp_path):
     )
     try:
         first = store.begin_login_attempt('Straße', '192.0.2.9')
-        assert first is not None
         store.finish_login_attempt(first, succeeded=False)
 
-        # NFKC + casefold variants are one account, so they share its bucket.
-        assert store.begin_login_attempt('STRAßE', '192.0.2.9') is None
-        assert store.begin_login_attempt('STRASSE', '192.0.2.10') is None
+        # NFKC + casefold variants are one account from one source.
+        for variant in ('STRAßE', 'STRASSE'):
+            with pytest.raises(BusinessLoginThrottled):
+                store.begin_login_attempt(variant, '192.0.2.9')
 
-        unrelated = store.begin_login_attempt('unrelated-user', '192.0.2.10')
-        assert unrelated is not None
-        store.finish_login_attempt(unrelated, succeeded=True)
+        # The same account from another source is a different pair.
+        other = store.begin_login_attempt('STRASSE', '192.0.2.10')
+        assert other is not None
+        store.finish_login_attempt(other, succeeded=True)
     finally:
         store.close()
 
@@ -484,7 +521,7 @@ def test_aborted_login_attempt_releases_reservations_without_counting_failure(
         ).fetchall()
 
         assert response.status_code == 500
-        assert len(rows) == 3
+        assert len(rows) == 2
         assert all(row['pending_attempts'] == 0 for row in rows)
         assert all(row['failed_attempts'] == 0 for row in rows)
     finally:
@@ -492,8 +529,9 @@ def test_aborted_login_attempt_releases_reservations_without_counting_failure(
         store.close()
 
 
-def test_successful_login_resets_account_and_account_address_failure_buckets(tmp_path):
+def test_successful_login_resets_only_the_account_source_failure_bucket(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'login-success-reset.db'))
+    source = '192.0.2.4'
     store.create_user(
         username='reset-user',
         password='a-successful-login-password',
@@ -503,32 +541,39 @@ def test_successful_login_resets_account_and_account_address_failure_buckets(tmp
     )
 
     def fail_attempt():
-        reservation = store.begin_login_attempt('reset-user', '192.0.2.4')
-        assert reservation is not None
+        reservation = store.begin_login_attempt('reset-user', source)
         store.finish_login_attempt(reservation, succeeded=False)
 
     try:
-        for _ in range(store._LOGIN_USER_IP_LIMIT - 1):
+        for _ in range(store._LOGIN_ACCOUNT_SOURCE_LIMIT - 1):
             fail_attempt()
 
-        reservation = store.begin_login_attempt('reset-user', '192.0.2.4')
-        assert reservation is not None
+        reservation = store.begin_login_attempt('reset-user', source)
         session = store.create_session('reset-user', 'a-successful-login-password')
         assert session is not None
         store.finish_login_attempt(reservation, succeeded=True)
 
-        account_hash = store._login_bucket_hash('account', 'reset-user')
-        account_row = store._connection.execute(
+        pair_hash = store._login_bucket_hash('address-user', f'{source}\0reset-user')
+        pair_row = store._connection.execute(
             'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
             'WHERE bucket_hash = ?',
-            (account_hash,),
+            (pair_hash,),
         ).fetchone()
-        assert account_row['failed_attempts'] == 0
-        assert account_row['pending_attempts'] == 0
+        assert pair_row['failed_attempts'] == 0
+        assert pair_row['pending_attempts'] == 0
 
-        for _ in range(store._LOGIN_USER_IP_LIMIT):
+        # The source bucket is not cleared by one account's success.
+        source_hash = store._login_bucket_hash('address', source)
+        source_row = store._connection.execute(
+            'SELECT failed_attempts FROM business_login_attempts WHERE bucket_hash = ?',
+            (source_hash,),
+        ).fetchone()
+        assert source_row['failed_attempts'] == store._LOGIN_ACCOUNT_SOURCE_LIMIT - 1
+
+        for _ in range(store._LOGIN_ACCOUNT_SOURCE_LIMIT):
             fail_attempt()
-        assert store.begin_login_attempt('reset-user', '192.0.2.4') is None
+        with pytest.raises(BusinessLoginThrottled):
+            store.begin_login_attempt('reset-user', source)
     finally:
         store.close()
 
@@ -561,7 +606,8 @@ def test_login_attempt_schema_migrates_existing_window_counts(tmp_path):
         ).fetchone()
         assert row['failed_attempts'] == 10
         assert row['pending_attempts'] == 0
-        assert store.begin_login_attempt('legacy-user', '192.0.2.3') is None
+        with pytest.raises(BusinessLoginThrottled):
+            store.begin_login_attempt('legacy-user', '192.0.2.3')
     finally:
         store.close()
 
@@ -611,7 +657,7 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
                 graph_scopes=set(),
             )
             last_failed_login = None
-            for _ in range(user_store._LOGIN_USER_IP_LIMIT):
+            for _ in range(user_store._LOGIN_ACCOUNT_SOURCE_LIMIT):
                 last_failed_login = await client.post(
                     '/api/v1/auth/login',
                     json={'username': 'throttle-target', 'password': 'incorrect-password'},
@@ -626,8 +672,13 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
             )
             assert invalid_login.status_code == 401
             assert last_failed_login is not None and last_failed_login.status_code == 401
-            assert throttled_login.status_code == invalid_login.status_code
-            assert throttled_login.json() == invalid_login.json()
+            assert throttled_login.status_code == 429
+            assert throttled_login.json() == {'detail': 'too many login attempts'}
+            assert (
+                1
+                <= int(throttled_login.headers['retry-after'])
+                <= user_store._LOGIN_RETRY_AFTER_MAX
+            )
             assert login.status_code == 200
             token = login.json()['access_token']
             headers = {'Authorization': f'Bearer {token}'}

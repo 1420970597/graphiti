@@ -775,22 +775,74 @@ class BusinessRepository:
             raise RuntimeError('created scenario template could not be read')
         return template
 
-    def list_templates(
-        self, status: TemplateStatus | None = None, search: str | None = None
-    ) -> list[ScenarioTemplate]:
+    @staticmethod
+    def _template_filter_sql(
+        status: TemplateStatus | None,
+        search: str | None,
+        allowed_statuses: set[TemplateStatus] | None,
+    ) -> tuple[str, list[str]] | None:
         clauses: list[str] = []
         values: list[str] = []
+        if allowed_statuses is not None:
+            if not allowed_statuses:
+                return None
+            placeholders = ', '.join('?' for _ in allowed_statuses)
+            clauses.append(f'status IN ({placeholders})')
+            values.extend(template_status.value for template_status in sorted(allowed_statuses))
         if status:
             clauses.append('status = ?')
             values.append(status.value)
         if search:
-            clauses.append("json_extract(payload, '$.name') LIKE ?")
-            values.append(f'%{search}%')
+            clauses.append(
+                "instr(lower(COALESCE(json_extract(payload, '$.name'), '')), lower(?)) > 0"
+            )
+            values.append(search)
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        rows = self._connection.execute(
-            f'SELECT * FROM scenario_templates{where} ORDER BY updated_at DESC', values
-        ).fetchall()
-        return [self._template_from_row(row) for row in rows]
+        return where, values
+
+    def list_templates(
+        self, status: TemplateStatus | None = None, search: str | None = None
+    ) -> list[ScenarioTemplate]:
+        items, _ = self.list_templates_page(status, search)
+        return items
+
+    def list_templates_page(
+        self,
+        status: TemplateStatus | None = None,
+        search: str | None = None,
+        *,
+        allowed_statuses: set[TemplateStatus] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[ScenarioTemplate], int]:
+        """Filter, count, order, and page templates in SQL before hydrating rows."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        filter_sql = self._template_filter_sql(status, search, allowed_statuses)
+        if filter_sql is None:
+            return [], 0
+        where, values = filter_sql
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS template_count FROM scenario_templates{where}', values
+            ).fetchone()['template_count']
+        )
+        query = (
+            'SELECT * FROM scenario_templates'
+            f'{where} ORDER BY updated_at DESC, template_id DESC, version DESC'
+        )
+        page_values: list[object] = list(values)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_values.append(offset)
+        rows = self._connection.execute(query, page_values).fetchall()
+        return [self._template_from_row(row) for row in rows], total
 
     def get_template(
         self, template_id: UUID, version: int | None = None

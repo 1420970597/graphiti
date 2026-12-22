@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   canIngestDocument,
   countPendingReviewSamples,
+  countPendingReviewStatusCounts,
   documentDisplayStatus,
   isActionableIngestFailure,
   summarizeOverviewWork,
@@ -160,4 +161,19 @@ test('counts only samples awaiting human review', () => {
     { status: 'approved' },
     { status: 'rejected' },
   ]), 3)
+})
+
+test('counts pending review from server status totals and ignores unknown or dirty values', () => {
+  assert.equal(countPendingReviewStatusCounts({
+    draft: 2,
+    in_review: 1,
+    needs_review: 4,
+    approved: 9,
+    rejected: 1,
+    archived: 3,
+    malformed: 'many',
+    negative: -2,
+  }), 7)
+  assert.equal(countPendingReviewStatusCounts(null), 0)
+  assert.equal(countPendingReviewStatusCounts({ approved: 5 }), 0)
 })
