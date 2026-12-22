@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -14,6 +16,7 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.health import SQLITE_READINESS_TIMEOUT_SECONDS
 from graph_service.business.models import (
     DatasetTask,
     ScenarioInstance,
@@ -74,7 +77,19 @@ def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | No
 
 
 @router.get('/health', response_model=dict[str, str])
-async def business_health(repository: BusinessRepositoryDep) -> dict[str, str]:
+async def business_health(repository: BusinessRepositoryDep) -> dict[str, str] | JSONResponse:
+    try:
+        ready = await asyncio.wait_for(
+            asyncio.to_thread(repository.check_readiness),
+            timeout=SQLITE_READINESS_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        ready = False
+    if not ready:
+        return JSONResponse(
+            content={'status': 'unhealthy', 'database': 'unavailable'},
+            status_code=503,
+        )
     return {'status': 'healthy', 'database': 'ready'}
 
 

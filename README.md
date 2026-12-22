@@ -168,8 +168,10 @@ Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_ad
 - Export listing is visible to all roles within visible scopes; archive download is restricted as above.
 
 All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
-`GET /healthcheck` is unauthenticated process liveness; `GET /api/v1/health` checks database readiness and requires a
-bearer session.
+`GET /healthcheck` is unauthenticated process liveness; `GET /readyz` is unauthenticated bounded readiness for SQLite
+and configured Neo4j (the worker additionally requires fresh worker-loop heartbeats and exposes the same readiness
+check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a bearer
+session.
 
 - **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
 - **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk

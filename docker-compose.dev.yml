@@ -50,6 +50,12 @@ services:
         condition: service_healthy
         required: false
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/opt/server-venv/bin/python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8000/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   business-worker:
     env_file:
@@ -82,10 +88,11 @@ services:
       - business-api
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/opt/server-venv/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      test: ["CMD", "/opt/server-venv/bin/python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
 
   app-dev:
     env_file:

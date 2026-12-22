@@ -370,6 +370,14 @@ class BusinessRepository:
     def close(self) -> None:
         self._connection.close()
 
+    def check_readiness(self) -> bool:
+        try:
+            with self._lock:
+                self._connection.execute('SELECT 1 FROM schema_migrations LIMIT 1').fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
     def record_audit(
         self,
         *,
