@@ -57,9 +57,13 @@ staging, parsing, chunking, and synchronous metadata persistence to two concurre
 `BUSINESS_STORAGE_PATH` with incremental SHA-256, atomically publishes the exact staged file, and saves the document
 manifest and chunks to SQLite before responding; PDF, DOCX, and DOC use file-backed parsers, while TXT, HTML, Markdown,
 and byte-only custom adapters still materialize document bytes inside the bounded worker (up to the 512 MiB upload
-limit). FastAPI/Starlette parses multipart uploads before the route runs and spools uploads over 1 MiB into the process
-temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound; no new operator-facing
-setting is required. Queued page-enrichment jobs submitted from the UI
+limit). The web proxy admits the whole multipart registration request, including framing and metadata, with a 513 MiB
+cap on that route and streams it to the API without buffering it in the web container; every other API route keeps the
+512 MiB whole-request cap. FastAPI/Starlette parses multipart uploads before the route runs and spools uploads over
+1 MiB into the process temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound:
+one maximum-size upload fits, but two concurrent maximum-size uploads exceed it because the two-request registration
+bound applies only after multipart parsing. No new operator-facing setting is required. Queued page-enrichment jobs
+submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
 
