@@ -23,6 +23,8 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import (
+    DocumentRegistrationFields,
+    DocumentRegistrationForm,
     get_document_store,
     register_document,
 )
@@ -76,6 +78,15 @@ def _principal() -> BusinessPrincipal:
     return BusinessPrincipal(subject='upload-test-admin', roles={BusinessRole.SYSTEM_ADMIN})
 
 
+async def _register_document(upload, *, repository, **metadata):
+    return await register_document(
+        DocumentRegistrationForm(file=upload, **metadata),
+        DocumentRegistrationFields(),
+        repository=repository,
+        principal=_principal(),
+    )
+
+
 def _storage_files(document_store: DocumentStore) -> list[Path]:
     return sorted(document_store.storage_path.iterdir())
 
@@ -120,12 +131,11 @@ async def test_document_registration_streams_bounded_chunks_and_enforces_limit_w
     upload = _RecordingUploadFile(file=BytesIO(content), filename='boundary.txt', size=None)
     assert upload.size is None
 
-    summary = await register_document(
+    summary = await _register_document(
         upload,
+        repository=document_store,
         corpus_id='public-books',
         group_id='public-books-graph',
-        repository=document_store,
-        principal=_principal(),
         authorization_note='Synthetic rights note',
         usage_note='Synthetic usage note',
         title='Synthetic title',
@@ -154,12 +164,11 @@ async def test_document_registration_streams_bounded_chunks_and_enforces_limit_w
         file=BytesIO(content + b'x'), filename='boundary-over.txt', size=None
     )
     with pytest.raises(HTTPException) as caught:
-        await register_document(
+        await _register_document(
             oversized,
+            repository=document_store,
             corpus_id='public-books',
             group_id='public-books-graph',
-            repository=document_store,
-            principal=_principal(),
         )
 
     assert caught.value.status_code == 413
@@ -421,12 +430,11 @@ async def test_document_registration_cancellation_holds_capacity_until_parser_fi
     )
 
     async def upload(upload_file: UploadFile):
-        return await register_document(
+        return await _register_document(
             upload_file,
+            repository=document_store,
             corpus_id='public-books',
             group_id='public-books-graph',
-            repository=document_store,
-            principal=_principal(),
         )
 
     first_task = asyncio.create_task(upload(first_upload))
@@ -490,12 +498,11 @@ async def test_document_registration_cancellation_waits_for_blocked_write_before
     )
 
     async def upload(upload_file: UploadFile):
-        return await register_document(
+        return await _register_document(
             upload_file,
+            repository=document_store,
             corpus_id='public-books',
             group_id='public-books-graph',
-            repository=document_store,
-            principal=_principal(),
         )
 
     first_task = asyncio.create_task(upload(first_upload))
@@ -581,12 +588,11 @@ async def test_document_registration_cancellation_holds_capacity_until_late_pars
     )
 
     async def upload(upload_file: UploadFile):
-        return await register_document(
+        return await _register_document(
             upload_file,
+            repository=document_store,
             corpus_id='public-books',
             group_id='public-books-graph',
-            repository=document_store,
-            principal=_principal(),
         )
 
     first_task = asyncio.create_task(upload(first_upload))
@@ -921,12 +927,11 @@ async def test_document_registration_concurrency_is_bounded_per_process(
     )
 
     async def upload(upload_file: UploadFile):
-        return await register_document(
+        return await _register_document(
             upload_file,
+            repository=document_store,
             corpus_id='public-books',
             group_id='public-books-graph',
-            repository=document_store,
-            principal=_principal(),
         )
 
     first_task = asyncio.create_task(upload(first_upload))

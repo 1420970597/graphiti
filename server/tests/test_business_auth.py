@@ -67,6 +67,83 @@ def test_user_password_and_session_storage_are_hashed_and_revocable(tmp_path):
         reopened.close()
 
 
+LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD = 'replace-with-a-unique-password-at-least-12-characters'
+
+
+def test_legacy_example_bootstrap_password_is_rejected_without_creating_user(tmp_path):
+    database_path = str(tmp_path / 'legacy-example.db')
+    with pytest.raises(ValueError) as error:
+        BusinessUserStore(
+            database_path,
+            bootstrap_username='business-admin',
+            bootstrap_password=LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD,
+        )
+
+    message = str(error.value)
+    assert 'example bootstrap password' in message
+    assert LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD not in message
+    assert 'business-admin' not in message
+
+    reopened = BusinessUserStore(database_path)
+    try:
+        assert not reopened.has_users()
+        assert reopened.list_users() == []
+        assert reopened.create_session('business-admin', LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD) is None
+    finally:
+        reopened.close()
+
+
+def test_partially_configured_bootstrap_is_rejected_without_creating_user(tmp_path):
+    database_path = str(tmp_path / 'partial-bootstrap.db')
+    for username, password in (
+        ('partial-admin', ''),
+        ('', 'a-strong-bootstrap-password'),
+    ):
+        with pytest.raises(ValueError, match='both bootstrap username and password'):
+            BusinessUserStore(
+                database_path,
+                bootstrap_username=username,
+                bootstrap_password=password,
+            )
+        reopened = BusinessUserStore(database_path)
+        try:
+            assert not reopened.has_users()
+        finally:
+            reopened.close()
+
+
+def test_existing_user_database_restarts_without_or_with_legacy_bootstrap(tmp_path):
+    database_path = str(tmp_path / 'existing-users.db')
+    created = BusinessUserStore(
+        database_path,
+        bootstrap_username='original-admin',
+        bootstrap_password='a-strong-original-password',
+    )
+    try:
+        original_users = created.list_users()
+        session = created.create_session('original-admin', 'a-strong-original-password')
+        assert session is not None
+        token, _ = session
+    finally:
+        created.close()
+
+    for bootstrap_username, bootstrap_password in (
+        (None, None),
+        ('business-admin', LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD),
+    ):
+        reopened = BusinessUserStore(
+            database_path,
+            bootstrap_username=bootstrap_username,
+            bootstrap_password=bootstrap_password,
+        )
+        try:
+            assert reopened.list_users() == original_users
+            assert reopened.get_session_user(token) is not None
+            assert reopened.create_session('original-admin', 'a-strong-original-password')
+        finally:
+            reopened.close()
+
+
 def test_database_user_roles_control_corpus_and_graph_scope(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'scopes.db'))
     user = store.create_user(

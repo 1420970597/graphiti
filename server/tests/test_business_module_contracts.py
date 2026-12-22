@@ -543,6 +543,61 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
     )
 
 
+def test_document_registration_openapi_documents_multipart_and_legacy_query_metadata() -> None:
+    schema = app.openapi()
+    operation = schema['paths']['/api/v1/documents']['post']
+    multipart = operation['requestBody']['content']['multipart/form-data']['schema']
+    assert multipart == {'$ref': '#/components/schemas/DocumentRegistrationForm'}
+
+    form = schema['components']['schemas']['DocumentRegistrationForm']
+    properties = form['properties']
+    assert properties['file'] == {
+        'type': 'string',
+        'format': 'binary',
+        'contentMediaType': 'application/octet-stream',
+        'title': 'File',
+    }
+    assert form['required'] == ['file']
+
+    metadata_fields = (
+        'corpus_id',
+        'group_id',
+        'authorization_note',
+        'usage_note',
+        'title',
+        'author',
+        'source_url',
+        'chunk_min_characters',
+        'chunk_max_characters',
+        'chunk_overlap_characters',
+        'chunking_strategy_version',
+    )
+    for name in metadata_fields:
+        parameter = _parameter(operation, name, 'query')
+        assert parameter['required'] is False, name
+        assert name in properties, name
+        query_option = next(
+            option for option in parameter['schema']['anyOf'] if option.get('type') != 'null'
+        )
+        form_option = next(
+            option for option in properties[name]['anyOf'] if option.get('type') != 'null'
+        )
+        assert form_option == query_option, name
+
+
+def test_document_formats_openapi_exposes_the_upload_limit() -> None:
+    schema = app.openapi()
+    response = schema['paths']['/api/v1/documents/formats']['get']['responses']['200']
+    assert response['content']['application/json']['schema'] == {
+        '$ref': '#/components/schemas/DocumentFormatsResponse'
+    }
+    formats = schema['components']['schemas']['DocumentFormatsResponse']
+    assert set(formats['properties']) == {'extensions', 'max_file_bytes'}
+    assert formats['properties']['extensions']['type'] == 'array'
+    assert formats['properties']['max_file_bytes']['type'] == 'integer'
+    assert set(formats['required']) == {'extensions', 'max_file_bytes'}
+
+
 def test_document_openapi_preserves_source_locator_contract() -> None:
     schemas = app.openapi()['components']['schemas']
     locator = schemas['SourceLocator']

@@ -22,7 +22,9 @@ docker compose -f docker-compose.dev.yml --profile integration up -d neo4j busin
 
 ## 部署环境
 
-仅在文件不存在时，将 `.env.business.example` 复制到仓库外受保护部署文件 `$HOME/.config/graphiti/.env.business`（权限 `600`，不纳入版本控制）；若文件已存在，原地保留并编辑，不要覆盖——它可能含真实部署凭据。设置唯一的初始管理员用户名和强密码、外部 LLM 与 Neo4j 凭据以及 `BUSINESS_CODE_VERSION`；如需在镜像回退与 OCI 标签中记录构建修订，也在同一 env 文件设置 `VCS_REF`。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
+仅在文件不存在时，将 `.env.business.example` 复制到仓库外受保护部署文件 `$HOME/.config/graphiti/.env.business`（权限 `600`，不纳入版本控制）；若文件已存在，原地保留并编辑，不要覆盖——它可能含真实部署凭据。设置唯一的初始管理员用户名和强密码、外部 LLM 与 Neo4j 凭据以及 `BUSINESS_CODE_VERSION`；如需在镜像回退与 OCI 标签中记录构建修订，也在同一 env 文件设置 `VCS_REF`。
+
+仓库跟踪的示例文件故意不完整：`NEO4J_PASSWORD`、`BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` 均留空，因此刚复制且未编辑的文件无法启动业务栈。`NEO4J_PASSWORD` 为空时 Compose 拒绝渲染配置；用户表为空且没有管理员时 API 拒绝启动。首次启动必须设置唯一的 `NEO4J_PASSWORD`，并同时设置两个 bootstrap 值以创建初始管理员；管理员就绪后应再次清空这两个 bootstrap 值，已有用户数据库会忽略它们并在不设置时正常重启。旧版模板副本若仍保留已公开的示例 bootstrap 密码，首次启动会以固定错误消息失败且不创建任何账户。已有部署的 env 文件与数据库保持原样：本次模板变更不会轮换密钥，也不会迁移已保存的用户。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
 
 ```sh
 set -eu
@@ -50,7 +52,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 
 ### 可选配置与默认值
 
-`.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
+`.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须同时提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。只设置其中一项会启动失败；即使提供了用户名，已公开的示例 bootstrap 密码也会被拒绝。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
 
 - `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。
 - `BUSINESS_GRAPH_INGESTION_WINDOW`（1-64，默认 4）限制每个 API/worker 进程内单图谱并发摄取单元数。

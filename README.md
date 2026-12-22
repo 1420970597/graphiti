@@ -63,6 +63,13 @@ setting is required. Queued page-enrichment jobs submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
 
+`POST /api/v1/documents` accepts the file and registration metadata as multipart form fields, including the
+required `corpus_id` and `group_id`. Existing clients can still send metadata in the query string. If a field
+is present in both places with different values, the API returns 422. `GET /api/v1/documents/formats` returns
+`extensions` and the per-file limit `max_file_bytes`. The web app checks that limit before sending the file
+and shows upload and server processing progress. After cancelling, refresh the document list to check whether
+registration completed on the server.
+
 - **Documents and provenance:** ingest PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM with structure-aware parsing,
   selectable `recursive-boundaries-v2` (newline-first) or `recursive-sentence-first-v1` (sentence-first) chunks, page
   or structure locators, page OCR/visual enrichment, integrity reports, and preserved source declarations. Legacy
@@ -208,8 +215,11 @@ session.
   `POST /documents/{document_id}/ingest`, and `GET/PUT /documents/{document_id}/export-policy`.
 - **Scenarios/tasks/jobs:** `/scenarios/templates` create/list/get, version create/diff, submit/review/publish/
   deactivate, instantiate; `/scenarios/instances` snapshot creation/read and instantiation reads; `/tasks` create/
-  list/get and `PATCH /tasks/{task_id}`; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and
-  `POST /jobs/{job_id}/cancel`.
+  list/get; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and `POST /jobs/{job_id}/cancel`.
+  The worker and job-cancellation reconciliation manage task `status`, `progress`, and `error`.
+  `PATCH /tasks/{task_id}` returns 405. To cancel queued or running generation, call
+  `POST /jobs/{job_id}/cancel`. To retry failed or cancelled generation, create a new task and submit
+  `POST /tasks/{task_id}/generate` for that task. Existing tasks remain readable through the list/get endpoints.
 - **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
   `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
 - **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
@@ -300,6 +310,16 @@ Edit `$BUSINESS_ENV` with deployment values before starting the services, includ
 initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
 `VCS_REF` when building the shared backend image.
 
+The tracked example is intentionally incomplete: `NEO4J_PASSWORD`, `BUSINESS_AUTH_BOOTSTRAP_USERNAME`, and
+`BUSINESS_AUTH_BOOTSTRAP_PASSWORD` are empty, so a freshly copied, unedited file cannot start the business stack.
+Compose refuses to render while `NEO4J_PASSWORD` is empty, and the API refuses to start on an empty user database
+until an administrator exists. For the first start, set `NEO4J_PASSWORD` to a unique secret and set both bootstrap
+values together to a unique administrator username and password. Once the administrator exists, empty both bootstrap
+values again; existing user databases ignore them and restart without them. An older copy of the template that still
+contains the published example bootstrap password is rejected at first start with a fixed message and creates no
+account. Existing deployment env files and databases are preserved as they are: this template change never rotates
+secrets or migrates stored users.
+
 ### Environment values, quoting, and optional settings
 
 Compose reads `$BUSINESS_ENV` through `--env-file` with its dotenv parser, not as a shell script. In unquoted or
@@ -325,9 +345,10 @@ expand `$` and `$$` is the process ID, so do not copy `$$` escaping into shell a
 
 The env file configures only values explicitly forwarded by `docker-compose.business.yml`. `LLM_API_KEY` and
 `NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
-`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set for first startup and can be
-emptied after the first administrator exists. Formal export uses `BUSINESS_CODE_VERSION`, falling back to the image's
-`VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set together for first startup and
+can be emptied after the first administrator exists; the tracked example leaves both empty. Setting only one of them
+fails startup, and the published example password is rejected even when a username is supplied. Formal export uses
+`BUSINESS_CODE_VERSION`, falling back to the image's `VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
 remain available. The remaining settings are optional because Compose supplies defaults or the application derives
 persistent defaults:
 

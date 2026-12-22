@@ -5,6 +5,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 import { documentsApi } from '../src/api.js'
+import { FakeXMLHttpRequest } from './helpers/fake-xhr.js'
 
 let vite
 let DocumentRegistrationScopeFields
@@ -159,49 +160,50 @@ test('independently specified scopes and existing upload metadata are preserved 
   assert.equal(metadata.chunking_strategy_version, 'recursive-sentence-first-v1')
 
   const previousSessionStorage = globalThis.sessionStorage
-  const previousFetch = globalThis.fetch
-  const calls = []
+  const previousXhr = globalThis.XMLHttpRequest
   globalThis.sessionStorage = {
     getItem: (key) => (key === 'graphitiBusinessToken' ? 'token-1' : null),
   }
-  globalThis.fetch = async (url, options) => {
-    calls.push({ url: String(url), options })
-    return {
-      ok: true,
+  globalThis.XMLHttpRequest = FakeXMLHttpRequest
+  FakeXMLHttpRequest.reset()
+  try {
+    const pending = documentsApi.upload(
+      new Blob(['hello'], { type: 'text/plain' }),
+      metadata,
+    )
+    const [xhr] = FakeXMLHttpRequest.instances
+    assert.equal(xhr.method, 'POST')
+    assert.equal(xhr.url, '/api/v1/documents')
+    assert.equal(new URL(xhr.url, 'http://localhost').search, '')
+    assert.ok(xhr.body instanceof FormData)
+    assert.ok(xhr.body.get('file') instanceof Blob)
+    assert.equal(xhr.body.get('corpus_id'), 'corpus-alpha')
+    assert.equal(xhr.body.get('group_id'), 'graph-beta')
+    assert.equal(xhr.body.get('title'), 'Field manual')
+    assert.equal(xhr.body.get('author'), 'Staff college')
+    assert.equal(xhr.body.get('source_url'), 'https://sources.example/book')
+    assert.equal(xhr.body.get('authorization_note'), 'Authorized for offline training.')
+    assert.equal(xhr.body.get('usage_note'), 'Evaluation only.')
+    assert.equal(xhr.body.get('chunk_min_characters'), '800')
+    assert.equal(xhr.body.get('chunk_max_characters'), '4000')
+    assert.equal(xhr.body.get('chunk_overlap_characters'), '400')
+    assert.equal(xhr.body.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
+    xhr.respond({
       status: 201,
-      json: async () => ({
+      body: {
         document_id: 'doc-1',
         file_name: 'book.txt',
         chunk_count: 1,
         corpus_id: 'corpus-alpha',
         group_id: 'graph-beta',
-      }),
-    }
-  }
-  try {
-    const result = await documentsApi.upload(
-      new Blob(['hello'], { type: 'text/plain' }),
-      metadata,
-    )
+      },
+    })
+    const result = await pending
     assert.equal(result.document_id, 'doc-1')
-    assert.equal(calls.length, 1)
-    const url = new URL(calls[0].url, 'http://localhost')
-    assert.equal(url.pathname, '/api/v1/documents')
-    assert.equal(calls[0].options.method, 'POST')
-    assert.equal(url.searchParams.get('corpus_id'), 'corpus-alpha')
-    assert.equal(url.searchParams.get('group_id'), 'graph-beta')
-    assert.equal(url.searchParams.get('title'), 'Field manual')
-    assert.equal(url.searchParams.get('author'), 'Staff college')
-    assert.equal(url.searchParams.get('source_url'), 'https://sources.example/book')
-    assert.equal(url.searchParams.get('authorization_note'), 'Authorized for offline training.')
-    assert.equal(url.searchParams.get('usage_note'), 'Evaluation only.')
-    assert.equal(url.searchParams.get('chunk_min_characters'), '800')
-    assert.equal(url.searchParams.get('chunk_max_characters'), '4000')
-    assert.equal(url.searchParams.get('chunk_overlap_characters'), '400')
-    assert.equal(url.searchParams.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
   } finally {
     globalThis.sessionStorage = previousSessionStorage
-    globalThis.fetch = previousFetch
+    globalThis.XMLHttpRequest = previousXhr
+    FakeXMLHttpRequest.reset()
   }
 })
 

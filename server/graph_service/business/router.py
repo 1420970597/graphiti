@@ -30,7 +30,6 @@ from graph_service.business.models import (
     ScenarioTemplateList,
     ScenarioTemplateReviewDecision,
     TaskCreate,
-    TaskUpdate,
     TemplateStatus,
 )
 from graph_service.business.repository import (
@@ -490,26 +489,3 @@ async def get_dataset_task(
         raise HTTPException(status_code=404, detail='dataset task not found')
     require_graph_scope(principal, task.graph_scope)
     return task
-
-
-@router.patch(
-    '/tasks/{task_id}',
-    response_model=DatasetTask,
-    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
-)
-async def update_dataset_task(
-    task_id: UUID,
-    request: TaskUpdate,
-    repository: BusinessRepositoryDep,
-    principal: BusinessPrincipalDep,
-) -> DatasetTask:
-    task = repository.get_task(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail='dataset task not found')
-    require_graph_scope(principal, task.graph_scope)
-    try:
-        return repository.update_task(task_id, request.status, request.progress, request.error)
-    except KeyError as error_value:
-        raise HTTPException(status_code=404, detail=str(error_value)) from error_value
-    except ValueError as error_value:
-        raise HTTPException(status_code=422, detail=str(error_value)) from error_value
