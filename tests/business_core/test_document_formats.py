@@ -233,6 +233,212 @@ def test_html_preserves_image_alt_text_in_paragraph_and_table_cells() -> None:
     assert table_row.locator.row_index == 0
 
 
+def test_html_code_blocks_preserve_indentation_and_line_breaks() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<h2>Probe</h2>'
+            b'<pre>def probe():\n'
+            b'    if ready:\n'
+            b'        return "value"\n'
+            b'\n'
+            b'    return "idle"</pre>'
+            b'<pre>first line<br>  indented line</pre>'
+            b'<p>After code.</p>'
+        ),
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Probe'),
+        (
+            'code_block',
+            'def probe():\n    if ready:\n        return "value"\n\n    return "idle"',
+        ),
+        ('code_block', 'first line\n  indented line'),
+        ('paragraph', 'After code.'),
+    ]
+    assert parsed.source_blocks[1].section_path == ('Probe',)
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_code_blocks_preserve_first_line_indentation_and_skip_blank_blocks() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<pre>    def probe():\r\n'
+            b'        return "ready"</pre>'
+            b'<pre>   \r\n\t </pre>'
+            b'<p>After code.</p>'
+        ),
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('code_block', '    def probe():\n        return "ready"'),
+        ('paragraph', 'After code.'),
+    ]
+    code_block = parsed.source_blocks[0]
+    assert code_block.locator.char_start == 0
+    assert code_block.locator.char_end == len(code_block.text)
+    assert (
+        code_block.text[code_block.locator.char_start : code_block.locator.char_end]
+        == code_block.text
+    )
+
+
+def test_html_code_block_chunks_preserve_leading_indentation_at_splits() -> None:
+    lines = [f'    step_{index:02d} = run_probe({index})' for index in range(16)]
+    code = '\n'.join(lines)
+    source = f'<pre>{code}</pre>'
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'code_block'
+    assert block.text == code
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(block.text)
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert [chunk.sequence for chunk in chunks] == list(range(len(chunks)))
+    for previous, current in zip(chunks, chunks[1:], strict=False):
+        assert current.overlap_characters == 32
+        assert (
+            current.text[: current.overlap_characters]
+            == previous.text[-current.overlap_characters :]
+        )
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        for line in chunk.text.splitlines()[1:]:
+            assert line.startswith('    step_')
+        for locator in chunk.source_locators:
+            assert locator.block_start == block.sequence
+            assert locator.kind == 'code_block'
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[
+                locator.char_start - block.locator.char_start : locator.char_end
+                - block.locator.char_start
+            ]
+            assert recovered
+            assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+    assert any(fragment.startswith('    step_08') for fragment in recovered_fragments)
+
+
+def test_html_inline_image_alt_text_is_separated_from_adjacent_text() -> None:
+    source = (
+        '<p>before<img src="a.png" alt="ALT">after</p>'
+        '<p>before <img src="b.png" alt="  spaced   alt  "> after</p>'
+        '<table><tr><td>left<img src="c.png" alt="middle">right</td></tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'before ALT after',
+        'before spaced alt after',
+        'left middle right',
+    ]
+
+
+def test_html_table_cells_separate_block_boundaries_without_inline_padding() -> None:
+    source = (
+        '<h2>Fleet</h2><table><tr>'
+        '<td><p>first</p><p>second</p></td>'
+        '<td><div>block<strong>inline</strong>tail</div></td>'
+        '<td><p>one <em>two</em> three</p><ul><li>four</li><li>five</li></ul></td>'
+        '</tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Fleet'),
+        ('table_row', 'first second | blockinlinetail | one two three four five'),
+    ]
+    table_row = parsed.source_blocks[1]
+    assert table_row.section_path == ('Fleet',)
+    assert table_row.locator.table_index == 0
+    assert table_row.locator.row_index == 0
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_preserved_code_and_cell_text_locators_recover_chunk_fragments() -> None:
+    code_lines = '\n'.join(
+        ['def verify():', *(f'    step_{index:02d} = run_probe({index})' for index in range(12))]
+    )
+    source = (
+        '<h1>Verification</h1>'
+        '<p>before<img src="probe.png" alt="ALT marker">after</p>'
+        f'<pre>{code_lines}</pre>'
+        '<table><tr><td><p>first cell paragraph</p><p>second cell paragraph</p></td>'
+        '<td>left<img alt="cell alt">right</td></tr></table>'
+    )
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+
+    assert [block.block_type for block in blocks] == [
+        'heading',
+        'paragraph',
+        'code_block',
+        'table_row',
+    ]
+    assert blocks[1].text == 'before ALT marker after'
+    assert blocks[2].text == code_lines
+    assert blocks[3].text == ('first cell paragraph second cell paragraph | left cell alt right')
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[
+                locator.char_start - block.locator.char_start : locator.char_end
+                - block.locator.char_start
+            ]
+            assert recovered
+            if locator.kind != 'heading':
+                assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+
+    assert any('before ALT marker after' in fragment for fragment in recovered_fragments)
+    assert any('step_05' in fragment for fragment in recovered_fragments)
+    assert any('first cell paragraph' in fragment for fragment in recovered_fragments)
+    assert any('left cell alt right' in fragment for fragment in recovered_fragments)
+
+
 def test_html_table_rows_keep_column_names_and_empty_cell_positions() -> None:
     parsed = parse_text_document(
         'book.html',

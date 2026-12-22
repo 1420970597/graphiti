@@ -465,6 +465,47 @@ export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
 }
 
+export function resolveDatasetExportAvailability(preview) {
+  if (!preview) {
+    return {
+      canDownload: false,
+      title: '',
+      description: '请先对当前筛选运行服务端预检。',
+    }
+  }
+  const eligible = preview.eligible_sample_count
+  const invalid = preview.invalid_sample_count
+  if (!Number.isInteger(eligible) || !Number.isInteger(invalid) || eligible < 0 || invalid < 0) {
+    return {
+      canDownload: false,
+      title: '预检结果无效',
+      description: '服务端预检结果缺少有效的样本计数，无法确认并下载。请重新运行预检或调整筛选范围。',
+    }
+  }
+  if (eligible === 0) {
+    if (preview.matching_approved_sample_count === 0) {
+      return {
+        canDownload: false,
+        title: '缺少已批准样本',
+        description: '当前筛选范围内没有已批准样本，无法确认并下载。请先完成样本审核批准，或调整筛选范围。',
+      }
+    }
+    return {
+      canDownload: false,
+      title: '预检没有通过的样本',
+      description: '当前筛选没有通过预检的已批准样本，无法确认并下载。请先完成样本审核批准并修复未通过的预检问题，或调整筛选范围。',
+    }
+  }
+  if (invalid > 0) {
+    return {
+      canDownload: false,
+      title: '预检存在未通过样本',
+      description: '当前筛选的已批准样本中存在未通过预检的样本，无法确认并下载。请根据上方校验结果修复问题或调整筛选范围。',
+    }
+  }
+  return { canDownload: true, title: '', description: '' }
+}
+
 function describeJobStage(job) {
   if (JOB_STAGE_LABELS[job.stage]) return JOB_STAGE_LABELS[job.stage]
   if (job.stage) return job.stage
@@ -2419,8 +2460,9 @@ function App() {
       setExportState({ loading: false, error: '请先对当前筛选运行服务端预检。', fileName: '', schemaVersion: '' })
       return
     }
-    if (currentPreview.invalid_sample_count > 0 || currentPreview.eligible_sample_count === 0) {
-      setExportState({ loading: false, error: '当前预检结果存在无效样本或没有可导出的样本，请根据预检报告调整范围。', fileName: '', schemaVersion: '' })
+    const availability = resolveDatasetExportAvailability(currentPreview)
+    if (!availability.canDownload) {
+      setExportState({ loading: false, error: availability.description, fileName: '', schemaVersion: '' })
       return
     }
     const thinkBehavior = ['alpaca', 'sharegpt', 'llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat)
@@ -3563,6 +3605,7 @@ function App() {
     const approvedSamples = filterApprovedExportSamples(samples, request, documents)
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
+    const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
@@ -3600,7 +3643,8 @@ function App() {
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportPreview || currentExportPreview.invalid_sample_count > 0 || currentExportPreview.eligible_sample_count === 0} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
+          {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
+          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
         </form>}
       </section>
       <section className="panel page-panel">
@@ -3718,8 +3762,9 @@ function App() {
             <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
-            <div><dt>LLaMA-Factory SFT</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
-            <div><dt>LLaMA-Factory DPO</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
+            <div><dt>LLaMA-Factory SFT</dt><dd>当前版本 llamafactory.sft.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
+            <div><dt>LLaMA-Factory DPO</dt><dd>当前版本 llamafactory.dpo.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
+            <div><dt>LLaMA-Factory 历史 v1</dt><dd>旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。</dd></div>
           </dl>
         </section>
         <section className="manual-section">

@@ -170,6 +170,39 @@ def test_recursive_chunk_split_does_not_leave_a_tiny_prefix_before_long_text() -
     assert all(len(chunk.text) <= 4_000 for chunk in chunks)
 
 
+def test_split_source_block_preserves_code_indentation_at_split_boundaries() -> None:
+    text = '\n'.join(
+        ['def verify():', *(f'    step_{index:02d} = run_probe({index})' for index in range(12))]
+    )
+    block = DocumentSourceBlock(
+        block_id='book:html:0',
+        document_id='book',
+        block_type='code_block',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='code_block',
+            block_start=0,
+            block_end=0,
+            char_start=40,
+            char_end=40 + len(text),
+        ),
+    )
+
+    fragments = _split_source_block(block, max_characters=100)
+
+    assert len(fragments) > 1
+    for fragment, locator in fragments:
+        assert len(fragment) <= 100
+        assert locator.char_start is not None
+        assert locator.char_end is not None
+        start = locator.char_start - 40
+        end = locator.char_end - 40
+        assert text[start:end] == fragment
+    assert sum(fragment.startswith('    step_') for fragment, _ in fragments) > 1
+    assert all(not fragment.startswith('step_') for fragment, _ in fragments)
+
+
 def test_chunk_pages_preserves_document_scope_and_source_pages() -> None:
     scope = CorpusScope(corpus_id='corpus-a', group_id='graph-a', display_name='Corpus A')
     pages = [

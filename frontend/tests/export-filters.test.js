@@ -198,6 +198,23 @@ test('passes LLaMA-Factory ZIP formats through with labels and no status overrid
   assert.equal(mainSource.includes('data.json（标准 JSON 数组）'), false)
 })
 
+test('help manual pins current and legacy LLaMA-Factory package versions and files', () => {
+  const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+  const helpStart = mainSource.indexOf('function renderHelp()')
+  const helpEnd = mainSource.indexOf('const pageBody =', helpStart)
+  assert.notEqual(helpStart, -1)
+  assert.notEqual(helpEnd, -1)
+  const help = mainSource.slice(helpStart, helpEnd)
+  for (const fragment of [
+    '当前版本 llamafactory.sft.zip.v2。',
+    '当前版本 llamafactory.dpo.zip.v2。',
+    '旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。',
+  ]) {
+    assert.ok(help.includes(fragment))
+  }
+  assert.equal(help.includes('data.json（标准 JSON 数组）'), false)
+})
+
 test('rejects malformed scenario snapshot controls instead of widening the export', () => {
   assert.throws(() => buildDatasetExportRequest({
     format: 'alpaca', includeThink: true, taskId: '', sampleIds: [],

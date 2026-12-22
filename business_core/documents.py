@@ -17,6 +17,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -325,8 +326,11 @@ class DocumentSourceBlock(BaseModel):
 
     @field_validator('text')
     @classmethod
-    def normalize_block_text(cls, value: str) -> str:
-        return value.replace('\x00', '').strip()
+    def normalize_block_text(cls, value: str, info: ValidationInfo) -> str:
+        normalized = value.replace('\x00', '')
+        if info.data.get('block_type') == 'code_block' and normalized.strip():
+            return normalized
+        return normalized.strip()
 
 
 class DocumentChunk(BaseModel):
@@ -792,7 +796,10 @@ def _split_source_block(
         text, max_characters, min_characters, separators, short_separator_count
     ):
         raw_part = text[start:end]
-        leading = len(raw_part) - len(raw_part.lstrip())
+        preserve_indentation = (
+            block.block_type == 'code_block' or block.locator.kind == 'code_block'
+        )
+        leading = 0 if preserve_indentation else len(raw_part) - len(raw_part.lstrip())
         trailing = len(raw_part.rstrip())
         part_start = start + leading
         part_end = start + trailing

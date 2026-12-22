@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
+
+from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.models import (
+    DatasetTask,
+    ScenarioInstanceCreate,
+    ScenarioSnapshot,
+    ScenarioTemplateCreate,
+    TaskCreate,
+    TaskStatus,
+    TemplateStatus,
+)
+from graph_service.business.repository import (
+    BusinessRepository,
+    IdempotencyConflictError,
+    TemplateConflictError,
+)
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+TEMPLATE_CONFLICT_DETAIL = 'scenario template already exists'
+TASK_IDEMPOTENCY_CONFLICT_DETAIL = 'idempotency key has already been used with different task input'
+
+
+@pytest.fixture
+def repository():
+    value = BusinessRepository(':memory:')
+    yield value
+    value.close()
+
+
+@pytest_asyncio.fixture
+async def client(repository):
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
+        yield value
+    app.dependency_overrides.pop(get_business_repository, None)
+    app.dependency_overrides.pop(get_business_principal, None)
+
+
+def _published_snapshot(
+    repository: BusinessRepository, *, graph_scope: str = 'synthetic-scope'
+) -> ScenarioSnapshot:
+    template = repository.create_template(
+        ScenarioTemplateCreate(name='Synthetic scenario template')
+    )
+    repository.submit_template_for_review(
+        template.template_id, template.version, actor='synthetic-admin'
+    )
+    repository.review_template(
+        template.template_id,
+        template.version,
+        approved=True,
+        actor='synthetic-reviewer',
+    )
+    repository.set_template_status(
+        template.template_id,
+        template.version,
+        TemplateStatus.PUBLISHED,
+        actor='synthetic-admin',
+    )
+    return repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope=graph_scope,
+        )
+    )
+
+
+def _task_request(
+    snapshot: ScenarioSnapshot,
+    *,
+    idempotency_key: str | None = None,
+    task_type: str = 'synthetic_generation',
+) -> TaskCreate:
+    return TaskCreate(
+        task_type=task_type,
+        scenario_id=snapshot.scenario_id,
+        scenario_snapshot_version=snapshot.snapshot_version,
+        graph_scope=snapshot.graph_scope or 'synthetic-scope',
+        idempotency_key=idempotency_key,
+    )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_template_id_returns_fixed_409_and_connection_stays_usable(
+    client, repository
+):
+    template_id = uuid4()
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'template_id': str(template_id),
+            'name': 'Synthetic original template',
+        },
+    )
+    assert created.status_code == 201, created.text
+    secret = 'PRIVATE-DUPLICATE-TEMPLATE-MARKER'
+    duplicate = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'template_id': str(template_id),
+            'name': secret,
+            'description': f'{secret}-description',
+        },
+    )
+
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json() == {'detail': TEMPLATE_CONFLICT_DETAIL}
+    assert secret not in duplicate.text
+    assert repository._connection.in_transaction is False
+
+    with pytest.raises(TemplateConflictError, match='already exists'):
+        repository.create_template(
+            ScenarioTemplateCreate(template_id=template_id, name=f'{secret}-repository')
+        )
+    assert repository._connection.in_transaction is False
+
+    follow_up = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Synthetic follow-up template'},
+    )
+    assert follow_up.status_code == 201, follow_up.text
+    stored = repository.get_template(template_id)
+    assert stored is not None
+    assert stored.name == 'Synthetic original template'
+
+
+def test_unexpected_template_write_failure_rolls_back_without_conflict_mapping(repository):
+    template_id = UUID('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+    repository._connection.execute(
+        f"""
+        CREATE TRIGGER reject_synthetic_template_write
+        BEFORE INSERT ON scenario_templates
+        WHEN NEW.template_id = '{template_id}'
+        BEGIN
+            SELECT RAISE(ABORT, 'synthetic template insert failure');
+        END
+        """
+    )
+    repository._connection.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match='synthetic template insert failure') as error:
+        repository.create_template(
+            ScenarioTemplateCreate(template_id=template_id, name='Synthetic failure template')
+        )
+
+    assert not isinstance(error.value, TemplateConflictError)
+    assert repository._connection.in_transaction is False
+    assert repository.get_template(template_id) is None
+    follow_up = repository.create_template(ScenarioTemplateCreate(name='Synthetic follow-up'))
+    assert follow_up.name == 'Synthetic follow-up'
+
+
+def test_concurrent_duplicate_template_ids_produce_one_conflict(tmp_path):
+    database_path = str(tmp_path / 'synthetic-concurrent-templates.db')
+    template_id = uuid4()
+
+    worker_count = 4
+    repositories = [BusinessRepository(database_path) for _ in range(worker_count)]
+    try:
+        barrier = threading.Barrier(worker_count)
+
+        def create_template(index: int, repository: BusinessRepository) -> object:
+            barrier.wait(timeout=15)
+            try:
+                return repository.create_template(
+                    ScenarioTemplateCreate(
+                        template_id=template_id,
+                        name=f'Synthetic duplicate {index}',
+                    )
+                )
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(create_template, index, repositories[index])
+                for index in range(worker_count)
+            ]
+            outcomes = [future.result(timeout=30) for future in futures]
+
+        unexpected = [
+            outcome
+            for outcome in outcomes
+            if isinstance(outcome, Exception) and not isinstance(outcome, TemplateConflictError)
+        ]
+        conflicts = [outcome for outcome in outcomes if isinstance(outcome, TemplateConflictError)]
+        assert unexpected == []
+        assert len(conflicts) == worker_count - 1
+        assert all(repository._connection.in_transaction is False for repository in repositories)
+        rows = (
+            repositories[0]
+            ._connection.execute(
+                'SELECT template_id FROM scenario_templates WHERE template_id = ?',
+                (str(template_id),),
+            )
+            .fetchall()
+        )
+        assert len(rows) == 1
+        for index, repository in enumerate(repositories):
+            follow_up = repository.create_template(
+                ScenarioTemplateCreate(name=f'Synthetic template follow-up {index}')
+            )
+            assert follow_up.name == f'Synthetic template follow-up {index}'
+    finally:
+        for repository in repositories:
+            repository.close()
+
+
+@pytest.mark.asyncio
+async def test_task_idempotency_validation_preserves_semantics_and_historical_reads(
+    client, repository
+):
+    snapshot = _published_snapshot(repository)
+    base_payload: dict[str, Any] = {
+        'task_type': 'synthetic_generation',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': snapshot.snapshot_version,
+        'graph_scope': snapshot.graph_scope,
+    }
+
+    for blank_key in ('', '   ', '\t\n'):
+        response = await client.post(
+            '/api/v1/tasks', json={**base_payload, 'idempotency_key': blank_key}
+        )
+        assert response.status_code == 422, response.text
+        assert 'idempotency_key' in response.text
+        with pytest.raises(ValidationError):
+            TaskCreate(**base_payload, idempotency_key=blank_key)
+    assert repository.list_tasks() == []
+
+    overlong = await client.post(
+        '/api/v1/tasks', json={**base_payload, 'idempotency_key': 'k' * 201}
+    )
+    assert overlong.status_code == 422, overlong.text
+    assert repository._connection.in_transaction is False
+
+    bypassed_blank = _task_request(snapshot).model_copy(update={'idempotency_key': '   '})
+    with pytest.raises(ValueError, match='idempotency_key'):
+        repository.create_task(bypassed_blank)
+    assert repository._connection.in_transaction is False
+    assert repository.list_tasks() == []
+
+    absent_one = await client.post('/api/v1/tasks', json=base_payload)
+    absent_two = await client.post('/api/v1/tasks', json={**base_payload, 'idempotency_key': None})
+    assert absent_one.status_code == 201, absent_one.text
+    assert absent_two.status_code == 201, absent_two.text
+    assert absent_one.json()['idempotency_key'] is None
+    assert absent_two.json()['idempotency_key'] is None
+    assert absent_one.json()['task_id'] != absent_two.json()['task_id']
+
+    boundary_key = 'k' * 200
+    first = await client.post(
+        '/api/v1/tasks', json={**base_payload, 'idempotency_key': boundary_key}
+    )
+    replay = await client.post(
+        '/api/v1/tasks', json={**base_payload, 'idempotency_key': boundary_key}
+    )
+    assert first.status_code == 201, first.text
+    assert replay.status_code == 201, replay.text
+    assert replay.json()['task_id'] == first.json()['task_id']
+    assert first.json()['idempotency_key'] == boundary_key
+
+    spaced_key = '  synthetic-spaced-key  '
+    spaced = await client.post(
+        '/api/v1/tasks', json={**base_payload, 'idempotency_key': spaced_key}
+    )
+    assert spaced.status_code == 201, spaced.text
+    assert spaced.json()['idempotency_key'] == spaced_key
+
+    marker = 'PRIVATE-TASK-INPUT-MARKER'
+    conflict = await client.post(
+        '/api/v1/tasks',
+        json={**base_payload, 'idempotency_key': boundary_key, 'task_type': marker},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json() == {'detail': TASK_IDEMPOTENCY_CONFLICT_DETAIL}
+    assert marker not in conflict.text
+    assert repository._connection.in_transaction is False
+
+    follow_up = await client.post(
+        '/api/v1/tasks', json={**base_payload, 'idempotency_key': 'synthetic-follow-up'}
+    )
+    assert follow_up.status_code == 201, follow_up.text
+    assert follow_up.json()['idempotency_key'] == 'synthetic-follow-up'
+
+    timestamp = snapshot.created_at.isoformat()
+    historical_ids = [uuid4(), uuid4()]
+    for historical_id, historical_key in zip(historical_ids, ('', '   '), strict=True):
+        repository._connection.execute(
+            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(historical_id),
+                'synthetic_historical',
+                str(snapshot.scenario_id),
+                snapshot.snapshot_version,
+                snapshot.graph_scope,
+                TaskStatus.QUEUED.value,
+                0,
+                None,
+                historical_key,
+                timestamp,
+                timestamp,
+            ),
+        )
+    repository._connection.commit()
+
+    for historical_id, historical_key in zip(historical_ids, ('', '   '), strict=True):
+        read = await client.get(f'/api/v1/tasks/{historical_id}')
+        assert read.status_code == 200, read.text
+        assert read.json()['idempotency_key'] == historical_key
+        stored = repository.get_task(historical_id)
+        assert stored is not None
+        assert stored.idempotency_key == historical_key
+    listed = await client.get('/api/v1/tasks')
+    assert listed.status_code == 200, listed.text
+    listed_keys = {item['task_id']: item['idempotency_key'] for item in listed.json()}
+    assert listed_keys[str(historical_ids[0])] == ''
+    assert listed_keys[str(historical_ids[1])] == '   '
+
+
+def test_task_snapshot_and_scope_guard_failures_roll_back_transaction(repository):
+    snapshot = _published_snapshot(repository, graph_scope='scope-a')
+    mismatched = TaskCreate(
+        task_type='synthetic_generation',
+        scenario_id=snapshot.scenario_id,
+        scenario_snapshot_version=snapshot.snapshot_version,
+        graph_scope='scope-b',
+    )
+    with pytest.raises(ValueError, match='does not match'):
+        repository.create_task(mismatched)
+    assert repository._connection.in_transaction is False
+
+    missing = TaskCreate(
+        task_type='synthetic_generation',
+        scenario_id=uuid4(),
+        scenario_snapshot_version=1,
+        graph_scope='scope-a',
+    )
+    with pytest.raises(ValueError, match='snapshot not found'):
+        repository.create_task(missing)
+    assert repository._connection.in_transaction is False
+
+    valid = repository.create_task(mismatched.model_copy(update={'graph_scope': 'scope-a'}))
+    assert valid.graph_scope == 'scope-a'
+    assert repository._connection.in_transaction is False
+
+
+def test_unexpected_task_write_failure_rolls_back_without_conflict_mapping(repository):
+    snapshot = _published_snapshot(repository)
+    failure_key = 'synthetic-task-trigger-failure'
+    repository._connection.execute(
+        f"""
+        CREATE TRIGGER reject_synthetic_task_write
+        BEFORE INSERT ON dataset_tasks
+        WHEN NEW.idempotency_key = '{failure_key}'
+        BEGIN
+            SELECT RAISE(ABORT, 'synthetic task insert failure');
+        END
+        """
+    )
+    repository._connection.commit()
+
+    request = _task_request(snapshot, idempotency_key=failure_key)
+    with pytest.raises(sqlite3.IntegrityError, match='synthetic task insert failure') as error:
+        repository.create_task(request)
+
+    assert not isinstance(error.value, IdempotencyConflictError)
+    assert repository._connection.in_transaction is False
+    assert repository.list_tasks() == []
+    follow_up = repository.create_task(
+        request.model_copy(update={'idempotency_key': 'synthetic-task-follow-up'})
+    )
+    assert follow_up.idempotency_key == 'synthetic-task-follow-up'
+
+
+def test_concurrent_same_and_different_task_replays_are_atomic(tmp_path):
+    database_path = str(tmp_path / 'synthetic-concurrent-tasks.db')
+    setup = BusinessRepository(database_path)
+    try:
+        snapshot = _published_snapshot(setup, graph_scope='scope-race')
+    finally:
+        setup.close()
+
+    worker_count = 4
+    repositories = [BusinessRepository(database_path) for _ in range(worker_count)]
+    try:
+        barrier = threading.Barrier(worker_count)
+        shared = _task_request(snapshot, idempotency_key='synthetic-race-key')
+        conflicting = shared.model_copy(update={'task_type': 'answer_generation'})
+
+        def create_task(index: int, repository: BusinessRepository) -> DatasetTask | Exception:
+            barrier.wait(timeout=15)
+            try:
+                request = shared if index % 2 == 0 else conflicting
+                return repository.create_task(request)
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(create_task, index, repositories[index])
+                for index in range(worker_count)
+            ]
+            outcomes = [future.result(timeout=30) for future in futures]
+
+        unexpected = [
+            outcome
+            for outcome in outcomes
+            if isinstance(outcome, Exception) and not isinstance(outcome, IdempotencyConflictError)
+        ]
+        successes = [outcome for outcome in outcomes if isinstance(outcome, DatasetTask)]
+        conflicts = [
+            outcome for outcome in outcomes if isinstance(outcome, IdempotencyConflictError)
+        ]
+        assert unexpected == []
+        assert len(successes) == 2
+        assert len(conflicts) == 2
+        assert len({task.task_id for task in successes}) == 1
+        assert len({task.task_type for task in successes}) == 1
+        assert all(repository._connection.in_transaction is False for repository in repositories)
+        rows = (
+            repositories[0]
+            ._connection.execute(
+                'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
+                ('synthetic-race-key',),
+            )
+            .fetchall()
+        )
+        assert len(rows) == 1
+        for index, repository in enumerate(repositories):
+            follow_up = repository.create_task(
+                shared.model_copy(update={'idempotency_key': f'synthetic-follow-up-{index}'})
+            )
+            assert follow_up.idempotency_key == f'synthetic-follow-up-{index}'
+    finally:
+        for repository in repositories:
+            repository.close()
