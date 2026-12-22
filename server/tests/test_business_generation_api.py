@@ -31,7 +31,10 @@ from pydantic import ValidationError
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store
+from graph_service.business.documents_router import (
+    get_document_store,
+    get_model_call_admission,
+)
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
     SCENARIO_FIELD_EXCERPT_LIMIT,
@@ -70,6 +73,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
+from graph_service.business.model_admission import ModelCallAdmission
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -5430,3 +5434,301 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
         assert downloaded.content == response.content
         assert downloaded.headers['content-type'] == 'application/zip'
         assert downloaded.headers['content-disposition'] == 'attachment; filename="dataset.zip"'
+
+
+def _admission_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name='test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://llm.example/v1',
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=100,
+        business_model_call_actor_window_seconds=60,
+    )
+
+
+def _scoring_request(version: str = 'rubric-v2') -> dict[str, Any]:
+    return {
+        'rubric': {
+            'version': version,
+            'dimensions': {'evidence': 'evidence fidelity', 'format': 'format compliance'},
+            'weights': {'evidence': 0.75, 'format': 0.25},
+        },
+        'candidates': [
+            {'completion_id': 'candidate-a', 'answer': '候选答案甲'},
+            {'completion_id': 'candidate-b', 'answer': '候选答案乙'},
+        ],
+    }
+
+
+def _scorable_sample(app_state) -> DatasetSample:
+    business_repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    save_supported_reviews_for_sample(business_repository, sample)
+    samples.create_many([sample])
+    return sample
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_bounds_actor_concurrency(client, app_state, api_app, monkeypatch):
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            started.set()
+            await release.wait()
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: BlockingGenerator()
+    )
+    first = asyncio.create_task(
+        client.post(f'/api/v1/samples/{sample.sample_id}/score', json=_scoring_request())
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/samples/{sample.sample_id}/score', json=_scoring_request()),
+            timeout=2,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=5)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    assert int(second.headers['Retry-After']) >= 1
+    assert 'llm.example' not in second.text
+    assert 'test-key' not in second.text
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_idempotency_replays_recorded_score(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, _, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-1'}
+
+    first = await client.post(url, json=_scoring_request(), headers=headers)
+    second = await client.post(url, json=_scoring_request(), headers=headers)
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json() == second.json()
+    assert calls == 2
+    assert first.json()['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_idempotency_conflicts_and_stale_replays(
+    client, app_state, api_app, monkeypatch
+):
+    samples = app_state[1]
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-stale'}
+    first = await client.post(url, json=_scoring_request(), headers=headers)
+    assert first.status_code == 200, first.text
+
+    conflict = await client.post(url, json=_scoring_request(version='rubric-v3'), headers=headers)
+    assert conflict.status_code == 409
+    assert conflict.json()['detail'] == ('idempotency key is already bound to a different request')
+
+    samples.update_review(
+        sample.model_copy(update={'metadata': {**sample.metadata, 'review_note': 'changed'}})
+    )
+    stale = await client.post(url, json=_scoring_request(), headers=headers)
+    assert stale.status_code == 409
+    assert stale.json()['detail'] == (
+        'the resource changed after the original request; use a new idempotency key'
+    )
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_partial_audit_failure_leaves_no_replay(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, samples, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    original_record_audit = business_repository.record_audit
+    fail_once = {'value': True}
+
+    def fail_audit_once(**kwargs):
+        original_record_audit(**kwargs)
+        if fail_once['value']:
+            fail_once['value'] = False
+            raise RuntimeError('audit store unavailable')
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    monkeypatch.setattr(business_repository, 'record_audit', fail_audit_once)
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-partial'}
+
+    failed = await client.post(url, json=_scoring_request(), headers=headers)
+    assert failed.status_code == 502
+    assert calls == 2
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.rubric is None
+
+    retried = await client.post(url, json=_scoring_request(), headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert calls == 4
+    assert retried.json()['rubric']['version'] == 'rubric-v2'
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_renews_lease_while_model_runs(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, _, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            started.set()
+            await release.wait()
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setitem(
+        api_app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            business_repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: BlockingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    first = asyncio.create_task(client.post(url, json=_scoring_request()))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        # The lease is one second; the running score must renew it.
+        await asyncio.sleep(1.6)
+        second = await asyncio.wait_for(client.post(url, json=_scoring_request()), timeout=5)
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_stale_completion_rolls_back(client, app_state, api_app, monkeypatch):
+    business_repository, samples, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    instances = {'count': 0}
+
+    class ControlledGenerator:
+        def __init__(self) -> None:
+            instances['count'] += 1
+            self.index = instances['count']
+
+        async def __call__(self, _prompt: str) -> str:
+            if self.index == 1:
+                started.set()
+                await release.wait()
+                return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+            raise RuntimeError('upstream model failed')
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setitem(
+        api_app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            business_repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: ControlledGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-stale'}
+    first = asyncio.create_task(client.post(url, json=_scoring_request(), headers=headers))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    # Simulate the lease being declared lost while the score is still running.
+    business_repository._connection.execute(
+        "UPDATE business_model_call_admissions SET status = 'expired'"
+    )
+    business_repository._connection.commit()
+    # The retry reclaims the lease and then fails without persisting a sample.
+    second = await client.post(url, json=_scoring_request(), headers=headers)
+    assert second.status_code == 502, second.text
+
+    release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    # The stale score must not commit a sample or a replay receipt.
+    assert first_response.status_code == 409, first_response.text
+    stored = samples.get(sample.sample_id)
+    assert stored is not None
+    assert stored.rubric is None

@@ -35,6 +35,7 @@ PURE_BUSINESS_MODULES = (
     'request_limits',
     'identity',
     'exports',
+    'export_limits',
     'generation',
     'graph_corrections',
     'graph_extraction_profiles',
@@ -47,6 +48,7 @@ PURE_BUSINESS_MODULES = (
     'embedding',
     'page_enrichment',
     'provider_config',
+    'model_admission',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',

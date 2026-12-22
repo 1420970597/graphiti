@@ -44,6 +44,10 @@ BUSINESS_WORKER_CONCURRENCY=7
 BUSINESS_PAGE_ENRICHMENT_CONCURRENCY=3
 BUSINESS_JOB_ACTIVE_LIMIT=9
 BUSINESS_JOB_ACTOR_ACTIVE_LIMIT=4
+BUSINESS_MODEL_CALL_CONCURRENCY=5
+BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY=2
+BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT=11
+BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS=120
 BUSINESS_CODE_VERSION=ci-placeholder
 BUSINESS_WEB_PORT=8080
 EOF
@@ -65,6 +69,10 @@ count_config "$work/business.json" 1 '"BUSINESS_WORKER_CONCURRENCY": "7"'
 count_config "$work/business.json" 1 '"BUSINESS_PAGE_ENRICHMENT_CONCURRENCY": "3"'
 count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTIVE_LIMIT": "9"'
 count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTOR_ACTIVE_LIMIT": "4"'
+count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_CONCURRENCY": "5"'
+count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY": "2"'
+count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT": "11"'
+count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS": "120"'
 count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
 count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
 # API and worker keep sharing one backend image and one persistent /data volume.
@@ -96,6 +104,10 @@ count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
 # The tracked example is intentionally incomplete: secrets and first-run admin
 # inputs stay empty, so an unedited copy must fail closed with a fixed message.
 grep -q '^BUSINESS_WORKER_CONCURRENCY=4$' .env.business.example
+grep -q '^BUSINESS_MODEL_CALL_CONCURRENCY=4$' .env.business.example
+grep -q '^BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY=1$' .env.business.example
+grep -q '^BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT=30$' .env.business.example
+grep -q '^BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS=900$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_WINDOW=4$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_STATE_PATH=$' .env.business.example
 grep -q '^NEO4J_PASSWORD=$' .env.business.example

@@ -345,6 +345,18 @@ test('export preflight localizes known warnings and sample issues without exposi
     formatExportPreviewWarning({ code: 'THINK_FIELD_OMITTED', message: URL_MARKER }),
     '当前输出设置会省略该样本的 think 字段。',
   )
+  assert.match(
+    formatExportPreviewWarning(
+      'The estimated artifact exceeds the export byte limit (1024); narrow the filters or choose a smaller format.',
+    ),
+    /容器格式/,
+  )
+  assert.match(
+    formatExportPreviewWarning(
+      'The estimated artifact exceeds the export byte limit (1024); narrow the filters or choose a smaller format.',
+    ),
+    /实际导出会重新测量/,
+  )
   const codedIssue = formatExportSampleIssue({
     sample_id: 'sample-coded',
     error_codes: ['DISABLED_SOURCE_DOCUMENT'],

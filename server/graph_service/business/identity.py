@@ -93,6 +93,7 @@ _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS business_sessions (
         token_hash TEXT PRIMARY KEY,
+        session_id TEXT,
         user_id TEXT NOT NULL REFERENCES business_users(user_id),
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
@@ -193,13 +194,51 @@ class BusinessAuditPersistenceError(RuntimeError):
     """Raised when a required business audit event cannot be persisted."""
 
 
+class BusinessSessionInvalidError(RuntimeError):
+    """The caller's own session ended before a queued self-service write ran.
+
+    The request dependency validates the bearer token on the event loop, but
+    the write then runs on the threadpool. A concurrent logout, account
+    deactivation, eviction or expiry can invalidate the session in between, so
+    each self-service write re-checks it inside its own SQLite transaction.
+    """
+
+
+class BusinessPasswordPolicyError(ValueError):
+    """A self-service password was rejected by the fixed password policy.
+
+    Messages are fixed text and never embed the rejected value or a codec
+    error, so the API can return them without echoing credentials.
+    """
+
+
 class BusinessUserStore:
-    """Persistent account and revocable bearer-session storage."""
+    """Persistent account and revocable bearer-session storage.
+
+    Each account has at most ``_MAX_ACTIVE_SESSIONS_PER_USER`` usable sessions.
+    A successful login inserts its session and revokes the oldest active
+    sessions (ordered by ``created_at``, then ``token_hash``) in the same
+    ``BEGIN IMMEDIATE`` transaction, so concurrent logins serialize and can
+    never exceed the cap. Expired or revoked rows do not consume capacity and
+    the session that was just issued is never evicted. Self-service session
+    revocation may end the caller's own current session; a self-service
+    password change keeps the caller's current session and revokes their other
+    active sessions.
+
+    The cap is enforced at issuance, not by a startup sweep: an account that
+    already has more usable sessions than the cap (for example legacy data
+    created before the bound) keeps them until its next successful login,
+    which trims the excess to the cap inside the same transaction. Each
+    self-service write also re-checks the caller's session inside its write
+    transaction, because the request dependency's check can be stale by the
+    time the queued threadpool work runs.
+    """
 
     _SCRYPT_N = 2**14
     _SCRYPT_R = 8
     _SCRYPT_P = 1
     _SCRYPT_LENGTH = 64
+    _MAX_ACTIVE_SESSIONS_PER_USER: int = 10
     _LOGIN_WINDOW = timedelta(minutes=15)
     _LOGIN_USER_IP_LIMIT: int = 10
     _LOGIN_IP_LIMIT: int = 30
@@ -262,6 +301,7 @@ class BusinessUserStore:
                 for statement in _SCHEMA_STATEMENTS:
                     self._connection.execute(statement)
                 self._migrate_username_keys()
+                self._migrate_session_ids()
                 login_attempt_columns = {
                     row['name']
                     for row in self._connection.execute(
@@ -305,6 +345,29 @@ class BusinessUserStore:
                 (key if key and key_counts[key] == 1 else None, user_id)
                 for user_id, key in keys.items()
             ],
+        )
+
+    def _migrate_session_ids(self) -> None:
+        """Add the opaque public session id to an existing session table.
+
+        Legacy rows receive a random id once; the id is a descriptor, not a
+        credential, and the bearer token hash is never exposed. Runs inside the
+        schema transaction so concurrent initializers serialize.
+        """
+
+        session_columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_sessions)').fetchall()
+        }
+        if 'session_id' not in session_columns:
+            self._connection.execute('ALTER TABLE business_sessions ADD COLUMN session_id TEXT')
+        self._connection.execute(
+            'UPDATE business_sessions SET session_id = lower(hex(randomblob(16))) '
+            "WHERE session_id IS NULL OR session_id = ''"
+        )
+        self._connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS business_sessions_session_id '
+            'ON business_sessions(session_id)'
         )
 
     def _migrate_legacy_login_attempts(self) -> None:
@@ -725,6 +788,7 @@ class BusinessUserStore:
         if row is None or not row['is_active'] or not valid_password:
             return None
         token = secrets.token_urlsafe(48)
+        token_hash = self._token_hash(token)
         created_at = datetime.now(UTC)
         expires_at = created_at + timedelta(seconds=ttl_seconds)
         with self._lock:
@@ -742,14 +806,21 @@ class BusinessUserStore:
                     self._connection.rollback()
                     return None
                 self._connection.execute(
-                    'INSERT INTO business_sessions (token_hash, user_id, created_at, expires_at) '
-                    'VALUES (?, ?, ?, ?)',
+                    'INSERT INTO business_sessions '
+                    '(token_hash, session_id, user_id, created_at, expires_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
                     (
-                        self._token_hash(token),
+                        token_hash,
+                        uuid4().hex,
                         row['user_id'],
                         created_at.isoformat(),
                         expires_at.isoformat(),
                     ),
+                )
+                self._enforce_session_cap(
+                    row['user_id'],
+                    keep_token_hash=token_hash,
+                    now_text=created_at.isoformat(),
                 )
                 if audit_callback is not None:
                     audit_callback(self._user_from_row(current))
@@ -758,6 +829,38 @@ class BusinessUserStore:
                 self._connection.rollback()
                 raise
         return token, expires_at
+
+    def _enforce_session_cap(self, user_id: str, *, keep_token_hash: str, now_text: str) -> int:
+        """Revoke oldest active sessions beyond the per-account cap.
+
+        Runs inside the caller's write transaction. Only usable sessions
+        (not revoked and not expired) count, the newly issued session is never
+        a candidate, and ties on ``created_at`` break on ``token_hash`` so the
+        survivor set is deterministic. The excess rows are selected and
+        revoked in one set-based statement that projects only ``token_hash``,
+        so an account with many legacy sessions is bounded by the database
+        instead of materializing every active row in Python. Returns the
+        number of revoked sessions.
+        """
+
+        cursor = self._connection.execute(
+            'UPDATE business_sessions SET revoked_at = ? '
+            'WHERE token_hash IN ('
+            'SELECT token_hash FROM business_sessions '
+            'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
+            'AND token_hash != ? '
+            'ORDER BY created_at DESC, token_hash DESC '
+            'LIMIT -1 OFFSET ?'
+            ')',
+            (
+                now_text,
+                user_id,
+                now_text,
+                keep_token_hash,
+                self._MAX_ACTIVE_SESSIONS_PER_USER - 1,
+            ),
+        )
+        return cursor.rowcount
 
     @staticmethod
     def _login_bucket_hash(kind: str, value: str) -> str:
@@ -908,3 +1011,200 @@ class BusinessUserStore:
             )
             self._connection.commit()
         return cursor.rowcount == 1
+
+    def _require_own_session(self, user_id: str, current_token: str | None, now_text: str) -> None:
+        """Re-check that the caller's session is still usable.
+
+        Runs inside the caller's write transaction: the session must belong to
+        the same active account, be unexpired and not revoked. A concurrent
+        logout, admin deactivation, eviction or expiry therefore aborts the
+        queued write instead of applying it on an old authorization snapshot.
+        """
+
+        if not current_token:
+            raise BusinessSessionInvalidError('business session is invalid or expired')
+        row = self._connection.execute(
+            'SELECT 1 FROM business_sessions s '
+            'JOIN business_users u ON u.user_id = s.user_id '
+            'WHERE s.token_hash = ? AND s.user_id = ? AND s.revoked_at IS NULL '
+            'AND s.expires_at > ? AND u.is_active = 1',
+            (self._token_hash(current_token), user_id, now_text),
+        ).fetchone()
+        if row is None:
+            raise BusinessSessionInvalidError('business session is invalid or expired')
+
+    def list_own_sessions(
+        self, user_id: str, *, current_token: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List the caller's usable sessions without exposing credentials.
+
+        Descriptors contain only the opaque session id, timestamps and whether
+        the row belongs to the presented token. Bearer tokens and token hashes
+        never leave the store.
+        """
+
+        current_hash = self._token_hash(current_token) if current_token else None
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT session_id, token_hash, created_at, expires_at '
+                'FROM business_sessions '
+                'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
+                'AND session_id IS NOT NULL '
+                'ORDER BY created_at DESC, session_id DESC',
+                (user_id, datetime.now(UTC).isoformat()),
+            ).fetchall()
+        return [
+            {
+                'session_id': row['session_id'],
+                'created_at': row['created_at'],
+                'expires_at': row['expires_at'],
+                'current': current_hash is not None
+                and hmac.compare_digest(row['token_hash'], current_hash),
+            }
+            for row in rows
+        ]
+
+    def revoke_own_session(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        current_token: str | None = None,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Revoke one session owned by ``user_id``.
+
+        Returns ``None`` when the caller has no such session, so the API can
+        answer 404 without revealing other accounts' sessions. Otherwise
+        returns the revoked descriptor with its ``current`` flag; revoking the
+        current session ends it immediately.
+        """
+
+        current_hash = self._token_hash(current_token) if current_token else None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                now_text = datetime.now(UTC).isoformat()
+                self._require_own_session(user_id, current_token, now_text)
+                row = self._connection.execute(
+                    'SELECT token_hash FROM business_sessions '
+                    'WHERE session_id = ? AND user_id = ? AND revoked_at IS NULL',
+                    (session_id, user_id),
+                ).fetchone()
+                if row is None:
+                    self._connection.rollback()
+                    return None
+                was_current = current_hash is not None and hmac.compare_digest(
+                    row['token_hash'], current_hash
+                )
+                self._connection.execute(
+                    'UPDATE business_sessions SET revoked_at = ? '
+                    'WHERE session_id = ? AND user_id = ? AND revoked_at IS NULL',
+                    (now_text, session_id, user_id),
+                )
+                result = {'session_id': session_id, 'current': was_current}
+                if audit_callback is not None:
+                    audit_callback(result)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return result
+
+    def revoke_other_sessions(
+        self,
+        user_id: str,
+        *,
+        current_token: str,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> int:
+        """Revoke every usable session of ``user_id`` except the current one."""
+
+        current_hash = self._token_hash(current_token)
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                now_text = datetime.now(UTC).isoformat()
+                self._require_own_session(user_id, current_token, now_text)
+                cursor = self._connection.execute(
+                    'UPDATE business_sessions SET revoked_at = ? '
+                    'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
+                    'AND token_hash != ?',
+                    (now_text, user_id, now_text, current_hash),
+                )
+                revoked = cursor.rowcount
+                if audit_callback is not None:
+                    audit_callback({'revoked': revoked})
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return revoked
+
+    def change_own_password(
+        self,
+        user_id: str,
+        *,
+        current_password: str,
+        new_password: str,
+        current_token: str,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> bool:
+        """Verify the existing password, replace it and revoke other sessions.
+
+        Password verification happens outside the write lock; the transaction
+        then re-checks that the verified hash is still current before writing,
+        so a concurrent reset cannot be overwritten. Returns ``False`` when the
+        current password is invalid or the account changed concurrently.
+        """
+
+        if not 12 <= len(new_password) <= 1024:
+            raise BusinessPasswordPolicyError('password must be between 12 and 1024 characters')
+        with self._lock:
+            row = self._connection.execute(
+                'SELECT * FROM business_users WHERE user_id = ?', (user_id,)
+            ).fetchone()
+        if row is None or not self._verify_password(current_password, row['password_hash']):
+            return False
+        try:
+            new_hash = self._password_hash(new_password)
+        except UnicodeError:
+            # A lone surrogate cannot be encoded; the codec message contains
+            # the offending text, so replace it with fixed policy text.
+            raise BusinessPasswordPolicyError(
+                'password must contain only valid Unicode text'
+            ) from None
+        current_hash = self._token_hash(current_token)
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                current = self._connection.execute(
+                    'SELECT * FROM business_users WHERE user_id = ?', (user_id,)
+                ).fetchone()
+                if current is None or not hmac.compare_digest(
+                    current['password_hash'], row['password_hash']
+                ):
+                    # A concurrent reset wins: report the ordinary CAS failure
+                    # without writing. A reset also revokes sessions, so the
+                    # session re-check below only guards a real update.
+                    self._connection.rollback()
+                    return False
+                now_text = datetime.now(UTC).isoformat()
+                self._require_own_session(user_id, current_token, now_text)
+                self._connection.execute(
+                    'UPDATE business_users SET password_hash = ?, updated_at = ? WHERE user_id = ?',
+                    (new_hash, now_text, user_id),
+                )
+                self._connection.execute(
+                    'UPDATE business_sessions SET revoked_at = ? '
+                    'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
+                    'AND token_hash != ?',
+                    (now_text, user_id, now_text, current_hash),
+                )
+                if audit_callback is not None:
+                    audit_callback(self._user_from_row(current))
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return True

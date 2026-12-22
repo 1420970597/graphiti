@@ -13,7 +13,13 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
-from graph_service.business.auth_router import router as auth_router
+from graph_service.business.auth_router import (
+    INVALID_PASSWORD_CHANGE_DETAIL,
+    PASSWORD_CHANGE_PATH,
+)
+from graph_service.business.auth_router import (
+    router as auth_router,
+)
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
@@ -120,8 +126,19 @@ async def bounded_business_validation_error(
     request-size limits that would echo the payload back and can make the 422
     itself unserializable, so those entries keep only their bounded metadata.
     Every other validation error keeps FastAPI's default shape.
+
+    The password-change route is the exception: its body is a credential, so
+    every rejected shape (missing or extra fields, wrong types, invalid
+    Unicode, undecodable JSON) gets one fixed message. Pydantic's ``loc``,
+    ``input`` and ``ctx`` are never read for it - a lone surrogate in ``input``
+    would otherwise crash the default response encoder.
     """
 
+    if request.method == 'POST' and request.url.path == PASSWORD_CHANGE_PATH:
+        return JSONResponse(
+            status_code=422,
+            content={'detail': INVALID_PASSWORD_CHANGE_DETAIL},
+        )
     errors = exc.errors()
     if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):
         return await request_validation_exception_handler(request, exc)

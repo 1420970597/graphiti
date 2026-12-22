@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     business_page_enrichment_concurrency: int = Field(default=2, ge=1, le=4)
     business_job_active_limit: int = Field(default=200, ge=1)
     business_job_actor_active_limit: int = Field(default=50, ge=1)
+    business_model_call_concurrency: int = Field(default=4, ge=1, le=16)
+    business_model_call_actor_concurrency: int = Field(default=1, ge=1, le=4)
+    business_model_call_actor_window_limit: int = Field(default=30, ge=1)
+    # The receipt window is one day, so a longer rolling window would be trimmed early.
+    business_model_call_actor_window_seconds: int = Field(default=900, ge=1, le=86400)
 
     @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
     @classmethod

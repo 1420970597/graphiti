@@ -141,6 +141,47 @@ test('only enables download for integer eligible > 0 and integer invalid === 0',
   assert.match(noPreview.description, /运行服务端预检/)
 })
 
+test('blocks truncated selections and only exact oversized artifact estimates', () => {
+  const truncated = resolveDatasetExportAvailability(preview({
+    selection_truncated: true,
+    sample_limit: 2,
+  }))
+  assert.equal(truncated.canDownload, false)
+  assert.match(truncated.title, /样本/)
+  assert.match(truncated.description, /2/)
+
+  const exactOversized = resolveDatasetExportAvailability(preview({
+    artifact_estimate_exceeds_limit: true,
+    artifact_estimate_kind: 'jsonl_exact',
+    artifact_byte_limit: 1024,
+  }))
+  assert.equal(exactOversized.canDownload, false)
+  assert.match(exactOversized.title, /产物/)
+  assert.match(exactOversized.description, /1024/)
+
+  const legacyOversized = resolveDatasetExportAvailability(preview({
+    artifact_estimate_exceeds_limit: true,
+    artifact_byte_limit: 1024,
+  }))
+  assert.equal(legacyOversized.canDownload, false)
+
+  const approximateOversized = resolveDatasetExportAvailability(preview({
+    artifact_estimate_exceeds_limit: true,
+    artifact_estimate_kind: 'container_approximation',
+    artifact_byte_limit: 1024,
+  }))
+  assert.equal(approximateOversized.canDownload, true)
+  assert.equal(approximateOversized.title, '')
+
+  const approximateButInvalid = resolveDatasetExportAvailability(preview({
+    artifact_estimate_exceeds_limit: true,
+    artifact_estimate_kind: 'container_approximation',
+    invalid_sample_count: 1,
+  }))
+  assert.equal(approximateButInvalid.canDownload, false)
+  assert.equal(approximateButInvalid.title, '预检存在未通过样本')
+})
+
 test('guards matching preview before confirm and checks session epoch before download', () => {
   const handlerStart = mainSource.indexOf('async function exportDataset(event)')
   const handlerEnd = mainSource.indexOf('async function previewDatasetExport()', handlerStart)
