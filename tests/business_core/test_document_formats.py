@@ -1529,6 +1529,468 @@ Late paragraph.
     assert [block.locator.row_index for block in table_rows] == [0, 1]
 
 
+def test_markdown_setext_headings_update_sections_and_block_local_offsets() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Fleet Overview
+==============
+
+Opening paragraph.
+
+[Operations](https://example.test)
+----------------------------------
+
+- Alpha acts.
+
+### Detail
+Detail paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet Overview', ('Fleet Overview',)),
+        ('paragraph', 'Opening paragraph.', ('Fleet Overview',)),
+        ('heading', 'Operations', ('Fleet Overview', 'Operations')),
+        ('list_item', '- Alpha acts.', ('Fleet Overview', 'Operations')),
+        ('heading', 'Detail', ('Fleet Overview', 'Operations', 'Detail')),
+        ('paragraph', 'Detail paragraph.', ('Fleet Overview', 'Operations', 'Detail')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_block_quotes_normalize_markers_and_keep_code_and_html_literal() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""> Quoted [Alpha](https://example.test)
+> continues here.
+>
+> Second quoted paragraph.
+
+```text
+> literal quote
+[not a link](https://example.test)
+Title
+=====
+# Not heading
+```
+
+<div data-link="[raw](https://example.test)">Raw <span>HTML</span></div>
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Quoted Alpha\ncontinues here.'),
+        ('paragraph', 'Second quoted paragraph.'),
+        (
+            'code_block',
+            '> literal quote\n[not a link](https://example.test)\nTitle\n=====\n# Not heading',
+        ),
+        ('paragraph', '<div data-link="[raw](https://example.test)">Raw <span>HTML</span></div>'),
+    ]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_links_and_images_use_display_text_and_alt_text() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# [Fleet](https://example.test) C#
+
+Read [the [nested] guide](https://example.test/a_(b) "Title") and ![diagram alt](chart.png).
+Escaped \\[not a link](https://example.test) and `[code](https://example.test)`.
+[![badge alt](badge.png)](https://example.test)
+
+| Asset | Note |
+| --- | --- |
+| [Alpha](https://example.test) | ![alt text](image.png) |
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet C#', ('Fleet C#',)),
+        (
+            'paragraph',
+            (
+                'Read the [nested] guide and diagram alt.\n'
+                'Escaped \\[not a link](https://example.test) '
+                'and `[code](https://example.test)`.\n'
+                'badge alt'
+            ),
+            ('Fleet C#',),
+        ),
+        ('table_row', 'Asset | Note', ('Fleet C#',)),
+        ('table_row', 'Asset: Alpha | Note: alt text', ('Fleet C#',)),
+    ]
+    assert parsed.source_blocks[2].locator.table_index == 0
+    assert parsed.source_blocks[2].locator.row_index == 0
+    assert parsed.source_blocks[3].locator.table_index == 0
+    assert parsed.source_blocks[3].locator.row_index == 1
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_list_continuation_paragraphs_stay_with_list_items() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Operations
+
+- Alpha acts
+  and reports readiness.
+- Beta follows.
+
+  Second paragraph for Beta.
+
+1. Gamma escorts
+Delta observes.
+
+Closing paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Operations', ('Operations',)),
+        ('list_item', '- Alpha acts\n  and reports readiness.', ('Operations',)),
+        ('list_item', '- Beta follows.\n  Second paragraph for Beta.', ('Operations',)),
+        ('list_item', '1. Gamma escorts\nDelta observes.', ('Operations',)),
+        ('paragraph', 'Closing paragraph.', ('Operations',)),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_headings_preserve_literal_trailing_hashes() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# C#
+## F# ##
+### Language C#
+####### Not a heading
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'C#', ('C#',)),
+        ('heading', 'F#', ('C#', 'F#')),
+        ('heading', 'Language C#', ('C#', 'F#', 'Language C#')),
+        ('paragraph', '####### Not a heading', ('C#', 'F#', 'Language C#')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
+    source = (
+        'Fleet Overview\n'
+        '==============\n\n'
+        '> Quoted [Alpha](https://example.test).\n\n'
+        '- Alpha acts\n'
+        '  and reports readiness.\n\n'
+        '## C# Notes\n'
+        '[Guide](https://example.test) and ![diagram](chart.png).\n\n'
+        '| Asset | Note |\n'
+        '| --- | --- |\n'
+        '| Alpha | ready |\n\n'
+        '```text\n'
+        '# literal [link](https://example.test)\n'
+        '```\n\n' + ('Verification paragraph sentence. ' * 20)
+    ).encode()
+    original = bytes(source)
+    parsed = parse_text_document('book.md', source, document_id='book')
+
+    assert source == original
+    assert parsed.parser_version == 'markdown-structure-v2'
+    blocks = list(parsed.source_blocks)
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    recovered_by_type: dict[str, list[str]] = {}
+    for chunk in chunks:
+        assert chunk.parser_version == parsed.parser_version
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            relative_start = locator.char_start - block.locator.char_start
+            relative_end = locator.char_end - block.locator.char_start
+            assert 0 <= relative_start <= relative_end <= len(block.text)
+            recovered = block.text[relative_start:relative_end]
+            assert recovered
+            if locator.kind == 'heading':
+                assert block.block_type == 'heading'
+                assert recovered == block.text
+            else:
+                assert recovered in chunk.text
+            recovered_by_type.setdefault(locator.kind, []).append(recovered)
+
+    assert any('Quoted Alpha.' in fragment for fragment in recovered_by_type['paragraph'])
+    assert any('and reports readiness.' in fragment for fragment in recovered_by_type['list_item'])
+    assert any('Guide and diagram.' in fragment for fragment in recovered_by_type['paragraph'])
+    assert any(
+        'Asset: Alpha | Note: ready' in fragment for fragment in recovered_by_type['table_row']
+    )
+    assert any('C# Notes' in fragment for fragment in recovered_by_type['heading'])
+    assert any(
+        locator.section_path == ('Fleet Overview', 'C# Notes')
+        for chunk in chunks
+        for locator in chunk.source_locators
+    )
+
+
+def test_markdown_unclosed_blockquote_fence_ends_at_quote_boundary() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+> ```text
+> # quoted heading literal
+> quoted code line
+## After Quote
+After quote prose.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('code_block', '# quoted heading literal\nquoted code line', ('Outer Section',)),
+        ('heading', 'After Quote', ('Outer Section', 'After Quote')),
+        ('paragraph', 'After quote prose.', ('Outer Section', 'After Quote')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_blockquote_fence_closers_match_marker_type_length_and_whitespace() -> None:
+    source = (
+        b'> ~~~text\n'
+        b'> # literal heading\n'
+        b'> ``` not a closer\n'
+        b'> ~~~ extra\n'
+        b'> ~~\n'
+        b'> ~~~~   \n'
+        b'> Quoted paragraph after fence.\n'
+        b'\n'
+        b'Unquoted paragraph.\n'
+    )
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        (
+            'code_block',
+            '# literal heading\n``` not a closer\n~~~ extra\n~~',
+            (),
+        ),
+        ('paragraph', 'Quoted paragraph after fence.', ()),
+        ('paragraph', 'Unquoted paragraph.', ()),
+    ]
+
+
+def test_markdown_blockquote_headings_restore_outer_outline_on_exit() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+Paragraph before quote.
+
+> ## Quoted ATX
+> Quoted ATX body.
+>
+> Quoted Setext
+> -------------
+> Quoted Setext body.
+
+Paragraph after quote.
+
+## Next Outer
+Next outer body.
+
+> # Quoted Top
+> Quoted top body.
+
+Final paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('paragraph', 'Paragraph before quote.', ('Outer Section',)),
+        ('heading', 'Quoted ATX', ('Outer Section', 'Quoted ATX')),
+        ('paragraph', 'Quoted ATX body.', ('Outer Section', 'Quoted ATX')),
+        ('heading', 'Quoted Setext', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Quoted Setext body.', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Paragraph after quote.', ('Outer Section',)),
+        ('heading', 'Next Outer', ('Outer Section', 'Next Outer')),
+        ('paragraph', 'Next outer body.', ('Outer Section', 'Next Outer')),
+        ('heading', 'Quoted Top', ('Quoted Top',)),
+        ('paragraph', 'Quoted top body.', ('Quoted Top',)),
+        ('paragraph', 'Final paragraph.', ('Outer Section', 'Next Outer')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_code_spans_match_exact_backtick_runs() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Inline `alpha ``` [kept](https://example.test) beta` stays literal.
+
+[Code `alpha ``` [inner](https://example.test) beta` label](https://example.test/outer) normalizes the outer label.
+
+Unmatched [ bracket and [linked](https://example.test) text.
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
+        'Code `alpha ``` [inner](https://example.test) beta` label normalizes the outer label.',
+        'Unmatched [ bracket and linked text.',
+    ]
+
+
+def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> None:
+    source = (
+        b'# Inline fidelity\n\n'
+        b'Unfinished [draft](https://example.test and later [Guide](https://guide.test).\n\n'
+        b'Unfinished <span title="still open and later [Notes](https://notes.test).\n\n'
+        b'Kept `[code](https://example.test)` and '
+        b'<span data-note="[literal](https://example.test)">text</span>.\n'
+    )
+    original = bytes(source)
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert source == original
+    assert parsed.parser_version == 'markdown-structure-v2'
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'heading',
+        'paragraph',
+        'paragraph',
+        'paragraph',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline fidelity',
+        'Unfinished [draft](https://example.test and later Guide.',
+        'Unfinished <span title="still open and later Notes.',
+        (
+            'Kept `[code](https://example.test)` and '
+            '<span data-note="[literal](https://example.test)">text</span>.'
+        ),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> None:
+    def fail(*_args, **_kwargs):
+        raise AssertionError('benign prose should not scan inline syntax')
+
+    monkeypatch.setattr(document_formats, '_markdown_code_span_closers', fail)
+    monkeypatch.setattr(document_formats, '_markdown_html_tag_end', fail)
+    monkeypatch.setattr(document_formats, '_markdown_link_destination_end', fail)
+
+    text = (
+        'Ordinary prose includes parentheses (), square brackets [note], '
+        'an angle bracket < comparison, and unicode café — done.'
+    )
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(text)
+
+
+def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() -> None:
+    prose = 'Plain prose sentence with punctuation, numbers 123, and unicode café. '
+    source = f'{prose}See [Guide](https://example.test) for details.\n'.encode()
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    expected = f'{prose}See Guide for details.'
+    assert [block.text for block in parsed.source_blocks] == [expected]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(expected)
+    assert block.locator.section_path == ()
+
+
+def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch) -> None:
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_SCAN_FACTOR', 0)
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_MIN_SCAN_BUDGET', 1)
+    text = 'Before <unfinished and [link](https://example.test)'
+
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+
+
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
     parsed = parse_text_document(
         'source.html',
