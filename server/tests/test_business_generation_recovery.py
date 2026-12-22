@@ -183,6 +183,28 @@ def _generation_result(
     ).model_dump(mode='json')
 
 
+def _historical_recovered_result(
+    task, samples: list[DatasetSample], coverage_goals: list[str]
+) -> dict[str, Any]:
+    """Exact shape the historical worker synthesized from existing samples only."""
+    return {
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id for sample in samples],
+        'status': TaskStatus.REVIEW.value,
+        'question_count': len(samples),
+        'retrieved_evidence_count': sum(
+            1 for sample in samples for ref in sample.evidence if ref.kind != 'scenario_field'
+        ),
+        'duplicate_question_count': 0,
+        'unsupported_question_count': 0,
+        'coverage_goals': coverage_goals,
+        'coverage': [],
+        'uncovered_goals': [],
+        'stop_reason': 'recovered_after_worker_interruption',
+        'coverage_note': 'Recovered from samples persisted before worker interruption.',
+    }
+
+
 def _expire_lease(queue: SQLiteJobQueue, job_id) -> None:
     with queue._lock:
         queue._connection.execute(
@@ -667,6 +689,116 @@ async def test_worker_rejects_stored_legacy_unavailable_result_as_ownership_proo
         sample.sample_id
         for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
     ] == ['legacy-sample']
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_stored_historical_recovered_result_as_ownership_proof(
+    tmp_path, monkeypatch
+):
+    queue, repository, snapshot, task, request, job = _initialize_database(
+        tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=2
+    )
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    samples = [_sample(task, snapshot, 'historical-sample')]
+    DatasetSampleRepository(repository).create_many(samples)
+    claimed = queue.claim_next('crashed-worker', lease_seconds=60)
+    assert claimed is not None
+    assert claimed.lease_token is not None
+    historical_result = _historical_recovered_result(task, samples, ['unrelated-goal'])
+    with queue._lock:
+        queue._connection.execute(
+            'UPDATE business_jobs SET result = ? WHERE job_id = ?',
+            (json.dumps(historical_result), str(claimed.job_id)),
+        )
+        queue._connection.commit()
+    _expire_lease(queue, claimed.job_id)
+
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('historical result proof must be rejected before graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('historical result proof must be rejected before model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=_worker_settings(),
+        worker_id='historical-result-worker',
+    )
+
+    assert await worker.run_once() is True
+
+    failed = queue.get(claimed.job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.attempt == 2
+    assert failed.error == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+    assert failed.result == historical_result
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.sample_id
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == ['historical-sample']
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_prior_historical_recovered_result_as_recovery_anchor(
+    tmp_path, monkeypatch
+):
+    queue, repository, snapshot, task, request, prior_job = _initialize_database(
+        tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=2
+    )
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    claimed = queue.claim_next('old-worker', lease_seconds=60)
+    assert claimed is not None
+    assert claimed.job_id == prior_job.job_id
+    assert claimed.lease_token is not None
+    samples = [_sample(task, snapshot, 'historical-sample')]
+    DatasetSampleRepository(repository).create_many(samples)
+    historical_result = _historical_recovered_result(task, samples, request.coverage_goals)
+    queue.complete(claimed.job_id, claimed.lease_token, result=historical_result)
+    current = queue.enqueue('dataset_generation', dict(prior_job.payload), max_attempts=2)
+
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('historical result anchor must be rejected before graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('historical result anchor must be rejected before model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=_worker_settings(),
+        worker_id='historical-anchor-worker',
+    )
+
+    assert await worker.run_once() is True
+
+    failed = queue.get(current.job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.error == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.sample_id
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == ['historical-sample']
     queue.close()
     repository.close()
 

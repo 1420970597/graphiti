@@ -196,6 +196,28 @@ def _legacy_unavailable_result(
     }
 
 
+def _historical_recovered_result(
+    task, samples: list[DatasetSample], coverage_goals: list[str]
+) -> dict[str, Any]:
+    """Exact shape the historical worker synthesized from existing samples only."""
+    return {
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id for sample in samples],
+        'status': TaskStatus.REVIEW.value,
+        'question_count': len(samples),
+        'retrieved_evidence_count': sum(
+            1 for sample in samples for ref in sample.evidence if ref.kind != 'scenario_field'
+        ),
+        'duplicate_question_count': 0,
+        'unsupported_question_count': 0,
+        'coverage_goals': coverage_goals,
+        'coverage': [],
+        'uncovered_goals': [],
+        'stop_reason': 'recovered_after_worker_interruption',
+        'coverage_note': 'Recovered from samples persisted before worker interruption.',
+    }
+
+
 def _legacy_identity_payload(
     task,
     request: GenerationRequest,
@@ -889,6 +911,99 @@ async def test_router_rejects_different_request_against_atomic_result_anchor(tmp
             accepted.job_id
         ]
         assert _require_sample_payload(repository, samples[0].sample_id) == before_sample
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.REVIEW
+        assert stored_task.progress == 90
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_historical_recovered_result_anchor_before_enqueue(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+        sample = _sample(task, snapshot, 'historical-sample')
+        DatasetSampleRepository(repository).create_many([sample])
+        before_sample = sample.model_dump(mode='json')
+        old_job = queue.enqueue('dataset_generation', _legacy_identity_payload(task, request))
+        claimed = queue.claim_next('old-worker', lease_seconds=60)
+        assert claimed is not None
+        assert claimed.job_id == old_job.job_id
+        assert claimed.lease_token is not None
+        queue.complete(
+            claimed.job_id,
+            claimed.lease_token,
+            result=_historical_recovered_result(task, [sample], ['unrelated-goal']),
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            old_job.job_id
+        ]
+        assert _require_sample_payload(repository, sample.sample_id) == before_sample
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.REVIEW
+        assert stored_task.progress == 90
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_idempotent_replay_of_historical_recovered_result_is_not_success(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+        sample = _sample(task, snapshot, 'historical-sample')
+        DatasetSampleRepository(repository).create_many([sample])
+        before_sample = sample.model_dump(mode='json')
+        old_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_identity_payload(task, request),
+            idempotency_key='historical-recovered-key',
+        )
+        claimed = queue.claim_next('old-worker', lease_seconds=60)
+        assert claimed is not None
+        assert claimed.job_id == old_job.job_id
+        assert claimed.lease_token is not None
+        queue.complete(
+            claimed.job_id,
+            claimed.lease_token,
+            result=_historical_recovered_result(task, [sample], request.coverage_goals),
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+                idempotency_key='historical-recovered-key',
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            old_job.job_id
+        ]
+        assert _require_sample_payload(repository, sample.sample_id) == before_sample
         stored_task = repository.get_task(task.task_id)
         assert stored_task is not None
         assert stored_task.status is TaskStatus.REVIEW

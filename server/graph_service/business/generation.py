@@ -355,7 +355,7 @@ def validate_stored_generation_result(
         raise ValueError('stored generation result task id does not match the job')
     if recovered.status != TaskStatus.REVIEW:
         raise ValueError('stored generation result status must be review')
-    if recovered.stop_reason == LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON:
+    if recovered.stop_reason in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS:
         raise ValueError('stored generation result is unavailable')
     if recovered.question_count != len(recovered.sample_ids):
         raise ValueError('stored generation result question_count does not match sample_ids')
@@ -376,6 +376,23 @@ GENERATION_TASK_NOT_READY_ERROR = (
     'task is not in a generation-ready state; create a new task to generate samples'
 )
 LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON = 'original_result_unavailable'
+RECOVERED_GENERATION_RESULT_STOP_REASON = 'recovered_after_worker_interruption'
+SYNTHESIZED_GENERATION_RESULT_STOP_REASONS = frozenset(
+    {
+        LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON,
+        RECOVERED_GENERATION_RESULT_STOP_REASON,
+    }
+)
+
+
+def is_synthesized_generation_result(result: object) -> bool:
+    """Return whether a stored result was synthesized without a real generation run."""
+    return (
+        isinstance(result, dict)
+        and result.get('stop_reason') in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS
+    )
+
+
 GENERATION_REQUEST_CONFLICT_ERRORS = frozenset(
     {
         GENERATION_REQUEST_MISMATCH_ERROR,
@@ -502,7 +519,7 @@ def _generation_job_result_matches_samples(
     result = job.result
     if not isinstance(result, dict):
         return False
-    if result.get('stop_reason') == LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON:
+    if is_synthesized_generation_result(result):
         return False
     if result.get('task_id') != task_id:
         return False

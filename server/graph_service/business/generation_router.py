@@ -43,6 +43,7 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.generation import (
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
     STAGE_SOURCES_VERSION,
     DatasetSampleConflictError,
@@ -56,6 +57,7 @@ from graph_service.business.generation import (
     ScoreCandidatesRequest,
     _evidence_digest,
     _source_key,
+    is_synthesized_generation_result,
     pinned_correction_dependency_errors,
     pinned_correction_document_ids,
     sample_correction_dependency_errors,
@@ -1147,6 +1149,11 @@ async def generate_task_samples(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    if is_synthesized_generation_result(job.result):
+        raise HTTPException(
+            status_code=409,
+            detail=GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+        )
     return JobResponse(
         job_id=job.job_id,
         job_type=job.job_type,
