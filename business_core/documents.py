@@ -19,9 +19,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -35,6 +37,13 @@ ChunkingStrategyVersion = Literal[
 CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
 SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
+SOURCE_PART_PATH_MAX_LENGTH = 200
+_SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
+    'header': re.compile(r'word/header[1-9][0-9]*\.xml'),
+    'footer': re.compile(r'word/footer[1-9][0-9]*\.xml'),
+    'footnote': re.compile(r'word/footnotes\.xml'),
+    'endnote': re.compile(r'word/endnotes\.xml'),
+}
 
 
 def sha256_bytes(content: bytes) -> str:
@@ -263,6 +272,12 @@ class SourceLocator(BaseModel):
     char_end - block.locator.char_start]`` recovers the fragment. Heading-kind
     chunk locators may be retained as section context and are not required to
     appear verbatim in the rendered chunk text.
+
+    Non-body DOCX blocks extracted from canonical header, footer, footnote or
+    endnote parts keep normalized block-local offsets and record the actual
+    package part in ``part_path`` plus its purpose in ``part_role``. Body blocks
+    and legacy stored locators leave both fields unset and serialize without
+    them, preserving prior source snapshots.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -280,9 +295,31 @@ class SourceLocator(BaseModel):
     table_index: int | None = Field(default=None, ge=0)
     row_index: int | None = Field(default=None, ge=0)
     enrichment_model_ids: tuple[str, ...] = ()
+    part_path: str | None = Field(
+        default=None, min_length=1, max_length=SOURCE_PART_PATH_MAX_LENGTH
+    )
+    part_role: Literal['header', 'footer', 'footnote', 'endnote'] | None = None
+
+    @model_serializer(mode='wrap')
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Keep the serializer return annotation implicit: a broad `-> Any` return
+        # collapses Pydantic's serialization JSON schema and FastAPI's OpenAPI DTO.
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.part_path is None:
+                data.pop('part_path', None)
+            if self.part_role is None:
+                data.pop('part_role', None)
+        return data
 
     @model_validator(mode='after')
     def validate_bounds(self) -> SourceLocator:
+        if (self.part_path is None) != (self.part_role is None):
+            raise ValueError('part_path and part_role must be provided together')
+        if self.part_path is not None and self.part_role is not None:
+            pattern = _SOURCE_PART_PATH_PATTERNS.get(self.part_role)
+            if pattern is None or pattern.fullmatch(self.part_path) is None:
+                raise ValueError('part_path must match the canonical part for part_role')
         if (self.block_start is None) != (self.block_end is None):
             raise ValueError('block_start and block_end must be provided together')
         if (self.char_start is None) != (self.char_end is None):
@@ -520,11 +557,12 @@ def _same_chunk_section(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
 
 
 def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
+    part_prefix = f'part:{locator.part_path}:' if locator.part_path is not None else ''
     if locator.table_index is not None:
-        return 'table', locator.table_index
+        return f'{part_prefix}table', locator.table_index
     if locator.kind == 'code_block':
-        return 'code', locator.block_start
-    return 'prose', None
+        return f'{part_prefix}code', locator.block_start
+    return f'{part_prefix}prose', None
 
 
 def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlock]:
@@ -1288,6 +1326,14 @@ def chunk_source_blocks(
         def is_header_only_group(parts: list[tuple[str, SourceLocator]]) -> bool:
             return bool(parts) and all(is_source_heading(locator) for _, locator in parts)
 
+        def same_part_boundary(
+            left_parts: list[tuple[str, SourceLocator]],
+            right_parts: list[tuple[str, SourceLocator]],
+        ) -> bool:
+            return {locator.part_path for _, locator in left_parts} == {
+                locator.part_path for _, locator in right_parts
+            }
+
         def parts_start_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
             for _, locator in parts:
                 if not is_source_heading(locator):
@@ -1640,7 +1686,11 @@ def chunk_source_blocks(
                 next_candidate = next_index[index]
                 if next_candidate != -1:
                     next_section, next_parts, next_overlap, next_budget = groups[next_candidate]
-                    if next_parts and _same_chunk_section(orphan_section, next_section):
+                    if (
+                        next_parts
+                        and _same_chunk_section(orphan_section, next_section)
+                        and same_part_boundary(orphan_parts, next_parts)
+                    ):
                         combined_parts = orphan_parts + next_parts
                         if len(render(combined_parts)) <= next_budget:
                             groups[next_candidate] = (
@@ -1669,7 +1719,11 @@ def chunk_source_blocks(
                     previous_section, previous_parts, previous_overlap, previous_budget = groups[
                         previous_candidate
                     ]
-                    if previous_parts and _same_chunk_section(previous_section, orphan_section):
+                    if (
+                        previous_parts
+                        and _same_chunk_section(previous_section, orphan_section)
+                        and same_part_boundary(previous_parts, orphan_parts)
+                    ):
                         combined_parts = previous_parts + orphan_parts
                         if len(render(combined_parts)) <= previous_budget:
                             groups[previous_candidate] = (
@@ -1833,6 +1887,15 @@ def chunk_source_blocks(
 
 
 def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
+    part_paths = tuple(
+        sorted(
+            {
+                locator.part_path
+                for locator in chunk.source_locators
+                if locator.part_path is not None
+            }
+        )
+    )
     table_indexes = sorted(
         {
             locator.table_index
@@ -1840,8 +1903,6 @@ def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
             if locator.kind == 'table_row' and locator.table_index is not None
         }
     )
-    if table_indexes:
-        return ('table', tuple(table_indexes))
     code_starts = sorted(
         {
             locator.block_start
@@ -1849,6 +1910,14 @@ def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
             if locator.kind == 'code_block' and locator.block_start is not None
         }
     )
+    if part_paths:
+        if table_indexes:
+            return ('part-table', (part_paths, tuple(table_indexes)))
+        if code_starts:
+            return ('part-code', (part_paths, tuple(code_starts)))
+        return ('part-prose', part_paths)
+    if table_indexes:
+        return ('table', tuple(table_indexes))
     if code_starts:
         return ('code', tuple(code_starts))
     return ('prose', None)
@@ -1941,7 +2010,11 @@ def build_chunk_diagnostics(
     for document_id in sorted(blocks_by_document):
         document_blocks = blocks_by_document[document_id]
         document_chunks = chunks_by_document.get(document_id, [])
-        chunk_sections = {chunk.section_path[:1] for chunk in document_chunks}
+        chunk_section_parts = {
+            (chunk.section_path[:1], locator.part_path)
+            for chunk in document_chunks
+            for locator in chunk.source_locators
+        }
         for block in document_blocks:
             if block.block_type != 'heading' and block.locator.kind != 'heading':
                 continue
@@ -1982,7 +2055,9 @@ def build_chunk_diagnostics(
                 gaps.append((cursor, text_length))
             heading_section = (block.section_path or block.locator.section_path)[:1]
             drop_reason: DroppedHeaderOnlyReason = (
-                'size_limit' if heading_section in chunk_sections else 'no_adjacent_content'
+                'size_limit'
+                if (heading_section, block.locator.part_path) in chunk_section_parts
+                else 'no_adjacent_content'
             )
             for run_start, run_end in gaps:
                 fragment = block.text[run_start:run_end]

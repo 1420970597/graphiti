@@ -1051,10 +1051,10 @@ async def test_html_upload_preserves_section_and_table_locators(client):
 
 
 @pytest.mark.asyncio
-async def test_text_upload_records_actual_codec_and_preserves_original_bytes(client, document_store):
-    source = (
-        b'<meta charset="iso-8859-1"><p>caf\xe9A \x80 \x93quoted\x94</p>'
-    )
+async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
+    client, document_store
+):
+    source = b'<meta charset="iso-8859-1"><p>caf\xe9A \x80 \x93quoted\x94</p>'
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -1167,6 +1167,55 @@ async def test_docx_upload_validates_package_and_maps_parse_errors_to_422(client
     listed = await client.get('/api/v1/documents', params={'corpus_id': 'public-books'})
     assert listed.status_code == 200
     assert [item['document_id'] for item in listed.json()] == [valid.json()['document_id']]
+
+
+@pytest.mark.asyncio
+async def test_docx_header_only_upload_registers_with_part_provenance(client):
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:sectPr/></w:body></w:document>'
+    )
+    header_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Header only notice.</w:t></w:r></w:p></w:hdr>'
+    )
+    content = _docx_package([('word/document.xml', document_xml), ('word/header1.xml', header_xml)])
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={
+            'file': (
+                'header-only.docx',
+                content,
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'docx'
+    assert summary['page_count'] == 0
+    assert summary['source_block_count'] == 1
+    assert summary['chunk_count'] == 1
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    payload = detail.json()
+    block = payload['source_blocks'][0]
+    assert block['text'] == 'Header only notice.'
+    assert block['locator']['part_path'] == 'word/header1.xml'
+    assert block['locator']['part_role'] == 'header'
+    assert block['locator']['char_start'] == 0
+    assert block['locator']['char_end'] == len('Header only notice.')
+    assert block['locator']['page_start'] is None
+    assert block['locator']['page_end'] is None
+    chunk = payload['chunks'][0]
+    assert chunk['page_start'] is None
+    assert chunk['page_end'] is None
+    assert chunk['source_locators'][0]['part_path'] == 'word/header1.xml'
+    assert chunk['source_locators'][0]['part_role'] == 'header'
 
 
 @pytest.mark.asyncio

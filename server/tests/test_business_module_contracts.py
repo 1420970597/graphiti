@@ -539,6 +539,78 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
     )
 
 
+def test_document_openapi_preserves_source_locator_contract() -> None:
+    schemas = app.openapi()['components']['schemas']
+    locator = schemas['SourceLocator']
+    properties = locator['properties']
+
+    assert locator['type'] == 'object'
+    assert locator.get('required') == ['kind']
+    assert set(properties) == {
+        'kind',
+        'block_start',
+        'block_end',
+        'char_start',
+        'char_end',
+        'page_start',
+        'page_end',
+        'section_path',
+        'table_index',
+        'row_index',
+        'enrichment_model_ids',
+        'part_path',
+        'part_role',
+    }
+    assert properties['kind']['type'] == 'string'
+    assert properties['kind']['enum'] == [
+        'pdf_page',
+        'paragraph',
+        'heading',
+        'list_item',
+        'table_row',
+        'code_block',
+        'text_block',
+    ]
+    for field, minimum in (
+        ('block_start', 0),
+        ('block_end', 0),
+        ('char_start', 0),
+        ('char_end', 0),
+        ('table_index', 0),
+        ('row_index', 0),
+        ('page_start', 1),
+        ('page_end', 1),
+    ):
+        options = properties[field]['anyOf']
+        assert {'type': 'null'} in options
+        integer_option = next(option for option in options if option.get('type') == 'integer')
+        assert integer_option['minimum'] == minimum
+    for field in ('section_path', 'enrichment_model_ids'):
+        assert properties[field]['type'] == 'array'
+        assert properties[field]['items'] == {'type': 'string'}
+        assert properties[field]['default'] == []
+    part_path_options = properties['part_path']['anyOf']
+    assert {'type': 'null'} in part_path_options
+    part_path_string = next(
+        option for option in part_path_options if option.get('type') == 'string'
+    )
+    assert part_path_string['minLength'] == 1
+    assert part_path_string['maxLength'] == 200
+    part_role_options = properties['part_role']['anyOf']
+    assert {'type': 'null'} in part_role_options
+    part_role_string = next(
+        option for option in part_role_options if option.get('type') == 'string'
+    )
+    assert part_role_string['enum'] == ['header', 'footer', 'footnote', 'endnote']
+
+    assert schemas['DocumentSourceBlock']['properties']['locator'] == {
+        '$ref': '#/components/schemas/SourceLocator'
+    }
+    assert schemas['DocumentChunk']['properties']['source_locators']['items'] == {
+        '$ref': '#/components/schemas/SourceLocator'
+    }
+
+
 @pytest.mark.asyncio
 async def test_jobs_events_progress_terminal_and_response_boundary(
     jobs_api: JobsApiHarness,

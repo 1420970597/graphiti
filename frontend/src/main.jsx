@@ -57,6 +57,17 @@ import {
   resolveIngestionDiagnostic,
 } from './ingestion-diagnostics.js'
 import {
+  formatExportFailure,
+  formatExportPreparationFailure,
+  formatExportPreviewWarnings,
+  formatExportSampleIssue,
+  formatIngestionFailureToast,
+  formatIngestionSubmitFailure,
+  formatLoginFailure,
+  formatSessionVerificationFailure,
+  isSessionCredentialRejection,
+} from './user-facing-errors.js'
+import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
   isActiveJob,
@@ -119,6 +130,11 @@ import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioIn
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
+  createWorkspaceFocusRequest,
+  focusWorkspacePage,
+  navigateWorkspaceRoute,
+} from './workspace-history.js'
+import {
   buildScenarioInstanceRequest,
   createScenarioInstanceFormState,
   diffScenarioInstance,
@@ -151,6 +167,17 @@ import {
 } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
+export {
+  formatExportFailure,
+  formatExportPreparationFailure,
+  formatExportPreviewWarnings,
+  formatExportSampleIssue,
+  formatIngestionFailureToast,
+  formatIngestionSubmitFailure,
+  formatLoginFailure,
+  formatSessionVerificationFailure,
+  isSessionCredentialRejection,
+}
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -260,10 +287,31 @@ export function shouldLoadSettingsUsers({ page, tokenPresent, identity }) {
     && resolveSettingsAccess(identity) === 'granted'
 }
 
-export function resolveAuthView({ authChecking = false, tokenPresent = false, identity = null } = {}) {
+export function resolveAuthView({
+  authChecking = false,
+  tokenPresent = false,
+  identity = null,
+  verificationError = '',
+} = {}) {
   if (tokenPresent && identity) return 'workspace'
   if (authChecking || tokenPresent) return 'loading'
+  if (verificationError) return 'verification-error'
   return 'login'
+}
+
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+export function isVerifiedSessionIdentity(identity) {
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
+  if (typeof identity.subject !== 'string' || identity.subject.trim() === '') return false
+  if (identity.user_id !== null && typeof identity.user_id !== 'string') return false
+  if (!Array.isArray(identity.roles) || identity.roles.length === 0) return false
+  if (!identity.roles.every((role) => typeof role === 'string')) return false
+  if (identity.corpus_ids !== null && !isStringArray(identity.corpus_ids)) return false
+  if (identity.graph_scopes !== null && !isStringArray(identity.graph_scopes)) return false
+  return true
 }
 
 function isWorkspaceRoute(route) {
@@ -778,7 +826,7 @@ function PageHeader({ eyebrow, title, description, action }) {
     <div className="page-heading">
       <div>
         <div className="eyebrow">{eyebrow}</div>
-        <h1>{title}</h1>
+        <h1 data-workspace-page-title tabIndex={-1}>{title}</h1>
         {description && <p>{description}</p>}
       </div>
       {action && <div className="page-actions">{action}</div>}
@@ -786,17 +834,72 @@ function PageHeader({ eyebrow, title, description, action }) {
   )
 }
 
-function DataTable({ headers, children, className = '' }) {
-  return (
+export function dataTableScrollRegionAttributes({
+  scrollable = false,
+  scrollLabel = '',
+  scrollHintId = '',
+} = {}) {
+  if (!scrollable || !scrollLabel) return null
+  return {
+    tabindex: '0',
+    role: 'region',
+    'aria-label': scrollLabel,
+    ...(scrollHintId ? { 'aria-describedby': scrollHintId } : {}),
+  }
+}
+
+function DataTable({
+  headers,
+  children,
+  className = '',
+  scrollLabel = '',
+  scrollHint = '',
+}) {
+  const containerRef = useRef(null)
+  const scrollHintId = useId()
+  const [scrollable, setScrollable] = useState(false)
+
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container || !scrollLabel) return undefined
+    const attributeNames = ['tabindex', 'role', 'aria-label', 'aria-describedby']
+    const syncScrollRegion = () => {
+      const canScroll = container.scrollWidth > container.clientWidth + 1
+      setScrollable(canScroll)
+      for (const name of attributeNames) container.removeAttribute(name)
+      const regionAttributes = dataTableScrollRegionAttributes({
+        scrollable: canScroll,
+        scrollLabel,
+        scrollHintId: scrollHint ? scrollHintId : '',
+      })
+      if (regionAttributes) {
+        for (const [name, value] of Object.entries(regionAttributes)) {
+          container.setAttribute(name, value)
+        }
+      }
+    }
+    syncScrollRegion()
+    window.addEventListener('resize', syncScrollRegion)
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(syncScrollRegion) : null
+    observer?.observe(container)
+    return () => {
+      window.removeEventListener('resize', syncScrollRegion)
+      observer?.disconnect()
+      for (const name of attributeNames) container.removeAttribute(name)
+    }
+  }, [scrollLabel, scrollHint, scrollHintId])
+
+  return <>
+    {scrollHint && scrollable && <p id={scrollHintId} className="table-scroll-hint">{scrollHint}</p>}
     <div className={`table-wrap ${className}`}>
-      <Table className="ops-table">
+      <Table className="ops-table" containerRef={containerRef}>
         <TableHeader>
           <TableRow>{headers.map((header) => <TableHead key={header}>{header}</TableHead>)}</TableRow>
         </TableHeader>
         <TableBody>{children}</TableBody>
       </Table>
     </div>
-  )
+  </>
 }
 
 function EmptyRow({ colSpan, children }) {
@@ -857,7 +960,12 @@ export function OverviewRecentDocuments({
   onRetry,
 }) {
   const recentDocuments = (Array.isArray(documents) ? documents : []).slice(0, 4)
-  return <DataTable headers={['文档', '语料范围', '格式', '状态', '操作']}>
+  return <DataTable
+    headers={['文档', '语料范围', '格式', '状态', '操作']}
+    className="overview-recent-documents"
+    scrollLabel="最近文档表格，可横向滚动查看格式、状态和操作"
+    scrollHint="左右滑动，或聚焦表格后用方向键查看格式、状态与操作"
+  >
     {recentDocuments.map((item) => {
       const submitting = Boolean(submittingIds?.has?.(item.document_id))
       const canRetry = canWrite && isActionableIngestFailure(item, jobs)
@@ -895,8 +1003,15 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
 
 function App() {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
+  const pageRef = useRef(page)
+  const pageFocusRequest = useRef(null)
+  if (pageFocusRequest.current === null) {
+    pageFocusRequest.current = createWorkspaceFocusRequest()
+  }
+  pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
   const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
+  const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
   const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
   const [toast, setToast] = useState('')
@@ -978,6 +1093,8 @@ function App() {
   const documentCorpusIdInput = useRef(null)
   const documentGraphScopeIdInput = useRef(null)
   const loginUsernameInput = useRef(null)
+  const retrySessionVerificationButton = useRef(null)
+  const retrySessionVerificationRef = useRef(() => {})
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
@@ -1038,6 +1155,7 @@ function App() {
   const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
   const sessionEpoch = React.useRef(0)
+  const authVerificationRequest = useRef(0)
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
   const sampleScoreRequest = React.useRef(0)
@@ -1094,37 +1212,86 @@ function App() {
   const currentNav = navigation.find((item) => item.id === page)
   const visibleNavigation = getVisibleNavigation(identity?.roles ?? [])
   const settingsAccess = resolveSettingsAccess(identity)
-  const authView = resolveAuthView({ authChecking, tokenPresent, identity })
+  const authView = resolveAuthView({
+    authChecking,
+    tokenPresent,
+    identity,
+    verificationError: authVerificationError,
+  })
 
   useEffect(() => {
     if (authView !== 'login' || !loginOpen) return
     loginUsernameInput.current?.focus()
-  }, [authView, loginOpen])
+  }, [authView, loginOpen, loginSaving, loginError])
+
+  useEffect(() => {
+    if (authView !== 'verification-error') return
+    retrySessionVerificationButton.current?.focus()
+  }, [authView, authVerificationError])
 
   useEffect(() => {
     clearLegacyJobStorage()
     const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
     if (!savedToken) {
       setAuthChecking(false)
+      setAuthVerificationError('')
+      retrySessionVerificationRef.current = () => {}
       return undefined
     }
     let active = true
     const epoch = sessionEpoch.current
-    authApi.me().then((result) => {
+    const verify = () => {
       if (!active || sessionEpoch.current !== epoch) return
-      setIdentity(result)
-      setTokenPresent(true)
-      setAuthChecking(false)
-    }).catch(() => {
-      if (!active || sessionEpoch.current !== epoch) return
-      clearSessionBrowserData(undefined, sessionStorage)
-      resetPrivateWorkspaceState()
-      setTokenPresent(false)
-      setAuthChecking(false)
-      setLoginOpen(true)
-      setLoginError('登录状态已失效，请重新登录')
-    })
-    return () => { active = false }
+      if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+      const requestId = authVerificationRequest.current + 1
+      authVerificationRequest.current = requestId
+      setAuthChecking(true)
+      setAuthVerificationError('')
+      authApi.me().then((result) => {
+        if (!active || sessionEpoch.current !== epoch) return
+        if (authVerificationRequest.current !== requestId) return
+        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+        if (!isVerifiedSessionIdentity(result)) {
+          setAuthChecking(false)
+          setTokenPresent(false)
+          setAuthVerificationError(formatSessionVerificationFailure(null))
+          setLoginOpen(false)
+          setLoginError('')
+          return
+        }
+        retrySessionVerificationRef.current = () => {}
+        setIdentity(result)
+        setTokenPresent(true)
+        setAuthChecking(false)
+        setAuthVerificationError('')
+      }).catch((error) => {
+        if (!active || sessionEpoch.current !== epoch) return
+        if (authVerificationRequest.current !== requestId) return
+        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+        setAuthChecking(false)
+        if (isSessionCredentialRejection(error)) {
+          clearSessionBrowserData(undefined, sessionStorage)
+          resetPrivateWorkspaceState()
+          retrySessionVerificationRef.current = () => {}
+          setTokenPresent(false)
+          setLoginOpen(true)
+          setLoginError('登录状态已失效，请重新登录')
+          setAuthVerificationError('')
+        } else {
+          setTokenPresent(false)
+          setAuthVerificationError(formatSessionVerificationFailure(error))
+          setLoginOpen(false)
+          setLoginError('')
+        }
+      })
+    }
+    retrySessionVerificationRef.current = verify
+    verify()
+    return () => {
+      active = false
+      authVerificationRequest.current += 1
+      retrySessionVerificationRef.current = () => {}
+    }
   }, [])
 
   useEffect(() => {
@@ -1193,14 +1360,32 @@ function App() {
     if (authView !== 'workspace') return undefined
     const handleHash = () => {
       const route = window.location.hash.slice(1)
-      if (isWorkspaceRoute(route)) setPage(route)
+      if (!isWorkspaceRoute(route) || route === pageRef.current) return
+      pageRef.current = route
+      pageFocusRequest.current.request(route)
+      setPage(route)
     }
     window.addEventListener('hashchange', handleHash)
+    window.addEventListener('popstate', handleHash)
     const initialRoute = workspaceRouteFromHash(window.location.hash)
+    pageRef.current = initialRoute
+    pageFocusRequest.current.request(initialRoute)
     setPage(initialRoute)
     window.history.replaceState(null, '', `#${initialRoute}`)
-    return () => window.removeEventListener('hashchange', handleHash)
+    return () => {
+      window.removeEventListener('hashchange', handleHash)
+      window.removeEventListener('popstate', handleHash)
+    }
   }, [authView])
+
+  useEffect(() => {
+    if (authView !== 'workspace') {
+      pageFocusRequest.current.clear()
+      return
+    }
+    if (!pageFocusRequest.current.consume(page)) return
+    focusWorkspacePage()
+  }, [authView, page])
 
   useEffect(() => {
     if (page !== 'scenarios' || !tokenPresent) return undefined
@@ -1416,8 +1601,16 @@ function App() {
   }, [toast])
 
   function navigate(route) {
+    const navigated = navigateWorkspaceRoute({
+      history: window.history,
+      currentRoute: pageRef.current,
+      nextRoute: route,
+      isRouteValid: isWorkspaceRoute,
+    })
+    if (!navigated) return
+    pageRef.current = route
+    pageFocusRequest.current.request(route)
     setPage(route)
-    window.history.replaceState(null, '', `#${route}`)
   }
 
   function reloadDocuments() {
@@ -1572,7 +1765,7 @@ function App() {
 
     if (job.job_type === 'document_ingest') {
       if (job.status === 'succeeded') setToast('文档内容已写入图谱')
-      if (job.status === 'failed') setToast(`图谱入库失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'failed') setToast(formatIngestionFailureToast(job))
       if (job.status === 'cancelled') setToast('文档图谱入库已取消')
       reloadDocuments()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
@@ -2395,7 +2588,7 @@ function App() {
       trackJob(accepted, { document_title: document.title || document.file_name })
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      setToast(`图谱入库失败：${error.message}`)
+      setToast(formatIngestionSubmitFailure(error))
       reloadDocuments()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
@@ -2774,7 +2967,12 @@ function App() {
       await reloadExportHistory()
     } catch (error) {
       if (sessionEpoch.current === epoch) {
-        setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
+        setExportState({
+          loading: false,
+          error: formatExportFailure(error, 'export'),
+          fileName: '',
+          schemaVersion: '',
+        })
       }
     }
   }
@@ -2789,7 +2987,7 @@ function App() {
     try {
       request = currentDatasetExportRequest()
     } catch (error) {
-      setExportPreviewState({ loading: false, error: error.message })
+      setExportPreviewState({ loading: false, error: formatExportPreparationFailure(error) })
       return
     }
     const requestKey = JSON.stringify(request)
@@ -2803,7 +3001,7 @@ function App() {
       setExportPreviewState({ loading: false, error: '' })
     } catch (error) {
       if (exportPreviewRequest.current !== requestId) return
-      setExportPreviewState({ loading: false, error: error.message })
+      setExportPreviewState({ loading: false, error: formatExportFailure(error, 'preview') })
     }
   }
 
@@ -2882,10 +3080,11 @@ function App() {
       resetPrivateWorkspaceState()
       setIdentity(result)
       setTokenPresent(true)
+      setAuthVerificationError('')
       setLoginOpen(false)
       setLoginError('')
     } catch (error) {
-      setLoginError(error.message)
+      setLoginError(formatLoginFailure(error))
     } finally {
       setLoginSaving(false)
     }
@@ -2970,6 +3169,7 @@ function App() {
 
   function invalidateSessionRequests() {
     sessionEpoch.current += 1
+    authVerificationRequest.current += 1
     extractionProfileRequest.current += 1
     extractionProfileSaveRequest.current += 1
     graphSearchRequest.current += 1
@@ -3111,8 +3311,10 @@ function App() {
     authApi.logout().catch(() => {})
     clearSessionBrowserData(undefined, sessionStorage)
     resetPrivateWorkspaceState()
+    retrySessionVerificationRef.current = () => {}
     setTokenPresent(false)
     setAuthChecking(false)
+    setAuthVerificationError('')
     setLoginOpen(true)
     setLoginError('')
     setLoginSaving(false)
@@ -3920,6 +4122,14 @@ function App() {
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
     const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
+    const exportPreviewWarnings = formatExportPreviewWarnings(
+      currentExportPreview?.warnings,
+      currentExportPreview?.warning_codes ?? currentExportPreview?.warning_reason_codes,
+    )
+    const previewSampleIssues = currentExportPreview?.sample_issues
+    const exportPreviewSampleIssues = Array.isArray(previewSampleIssues)
+      ? previewSampleIssues.map(formatExportSampleIssue)
+      : []
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
@@ -3952,8 +4162,8 @@ function App() {
           {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
           <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
-          {currentExportPreview?.warnings?.map((warning) => <Callout key={warning} variant="warning" title="预检提醒" description={warning} />)}
-          {currentExportPreview?.sample_issues?.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{currentExportPreview.sample_issues.map((issue) => <article key={issue.sample_id}><strong>{issue.sample_id}</strong>{issue.errors.map((error) => <p className="error-note" key={error}>{error}</p>)}{issue.warnings.map((warning) => <p className="secondary-text" key={warning}>{warning}</p>)}</article>)}</section>}
+          {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
+          {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
@@ -4149,6 +4359,36 @@ function App() {
             >重新登录</Button>
           </div>
         )}
+        {authView === 'verification-error' && (
+          <div className="auth-loading auth-verification-error">
+            <div className="auth-loading-status">
+              <span className="brand-mark" aria-hidden="true">G</span>
+              <Callout
+                variant="danger"
+                title="无法验证登录状态"
+                description={authVerificationError}
+                role="alert"
+              />
+            </div>
+            <div className="auth-verification-actions">
+              <Button
+                ref={retrySessionVerificationButton}
+                type="button"
+                className="auth-retry-action"
+                variant="primary"
+                size="small"
+                onClick={() => retrySessionVerificationRef.current()}
+              >重试</Button>
+              <Button
+                type="button"
+                className="auth-relogin-action"
+                variant="secondary"
+                size="small"
+                onClick={logout}
+              >重新登录</Button>
+            </div>
+          </div>
+        )}
         {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
           <form className="form-grid" onSubmit={login}><Field label="用户名"><Input ref={loginUsernameInput} name="username" autoComplete="username" autoFocus required /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
         </Modal>}
@@ -4164,8 +4404,9 @@ function App() {
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
+        {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
       </aside>
-      <main className="main-area">
+      <main className="main-area" tabIndex={-1}>
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
@@ -4174,7 +4415,6 @@ function App() {
         </div>
         <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => { event.preventDefault(); navigate('help') }}>帮助手册</a></footer>
       </main>
-      {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
     </div>
   )
 }
@@ -4214,22 +4454,33 @@ export function DocumentRegistrationScopeFields({
   </div>
 }
 
-function Field({ label, children, error = '' }) {
+function Field({ id, label, children, error = '' }) {
   const generatedId = useId()
-  const inputId = React.isValidElement(children) ? children.props.id ?? generatedId : generatedId
+  const items = React.Children.toArray(children)
+  const knownControlIndex = items.findIndex((child) => React.isValidElement(child) && (
+    child.type === Input
+    || child.type === TextArea
+    || (typeof child.type === 'string' && ['input', 'textarea', 'select'].includes(child.type))
+  ))
+  const controlIndex = knownControlIndex >= 0
+    ? knownControlIndex
+    : items.findIndex((child) => React.isValidElement(child) && typeof child.type !== 'string')
+  const control = controlIndex >= 0 ? items[controlIndex] : null
+  const inputId = control?.props.id ?? id ?? generatedId
   const errorId = `${inputId}-error`
-  const control = React.isValidElement(children)
-    ? React.cloneElement(children, {
-        id: inputId,
-        ...(error ? {
-          'aria-invalid': true,
-          'aria-describedby': [children.props['aria-describedby'], errorId].filter(Boolean).join(' '),
-        } : {}),
-      })
+  const controlProps = control && {
+    id: inputId,
+    ...(error ? {
+      'aria-invalid': true,
+      'aria-describedby': [control.props['aria-describedby'], errorId].filter(Boolean).join(' '),
+    } : {}),
+  }
+  const renderedChildren = control
+    ? items.map((child, index) => index === controlIndex ? React.cloneElement(child, controlProps) : child)
     : children
   return <FormControl className="field-control" hasError={Boolean(error)}>
     <Label htmlFor={inputId}>{label}</Label>
-    {control}
+    {renderedChildren}
     {error && <span id={errorId} className="field-error" role="alert">{error}</span>}
   </FormControl>
 }
@@ -4410,7 +4661,7 @@ function ScenarioObjectKey({ fieldKey, existingKeys, onCommit }) {
     if (!nextError) onCommit(nextKey)
   }
 
-  return <Field label="字段名称">
+  return <Field label="字段名称" error={error}>
     <Input
       value={draft}
       required
@@ -4422,7 +4673,6 @@ function ScenarioObjectKey({ fieldKey, existingKeys, onCommit }) {
       }}
       onBlur={commit}
     />
-    {error && <span className="scenario-editor-error">{error}</span>}
   </Field>
 }
 
@@ -4469,7 +4719,7 @@ function ScenarioNumberInput({ value, onChange }) {
     setError('')
   }, [value])
 
-  return <Field label="字段值">
+  return <Field label="字段值" error={error}>
     <Input
       type="text"
       inputMode="decimal"
@@ -4486,7 +4736,6 @@ function ScenarioNumberInput({ value, onChange }) {
         if (parsed.valid) onChange(parsed.value)
       }}
     />
-    {error && <span className="scenario-editor-error">{error}</span>}
   </Field>
 }
 
