@@ -43,6 +43,7 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.generation import (
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
     STAGE_SOURCES_VERSION,
     DatasetSampleConflictError,
@@ -50,17 +51,20 @@ from graph_service.business.generation import (
     ExportRequest,
     GenerationModelParameters,
     GenerationRequest,
+    GenerationRequestConflictError,
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
     _evidence_digest,
     _source_key,
+    has_unverifiable_generation_stop_reason,
     pinned_correction_dependency_errors,
     pinned_correction_document_ids,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
     scenario_field_evidence,
     score_candidates,
+    validate_generation_enqueue_request,
 )
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
@@ -1114,6 +1118,16 @@ async def generate_task_samples(
         'model_id': settings.model_name,
         'base_url': settings.openai_base_url,
     }
+
+    def validate_request_state(request_hash: str) -> None:
+        validate_generation_enqueue_request(
+            business_repository=business_repository,
+            sample_repository=DatasetSampleRepository(business_repository),
+            queue=queue,
+            task_id=str(task_id),
+            expected_request_hash=request_hash,
+        )
+
     try:
         job = queue.enqueue(
             'dataset_generation',
@@ -1121,6 +1135,7 @@ async def generate_task_samples(
             idempotency_key=idempotency_key,
             resource_key=f'dataset-generation:{task_id}',
             request_identity_payload=request_identity_payload,
+            pre_insert_guard=validate_request_state,
         )
     except ActiveResourceConflictError as error:
         raise HTTPException(
@@ -1130,8 +1145,20 @@ async def generate_task_samples(
                 'active_job_id': str(error.job_id),
             },
         ) from error
+    except GenerationRequestConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    # Legacy exact-request replays can lack generation result metadata.
+    if (
+        job.result is not None
+        and 'stop_reason' in job.result
+        and has_unverifiable_generation_stop_reason(job.result)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+        )
     return JobResponse(
         job_id=job.job_id,
         job_type=job.job_type,

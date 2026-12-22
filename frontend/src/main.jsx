@@ -141,6 +141,8 @@ import {
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
+import { WorkspaceToast } from './WorkspaceToast.jsx'
+import { dismissWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
 import {
   createWorkspaceFocusRequest,
   focusWorkspacePage,
@@ -1026,7 +1028,8 @@ function App() {
   const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
   const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState(null)
+  const toastSequence = useRef(0)
   const [scenarios, setScenarios] = useState([])
   const [scenarioSearch, setScenarioSearch] = useState('')
   const [scenarioState, setScenarioState] = useState({ loading: false, error: '' })
@@ -1603,9 +1606,23 @@ function App() {
     return () => { active = false }
   }, [page, tokenPresent, identity])
 
+  function notify(variant, text) {
+    toastSequence.current += 1
+    setToast({ id: toastSequence.current, variant, text })
+  }
+
+  function dismissToast(id) {
+    setToast((current) => dismissWorkspaceToast(current, id))
+  }
+
   useEffect(() => {
     if (!toast) return undefined
-    const timer = window.setTimeout(() => setToast(''), 3200)
+    const autoDismissMs = workspaceToastAutoDismissMs(toast)
+    if (autoDismissMs === null) return undefined
+    const id = toast.id
+    const timer = window.setTimeout(() => {
+      setToast((current) => dismissWorkspaceToast(current, id))
+    }, autoDismissMs)
     return () => window.clearTimeout(timer)
   }, [toast])
 
@@ -1758,24 +1775,25 @@ function App() {
       if (job.status === 'succeeded') {
         const result = job.result?.result ?? job.result
         if (restoreGenerationResult(job)) {
-          setToast(result.status === 'failed'
+          const generationFailed = result.status === 'failed'
+          notify(generationFailed ? 'warning' : 'success', generationFailed
             ? '未生成样本：请查看覆盖报告和停止原因'
             : `任务已生成 ${result.question_count} 条问题样本`)
         } else {
-          setToast('生成任务已完成，样本已写入服务端')
+          notify('success', '生成任务已完成，样本已写入服务端')
         }
       } else if (job.status === 'failed') {
         setGenerationError(`任务 ${job.task_id} 失败：${job.error || '服务端未提供错误详情'}`)
       } else {
-        setToast(`生成任务 ${job.task_id} 已取消`)
+        notify('info', `生成任务 ${job.task_id} 已取消`)
       }
       refreshGenerationTasks()
     }
 
     if (job.job_type === 'document_ingest') {
-      if (job.status === 'succeeded') setToast('文档内容已写入图谱')
-      if (job.status === 'failed') setToast(formatIngestionFailureToast(job))
-      if (job.status === 'cancelled') setToast('文档图谱入库已取消')
+      if (job.status === 'succeeded') notify('success', '文档内容已写入图谱')
+      if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))
+      if (job.status === 'cancelled') notify('info', '文档图谱入库已取消')
       reloadDocuments()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
     }
@@ -1785,10 +1803,10 @@ function App() {
         const processed = job.result?.processed_pages?.length ?? 0
         const skipped = job.result?.skipped_pages?.length ?? 0
         const countScope = job.result?.count_scope === 'current_attempt' ? '（当前尝试）' : ''
-        setToast(`视觉识别任务完成，本轮识别 ${processed} 页${skipped ? `，已有 ${skipped} 页跳过` : ''}${countScope}`)
+        notify('success', `视觉识别任务完成，本轮识别 ${processed} 页${skipped ? `，已有 ${skipped} 页跳过` : ''}${countScope}`)
       }
-      if (job.status === 'failed') setToast(`页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
-      if (job.status === 'cancelled') setToast('页面视觉识别任务已取消')
+      if (job.status === 'failed') notify('danger', `页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'cancelled') notify('info', '页面视觉识别任务已取消')
       reloadDocuments()
       refreshDocumentDetails(job.document_id)
     }
@@ -1802,7 +1820,7 @@ function App() {
 
   async function cancelJob(job) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) {
-      setToast('当前账号无取消任务权限。')
+      notify('danger', '当前账号无取消任务权限。')
       return
     }
     const epoch = sessionEpoch.current
@@ -2377,7 +2395,7 @@ function App() {
       const result = await scenariosApi.list(scenarioSearch.trim())
       setScenarios(result.items ?? [])
     } catch (error) {
-      setToast(`发布失败：${error.message}`)
+      notify('danger', `发布失败：${error.message}`)
     } finally {
       setScenarioAction('')
     }
@@ -2393,7 +2411,7 @@ function App() {
       const result = await scenariosApi.list(scenarioSearch.trim())
       setScenarios(result.items ?? [])
     } catch (error) {
-      setToast(`提交审核失败：${error.message}`)
+      notify('danger', `提交审核失败：${error.message}`)
     } finally {
       setScenarioAction('')
     }
@@ -2506,7 +2524,7 @@ function App() {
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       setScenarioDeactivateTarget((current) => current ? { ...current, error: error.message } : current)
-      setToast(`停用失败：${error.message}`)
+      notify('danger', `停用失败：${error.message}`)
     } finally {
       if (sessionEpoch.current === epoch) {
         scenarioDeactivateInFlight.current = false
@@ -2640,14 +2658,14 @@ function App() {
       return lastAccepted
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
-      setToast(`页面视觉识别任务提交失败：${error.message}`)
+      notify('danger', `页面视觉识别任务提交失败：${error.message}`)
       throw error
     }
   }
 
   async function ingestDocument(document) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) {
-      setToast('当前账号无文档图谱入库权限。')
+      notify('danger', '当前账号无文档图谱入库权限。')
       return
     }
     if (ingestSubmittingIds.has(document.document_id)) return
@@ -2672,7 +2690,7 @@ function App() {
       trackJob(accepted, { document_title: document.title || document.file_name })
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      setToast(formatIngestionSubmitFailure(error))
+      notify('danger', formatIngestionSubmitFailure(error))
       reloadDocuments()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
@@ -3276,7 +3294,7 @@ function App() {
     invalidateSessionRequests()
     setJobs([])
     setIdentity(null)
-    setToast('')
+    setToast(null)
     setOverviewStats({ loading: false, error: '', pendingReviewCount: null })
     setScenarios([])
     setScenarioSearch('')
@@ -4483,7 +4501,7 @@ function App() {
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
-        {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
+        <div className="toast-region"><WorkspaceToast toast={toast} onDismiss={dismissToast} /></div>
       </aside>
       <main className="main-area" tabIndex={-1}>
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>

@@ -86,7 +86,7 @@ test('successful login restores session UI without a duplicate workspace-connect
   assert.match(loginBody, /setLoginError\(''\)/)
   assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(formatLoginFailure\(error\)\)/)
   assert.doesNotMatch(loginBody, /setLoginError\(error\.message\)/)
-  assert.doesNotMatch(loginBody, /setToast|已连接业务工作区/)
+  assert.doesNotMatch(loginBody, /notify\(|已连接业务工作区/)
 
   const modalStart = mainSource.indexOf('{loginOpen && <Modal title="登录"')
   const modalEnd = mainSource.indexOf('</Modal>', modalStart)
@@ -103,33 +103,33 @@ test('in-page scenario completion relies on refreshed row status and keeps failu
   const saveListAt = saveBody.indexOf('const result = await scenariosApi.list()')
   const saveRowsAt = saveBody.indexOf('setScenarios(result.items ?? [])')
   assert.ok(saveDialogAt > 0 && saveDialogAt < saveListAt && saveListAt < saveRowsAt)
-  assert.doesNotMatch(saveBody, /setToast/)
+  assert.doesNotMatch(saveBody, /notify\(/)
 
   const publishBody = sourceBetween('async function publishScenario(', 'async function submitScenarioForReview(')
   assert.match(publishBody, /await scenariosApi\.publish\(templateId, version\)/)
   assert.match(publishBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
   assert.match(publishBody, /setScenarios\(result\.items \?\? \[\]\)/)
   assert.doesNotMatch(publishBody, /已发布`\)/)
-  assert.ok(publishBody.includes('setToast(`发布失败：${error.message}`)'))
+  assert.match(publishBody, /notify\('danger', `发布失败：\$\{error\.message\}`\)/)
 
   const submitBody = sourceBetween('async function submitScenarioForReview(', 'function openScenarioReview(')
   assert.match(submitBody, /await scenariosApi\.submitForReview\(templateId, version\)/)
   assert.match(submitBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
   assert.doesNotMatch(submitBody, /已提交审核`\)/)
-  assert.ok(submitBody.includes('setToast(`提交审核失败：${error.message}`)'))
+  assert.match(submitBody, /notify\('danger', `提交审核失败：\$\{error\.message\}`\)/)
 
   const reviewBody = sourceBetween('async function decideScenarioReview(approved)', 'async function loadScenarioDiff(')
   assert.match(reviewBody, /await scenariosApi\.review\(/)
   assert.match(reviewBody, /setScenarioReviewDialog\(null\)/)
   assert.match(reviewBody, /await reloadScenarios\(\)/)
   assert.match(reviewBody, /setScenarioReviewError\(error\.message\)/)
-  assert.doesNotMatch(reviewBody, /setToast|场景审核通过|场景版本已退回/)
+  assert.doesNotMatch(reviewBody, /notify\(|场景审核通过|场景版本已退回/)
 
   const deactivateBody = sourceBetween('async function confirmDeactivateScenario()', 'async function openDocumentDialog()')
   assert.match(deactivateBody, /await scenariosApi\.deactivate\(target\.templateId, target\.version\)/)
   assert.match(deactivateBody, /setScenarioDeactivateTarget\(null\)/)
-  assert.ok(deactivateBody.includes('setToast(`停用失败：${error.message}`)'))
-  assert.doesNotMatch(deactivateBody, /setToast\(`v\$\{target\.version\} 已停用`\)/)
+  assert.match(deactivateBody, /notify\('danger', `停用失败：\$\{error\.message\}`\)/)
+  assert.doesNotMatch(deactivateBody, /notify\('success'|已停用`\)/)
 
   const scenariosView = sourceBetween('function renderScenarios()', 'function renderDocuments()')
   assert.match(scenariosView, /<StatusTag status=\{scenario\.status\} \/>/)
@@ -138,53 +138,53 @@ test('in-page scenario completion relies on refreshed row status and keeps failu
 
 test('in-page graph, scoring, review, export, policy, and user actions have visible status instead of success toasts', () => {
   const correctionSavedBody = sourceBetween('async function handleEndpointCorrectionSaved(', 'function applyExtractionProfileResponse(')
-  assert.doesNotMatch(correctionSavedBody, /setToast/)
+  assert.doesNotMatch(correctionSavedBody, /notify/)
   assert.match(correctionSavedBody, /clearGraphSearchState\(\)/)
   assert.match(correctionSavedBody, /await runGraphSearch\(\{ scope, query, preserveRelationId \}\)/)
   assert.match(mainSource, /实体端点已修订，需重新复核/)
   assert.match(endpointCorrectionSource, /title="修订已保存" description=\{successMessage\}/)
 
   const profileBody = sourceBetween('async function createExtractionProfile(event)', 'useEffect(() => {')
-  assert.doesNotMatch(profileBody, /setToast/)
+  assert.doesNotMatch(profileBody, /notify/)
   assert.match(profileBody, /applyBoundExtractionProfile\(bound\)/)
   assert.match(mainSource, /当前版本 v\$\{extractionProfileMeta\.version\}/)
   assert.match(mainSource, /已固定到该图谱范围/)
 
   const graphReviewBody = sourceBetween('async function submitGraphReview(event)', 'async function reloadScenarios()')
-  assert.doesNotMatch(graphReviewBody, /setToast/)
+  assert.doesNotMatch(graphReviewBody, /notify/)
   assert.match(graphReviewBody, /closeGraphReview\(\)/)
   assert.match(mainSource, /<StatusTag status=\{relation\.evidence_review\.status\} \/>/)
   assert.match(mainSource, /selectedGraphRelation\.evidence_review\.reviewer/)
 
   const scoreBody = sourceBetween('async function scoreSelectedSample(event)', 'async function submitSampleReview(status)')
-  assert.doesNotMatch(scoreBody, /setToast/)
+  assert.doesNotMatch(scoreBody, /notify/)
   assert.match(scoreBody, /setSelectedSample\(result\)/)
   assert.match(scoreBody, /await reloadSamples\(\)/)
   assert.match(mainSource, /<h4>已保存评分<\/h4>/)
 
   const sampleReviewBody = sourceBetween('async function submitSampleReview(status)', 'function clearExportPreflight()')
-  assert.doesNotMatch(sampleReviewBody, /setToast/)
+  assert.doesNotMatch(sampleReviewBody, /notify/)
   assert.match(sampleReviewBody, /setSelectedSample\(result\)/)
   assert.match(sampleReviewBody, /await reloadSamples\(\)/)
   assert.match(mainSource, /<StatusTag status=\{selectedSample\.status\} \/>/)
 
   const revokeBody = sourceBetween('async function revokeExportRecord(event)', 'async function login(event)')
-  assert.doesNotMatch(revokeBody, /setToast/)
+  assert.doesNotMatch(revokeBody, /notify/)
   assert.match(revokeBody, /await reloadExportHistory\(\)/)
   assert.match(mainSource, /revoked \? '已撤销' : expired \? '已过期'/)
 
   const saveUserBody = sourceBetween('async function saveUser(event)', 'async function toggleUserActive(user)')
-  assert.doesNotMatch(saveUserBody, /setToast/)
+  assert.doesNotMatch(saveUserBody, /notify/)
   assert.match(saveUserBody, /setUserDialog\(null\)/)
   assert.match(saveUserBody, /reloadUsers\(\)/)
 
   const toggleUserBody = sourceBetween('async function toggleUserActive(user)', 'function invalidateSessionRequests()')
-  assert.doesNotMatch(toggleUserBody, /setToast/)
+  assert.doesNotMatch(toggleUserBody, /notify/)
   assert.match(toggleUserBody, /reloadUsers\(\)/)
   assert.match(mainSource, /user\.is_active \? '启用' : '停用'/)
 
   const policyCallback = sourceBetween('onExportPolicySaved={() => {', '}}')
-  assert.doesNotMatch(policyCallback, /setToast|文档导出策略已更新/)
+  assert.doesNotMatch(policyCallback, /notify\(|文档导出策略已更新/)
   assert.match(policyCallback, /setExportPreview\(null\)/)
   assert.match(policyCallback, /setExportPreviewState\(\{ loading: false, error: '' \}\)/)
   assert.match(exportPolicySource, /policy\.export_enabled \? '允许导出' : '禁止导出'/)
@@ -207,7 +207,7 @@ test('in-page graph, scoring, review, export, policy, and user actions have visi
 
 test('document upload, page enrichment, ingest, and generation queue progress stay visibly conveyed without success toasts', () => {
   const uploadBody = sourceBetween('async function uploadDocument(event)', 'async function enrichPages(')
-  assert.doesNotMatch(uploadBody, /setToast/)
+  assert.doesNotMatch(uploadBody, /notify/)
   assert.match(uploadBody, /setDocumentDialogOpen\(false\)/)
   assert.match(uploadBody, /setDocuments\(\(current\) => \[created, \.\.\.current\.filter\(\(item\) => item\.document_id !== created\.document_id\)\]\)/)
   assert.match(uploadBody, /catch \(error\) \{\s*if \(sessionEpoch\.current === epoch\) setDocumentError\(error\.message\)/)
@@ -231,17 +231,17 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.match(uploadedMarkup, /<td[^>]*>7<\/td>/)
 
   const enrichBody = sourceBetween('async function enrichPages(', 'async function ingestDocument(')
-  assert.doesNotMatch(enrichBody, /setToast\(`已提交/)
-  assert.ok(enrichBody.includes('setToast(`页面视觉识别任务提交失败：${error.message}`)'))
+  assert.doesNotMatch(enrichBody, /notify\('success'/)
+  assert.ok(enrichBody.includes("notify('danger', `页面视觉识别任务提交失败：${error.message}`)"))
   assert.match(enrichBody, /trackJob\(accepted, \{ page_numbers: batch \}\)/)
   assert.match(mainSource, /activeJobs\.map\(\(job\) => <div className="page-enrichment-job"/)
   assert.match(mainSource, /<strong>页面视觉识别任务<\/strong>/)
 
   const ingestBody = sourceBetween('async function ingestDocument(document)', 'async function refreshGenerationTasks()')
-  assert.doesNotMatch(ingestBody, /setToast\(allowUnresolved|入图任务已排队|文档图谱入库任务已排队/)
-  assert.ok(ingestBody.includes("setToast('当前账号无文档图谱入库权限。')"))
-  assert.ok(ingestBody.includes('setToast(formatIngestionSubmitFailure(error))'))
-  assert.doesNotMatch(ingestBody, /setToast\(`图谱入库失败：\$\{error\.message\}`\)/)
+  assert.doesNotMatch(ingestBody, /notify\('success'|入图任务已排队|文档图谱入库任务已排队/)
+  assert.ok(ingestBody.includes("notify('danger', '当前账号无文档图谱入库权限。')"))
+  assert.ok(ingestBody.includes("notify('danger', formatIngestionSubmitFailure(error))"))
+  assert.doesNotMatch(ingestBody, /notify\([^)]*图谱入库失败：\$\{error\.message\}/)
   assert.match(ingestBody, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
 
   const queuedIngestMarkup = renderDocumentRow({
@@ -269,7 +269,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.match(queuedIngestMarkup, /<progress max="100" value="0"/)
 
   const generateBody = sourceBetween('async function createGenerationTask(event)', 'async function reloadSamples()')
-  assert.doesNotMatch(generateBody, /setToast|生成任务已排队/)
+  assert.doesNotMatch(generateBody, /notify\(|生成任务已排队/)
   assert.match(generateBody, /trackJob\(accepted, \{ snapshot, graphScope \}\)/)
   assert.match(mainSource, /const activeGenerationJobs = jobs\.filter\(\(job\) => job\.job_type === 'dataset_generation' && isActiveJob\(job\)\)/)
   assert.match(mainSource, /<h2>生成任务正在处理<\/h2>/)
@@ -291,20 +291,19 @@ test('background terminal completions and actionable permission or failure toast
   ]) {
     assert.ok(terminalBody.includes(message), `missing background completion message: ${message}`)
   }
-  assert.ok(terminalBody.includes("if (job.status === 'failed') setToast(formatIngestionFailureToast(job))"))
-  assert.doesNotMatch(terminalBody, /setToast\(`图谱入库失败：\$\{job\.error/)
+  assert.ok(terminalBody.includes("if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))"))
+  assert.doesNotMatch(terminalBody, /notify\([^)]*图谱入库失败：\$\{job\.error/)
   assert.match(terminalBody, /refreshGenerationTasks\(\)/)
   assert.match(terminalBody, /reloadDocuments\(\)/)
   assert.match(terminalBody, /refreshDocumentDetails\(job\.document_id\)/)
 
   const cancelBody = sourceBetween('async function cancelJob(job)', 'async function refreshDocumentDetails(')
-  assert.ok(cancelBody.includes("setToast('当前账号无取消任务权限。')"))
+  assert.ok(cancelBody.includes("notify('danger', '当前账号无取消任务权限。')"))
 
   const outsideBackground = mainSource.replace(terminalBody, '')
   for (const line of outsideBackground.split('\n')) {
-    if (!line.includes('setToast(')) continue
-    if (line.includes("setToast('')")) continue
-    if (line.includes('setToast(formatIngestionSubmitFailure(')) continue
-    assert.match(line, /失败|权限/, `unexpected non-error success toast: ${line.trim()}`)
+    if (!line.includes('notify(')) continue
+    if (line.includes('function notify(')) continue
+    assert.match(line, /notify\('danger',/, `unexpected non-error notification outside background jobs: ${line.trim()}`)
   }
 })

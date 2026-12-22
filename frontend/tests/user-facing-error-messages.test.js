@@ -668,7 +668,7 @@ test('business error paths use localized helpers while preserving session, toast
   assert.match(loginBody, /setIdentity\(result\)/)
   assert.match(loginBody, /setTokenPresent\(true\)/)
   assert.match(loginBody, /setLoginOpen\(false\)/)
-  assert.doesNotMatch(loginBody, /setToast/)
+  assert.doesNotMatch(loginBody, /notify\(/)
   assert.match(mainSource, /setLoginError\('登录状态已失效，请重新登录'\)/)
 
   const terminalBody = sourceBetween(
@@ -676,9 +676,9 @@ test('business error paths use localized helpers while preserving session, toast
     'function handleTerminalJob(job)',
     'function trackJob(job, context = {})',
   )
-  assert.ok(terminalBody.includes("if (job.status === 'succeeded') setToast('文档内容已写入图谱')"))
-  assert.ok(terminalBody.includes("if (job.status === 'failed') setToast(formatIngestionFailureToast(job))"))
-  assert.ok(terminalBody.includes("if (job.status === 'cancelled') setToast('文档图谱入库已取消')"))
+  assert.ok(terminalBody.includes("if (job.status === 'succeeded') notify('success', '文档内容已写入图谱')"))
+  assert.ok(terminalBody.includes("if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))"))
+  assert.ok(terminalBody.includes("if (job.status === 'cancelled') notify('info', '文档图谱入库已取消')"))
   assert.doesNotMatch(terminalBody, /图谱入库失败：\$\{job\.error/)
 
   const ingestBody = sourceBetween(
@@ -686,9 +686,9 @@ test('business error paths use localized helpers while preserving session, toast
     'async function ingestDocument(document)',
     'async function refreshGenerationTasks()',
   )
-  assert.ok(ingestBody.includes('setToast(formatIngestionSubmitFailure(error))'))
+  assert.ok(ingestBody.includes("notify('danger', formatIngestionSubmitFailure(error))"))
   assert.doesNotMatch(ingestBody, /图谱入库失败：\$\{error\.message\}/)
-  assert.ok(ingestBody.includes("setToast('当前账号无文档图谱入库权限。')"))
+  assert.ok(ingestBody.includes("notify('danger', '当前账号无文档图谱入库权限。')"))
   assert.match(ingestBody, /trackJob\(accepted/)
 
   const previewBody = sourceBetween(

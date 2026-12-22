@@ -1,9 +1,11 @@
 # Graphiti business frontend
 
 This React 19 browser application is the modular business workspace. Operational pages use pinned OpenUI React
-controls (`@openuidev/react-ui@0.20.6`, `@openuidev/react-lang@1.3.0`) in standard React pages, including generation;
-`src/openui-runtime.jsx` keeps a constrained renderer library, but the OpenUI Lang `Renderer` is not mounted or
-required (the API returns no Lang messages). Page layout, role visibility, and accessibility conventions are in the
+controls (`@openuidev/react-ui@0.20.6`) in standard React pages, including generation; the OpenUI Lang `Renderer` is
+not mounted or required (the API returns no Lang messages). `@openuidev/react-lang@1.3.0` and `zod@4.6.7` stay
+pinned as peers of `@openuidev/react-ui` (`zod` also anchors the shared override), while `@openuidev/react-headless`
+and `zustand` are installed only as peer resolutions of `@openuidev/react-ui` from the lockfile. Page layout, role
+visibility, and accessibility conventions are in the
 [UI design guide](../spec/business_ui.md). Upstream framework links
 ([repository](https://github.com/getzep/graphiti), [documentation](https://help.getzep.com/graphiti),
 [paper](https://arxiv.org/abs/2501.13956)) describe Graphiti, not this authenticated application.
