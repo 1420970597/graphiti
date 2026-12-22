@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -291,6 +292,31 @@ async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
         documents.close()
         users.close()
         repository.close()
+
+
+@pytest.mark.asyncio
+async def test_authorized_ingest_job_persists_stable_account_id_without_identity_drift(harness):
+    user, headers = await harness.account(
+        'ingest-job-owner',
+        roles=['data_preparer'],
+        corpus_ids={CORPUS_A},
+        graph_scopes={GRAPH_A},
+    )
+    document = await harness.create_document(headers)
+
+    response = await harness.client.post(
+        f'/api/v1/documents/{document.document_id}/ingest', headers=headers
+    )
+
+    assert response.status_code == 202, response.text
+    job = harness.queue.list_jobs(job_type='document_ingest')[-1]
+    assert job.payload['actor_user_id'] == user['user_id']
+    assert job.payload['actor'] == user['username']
+    identity = {key: value for key, value in job.payload.items() if key != 'actor_user_id'}
+    expected_hash = hashlib.sha256(
+        f'document_ingest\n{json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))}'.encode()
+    ).hexdigest()
+    assert job.request_hash == expected_hash
 
 
 @pytest.mark.asyncio
