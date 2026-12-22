@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
-
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 let vite
 let ChunkLengthStatus
@@ -395,19 +392,6 @@ test('target labels and distribution keep saved or preview values without a dupl
     describeChunkLengthDistribution(summarizeChunkLengths([], previewProfile)),
     '暂无片段长度统计。',
   )
-})
-
-test('document detail memoizes the chunk model by document snapshot and preview reference', () => {
-  assert.match(mainSource, /const chunkDocumentSnapshot = useMemo\(/)
-  assert.match(
-    mainSource,
-    /const chunkView = useMemo\(\s*\(\) => buildChunkPreviewModel\(\{ document: chunkDocumentSnapshot, chunkPreview \}\),\s*\[chunkDocumentSnapshot, chunkPreview\],\s*\)/,
-  )
-  assert.doesNotMatch(mainSource, /savedChunks:|formatChunkActualLabel/)
-  assert.match(mainSource, /切片策略 \{formatChunkStrategyLabel\(chunkView\.profile\)\}/)
-  assert.match(mainSource, /分块来源 <strong/)
-  assert.match(mainSource, /<span>\{formatChunkTargetLabel\(chunkView\.profile\)\}<\/span>/)
-  assert.match(mainSource, /<span className="toolbar-count">\{chunkCount\} 个片段<\/span>/)
 })
 
 test('effective overlap caps distinguish configured target, actual overlap, and shortened content', () => {

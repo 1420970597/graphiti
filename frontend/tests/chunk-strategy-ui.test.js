@@ -1,84 +1,290 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { after, before, test } from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+import {
+  DEFAULT_CHUNK_STRATEGY_VERSION,
+  LEGACY_CHUNK_STRATEGY_VERSION,
+  buildChunkProfileApplyPayload,
+  buildChunkProfileRequest,
+  createChunkPreviewContext,
+  isCurrentChunkProfileRequest,
+} from '../src/chunkProfileState.js'
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
-const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
+let vite
+let DocumentDetailView
+let buildDocumentUploadMetadata
 
-test('registration form selects chunk strategy, defaults to line-first, and resets when reopened', () => {
-  assert.match(mainSource, /useState\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
-  assert.match(mainSource, /setDocumentChunkStrategy\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
-  assert.match(mainSource, /name="chunking_strategy_version"/)
-  assert.match(
-    mainSource,
-    /<DropdownField\s+label="分块策略"\s+name="chunking_strategy_version"\s+value=\{documentChunkStrategy\}\s+onValueChange=\{setDocumentChunkStrategy\}\s+options=\{CHUNK_STRATEGY_OPTIONS\}/s,
-  )
+before(async () => {
+  vite = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    appType: 'custom',
+    logLevel: 'error',
+    plugins: [{
+      name: 'chunk-strategy-ui-test-entrypoint',
+      enforce: 'pre',
+      transform(code, id) {
+        return id.endsWith('/src/main.jsx')
+          ? code.replace("createRoot(document.getElementById('app')).render(<App />)", '')
+          : undefined
+      },
+    }],
+    optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, watch: null, hmr: false },
+    ssr: { noExternal: ['@openuidev/react-ui'] },
+  })
+  ;({ DocumentDetailView, buildDocumentUploadMetadata } = await vite.ssrLoadModule('/src/main.jsx'))
 })
 
-test('document detail initializes saved or historical proposal and never coerces strategy version to number', () => {
+after(async () => {
+  await vite?.close()
+})
+
+const SOURCE_HASH = 'a'.repeat(64)
+const PREVIEW_HASH = 'b'.repeat(64)
+const SCOPE = {
+  documentId: 'document-1',
+  corpusId: 'corpus-1',
+  groupId: 'group-1',
+}
+
+function detailDocument(strategy) {
+  return {
+    document_id: 'document-1',
+    corpus_id: 'corpus-1',
+    group_id: 'group-1',
+    source_format: 'md',
+    source_url: 'https://example.test/source',
+    authorization_note: 'internal use',
+    usage_note: 'training',
+    file_sha256: 'a'.repeat(64),
+    author: 'Synthetic Author',
+    parser_version: 'parser-1',
+    page_count: 0,
+    status: 'parsed',
+    ingest_status: 'not_started',
+    chunking_strategy_version: strategy,
+    chunk_min_characters: 100,
+    chunk_max_characters: 1000,
+    chunk_overlap_characters: 50,
+    chunks: [],
+    pages: [],
+    source_blocks: [],
+    integrity_report: null,
+  }
+}
+
+function renderDocumentDetail(strategy) {
+  return renderToStaticMarkup(React.createElement(DocumentDetailView, {
+    document: detailDocument(strategy),
+    loading: false,
+    pageOffset: 0,
+    onPageOffsetChange: () => {},
+    selectedPageNumber: null,
+    onSelectedPageChange: () => {},
+    onRefresh: () => {},
+    enrichmentJobs: [],
+    onCancelJob: () => {},
+    onEnrichPages: async () => null,
+    onLoadPageImage: async () => {
+      throw new Error('page image loader must not run during static markup')
+    },
+    canWrite: false,
+    canManageExportPolicy: false,
+    onExportPolicySaved: () => {},
+  }))
+}
+
+function visibleText(markup) {
+  return markup.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function readMainSource() {
+  return readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+}
+
+function readStylesSource() {
+  return readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
+}
+
+test('document detail renders saved and historical strategy values without numeric coercion', () => {
+  const legacy = visibleText(renderDocumentDetail(LEGACY_CHUNK_STRATEGY_VERSION))
+  assert.match(legacy, /切片策略 unversioned-legacy/)
+  assert.match(legacy, /分块来源 已保存分块/)
+  assert.match(legacy, /目标 100–1000 字符 · 目标重叠 50/)
+  assert.match(legacy, /0 个片段/)
+  assert.doesNotMatch(legacy, /切片策略 2\b/)
+
+  const saved = visibleText(renderDocumentDetail('recursive-sentence-first-v1'))
+  assert.match(saved, /切片策略 recursive-sentence-first-v1/)
+
+  const numeric = visibleText(renderDocumentDetail(2))
+  assert.match(numeric, /切片策略 历史未记录/)
+  assert.doesNotMatch(numeric, /切片策略 2\b/)
+
+  const missing = visibleText(renderDocumentDetail(undefined))
+  assert.match(missing, /切片策略 历史未记录/)
+})
+
+function validPreview(request, overrides = {}) {
+  return {
+    chunking_strategy_version: request.chunking_strategy_version,
+    chunk_min_characters: request.chunk_min_characters,
+    chunk_max_characters: request.chunk_max_characters,
+    chunk_overlap_characters: request.chunk_overlap_characters,
+    source_blocks_sha256: SOURCE_HASH,
+    preview_sha256: PREVIEW_HASH,
+    chunks: [],
+    ...overrides,
+  }
+}
+
+test('chunk preview adopts only the current response and expires after a strategy change', () => {
+  const sourceSnapshot = 'document-1:source-blocks'
+  const profileSnapshot = 'document-1:saved-profile'
+  const baseForm = {
+    chunk_min_characters: '120',
+    chunk_max_characters: '1200',
+    chunk_overlap_characters: '60',
+  }
+  const requestA = buildChunkProfileRequest({
+    ...baseForm,
+    chunking_strategy_version: DEFAULT_CHUNK_STRATEGY_VERSION,
+  })
+  const previewA = validPreview(requestA)
+  const contextA = createChunkPreviewContext({
+    preview: previewA,
+    request: requestA,
+    sourceSnapshot,
+    profileSnapshot,
+    ...SCOPE,
+  })
+  assert.ok(contextA)
+  const applyArgs = {
+    preview: previewA,
+    context: contextA,
+    request: requestA,
+    sourceSnapshot,
+    profileSnapshot,
+    ...SCOPE,
+  }
+  assert.deepEqual(buildChunkProfileApplyPayload(applyArgs), {
+    chunking_strategy_version: DEFAULT_CHUNK_STRATEGY_VERSION,
+    chunk_min_characters: 120,
+    chunk_max_characters: 1200,
+    chunk_overlap_characters: 60,
+    source_blocks_sha256: SOURCE_HASH,
+    preview_sha256: PREVIEW_HASH,
+  })
+
+  // Changing the strategy bumps the request id and invalidates the adopted preview.
+  const requestB = buildChunkProfileRequest({
+    ...baseForm,
+    chunking_strategy_version: 'recursive-sentence-first-v1',
+  })
+  const requestGuard = {
+    requestId: 1,
+    latestRequestId: 2,
+    sourceSnapshot,
+    latestSourceSnapshot: sourceSnapshot,
+    profileSnapshot: 'document-1:120:1200:60',
+    latestProfileSnapshot: 'document-1:120:1200:60',
+  }
+  assert.equal(isCurrentChunkProfileRequest(requestGuard), false)
+  assert.equal(isCurrentChunkProfileRequest({ ...requestGuard, requestId: 2 }), true)
+  assert.equal(buildChunkProfileApplyPayload({ ...applyArgs, request: requestB }), null)
+
+  // A late response for the previous profile cannot be adopted under the new one.
+  assert.equal(createChunkPreviewContext({
+    preview: previewA,
+    request: requestB,
+    sourceSnapshot,
+    profileSnapshot,
+    ...SCOPE,
+  }), null)
+
+  const previewB = validPreview(requestB)
+  const contextB = createChunkPreviewContext({
+    preview: previewB,
+    request: requestB,
+    sourceSnapshot,
+    profileSnapshot,
+    ...SCOPE,
+  })
+  assert.ok(contextB)
+  assert.equal(
+    buildChunkProfileApplyPayload({
+      ...applyArgs,
+      preview: previewB,
+      context: contextB,
+      request: requestB,
+    }).chunking_strategy_version,
+    'recursive-sentence-first-v1',
+  )
+
+  // A refreshed document source expires the preview even before the strategy changes.
+  assert.equal(buildChunkProfileApplyPayload({
+    ...applyArgs,
+    sourceSnapshot: 'document-1:refreshed-source-blocks',
+  }), null)
+})
+
+test('registration metadata keeps the strategy as a string and normalizes historical values', () => {
+  function metadata(entries) {
+    const formData = new FormData()
+    for (const [key, value] of Object.entries(entries)) formData.set(key, value)
+    return buildDocumentUploadMetadata(formData)
+  }
+
+  const missing = metadata({ corpus_id: ' corpus-1 ', group_id: 'group-1' })
+  assert.equal(missing.chunking_strategy_version, DEFAULT_CHUNK_STRATEGY_VERSION)
+  assert.equal(missing.corpus_id, 'corpus-1')
+
+  const legacy = metadata({ chunking_strategy_version: LEGACY_CHUNK_STRATEGY_VERSION })
+  assert.equal(legacy.chunking_strategy_version, DEFAULT_CHUNK_STRATEGY_VERSION)
+
+  const selected = metadata({ chunking_strategy_version: ' recursive-sentence-first-v1 ' })
+  assert.equal(selected.chunking_strategy_version, 'recursive-sentence-first-v1')
+  assert.equal(typeof selected.chunking_strategy_version, 'string')
+})
+
+test('registration dialog offers the supported strategies and resets to the default when reopened', () => {
+  // The registration modal is inline JSX inside the unexported AppContent and
+  // has no DOM renderer in this Node-only harness, so its state wiring stays a
+  // narrow static contract. Strategy parsing itself is covered behaviorally
+  // above and in chunk-strategy-state.test.js.
+  const mainSource = readMainSource()
+  assert.match(mainSource, /useState\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
+  const openStart = mainSource.indexOf('async function openDocumentDialog()')
+  assert.notEqual(openStart, -1)
+  const nextFunctionOffset = mainSource.slice(openStart + 1).search(/\n  (?:async )?function /)
+  const openBody = mainSource.slice(openStart, nextFunctionOffset === -1 ? undefined : openStart + 1 + nextFunctionOffset)
+  assert.match(openBody, /setDocumentChunkStrategy\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
+  const registrationStart = mainSource.indexOf('<Modal title="登记文档"')
+  assert.notEqual(registrationStart, -1)
+  const registrationEnd = mainSource.indexOf('</Modal>', registrationStart)
+  const registration = mainSource.slice(registrationStart, registrationEnd)
+  assert.match(registration, /name="chunking_strategy_version"/)
+  assert.match(registration, /options=\{CHUNK_STRATEGY_OPTIONS\}/)
+})
+
+test('document detail seeds the chunk editor from the saved strategy through the resolver', () => {
+  // The editor lives in the chunks tab, which Radix Tabs does not render in
+  // static markup, and this harness has no DOM to open it. The resolver itself
+  // and its historical values are tested above and in chunk-strategy-state.test.js.
+  const mainSource = readMainSource()
   assert.match(
     mainSource,
     /chunking_strategy_version:\s*resolveInitialChunkStrategyVersion\(document\.chunking_strategy_version\)/,
   )
-  assert.match(mainSource, /document\.chunking_strategy_version/)
-  assert.match(
-    mainSource,
-    /<DropdownField\s+label="分块策略"\s+value=\{chunkProfile\.chunking_strategy_version\}\s+onValueChange=\{\(value\) => updateChunkProfile\('chunking_strategy_version', value\)\}/s,
-  )
-  assert.doesNotMatch(mainSource, /Object\.entries\(chunkProfile\)\.map/)
-  assert.doesNotMatch(mainSource, /numericChunkProfile/)
-  assert.match(mainSource, /切片策略 \{formatChunkStrategyLabel\(chunkView\.profile\)\}/)
-})
-
-test('chunk preview validates once through context and exposes one response error branch', () => {
-  assert.match(mainSource, /createChunkPreviewContext\(/)
-  assert.match(mainSource, /buildChunkProfileApplyPayload\(/)
-  const previewStart = mainSource.indexOf('async function previewChunkProfile()')
-  assert.notEqual(previewStart, -1)
-  const previewEnd = mainSource.indexOf('async function applyChunkProfile()', previewStart)
-  assert.notEqual(previewEnd, -1)
-  const previewBody = mainSource.slice(previewStart, previewEnd)
-  assert.match(previewBody, /createChunkPreviewContext\(\{/)
-  assert.doesNotMatch(previewBody, /isValidChunkPreviewResponse/)
-  assert.match(previewBody, /documentId:\s*document\.document_id/)
-  assert.match(previewBody, /corpusId:\s*document\.corpus_id/)
-  assert.match(previewBody, /groupId:\s*document\.group_id/)
-  assert.equal(
-    (previewBody.match(/分块预览响应与当前策略或参数不一致，请重新预览。/g) ?? []).length,
-    1,
-  )
-  assert.doesNotMatch(mainSource, /isValidChunkPreviewResponse/)
-  assert.match(mainSource, /!chunkApplyPayload/)
-  assert.match(mainSource, /setChunkPreviewContext\(null\)/)
-  assert.match(mainSource, /function refreshChunkDocument\(\)/)
-  assert.match(mainSource, /onClick=\{refreshChunkDocument\}/)
-  assert.match(
-    mainSource,
-    /setChunkProfileState\(preserveChunkProfileWrite\)/,
-  )
-  assert.match(mainSource, /const chunkProfileFieldsDisabled =/)
-})
-
-test('chunk strategy change and document refresh clear preview, pagination, filtering, and late requests', () => {
-  const updateStart = mainSource.indexOf('function updateChunkProfile(')
-  assert.notEqual(updateStart, -1)
-  const updateBody = mainSource.slice(updateStart, updateStart + 500)
-  assert.match(updateBody, /chunkPreviewRequest\.current \+= 1/)
-  assert.match(updateBody, /setChunkPreview\(null\)/)
-  assert.match(updateBody, /setChunkPreviewContext\(null\)/)
-  assert.match(updateBody, /setChunkPage\(0\)/)
-  assert.match(updateBody, /setChunkOnlyAnomalies\(false\)/)
-
-  const refreshStart = mainSource.indexOf('function refreshChunkDocument()')
-  assert.notEqual(refreshStart, -1)
-  const refreshBody = mainSource.slice(refreshStart, refreshStart + 500)
-  assert.match(refreshBody, /chunkPreviewRequest\.current \+= 1/)
-  assert.match(refreshBody, /setChunkPreview\(null\)/)
-  assert.match(refreshBody, /setChunkPreviewContext\(null\)/)
-  assert.match(refreshBody, /onRefresh\(\)/)
 })
 
 test('help manual briefly distinguishes chunk priorities without accuracy claims', () => {
+  // Help copy lives in the unexported AppContent render tree; this is a
+  // content contract, not an implementation-detail match.
+  const mainSource = readMainSource()
   assert.match(mainSource, /段落\s*→\s*换行\s*→\s*句末/)
   assert.match(mainSource, /段落\s*→\s*句末\s*→\s*换行/)
   const helpStart = mainSource.indexOf('function renderHelp()')
@@ -99,7 +305,17 @@ test('help manual briefly distinguishes chunk priorities without accuracy claims
   assert.doesNotMatch(strategyHelp, /准确|最佳|更准|推荐/)
 })
 
+// CSS is static source by nature and this Node-only harness has no browser or
+// layout engine, so style contracts stay static checks rather than behavior
+// tests. They only assert rules that protect layout and overflow.
+function cssRuleBody(selector, source = readStylesSource()) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = source.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`))
+  return match?.[1] ?? ''
+}
+
 test('chunk profile toolbar uses compact four-part layout with mobile wrapping', () => {
+  const stylesSource = readStylesSource()
   assert.match(stylesSource, /\.chunk-profile-fields\s*\{[^}]*minmax\(220px, 1\.4fr\)/)
   assert.match(stylesSource, /\.chunk-profile-fields\s*\{[^}]*repeat\(3, minmax\(100px, 1fr\)\)/)
   const mobileStart = stylesSource.indexOf('@media (max-width: 760px)')
@@ -112,13 +328,8 @@ test('chunk profile toolbar uses compact four-part layout with mobile wrapping',
   )
 })
 
-function cssRuleBody(selector, source = stylesSource) {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = source.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`))
-  return match?.[1] ?? ''
-}
-
 test('document detail constrains grid tracks and chunk controls without hiding wide tables', () => {
+  const stylesSource = readStylesSource()
   const constrainedRules = [
     ['.document-detail-content', /grid-template-columns:\s*minmax\(0,\s*1fr\)/],
     ['.document-detail-content', /min-width:\s*0/],
@@ -149,7 +360,7 @@ test('document detail constrains grid tracks and chunk controls without hiding w
     ['.document-detail-content .table-wrap', /overflow-x:\s*auto/],
   ]
   for (const [selector, pattern] of constrainedRules) {
-    const body = cssRuleBody(selector)
+    const body = cssRuleBody(selector, stylesSource)
     assert.ok(body, `${selector} rule should exist`)
     assert.match(body, pattern, `${selector} should match ${pattern}`)
     assert.doesNotMatch(body, /overflow(-x)?:\s*(hidden|clip)/, `${selector} must not hide overflow`)
