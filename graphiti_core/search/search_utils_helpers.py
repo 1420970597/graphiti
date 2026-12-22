@@ -14,14 +14,54 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import logging
+import os
+
 import numpy as np
 
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.helpers import lucene_sanitize, validate_group_ids
 
+logger = logging.getLogger(__name__)
+
 RELEVANT_SCHEMA_LIMIT = 10
 DEFAULT_MIN_SCORE = 0.6
 MAX_QUERY_LENGTH = 128
+
+# Opt-in cap on the number of fulltext index hits Neo4j materializes per query.
+# Unset (the default) keeps the exact post-filter semantics; see
+# docs/neo4j-fulltext-candidate-limit.md for the tradeoff.
+NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV = 'GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT'
+
+_warned_invalid_candidate_limits: set[str] = set()
+
+
+def neo4j_fulltext_candidate_limit() -> int | None:
+    """Return the configured Neo4j fulltext candidate cap, or None when unset.
+
+    The cap bounds how many top-scoring hits the fulltext index returns before
+    Cypher applies scope/search filters, ordering and the final LIMIT. It is an
+    explicit opt-in: an unset or invalid value keeps the default of no index
+    limit, which preserves recall and ordering for filtered results.
+    """
+    raw = os.environ.get(NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV)
+    if raw is None or raw.strip() == '':
+        return None
+    try:
+        parsed = int(raw)
+        if parsed <= 0:
+            raise ValueError('non-positive')
+    except ValueError:
+        if raw not in _warned_invalid_candidate_limits:
+            _warned_invalid_candidate_limits.add(raw)
+            logger.warning(
+                'Ignoring invalid %s=%r; expected a positive integer. '
+                'Using the default of no index-level limit.',
+                NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV,
+                raw,
+            )
+        return None
+    return parsed
 
 
 def calculate_cosine_similarity(vector1: list[float], vector2: list[float]) -> float:
