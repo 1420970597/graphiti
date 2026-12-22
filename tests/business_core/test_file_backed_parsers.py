@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import lzma
 import threading
+import warnings
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pymupdf
 import pytest
@@ -29,6 +31,20 @@ def _synthetic_pdf() -> bytes:
     return content
 
 
+def _docx_package(
+    entries: list[tuple[str, bytes]],
+    *,
+    compression: int = ZIP_DEFLATED,
+) -> bytes:
+    buffer = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with ZipFile(buffer, 'w', compression) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+    return buffer.getvalue()
+
+
 def _synthetic_docx() -> bytes:
     document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -37,11 +53,9 @@ def _synthetic_docx() -> bytes:
         <w:p><w:r><w:t>Closing synthetic paragraph.</w:t></w:r></w:p>
       </w:body>
     </w:document>"""
-    buffer = BytesIO()
-    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
-        archive.writestr('[Content_Types].xml', b'<Types/>')
-        archive.writestr('word/document.xml', document_xml)
-    return buffer.getvalue()
+    return _docx_package(
+        [('[Content_Types].xml', b'<Types/>'), ('word/document.xml', document_xml)]
+    )
 
 
 def test_file_backed_pdf_parser_matches_byte_parser_and_provenance(tmp_path: Path) -> None:
@@ -113,6 +127,55 @@ def test_file_backed_docx_parser_matches_byte_parser_without_read_bytes(
         'Closing synthetic paragraph.',
     ]
     assert parsed.parser_version == 'docx-structure-v1'
+
+
+def test_file_backed_docx_rejects_invalid_duplicate_corrupt_and_encrypted_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'synthetic.docx'
+    path.write_bytes(b'PKnot-a-valid-zip-package')
+    with pytest.raises(DocumentParseError, match='DOCX package is invalid'):
+        parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
+
+    document_xml = (
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>First copy.</w:t></w:r></w:p></w:body></w:document>'
+    )
+    path.write_bytes(
+        _docx_package([('word/document.xml', document_xml), ('word/document.xml', document_xml)])
+    )
+    with pytest.raises(DocumentParseError, match='duplicate member names'):
+        parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
+
+    stored = _docx_package(
+        [('[Content_Types].xml', b'<Types/>'), ('word/document.xml', document_xml)],
+        compression=ZIP_STORED,
+    )
+    corrupted = stored.replace(b'First copy.', b'First copy!', 1)
+    assert corrupted != stored
+    path.write_bytes(corrupted)
+    with pytest.raises(DocumentParseError, match='corrupted'):
+        parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
+
+    path.write_bytes(_synthetic_docx())
+    for failure, detail in (
+        (
+            RuntimeError("File 'word/document.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+        (
+            UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+            'corrupted',
+        ),
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
+    ):
+
+        def fail_read(self, name, failure=failure):
+            raise failure
+
+        monkeypatch.setattr(ZipFile, 'read', fail_read)
+        with pytest.raises(DocumentParseError, match=detail):
+            parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
 
 
 def test_file_backed_doc_parser_passes_staged_path_directly(
