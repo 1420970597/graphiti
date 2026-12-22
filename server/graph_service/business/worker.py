@@ -35,11 +35,15 @@ from graph_service.business.documents_router import (
     ingest_document_work,
 )
 from graph_service.business.generation import (
+    GENERATION_REQUEST_MISMATCH_ERROR,
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
     GenerationService,
     OpenAICompatibleGenerator,
+    recover_existing_generation_result,
+    resolve_existing_generation_request,
     validate_stored_generation_result,
 )
 from graph_service.business.health import (
@@ -425,6 +429,18 @@ class BusinessJobWorker:
                     sample_ids=existing_ids,
                 )
             else:
+                matched_jobs = resolve_existing_generation_request(
+                    queue=self.queue,
+                    job=job,
+                    task_id=str(task_id),
+                    sample_ids=existing_ids,
+                )
+                recovered_result = recover_existing_generation_result(
+                    matched_jobs,
+                    task_id=str(task_id),
+                    sample_ids=existing_ids,
+                )
+            if recovered_result is None:
                 recovered_result = {
                     'task_id': str(task_id),
                     'sample_ids': existing_ids,
@@ -521,7 +537,9 @@ class BusinessJobWorker:
             raise IngestionWorkError(
                 make_ingestion_diagnostic(
                     INGEST_DOCUMENT_SCOPE_MISMATCH,
-                    document_id=requested_document_id if isinstance(requested_document_id, str) else None,
+                    document_id=requested_document_id
+                    if isinstance(requested_document_id, str)
+                    else None,
                 )
             )
         snapshot_present = 'source_snapshot_sha256' in payload
@@ -700,6 +718,11 @@ class BusinessJobWorker:
 
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
         if job.job_type != 'dataset_generation':
+            return
+        if failed.error in {
+            GENERATION_REQUEST_MISMATCH_ERROR,
+            GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+        }:
             return
         try:
             task = self.business_repository.get_task(UUID(job.payload['task_id']))

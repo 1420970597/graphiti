@@ -46,6 +46,7 @@ class Job(BaseModel):
     job_id: UUID
     job_type: str
     payload: dict[str, Any]
+    request_hash: str = ''
     status: JobStatus
     attempt: int = Field(ge=0)
     max_attempts: int = Field(ge=1)
@@ -384,6 +385,7 @@ class SQLiteJobQueue:
         now: datetime | None = None,
         transaction_hook: Callable[[sqlite3.Connection], None] | None = None,
         request_identity_payload: dict[str, Any] | None = None,
+        pre_insert_guard: Callable[[str], None] | None = None,
     ) -> Job:
         if not job_type or len(job_type) > 100:
             raise ValueError('job_type must contain 1 to 100 characters')
@@ -391,6 +393,8 @@ class SQLiteJobQueue:
             raise ValueError('payload must be a JSON object')
         if request_identity_payload is not None and not isinstance(request_identity_payload, dict):
             raise ValueError('request_identity_payload must be a JSON object')
+        if pre_insert_guard is not None and not callable(pre_insert_guard):
+            raise ValueError('pre_insert_guard must be callable')
         if max_attempts < 1:
             raise ValueError('max_attempts must be at least 1')
         if idempotency_key is not None and (
@@ -453,6 +457,9 @@ class SQLiteJobQueue:
                         return self._job_from_row(active)
                     raise ActiveResourceConflictError(self._job_from_row(active))
 
+            if pre_insert_guard is not None:
+                pre_insert_guard(request_hash)
+
             connection.execute(
                 'INSERT INTO business_jobs '
                 '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
@@ -498,6 +505,27 @@ class SQLiteJobQueue:
         if row is None:
             raise JobNotFoundError('job not found')
         return self._job_from_row(row)
+
+    def list_generation_jobs(self, task_id: str) -> list[Job]:
+        """Return generation jobs for one task in enqueue order, skipping malformed rows."""
+        if not isinstance(task_id, str) or not task_id:
+            return []
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT * FROM business_jobs WHERE job_type = ? AND '
+                'CASE WHEN json_valid(payload) THEN CASE WHEN '
+                "json_type(payload, '$.task_id') = 'text' THEN "
+                "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END "
+                'ORDER BY created_at, job_id',
+                ('dataset_generation', task_id),
+            ).fetchall()
+        jobs: list[Job] = []
+        for row in rows:
+            try:
+                jobs.append(self._job_from_row(row))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return jobs
 
     def list_jobs(
         self,
@@ -1174,6 +1202,7 @@ class SQLiteJobQueue:
             job_id=UUID(row['job_id']),
             job_type=row['job_type'],
             payload=json.loads(row['payload']),
+            request_hash=row['request_hash'],
             status=JobStatus(row['status']),
             attempt=row['attempt'],
             max_attempts=row['max_attempts'],
