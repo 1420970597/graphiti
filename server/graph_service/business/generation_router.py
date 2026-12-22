@@ -57,7 +57,7 @@ from graph_service.business.generation import (
     ScoreCandidatesRequest,
     _evidence_digest,
     _source_key,
-    is_synthesized_generation_result,
+    has_unverifiable_generation_stop_reason,
     pinned_correction_dependency_errors,
     pinned_correction_document_ids,
     sample_correction_dependency_errors,
@@ -1149,7 +1149,12 @@ async def generate_task_samples(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if is_synthesized_generation_result(job.result):
+    # Legacy exact-request replays can lack generation result metadata.
+    if (
+        job.result is not None
+        and 'stop_reason' in job.result
+        and has_unverifiable_generation_stop_reason(job.result)
+    ):
         raise HTTPException(
             status_code=409,
             detail=GENERATION_REQUEST_UNVERIFIABLE_ERROR,

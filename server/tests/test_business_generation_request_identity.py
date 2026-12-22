@@ -921,7 +921,8 @@ async def test_router_rejects_different_request_against_atomic_result_anchor(tmp
 
 
 @pytest.mark.asyncio
-async def test_router_rejects_historical_recovered_result_anchor_before_enqueue(tmp_path):
+@pytest.mark.parametrize('stop_reason', ['recovered_after_worker_interruption', []])
+async def test_router_rejects_unverifiable_result_anchor_before_enqueue(tmp_path, stop_reason):
     queue, repository, snapshot, task, request = _setup(tmp_path)
     try:
         repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
@@ -936,7 +937,10 @@ async def test_router_rejects_historical_recovered_result_anchor_before_enqueue(
         queue.complete(
             claimed.job_id,
             claimed.lease_token,
-            result=_historical_recovered_result(task, [sample], ['unrelated-goal']),
+            result={
+                **_historical_recovered_result(task, [sample], ['unrelated-goal']),
+                'stop_reason': stop_reason,
+            },
         )
 
         with pytest.raises(HTTPException) as error:
@@ -965,7 +969,10 @@ async def test_router_rejects_historical_recovered_result_anchor_before_enqueue(
 
 
 @pytest.mark.asyncio
-async def test_router_idempotent_replay_of_historical_recovered_result_is_not_success(tmp_path):
+@pytest.mark.parametrize('stop_reason', ['recovered_after_worker_interruption', {}])
+async def test_router_idempotent_replay_of_unverifiable_result_is_not_success(
+    tmp_path, stop_reason
+):
     queue, repository, snapshot, task, request = _setup(tmp_path)
     try:
         repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
@@ -984,7 +991,10 @@ async def test_router_idempotent_replay_of_historical_recovered_result_is_not_su
         queue.complete(
             claimed.job_id,
             claimed.lease_token,
-            result=_historical_recovered_result(task, [sample], request.coverage_goals),
+            result={
+                **_historical_recovered_result(task, [sample], request.coverage_goals),
+                'stop_reason': stop_reason,
+            },
         )
 
         with pytest.raises(HTTPException) as error:

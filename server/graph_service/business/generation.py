@@ -385,11 +385,12 @@ SYNTHESIZED_GENERATION_RESULT_STOP_REASONS = frozenset(
 )
 
 
-def is_synthesized_generation_result(result: object) -> bool:
-    """Return whether a stored result was synthesized without a real generation run."""
+def has_unverifiable_generation_stop_reason(result: dict[str, Any]) -> bool:
+    """Reject malformed stop reasons and markers for results synthesized during recovery."""
+    stop_reason = result.get('stop_reason')
     return (
-        isinstance(result, dict)
-        and result.get('stop_reason') in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS
+        not isinstance(stop_reason, str)
+        or stop_reason in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS
     )
 
 
@@ -519,7 +520,7 @@ def _generation_job_result_matches_samples(
     result = job.result
     if not isinstance(result, dict):
         return False
-    if is_synthesized_generation_result(result):
+    if has_unverifiable_generation_stop_reason(result):
         return False
     if result.get('task_id') != task_id:
         return False

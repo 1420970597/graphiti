@@ -43,8 +43,8 @@ from graph_service.business.generation import (
     GenerationRequestConflictError,
     GenerationService,
     OpenAICompatibleGenerator,
+    has_unverifiable_generation_stop_reason,
     is_generation_request_conflict_error,
-    is_synthesized_generation_result,
     recover_existing_generation_result,
     resolve_existing_generation_request,
     validate_generation_result_owner,
@@ -424,7 +424,7 @@ class BusinessJobWorker:
                 raise GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR)
             stored_result = job.result
             if stored_result is not None:
-                if is_synthesized_generation_result(stored_result):
+                if has_unverifiable_generation_stop_reason(stored_result):
                     raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
                 validate_generation_result_owner(job, task_id=str(task_id))
                 recovered_result = validate_stored_generation_result(

@@ -694,8 +694,9 @@ async def test_worker_rejects_stored_legacy_unavailable_result_as_ownership_proo
 
 
 @pytest.mark.asyncio
-async def test_worker_rejects_stored_historical_recovered_result_as_ownership_proof(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize('stop_reason', ['recovered_after_worker_interruption', []])
+async def test_worker_rejects_unverifiable_stored_result_as_ownership_proof(
+    tmp_path, monkeypatch, stop_reason
 ):
     queue, repository, snapshot, task, request, job = _initialize_database(
         tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=2
@@ -707,6 +708,7 @@ async def test_worker_rejects_stored_historical_recovered_result_as_ownership_pr
     assert claimed is not None
     assert claimed.lease_token is not None
     historical_result = _historical_recovered_result(task, samples, ['unrelated-goal'])
+    historical_result['stop_reason'] = stop_reason
     with queue._lock:
         queue._connection.execute(
             'UPDATE business_jobs SET result = ? WHERE job_id = ?',
