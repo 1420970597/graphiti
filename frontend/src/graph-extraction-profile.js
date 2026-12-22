@@ -155,10 +155,18 @@ export function resolveExtractionProfileSubmitBlocker({
   return ''
 }
 
+export function getExtractionProfileSave(saves, scope) {
+  const normalizedScope = normalizeExtractionProfileScope(scope)
+  if (!normalizedScope) return null
+  if (saves instanceof Map) return saves.get(normalizedScope) ?? null
+  if (saves && typeof saves === 'object' && Object.hasOwn(saves, normalizedScope)) {
+    return saves[normalizedScope] ?? null
+  }
+  return null
+}
+
 export function isExtractionProfileSaving(saves, scope, session) {
-  const entry = saves instanceof Map
-    ? saves.get(normalizeExtractionProfileScope(scope))
-    : null
+  const entry = getExtractionProfileSave(saves, scope)
   return Boolean(entry && entry.session === session)
 }
 
@@ -172,12 +180,29 @@ export function beginExtractionProfileSave(saves, { scope, session, requestId } 
 }
 
 export function finishExtractionProfileSave(saves, { scope, session, requestId } = {}) {
-  if (!(saves instanceof Map)) return false
   const normalizedScope = normalizeExtractionProfileScope(scope)
-  const entry = saves.get(normalizedScope)
+  const entry = getExtractionProfileSave(saves, normalizedScope)
   if (!entry || entry.session !== session || entry.requestId !== requestId) return false
-  saves.delete(normalizedScope)
+  if (saves instanceof Map) saves.delete(normalizedScope)
+  else delete saves[normalizedScope]
   return true
+}
+
+export function getExtractionProfileError(errors, scope) {
+  const normalizedScope = typeof scope === 'string' ? scope.trim() : ''
+  if (errors instanceof Map) return errors.get(normalizedScope) ?? ''
+  if (errors && typeof errors === 'object' && Object.hasOwn(errors, normalizedScope)) {
+    return errors[normalizedScope] ?? ''
+  }
+  return ''
+}
+
+export function withExtractionProfileError(errors, scope, message) {
+  const normalizedScope = typeof scope === 'string' ? scope.trim() : ''
+  const next = errors instanceof Map ? new Map(errors) : new Map()
+  if (message) next.set(normalizedScope, message)
+  else next.delete(normalizedScope)
+  return next
 }
 
 export function prepareExtractionProfileSubmit({
@@ -227,6 +252,27 @@ export function compareExtractionProfileMeta(current, next) {
 export function shouldApplyExtractionProfileMeta(currentMeta, nextMeta, scope) {
   if (!isExtractionProfileMetaCurrent(currentMeta, scope)) return true
   return compareExtractionProfileMeta(currentMeta, nextMeta) >= 0
+}
+
+export function resolveExtractionProfileSaveSettlement({
+  currentMeta = null,
+  bound = null,
+  scope = '',
+} = {}) {
+  const normalizedScope = normalizeExtractionProfileScope(scope)
+  if (!bound) {
+    // An unusable save response must not invalidate a read that is still in
+    // flight; otherwise that read can never clear loading for the scope.
+    return {
+      apply: false,
+      invalidateRead: false,
+      error: '保存响应格式无效，请刷新后确认当前版本。',
+    }
+  }
+  if (!shouldApplyExtractionProfileMeta(currentMeta, bound.meta, normalizedScope)) {
+    return { apply: false, invalidateRead: true, error: '' }
+  }
+  return { apply: true, invalidateRead: true, error: '' }
 }
 
 export function normalizeExtractionProfileResponse(response) {

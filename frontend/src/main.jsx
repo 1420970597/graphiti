@@ -83,14 +83,17 @@ import {
   createEmptyExtractionProfileDraft,
   extractionProfileCopyContextKey,
   finishExtractionProfileSave,
+  getExtractionProfileError,
+  getExtractionProfileSave,
   isCurrentExtractionProfileRequest,
   isExtractionProfileMetaCurrent,
   parseExtractionProfileDraft,
   prepareExtractionProfileSubmit,
+  resolveExtractionProfileSaveSettlement,
   resolveExtractionProfileView,
   shortenExtractionProfileHash,
-  shouldApplyExtractionProfileMeta,
   summarizeExtractionProfile,
+  withExtractionProfileError,
 } from './graph-extraction-profile.js'
 import {
   CHUNK_STRATEGY_OPTIONS,
@@ -1058,9 +1061,8 @@ function App() {
   const [extractionProfileDraft, setExtractionProfileDraft] = useState(() => createEmptyExtractionProfileDraft())
   const [extractionProfileMeta, setExtractionProfileMeta] = useState(null)
   const [extractionProfileState, setExtractionProfileState] = useState({ scope: '', loading: false, error: '' })
-  const [extractionProfileSavingScopes, setExtractionProfileSavingScopes] = useState({})
-  const [extractionProfileError, setExtractionProfileError] = useState('')
-  const [extractionProfileErrorScope, setExtractionProfileErrorScope] = useState('')
+  const [extractionProfileSavingScopes, setExtractionProfileSavingScopes] = useState(() => new Map())
+  const [extractionProfileErrors, setExtractionProfileErrors] = useState(() => new Map())
   const extractionProfileRequest = useRef(0)
   const extractionProfileSaveRequest = useRef(0)
   const extractionProfileSavingRef = useRef(new Map())
@@ -1894,8 +1896,7 @@ function App() {
         loading: false,
         error: '',
       })
-      setExtractionProfileError('')
-      setExtractionProfileErrorScope('')
+      setExtractionProfileErrors(new Map())
     }
     setGraphScope(normalizedNextScope)
   }
@@ -1966,10 +1967,13 @@ function App() {
     await runGraphSearch({ scope, query, preserveRelationId })
   }
 
-  function applyExtractionProfileResponse(response) {
-    const scope = extractionProfileScope.current.trim()
-    const bound = bindExtractionProfileResponse(response, scope)
+  function setExtractionProfileErrorForScope(scope, message) {
+    setExtractionProfileErrors((current) => withExtractionProfileError(current, scope, message))
+  }
+
+  function applyBoundExtractionProfile(bound) {
     if (!bound) {
+      const scope = extractionProfileScope.current.trim()
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(scope))
       return false
@@ -1979,6 +1983,11 @@ function App() {
     return true
   }
 
+  function applyExtractionProfileResponse(response) {
+    const scope = extractionProfileScope.current.trim()
+    return applyBoundExtractionProfile(bindExtractionProfileResponse(response, scope))
+  }
+
   async function reloadExtractionProfile() {
     const scope = graphScope.trim()
     if (!scope) {
@@ -1986,8 +1995,7 @@ function App() {
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(''))
       setExtractionProfileState({ scope: '', loading: false, error: '请先填写图谱范围。' })
-      setExtractionProfileError('')
-      setExtractionProfileErrorScope('')
+      setExtractionProfileErrorForScope('', '')
       return
     }
     if (extractionProfileScope.current.trim() !== scope) return
@@ -1998,8 +2006,7 @@ function App() {
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(scope))
     }
     setExtractionProfileState({ scope, loading: true, error: '' })
-    setExtractionProfileError('')
-    setExtractionProfileErrorScope('')
+    setExtractionProfileErrorForScope(scope, '')
     try {
       const result = await graphApi.getExtractionProfile(scope)
       if (!isCurrentExtractionProfileRequest(
@@ -2052,18 +2059,20 @@ function App() {
       canWrite,
     })
     if (!preparation.started) {
-      setExtractionProfileError(preparation.blocker)
-      setExtractionProfileErrorScope(scope)
+      setExtractionProfileErrorForScope(scope, preparation.blocker)
       return
     }
-    setExtractionProfileSavingScopes((current) => ({ ...current, [scope]: requestId }))
+    setExtractionProfileSavingScopes((current) => {
+      const next = new Map(current)
+      next.set(scope, requestId)
+      return next
+    })
     extractionProfileRequest.current += 1
-    setExtractionProfileError('')
-    setExtractionProfileErrorScope('')
+    setExtractionProfileErrorForScope(scope, '')
     try {
       const profile = parseExtractionProfileDraft(extractionProfileDraft)
       const result = await graphApi.createExtractionProfile(scope, profile)
-      const entry = extractionProfileSavingRef.current.get(scope)
+      const entry = getExtractionProfileSave(extractionProfileSavingRef.current, scope)
       if (!isCurrentExtractionProfileRequest(
         scope,
         extractionProfileScope.current,
@@ -2072,35 +2081,37 @@ function App() {
         session,
         sessionEpoch.current,
       )) return
-      extractionProfileRequest.current += 1
       const bound = bindExtractionProfileResponse(result, scope)
-      if (!bound) {
-        setExtractionProfileError('保存响应格式无效，请刷新后确认当前版本。')
-        setExtractionProfileErrorScope(scope)
-        return
-      }
-      if (!shouldApplyExtractionProfileMeta(extractionProfileMetaRef.current, bound.meta, scope)) {
+      const settlement = resolveExtractionProfileSaveSettlement({
+        currentMeta: extractionProfileMetaRef.current,
+        bound,
+        scope,
+      })
+      if (settlement.invalidateRead) {
+        extractionProfileRequest.current += 1
         setExtractionProfileState({ scope, loading: false, error: '' })
-        return
+      } else {
+        // A response that cannot be applied must not strand a newer valid read
+        // in loading; keep the read alive and only recover loading if needed.
+        setExtractionProfileState((current) => (
+          current.scope === scope && current.loading
+            ? { scope, loading: false, error: '' }
+            : current
+        ))
       }
-      if (!applyExtractionProfileResponse(result)) {
-        setExtractionProfileError('保存响应格式无效，请刷新后确认当前版本。')
-        setExtractionProfileErrorScope(scope)
-        return
-      }
-      setExtractionProfileState({ scope, loading: false, error: '' })
+      if (settlement.apply) applyBoundExtractionProfile(bound)
+      if (settlement.error) setExtractionProfileErrorForScope(scope, settlement.error)
     } catch (error) {
-      const entry = extractionProfileSavingRef.current.get(scope)
+      const entry = getExtractionProfileSave(extractionProfileSavingRef.current, scope)
       if (entry?.requestId === requestId && entry.session === session && sessionEpoch.current === session) {
-        setExtractionProfileError(error.message)
-        setExtractionProfileErrorScope(scope)
+        setExtractionProfileErrorForScope(scope, error.message)
       }
     } finally {
       if (finishExtractionProfileSave(extractionProfileSavingRef.current, { scope, session, requestId })) {
         setExtractionProfileSavingScopes((current) => {
-          if (current[scope] !== requestId) return current
-          const next = { ...current }
-          delete next[scope]
+          if (current.get(scope) !== requestId) return current
+          const next = new Map(current)
+          next.delete(scope)
           return next
         })
       }
@@ -3300,9 +3311,8 @@ function App() {
     setExtractionProfileDraft(createEmptyExtractionProfileDraft(''))
     setExtractionProfileMeta(null)
     setExtractionProfileState({ scope: '', loading: false, error: '' })
-    setExtractionProfileSavingScopes({})
-    setExtractionProfileError('')
-    setExtractionProfileErrorScope('')
+    setExtractionProfileSavingScopes(new Map())
+    setExtractionProfileErrors(new Map())
     setGraphQuery('')
     setGraphResults(null)
     setGraphState({ loading: false, error: '' })
@@ -3637,10 +3647,10 @@ function App() {
       meta: extractionProfileMeta,
       draft: extractionProfileDraft,
       state: extractionProfileState,
-      saving: Boolean(extractionProfileSavingScopes[extractionProfileScopeKey]),
+      saving: Boolean(getExtractionProfileSave(extractionProfileSavingScopes, extractionProfileScopeKey)),
       savingScope: extractionProfileScopeKey,
-      error: extractionProfileError,
-      errorScope: extractionProfileErrorScope,
+      error: getExtractionProfileError(extractionProfileErrors, extractionProfileScopeKey),
+      errorScope: extractionProfileScopeKey,
       canWrite: canManageGraphProfile,
     })
     const graphProfileLocked = extractionProfileView.locked

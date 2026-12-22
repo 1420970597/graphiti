@@ -146,7 +146,7 @@ test('in-page graph, scoring, review, export, policy, and user actions have visi
 
   const profileBody = sourceBetween('async function createExtractionProfile(event)', 'useEffect(() => {')
   assert.doesNotMatch(profileBody, /setToast/)
-  assert.match(profileBody, /applyExtractionProfileResponse\(result\)/)
+  assert.match(profileBody, /applyBoundExtractionProfile\(bound\)/)
   assert.match(mainSource, /当前版本 v\$\{extractionProfileMeta\.version\}/)
   assert.match(mainSource, /已固定到该图谱范围/)
 

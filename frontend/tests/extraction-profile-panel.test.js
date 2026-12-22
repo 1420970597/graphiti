@@ -4,6 +4,13 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import {
+  bindExtractionProfileResponse,
+  getExtractionProfileError,
+  getExtractionProfileSave,
+  resolveExtractionProfileView,
+  withExtractionProfileError,
+} from '../src/graph-extraction-profile.js'
 
 let vite
 let ExtractionProfilePanel
@@ -241,6 +248,78 @@ test('drives editable fields and the submit button from the shared can-submit de
   assert.doesNotMatch(allowedButton, /\bdisabled=""/)
 })
 
+test('treats API-valid prototype-named scopes as ordinary idle scopes in the panel', () => {
+  for (const scope of ['constructor', 'toString', '__proto__']) {
+    const bound = bindExtractionProfileResponse({
+      profile,
+      version: 3,
+      sha256: fullHash,
+      pinned: false,
+      locked: false,
+      history: [],
+    }, scope)
+    const view = resolveExtractionProfileView({
+      graphScope: scope,
+      meta: bound.meta,
+      draft: bound.draft,
+      state: { scope, loading: false, error: '' },
+      saving: Boolean(getExtractionProfileSave(new Map(), scope)),
+      savingScope: scope,
+      error: getExtractionProfileError(new Map(), scope),
+      errorScope: scope,
+      canWrite: true,
+    })
+    assert.equal(view.saving, false)
+    assert.equal(view.canSubmit, true)
+
+    const markup = renderPanel({
+      graphScope: scope,
+      extractionProfileDraft: bound.draft,
+      extractionProfileMeta: bound.meta,
+      extractionProfileState: view.state,
+      extractionProfileCanSubmit: view.canSubmit,
+    })
+    const submit = markup.match(/<button\b[^>]*type="submit"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+    assert.ok(submit)
+    assert.doesNotMatch(submit, /\bdisabled=""/)
+    const textareas = detailsMarkup(markup).body.match(/<textarea\b[^>]*>/g) ?? []
+    assert.equal(textareas.length, 4)
+    for (const textarea of textareas) assert.doesNotMatch(textarea, /\breadonly=""/i)
+  }
+})
+
+test('renders the current scope error while retaining a late failure from another scope separately', () => {
+  let errors = withExtractionProfileError(new Map(), 'scope-b', 'B 合成保存失败。')
+  errors = withExtractionProfileError(errors, 'scope-a', 'A 合成保存失败。')
+
+  const boundB = bindExtractionProfileResponse({
+    profile,
+    version: 8,
+    sha256: fullHash,
+    pinned: false,
+    locked: false,
+    history: [],
+  }, 'scope-b')
+  const viewB = resolveExtractionProfileView({
+    graphScope: 'scope-b',
+    meta: boundB.meta,
+    draft: boundB.draft,
+    state: { scope: 'scope-b', loading: false, error: '' },
+    error: getExtractionProfileError(errors, 'scope-b'),
+    errorScope: 'scope-b',
+  })
+  assert.equal(viewB.error, 'B 合成保存失败。')
+  const markupB = renderPanel({
+    graphScope: 'scope-b',
+    extractionProfileDraft: boundB.draft,
+    extractionProfileMeta: boundB.meta,
+    extractionProfileError: viewB.error,
+  })
+  assert.match(markupB, /B 合成保存失败。/)
+  assert.doesNotMatch(markupB, /A 合成保存失败。/)
+  assert.equal(getExtractionProfileError(errors, 'scope-a'), 'A 合成保存失败。')
+})
+
 test('valid save wiring preserves existing parse, request, version, and pinning behavior', () => {
   const saveStart = mainSource.indexOf('async function createExtractionProfile(event)')
   const saveEnd = mainSource.indexOf('useEffect(() => {', saveStart)
@@ -251,7 +330,7 @@ test('valid save wiring preserves existing parse, request, version, and pinning 
   const parseAt = saveBody.indexOf('parseExtractionProfileDraft(extractionProfileDraft)')
   const requestAt = saveBody.indexOf('graphApi.createExtractionProfile(scope, profile)')
   const guardAt = saveBody.indexOf('isCurrentExtractionProfileRequest(')
-  const applyAt = saveBody.indexOf('applyExtractionProfileResponse(result)')
+  const applyAt = saveBody.indexOf('applyBoundExtractionProfile(bound)')
   assert.ok(permissionAt >= 0)
   assert.ok(permissionAt < parseAt)
   assert.ok(scopeAt >= 0 && scopeAt < parseAt && parseAt < requestAt)

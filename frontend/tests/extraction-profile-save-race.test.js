@@ -7,10 +7,15 @@ import {
   bindExtractionProfileResponse,
   compareExtractionProfileMeta,
   finishExtractionProfileSave,
+  getExtractionProfileError,
+  getExtractionProfileSave,
+  isCurrentExtractionProfileRequest,
   isExtractionProfileSaving,
   prepareExtractionProfileSubmit,
+  resolveExtractionProfileSaveSettlement,
   resolveExtractionProfileView,
   shouldApplyExtractionProfileMeta,
+  withExtractionProfileError,
 } from '../src/graph-extraction-profile.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
@@ -59,6 +64,91 @@ function createSubmitter(saves, posts) {
     return preparation
   }
 }
+
+test('prototype-named scopes are ordinary save keys in Maps and own-key objects', () => {
+  const prototypeNames = ['constructor', 'toString', '__proto__', 'hasOwnProperty']
+  for (const scope of prototypeNames) {
+    assert.equal(getExtractionProfileSave(new Map(), scope), null)
+    assert.equal(getExtractionProfileSave({}, scope), null)
+    assert.equal(isExtractionProfileSaving(new Map(), scope, 1), false)
+  }
+
+  const saves = new Map()
+  assert.equal(beginExtractionProfileSave(saves, { scope: 'constructor', session: 1, requestId: 11 }), true)
+  assert.equal(isExtractionProfileSaving(saves, 'constructor', 1), true)
+  assert.equal(isExtractionProfileSaving(saves, 'constructor', 2), false)
+  assert.equal(isExtractionProfileSaving(saves, 'toString', 1), false)
+  assert.equal(finishExtractionProfileSave(saves, { scope: 'constructor', session: 1, requestId: 11 }), true)
+  assert.equal(isExtractionProfileSaving(saves, 'constructor', 1), false)
+
+  // Settling a prototype-named scope that was never started must not touch Object.prototype.
+  assert.equal(finishExtractionProfileSave({}, { scope: '__proto__', session: 1, requestId: 1 }), false)
+  assert.equal(Object.hasOwn(Object.prototype, 'requestId'), false)
+})
+
+test('a late failure for one scope leaves another scope error intact', () => {
+  let errors = new Map()
+  errors = withExtractionProfileError(errors, 'scope-b', 'B 合成保存失败。')
+  errors = withExtractionProfileError(errors, 'scope-a', 'A 合成保存失败。')
+  assert.equal(getExtractionProfileError(errors, 'scope-b'), 'B 合成保存失败。')
+  assert.equal(getExtractionProfileError(errors, 'scope-a'), 'A 合成保存失败。')
+  assert.equal(getExtractionProfileError(errors, 'scope-c'), '')
+
+  errors = withExtractionProfileError(errors, 'scope-a', '')
+  assert.equal(getExtractionProfileError(errors, 'scope-a'), '')
+  assert.equal(getExtractionProfileError(errors, 'scope-b'), 'B 合成保存失败。')
+
+  assert.equal(getExtractionProfileError(new Map(), 'constructor'), '')
+  assert.equal(getExtractionProfileError({}, 'toString'), '')
+  const prototypeKeyErrors = withExtractionProfileError(new Map(), '__proto__', '原型范围失败。')
+  assert.equal(getExtractionProfileError(prototypeKeyErrors, '__proto__'), '原型范围失败。')
+  assert.equal(getExtractionProfileError(prototypeKeyErrors, 'constructor'), '')
+})
+
+test('an unusable save response leaves a newer read valid, while older saves cannot replace a newer version', () => {
+  const currentA = boundProfile('scope-a', 7).meta
+  const unbindable = resolveExtractionProfileSaveSettlement({
+    currentMeta: currentA,
+    bound: bindExtractionProfileResponse({ profile: 'invalid' }, 'scope-a'),
+    scope: 'scope-a',
+  })
+  assert.equal(unbindable.apply, false)
+  assert.equal(unbindable.invalidateRead, false)
+  assert.match(unbindable.error, /保存响应格式无效/)
+
+  // The GET issued while A was saving is still current and may apply its result.
+  const readRequestId = 2
+  assert.equal(isCurrentExtractionProfileRequest(
+    'scope-a', 'scope-a', readRequestId, readRequestId, 1, 1,
+  ), true)
+  const readBound = boundProfile('scope-a', 8)
+  assert.equal(shouldApplyExtractionProfileMeta(currentA, readBound.meta, 'scope-a'), true)
+
+  const stale = resolveExtractionProfileSaveSettlement({
+    currentMeta: boundProfile('scope-a', 9).meta,
+    bound: boundProfile('scope-a', 8),
+    scope: 'scope-a',
+  })
+  assert.equal(stale.apply, false)
+  assert.equal(stale.invalidateRead, true)
+  assert.equal(stale.error, '')
+
+  const newer = resolveExtractionProfileSaveSettlement({
+    currentMeta: boundProfile('scope-a', 9).meta,
+    bound: boundProfile('scope-a', 10),
+    scope: 'scope-a',
+  })
+  assert.equal(newer.apply, true)
+  assert.equal(newer.invalidateRead, true)
+
+  // A legitimate first empty profile (profile: null) still applies.
+  const firstEmptyVersion = resolveExtractionProfileSaveSettlement({
+    currentMeta: null,
+    bound: bindExtractionProfileResponse({ profile: null, version: 1 }, 'scope-a'),
+    scope: 'scope-a',
+  })
+  assert.equal(firstEmptyVersion.apply, true)
+})
 
 test('a locked scope submit is rejected before a save token or API request exists', () => {
   const saves = new Map()
@@ -187,7 +277,7 @@ test('scope changes keep in-flight saves while invalidating only pending reads',
   const saveBody = mainSource.slice(saveStart, saveEnd)
   const prepareAt = saveBody.indexOf('prepareExtractionProfileSubmit(')
   const requestAt = saveBody.indexOf('graphApi.createExtractionProfile(scope, profile)')
-  const settleAt = saveBody.indexOf('shouldApplyExtractionProfileMeta(')
+  const settleAt = saveBody.indexOf('resolveExtractionProfileSaveSettlement(')
   const finishAt = saveBody.indexOf('finishExtractionProfileSave(')
   assert.ok(prepareAt >= 0 && prepareAt < requestAt)
   assert.ok(requestAt < settleAt && settleAt < finishAt)
