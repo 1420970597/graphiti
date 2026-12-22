@@ -73,7 +73,11 @@ from graph_service.business.graph_review import (
     relation_review_blocks_evidence,
 )
 from graph_service.business.jobs import ActiveResourceConflictError, IdempotencyConflictError
-from graph_service.business.jobs_router import JobQueueDep, JobResponse
+from graph_service.business.jobs_router import (
+    JobQueueDep,
+    JobResponse,
+    validate_idempotency_key_header,
+)
 from graph_service.business.models import utc_now
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
@@ -1053,6 +1057,7 @@ async def generate_task_samples(
         'base_url': settings.openai_base_url,
         'actor': principal.subject,
     }
+    validate_idempotency_key_header(idempotency_key)
     try:
         job = queue.enqueue(
             'dataset_generation',
