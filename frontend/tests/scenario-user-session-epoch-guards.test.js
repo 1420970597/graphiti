@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+
+const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const epochGuard = 'if (sessionEpoch.current !== epoch) return'
+const epochSettlementPattern = 'if \\(sessionEpoch\\.current === epoch\\)'
+
+function flowBody(startMarker, endMarker) {
+  const start = mainSource.indexOf(startMarker)
+  const end = mainSource.indexOf(endMarker, start + startMarker.length)
+  assert.ok(start >= 0, `missing start marker: ${startMarker}`)
+  assert.ok(end > start, `missing end marker: ${endMarker}`)
+  return mainSource.slice(start, end)
+}
+
+function indexAfter(source, marker, offset = 0) {
+  const index = source.indexOf(marker, offset)
+  assert.ok(index >= offset, `missing marker after offset ${offset}: ${marker}`)
+  return index
+}
+
+// A flow that settles after an await must first prove it still belongs to the
+// session that started it. Otherwise a delayed request from account A can
+// write A's list, error, notification, dialog or loading flag into account B.
+function assertSessionScopedSettlement(body, {
+  label,
+  awaitCall,
+  followUpCall,
+  staleWrites = [],
+  staleCatchWrites = [],
+  finallyPattern,
+}) {
+  assert.match(body, /const epoch = sessionEpoch\.current/, `${label}: captures the session epoch before acting`)
+  const awaitAt = indexAfter(body, awaitCall)
+  const guardAt = indexAfter(body, epochGuard, awaitAt)
+  const followUpAt = indexAfter(body, followUpCall, awaitAt)
+  assert.ok(guardAt < followUpAt, `${label}: a stale settlement must not start ${followUpCall}`)
+  for (const write of staleWrites) {
+    const writeAt = indexAfter(body, write, awaitAt)
+    assert.ok(guardAt < writeAt, `${label}: a stale settlement must not run ${write}`)
+  }
+
+  const catchAt = indexAfter(body, 'catch (error)', awaitAt)
+  const catchGuardAt = indexAfter(body, epochGuard, catchAt)
+  for (const write of staleCatchWrites) {
+    const writeAt = indexAfter(body, write, catchAt)
+    assert.ok(catchGuardAt < writeAt, `${label}: a stale failure must not run ${write}`)
+  }
+
+  const finallyAt = indexAfter(body, 'finally {', catchAt)
+  assert.match(
+    body.slice(finallyAt),
+    finallyPattern,
+    `${label}: finally must only settle loading state owned by the same session`,
+  )
+}
+
+test('scenario save guards the create/version settlement and its list refresh', () => {
+  const body = flowBody('async function saveScenario(event)', 'async function publishScenario(')
+  assertSessionScopedSettlement(body, {
+    label: 'saveScenario',
+    awaitCall: 'await scenariosApi.createVersion(',
+    followUpCall: 'await scenariosApi.list()',
+    staleWrites: ['setScenarioDialog(null)', "setScenarioSearch('')", 'setScenarios('],
+    staleCatchWrites: ['setScenarioError(error.message)'],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioSaving\\(false\\)`),
+  })
+})
+
+test('scenario publish guards the publish settlement before refreshing the list', () => {
+  const body = flowBody('async function publishScenario(', 'async function submitScenarioForReview(')
+  assertSessionScopedSettlement(body, {
+    label: 'publishScenario',
+    awaitCall: 'await scenariosApi.publish(templateId, version)',
+    followUpCall: 'await scenariosApi.list(scenarioSearch.trim())',
+    staleWrites: ['setScenarios('],
+    staleCatchWrites: ["notify('danger', `发布失败"],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),
+  })
+})
+
+test('scenario submit-for-review guards the submit settlement before refreshing the list', () => {
+  const body = flowBody('async function submitScenarioForReview(', 'function openScenarioReview(')
+  assertSessionScopedSettlement(body, {
+    label: 'submitScenarioForReview',
+    awaitCall: 'await scenariosApi.submitForReview(templateId, version)',
+    followUpCall: 'await scenariosApi.list(scenarioSearch.trim())',
+    staleWrites: ['setScenarios('],
+    staleCatchWrites: ["notify('danger', `提交审核失败"],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),
+  })
+})
+
+test('scenario review guards the decision settlement before closing or reloading', () => {
+  const body = flowBody('async function decideScenarioReview(approved)', 'async function loadScenarioDiff(')
+  assertSessionScopedSettlement(body, {
+    label: 'decideScenarioReview',
+    awaitCall: 'await scenariosApi.review(',
+    followUpCall: 'await reloadScenarios()',
+    staleWrites: ['setScenarioReviewDialog(null)', "setScenarioReviewNote('')"],
+    staleCatchWrites: ['setScenarioReviewError(error.message)'],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioReviewSaving\\(false\\)`),
+  })
+})
+
+test('user save guards the create/update settlement before closing or reloading', () => {
+  const body = flowBody('async function saveUser(event)', 'async function toggleUserActive(')
+  assertSessionScopedSettlement(body, {
+    label: 'saveUser',
+    awaitCall: 'await usersApi.update(userDialog.user_id, payload)',
+    followUpCall: 'reloadUsers()',
+    staleWrites: ['setUserDialog(null)'],
+    staleCatchWrites: ['setUserError(error.message)'],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setUserSaving\\(false\\)`),
+  })
+})
+
+test('user active toggle guards the update settlement before reloading', () => {
+  const body = flowBody('async function toggleUserActive(user)', 'function invalidateSessionRequests(')
+  assertSessionScopedSettlement(body, {
+    label: 'toggleUserActive',
+    awaitCall: 'await usersApi.update(user.user_id, { is_active: !user.is_active })',
+    followUpCall: 'reloadUsers()',
+    staleCatchWrites: ['setUsersState({ loading: false, error: error.message })'],
+    finallyPattern: new RegExp(`${epochSettlementPattern} setUserSaving\\(false\\)`),
+  })
+})
