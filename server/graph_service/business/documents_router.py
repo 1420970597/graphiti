@@ -49,7 +49,7 @@ from business_core.parsers import (
 from fastapi import (
     APIRouter,
     Depends,
-    File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -314,6 +314,11 @@ class DocumentSummary(BaseModel):
     integrity_report: DocumentIntegrityReport
 
 
+class DocumentFormatsResponse(BaseModel):
+    extensions: list[str]
+    max_file_bytes: int
+
+
 class DocumentIngestionResult(DocumentSummary):
     chunks_ingested: int
     chunks_skipped: int
@@ -378,6 +383,90 @@ class DocumentChunkLookupRequest(BaseModel):
         if len(set(values)) != len(values):
             raise ValueError('chunk ids must be unique')
         return values
+
+
+class DocumentRegistrationFields(BaseModel):
+    """Optional document registration metadata supplied in one request location.
+
+    The same model validates multipart form fields and legacy query parameters so
+    both locations enforce identical types and lengths.
+    """
+
+    model_config = ConfigDict(extra='ignore')
+
+    corpus_id: str | None = Field(default=None, min_length=1, max_length=200)
+    group_id: str | None = Field(default=None, min_length=1, max_length=200)
+    authorization_note: str | None = Field(default=None, max_length=2_000)
+    usage_note: str | None = Field(default=None, max_length=2_000)
+    title: str | None = Field(default=None, max_length=500)
+    author: str | None = Field(default=None, max_length=500)
+    source_url: str | None = Field(default=None, max_length=2_000)
+    chunk_min_characters: int | None = Field(default=None, ge=0, le=32_000)
+    chunk_max_characters: int | None = Field(default=None, ge=256, le=32_000)
+    chunk_overlap_characters: int | None = Field(default=None, ge=0, le=16_000)
+    chunking_strategy_version: ChunkingStrategyVersion | None = None
+
+
+class DocumentRegistrationForm(DocumentRegistrationFields):
+    """Multipart registration body: the metadata fields plus the uploaded file."""
+
+    model_config = ConfigDict(extra='ignore', arbitrary_types_allowed=True)
+
+    file: UploadFile = Field(json_schema_extra={'type': 'string', 'format': 'binary'})
+
+
+DOCUMENT_REGISTRATION_DEFAULTS: dict[str, str | int | None] = {
+    'corpus_id': None,
+    'group_id': None,
+    'authorization_note': '',
+    'usage_note': '',
+    'title': '',
+    'author': '',
+    'source_url': '',
+    'chunk_min_characters': 0,
+    'chunk_max_characters': 4_000,
+    'chunk_overlap_characters': 400,
+    'chunking_strategy_version': None,
+}
+
+
+def merge_document_registration_fields(
+    form_fields: DocumentRegistrationFields,
+    query_fields: DocumentRegistrationFields,
+) -> dict[str, Any]:
+    """Resolve one metadata value per field from multipart form and legacy query input.
+
+    A value present in both locations must agree; conflicting duplicates are
+    rejected instead of silently preferring one location.
+    """
+    merged: dict[str, Any] = {}
+    conflicts: list[str] = []
+    for name, default in DOCUMENT_REGISTRATION_DEFAULTS.items():
+        form_value = getattr(form_fields, name)
+        query_value = getattr(query_fields, name)
+        if form_value is not None and query_value is not None and form_value != query_value:
+            conflicts.append(name)
+            continue
+        value = form_value if form_value is not None else query_value
+        merged[name] = default if value is None else value
+    if conflicts:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                'document registration fields were provided in both the multipart form '
+                f'and the query string with different values: {", ".join(conflicts)}'
+            ),
+        )
+    missing = [name for name in ('corpus_id', 'group_id') if merged[name] is None]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                'missing required document registration field(s): '
+                f'{", ".join(missing)}; send them as multipart form fields or query parameters'
+            ),
+        )
+    return merged
 
 
 class ChunkProfilePreview(BaseModel):
@@ -542,27 +631,31 @@ def _summary(document: StoredDocument) -> DocumentSummary:
     response_model=DocumentSummary,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+    description=(
+        'Register one document. Metadata fields may be sent as multipart form fields '
+        '(preferred) or as legacy query parameters. A field provided in both locations '
+        'must have the same value; conflicting duplicates are rejected with 422.'
+    ),
 )
 async def register_document(
-    file: Annotated[UploadFile, File()],
-    corpus_id: Annotated[str, Query(min_length=1, max_length=200)],
-    group_id: Annotated[str, Query(min_length=1, max_length=200)],
+    form: Annotated[DocumentRegistrationForm, Form(media_type='multipart/form-data')],
+    query_fields: Annotated[DocumentRegistrationFields, Query()],
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-    authorization_note: Annotated[str, Query(max_length=2_000)] = '',
-    usage_note: Annotated[str, Query(max_length=2_000)] = '',
-    title: Annotated[str, Query(max_length=500)] = '',
-    author: Annotated[str, Query(max_length=500)] = '',
-    source_url: Annotated[str, Query(max_length=2_000)] = '',
-    chunk_min_characters: Annotated[int, Query(ge=0, le=32_000)] = 0,
-    chunk_max_characters: Annotated[int, Query(ge=256, le=32_000)] = 4_000,
-    chunk_overlap_characters: Annotated[int, Query(ge=0, le=16_000)] = 400,
-    chunking_strategy_version: Annotated[ChunkingStrategyVersion | None, Query()] = None,
 ) -> DocumentSummary:
+    file = form.file
+    metadata = merge_document_registration_fields(form, query_fields)
+    corpus_id: str = metadata['corpus_id']
+    group_id: str = metadata['group_id']
+    chunk_min_characters: int = metadata['chunk_min_characters']
+    chunk_max_characters: int = metadata['chunk_max_characters']
+    chunk_overlap_characters: int = metadata['chunk_overlap_characters']
     require_corpus_scope(principal, corpus_id)
     require_graph_scope(principal, group_id)
     try:
-        resolved_strategy_version = resolve_chunking_strategy_version(chunking_strategy_version)
+        resolved_strategy_version = resolve_chunking_strategy_version(
+            metadata['chunking_strategy_version']
+        )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if chunk_min_characters + chunk_overlap_characters >= chunk_max_characters:
@@ -680,11 +773,11 @@ async def register_document(
                 document_id=document_id,
                 file_name=file_name,
                 file_sha256=file_hash,
-                title=title,
-                author=author,
-                source_url=source_url,
-                authorization_note=authorization_note,
-                usage_note=usage_note,
+                title=metadata['title'],
+                author=metadata['author'],
+                source_url=metadata['source_url'],
+                authorization_note=metadata['authorization_note'],
+                usage_note=metadata['usage_note'],
                 source_format=source_format,
                 content_type=content_type,
                 text_encoding=text_encoding,
@@ -724,9 +817,12 @@ async def register_document(
                 published_path.unlink(missing_ok=True)
 
 
-@router.get('/documents/formats', response_model=dict[str, list[str]])
-async def list_document_formats() -> dict[str, list[str]]:
-    return {'extensions': sorted(supported_document_extensions())}
+@router.get('/documents/formats', response_model=DocumentFormatsResponse)
+async def list_document_formats() -> DocumentFormatsResponse:
+    return DocumentFormatsResponse(
+        extensions=sorted(supported_document_extensions()),
+        max_file_bytes=MAX_DOCUMENT_BYTES,
+    )
 
 
 @router.get('/documents', response_model=list[DocumentSummary])

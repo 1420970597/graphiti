@@ -211,7 +211,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.doesNotMatch(uploadBody, /notify/)
   assert.match(uploadBody, /setDocumentDialogOpen\(false\)/)
   assert.match(uploadBody, /setDocuments\(\(current\) => \[created, \.\.\.current\.filter\(\(item\) => item\.document_id !== created\.document_id\)\]\)/)
-  assert.match(uploadBody, /catch \(error\) \{\s*if \(sessionEpoch\.current === epoch\) setDocumentError\(error\.message\)/)
+  assert.match(uploadBody, /catch \(error\) \{\s*if \(!isCurrentUpload\(\)\) return\s*if \(!isAbortError\(error\)\) setDocumentError\(error\.message\)/)
 
   const uploadedMarkup = renderDocumentRow({
     document_id: 'synthetic-doc-new',

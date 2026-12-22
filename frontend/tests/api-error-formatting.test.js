@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { datasetsApi, documentsApi, samplesApi, scenariosApi } from '../src/api.js'
+import { FakeXMLHttpRequest } from './helpers/fake-xhr.js'
 
 const SESSION_TOKEN = 'synthetic-session-token'
 const SUBMITTED_SECRET = 'synthetic-submitted-secret'
@@ -61,6 +62,25 @@ async function captureError(promise) {
     return error
   }
   assert.fail('expected API wrapper to reject')
+}
+
+async function withUploadTransport(run) {
+  const previousSessionStorage = globalThis.sessionStorage
+  const previousXhr = globalThis.XMLHttpRequest
+  globalThis.sessionStorage = {
+    getItem(key) {
+      return key === 'graphitiBusinessToken' ? SESSION_TOKEN : null
+    },
+  }
+  globalThis.XMLHttpRequest = FakeXMLHttpRequest
+  FakeXMLHttpRequest.reset()
+  try {
+    await run()
+  } finally {
+    globalThis.sessionStorage = previousSessionStorage
+    globalThis.XMLHttpRequest = previousXhr
+    FakeXMLHttpRequest.reset()
+  }
 }
 
 function validationPayload() {
@@ -328,10 +348,10 @@ test('validation detail arrays on non-422 responses use operation-specific fallb
     assert.equal(error.message, '下载失败 (400)')
   })
 
-  await withErrorResponse({ status: 400, body: validationPayload() }, async () => {
-    const error = await captureError(
-      documentsApi.upload(new Blob(['synthetic']), uploadMetadata()),
-    )
+  await withUploadTransport(async () => {
+    const pending = captureError(documentsApi.upload(new Blob(['synthetic']), uploadMetadata()))
+    FakeXMLHttpRequest.instances[0].respond({ status: 400, body: validationPayload() })
+    const error = await pending
     assert.equal(error.message, '上传失败 (400)')
   })
 })
@@ -441,19 +461,21 @@ test('dataset export formats validation arrays and preserves export fallback wor
 })
 
 test('multipart upload formats validation arrays without echoing submitted values, input, or ctx', async () => {
-  await withErrorResponse({ status: 422, body: validationPayload() }, async (calls) => {
+  await withUploadTransport(async () => {
     const file = new Blob(['synthetic upload content'], { type: 'text/plain' })
-    const error = await captureError(documentsApi.upload(file, uploadMetadata()))
+    const pending = captureError(documentsApi.upload(file, uploadMetadata()))
+    const [xhr] = FakeXMLHttpRequest.instances
+    xhr.respond({ status: 422, body: validationPayload() })
+    const error = await pending
 
     assert.equal(error.message, EXPECTED_VALIDATION_MESSAGE)
-    assert.equal(calls.length, 1)
-    const url = new URL(calls[0].url, 'http://localhost')
-    assert.equal(url.pathname, '/api/v1/documents')
-    assert.equal(url.searchParams.get('title'), SUBMITTED_SECRET)
-    assert.equal(calls[0].options.method, 'POST')
-    assert.equal(calls[0].options.headers.Authorization, `Bearer ${SESSION_TOKEN}`)
-    assert.ok(calls[0].options.body instanceof FormData)
-    assert.ok(calls[0].options.body.get('file') instanceof Blob)
+    assert.equal(xhr.url, '/api/v1/documents')
+    assert.equal(new URL(xhr.url, 'http://localhost').search, '')
+    assert.equal(xhr.body.get('title'), SUBMITTED_SECRET)
+    assert.equal(xhr.method, 'POST')
+    assert.equal(xhr.headers.Authorization, `Bearer ${SESSION_TOKEN}`)
+    assert.ok(xhr.body instanceof FormData)
+    assert.ok(xhr.body.get('file') instanceof Blob)
     assert.equal(error.message.includes(SUBMITTED_SECRET), false)
     assert.equal(error.message.includes(INPUT_SECRET), false)
     assert.equal(error.message.includes(CTX_SECRET), false)
@@ -462,10 +484,13 @@ test('multipart upload formats validation arrays without echoing submitted value
 })
 
 test('multipart upload retains string detail and falls back for malformed error shapes', async () => {
-  await withErrorResponse({ status: 422, body: { detail: 'synthetic upload rejected' } }, async () => {
-    const error = await captureError(
-      documentsApi.upload(new Blob(['synthetic']), uploadMetadata()),
-    )
+  await withUploadTransport(async () => {
+    const pending = captureError(documentsApi.upload(new Blob(['synthetic']), uploadMetadata()))
+    FakeXMLHttpRequest.instances[0].respond({
+      status: 422,
+      body: { detail: 'synthetic upload rejected' },
+    })
+    const error = await pending
     assert.equal(error.message, 'synthetic upload rejected')
   })
 
@@ -476,20 +501,20 @@ test('multipart upload retains string detail and falls back for malformed error 
     null,
   ]
   for (const body of fallbackCases) {
-    await withErrorResponse({ status: 422, body }, async () => {
-      const error = await captureError(
-        documentsApi.upload(new Blob(['synthetic']), uploadMetadata()),
-      )
+    await withUploadTransport(async () => {
+      const pending = captureError(documentsApi.upload(new Blob(['synthetic']), uploadMetadata()))
+      FakeXMLHttpRequest.instances[0].respond({ status: 422, body })
+      const error = await pending
       assert.equal(error.message, '上传失败 (422)')
       assert.equal(error.message.includes(OBJECT_SECRET), false)
       assert.equal(error.message.includes('[object Object]'), false)
     })
   }
 
-  await withErrorResponse({ status: 500, body: null, invalidJson: true }, async () => {
-    const error = await captureError(
-      documentsApi.upload(new Blob(['synthetic']), uploadMetadata()),
-    )
+  await withUploadTransport(async () => {
+    const pending = captureError(documentsApi.upload(new Blob(['synthetic']), uploadMetadata()))
+    FakeXMLHttpRequest.instances[0].respond({ status: 500, body: 'not-json' })
+    const error = await pending
     assert.equal(error.message, '上传失败 (500)')
   })
 })
