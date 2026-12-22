@@ -428,11 +428,23 @@ async def ingest_document_chunk(
     """Ingest one source chunk into a stable, provenance-bearing Graphiti episode."""
     episode_uuid = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     reference_time = datetime.now(UTC)
-    location = (
-        f'pages={chunk.page_start}-{chunk.page_end}'
-        if chunk.page_start is not None and chunk.page_end is not None
-        else f'blocks={chunk.source_locators[0].block_start}-{chunk.source_locators[-1].block_end}'
-    )
+    block_spans = [
+        (locator.block_start, locator.block_end)
+        for locator in chunk.source_locators
+        if locator.block_start is not None and locator.block_end is not None
+    ]
+    if chunk.page_start is not None and chunk.page_end is not None:
+        location = f'pages={chunk.page_start}-{chunk.page_end}'
+    elif block_spans:
+        location = (
+            f'blocks={min(start for start, _ in block_spans)}-'
+            f'{max(end for _, end in block_spans)}'
+        )
+    else:
+        location = (
+            f'blocks={chunk.source_locators[0].block_start}-'
+            f'{chunk.source_locators[-1].block_end}'
+        )
     source_description = (
         f'document_id={document.document_id}; file={document.file_name}; '
         f'sha256={document.file_sha256}; {location}; '
