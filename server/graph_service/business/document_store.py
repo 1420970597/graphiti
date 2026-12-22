@@ -537,8 +537,15 @@ class DocumentStore:
         page: PageContent,
         job_id: str | None = None,
         lease_token: str | None = None,
+        commit: bool = True,
     ) -> tuple[StoredDocument, bool]:
-        """Persist a page update, optionally requiring an active worker lease."""
+        """Persist a page update, optionally requiring an active worker lease.
+
+        ``commit=False`` leaves the write transaction open on this store's
+        connection so a caller that shares the same SQLite database can settle
+        its own fenced bookkeeping (for example a model-call receipt) in the
+        same transaction. The caller then owns commit or rollback.
+        """
 
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
@@ -570,7 +577,8 @@ class DocumentStore:
                 current_page = document.pages[page_index]
                 if current_page != expected_page:
                     if not page_needs_enrichment(current_page):
-                        self._connection.commit()
+                        if commit:
+                            self._connection.commit()
                         return document, False
                     raise RuntimeError('page changed while enrichment was running; retry available')
 
@@ -582,7 +590,8 @@ class DocumentStore:
                     'UPDATE business_documents SET payload = ? WHERE document_id = ?',
                     (updated.model_dump_json(), document_id),
                 )
-                self._connection.commit()
+                if commit:
+                    self._connection.commit()
                 return updated, True
             except BaseException:
                 self._connection.rollback()
