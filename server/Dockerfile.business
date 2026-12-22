@@ -14,10 +14,15 @@ ENV PYTHONUNBUFFERED=1 \
     PATH=/app/server/.venv/bin:$PATH
 LABEL org.opencontainers.image.revision="${VCS_REF}"
 
+# Fixed non-root identity shared by the API and worker containers. Do not use
+# useradd --system here: a dynamic system UID depends on the packages in the base
+# image and can change on rebuild, breaking the owner of the persistent /data
+# volume. Operators repair an existing volume's owner explicitly while it is
+# offline; see spec/business_deployment.md.
 RUN apt-get update && apt-get install -y --no-install-recommends antiword ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system app \
-    && useradd --system --gid app --home-dir /app app
+    && groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app
 
 WORKDIR /app
 COPY pyproject.toml ./pyproject.toml

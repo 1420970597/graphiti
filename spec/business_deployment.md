@@ -88,6 +88,74 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 
 更改 `VCS_REF` 属于构建期变更：必须重建共享后端镜像，并同时重新创建 `business-api` 与 `business-worker`。仅执行 `docker compose build` 不会替换正在运行的容器；只重建或只重新创建其中一个服务可能让 API 与 worker 使用不同版本。上文 `up --build -d` 命令会重建共享镜像并同时重新创建两个服务；若只修改 `BUSINESS_CODE_VERSION` 等运行时环境变量则无需重建镜像，但同样要一起重新创建 `business-api` 和 `business-worker`（例如使用 `up -d` 或同一 `up --build -d` 命令，不要只操作单个服务）。修改 `VCS_REF` 后若未重建并重新创建两个服务，OCI 标签、镜像内置回退值和运行中服务仍可能保留旧修订。
 
+### 运行身份、持久卷属主与资源上限
+
+业务后端镜像由 `business-api` 和 `business-worker` 共用，两者以固定的非 root 身份 `10001:10001`（`app` 用户和组）运行；`web` 使用 nginx-unprivileged 镜像内置的非 root 用户（uid 101）。固定值在 `server/Dockerfile.business` 中以 `groupadd --gid` 和 `useradd --uid` 显式声明，Compose 不覆盖 `user:`，因此 API 与 worker 不会使用不同身份。不要改回 `useradd --system` 动态分配：系统 UID 取决于基础镜像和已安装的软件包，重建镜像后可能变化，导致持久卷中的 SQLite 数据库、WAL 文件和文档突然不可写。此前动态分配构建的镜像实例实测为 `999:999`（2026-12-15 构建的 `graphiti-business-api:local` 及其运行容器）。
+
+首次挂载空命名卷时，Docker 默认用镜像内的 `/data` 初始化该卷。已有数据的卷、恢复的备份和 bind mount 需要检查属主。属主不匹配时，API/worker 可能无法打开 SQLite 或写入文档。下面的升级步骤适用于已有 API 和 worker 容器且两者使用同一个命名卷的部署。先定位实际挂载的卷，确认有可用的备份，再离线修复属主。
+
+```sh
+set -eu
+image=graphiti-business-backend:local
+compose() {
+  docker compose -p graphiti-business \
+    --env-file "$HOME/.config/graphiti/.env.business" \
+    -f docker-compose.business.yml "$@"
+}
+
+# 1. 核对两个服务的 /data 指向同一命名卷，并准备新镜像。
+mount_name='{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}'
+volume="$(docker container inspect --format "$mount_name" "$(compose ps --all --quiet business-api)")"
+worker_volume="$(docker container inspect --format "$mount_name" "$(compose ps --all --quiet business-worker)")"
+test -n "$volume" && test "$volume" = "$worker_volume" || exit 1
+compose build business-api business-worker
+
+# 2. 停止两个写者（web 不写 /data）。绝不能在写入过程中改属主。
+compose stop business-worker business-api
+
+# 3. 先备份。归档完整写入后才移除 .partial 后缀。
+backup_dir="$HOME/backups/graphiti-business"
+mkdir -p -m 700 "$backup_dir"
+docker run --rm --network none --user 0:0 \
+  --mount "type=volume,src=$volume,dst=/data,readonly,volume-nocopy" \
+  --mount "type=bind,src=$backup_dir,dst=/backup" \
+  --entrypoint sh "$image" -ec \
+  'umask 077
+   archive="$(mktemp "/backup/business_data-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.tgz.partial")"
+   tar -C /data -czf "$archive" .
+   tar -tzf "$archive" >/dev/null
+   mv "$archive" "${archive%.partial}"'
+
+# 4. 只读检查属主（root 用于读取可能受限的文件）。
+docker run --rm --network none --user 0:0 \
+  --mount "type=volume,src=$volume,dst=/data,readonly,volume-nocopy" \
+  --entrypoint sh "$image" -ec '
+    stat -c "%u:%g %A %n" /data /data/documents 2>/dev/null || true
+    [ ! -e /data/business.db ] || stat -c "%u:%g %A %n" /data/business.db
+    find /data \( ! -uid 10001 -o ! -gid 10001 \) -printf "%U:%G %p\n" | head -n 20
+  '
+
+# 5. 仅在检查发现不一致且备份完成后显式修复；-R 只作用于该卷。
+docker run --rm --network none --user 0:0 \
+  --mount "type=volume,src=$volume,dst=/data,volume-nocopy" \
+  --entrypoint sh "$image" -ec 'chown -R 10001:10001 /data'
+
+# 6. 使用新镜像重新创建服务并等待就绪。
+compose up -d --wait
+```
+
+使用用户指定的 bind mount 时，把宿主目录（例如 `/srv/graphiti-data`）挂到 `/data`，停服后检查并修复该目录：`stat -c '%u:%g %n' /srv/graphiti-data`，必要时 `sudo chown -R 10001:10001 /srv/graphiti-data`。不要对共享目录、家目录或不属于本部署的路径执行递归 chown。备份恢复后同样先检查归档解出的属主（tar 可能保留旧数字 UID 或 root），再在启动前修复。
+
+Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：固定镜像的 entrypoint 以 root 启动、准备 `/data` 和 `/logs`，再切换到 uid `7474` 运行 JVM。恢复后只需确认该卷可写；不要把 `neo4j_data` 改成 `10001`。
+
+不在容器启动时自动执行 `chown -R`：API/worker 以非 root 运行且 `cap_drop: ALL`、根文件系统只读，本就没有 chown 权限；自动修复还会掩盖错误的挂载或恢复流程，拖慢启动，并可能递归改变 bind mount 中宿主文件的属主。属主修复必须是部署方的显式离线操作。
+
+生产 Compose 为 `business-api`、`business-worker`、`web` 和 `neo4j` 设置 pids cgroup 上限（分别为 512、1024、256、2048）和 json-file 日志轮转（每文件 10 MiB、保留 3 个，即每容器最多约 30 MiB）。pids 值是在实测或配置上限之上的余量：API 是单个 uvicorn 进程加请求线程池和有界 PDF 解析线程；worker 允许 16 个并发任务，另有页增强和 ONNX 嵌入线程；Neo4j JVM 观测为 66 个线程，2048 为查询和网络线程池留出约 30 倍余量。pids cgroup 同时统计线程，不能按“进程数”设置得过小。Compose 会把服务级 `pids_limit` 归一化到 `deploy.resources.limits.pids`，同一服务同时设置两者且值不同会被拒绝，因此这里只使用 `deploy` 形式。
+
+日志轮转只约束 Docker 的 json-file 驱动（stdout/stderr）。容器内应用自己写出的日志文件（例如 Neo4j 的 `/logs`）不受此限制，也不会被轮转；它们不属于 `business_data`/`neo4j_data` 的业务数据备份范围。`web`、`business-api` 和 `business-worker` 的根文件系统只读，其 `/tmp` 为有界 tmpfs；Neo4j 不在此范围。
+
+Neo4j 保留原有的 `no-new-privileges`，并新增有界日志和 pids 上限，但没有加入 `cap_drop: ALL` 或 `read_only: true`。固定镜像的 entrypoint 以 root 启动，递归准备 `/data`、`/logs` 和 `NEO4J_HOME`，再通过 `su-exec` 切换为 uid `7474`；`cap_drop: ALL` 会移除其启动所需的 CHOWN、SETUID、SETGID 等能力，`read_only` 还需要为 `/logs`、运行目录和 `/tmp` 提供可写挂载并验证重启。未在隔离 smoke 中证实前，这些调整可能让数据库目录不可写或以错误身份运行，因此不采用。后续若要继续硬化，应在独立 Compose 项目、匿名数据卷、合成凭据、无宿主机端口和 `GRAPHITI_TELEMETRY_ENABLED=false` 下启动 Neo4j，验证健康检查、写入、重启和恢复后再修改。
+
 网络按访问需求拆分为 `application`、`provider_egress` 和内部 `graph`。`application` 与 `provider_egress` 都是普通桥接网络，不是 `internal`；`graph` 设置为 `internal: true`，只承载 API、worker 与 Neo4j 的内部通信。`web` 加入 `application`。`business-api` 加入 `application` 和 `graph`，因此在默认 Docker 桥接配置下具备出站能力；配置外部模型时，API 在检索查询向量、直接单页增强 API 和教师评分等请求路径也会调用外部嵌入、LLM 或视觉服务。`business-worker` 加入 `provider_egress` 和 `graph`，不加入 `application`，通过 `provider_egress` 访问外部模型服务。`neo4j` 只加入内部 `graph`，没有 `application` 或 `provider_egress` 的默认出口，也不发布宿主机端口或使用 host 网络。
 
 Compose 只通过服务是否加入非 internal 网络提供默认出站能力，并未按目的地址、域名或端口做限制，也不是只允许 worker 访问外部模型。部署方仍须在宿主机防火墙、代理或网络策略中限制未授权的入站访问，并按提供方地址、端口及组织策略放行或收紧 API、worker 所需的出站 HTTPS（同时考虑 `web` 所在的 `application` 网络）；需要代理时应配置转发规则和 DNS，禁止绕过代理的直连出口，不得为了模型访问而公开 Neo4j。
