@@ -182,6 +182,7 @@ function formatExportSampleIssueMessage(value, kind = 'error', reasonCode = '') 
 }
 
 export function formatLoginFailure(error) {
+  if (error?.name === 'TimeoutError') return '登录请求超时，请检查网络后重试。'
   const status = responseStatus(error)
   if (status === 401) return LOGIN_CREDENTIALS_MESSAGE
   if (status === 400 || status === 422) return LOGIN_INVALID_INPUT_MESSAGE
@@ -198,6 +199,7 @@ export function isSessionCredentialRejection(error) {
 }
 
 export function formatSessionVerificationFailure(error) {
+  if (error?.name === 'TimeoutError') return '验证登录状态超时，请重试。'
   const status = responseStatus(error)
   if (status === 401 || status === 403) return SESSION_INVALID_MESSAGE
   if (status !== null && status >= 500) return SESSION_SERVICE_MESSAGE
@@ -261,6 +263,11 @@ export function formatExportPreparationFailure(error) {
 }
 
 export function formatExportFailure(error, operation = 'export') {
+  if (error?.name === 'TimeoutError') {
+    return operation === 'preview'
+      ? '导出预检超时，请稍后重试。'
+      : '导出请求超时，服务端可能已生成导出，请刷新导出历史确认后再操作。'
+  }
   const status = responseStatus(error)
   const normalized = normalizeLegacyMessage(errorMessage(error))
   const lower = normalized.toLowerCase()
@@ -342,6 +349,9 @@ export function formatIngestionFailureToast(job) {
 }
 
 export function formatIngestionSubmitFailure(error) {
+  if (error?.name === 'TimeoutError') {
+    return '图谱入库提交超时，服务端可能已受理，请刷新处理记录确认后再提交。'
+  }
   const structured = normalizeIngestionDiagnostic(
     error?.ingestion_diagnostic ?? error?.diagnostic,
   )
