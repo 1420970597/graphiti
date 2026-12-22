@@ -205,7 +205,7 @@ function createAbortError() {
   return error
 }
 
-function uploadWithProgress(path, form, { onProgress, signal } = {}) {
+function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(createAbortError())
@@ -238,7 +238,7 @@ function uploadWithProgress(path, form, { onProgress, signal } = {}) {
       onProgress?.(progress)
     }
 
-    xhr.open('POST', `${API_ROOT}${path}`)
+    xhr.open('POST', `${API_ROOT}/documents`)
     const token = sessionStorage.getItem('graphitiBusinessToken')
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
     xhr.upload.onprogress = (event) => {
@@ -249,11 +249,18 @@ function uploadWithProgress(path, form, { onProgress, signal } = {}) {
     // Network send finished; the server is still parsing and registering the document.
     xhr.upload.onload = () => report({ phase: 'processing', loaded: sentBytes, total: totalBytes })
     xhr.onload = () => {
+      if (settled) return
       if (xhr.status >= 200 && xhr.status < 300) {
+        let document
         try {
-          settle(resolve, xhr.responseText ? JSON.parse(xhr.responseText) : null)
-        } catch (error) {
-          settle(reject, error)
+          document = JSON.parse(xhr.responseText)
+        } catch {
+          // A successful HTTP status alone cannot confirm the registration.
+        }
+        if (typeof document?.document_id === 'string' && document.document_id.trim()) {
+          settle(resolve, document)
+        } else {
+          settle(reject, new Error('无法确认文档登记结果，请刷新文档列表后再试。'))
         }
         return
       }
@@ -564,7 +571,7 @@ export const documentsApi = {
       if (value === undefined || value === null || value === '') continue
       form.append(key, String(value))
     }
-    return uploadWithProgress('/documents', form, options)
+    return uploadDocumentWithProgress(form, options)
   },
   enrichPage(documentId, pageNumber) {
     return request(

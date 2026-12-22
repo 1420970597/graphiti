@@ -63,6 +63,13 @@ setting is required. Queued page-enrichment jobs submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
 
+`POST /api/v1/documents` accepts the file and registration metadata as multipart form fields, including the
+required `corpus_id` and `group_id`. Existing clients can still send metadata in the query string. If a field
+is present in both places with different values, the API returns 422. `GET /api/v1/documents/formats` returns
+`extensions` and the per-file limit `max_file_bytes`. The web app checks that limit before sending the file
+and shows upload and server processing progress. After cancelling, refresh the document list to check whether
+registration completed on the server.
+
 - **Documents and provenance:** ingest PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM with structure-aware parsing,
   selectable `recursive-boundaries-v2` (newline-first) or `recursive-sentence-first-v1` (sentence-first) chunks, page
   or structure locators, page OCR/visual enrichment, integrity reports, and preserved source declarations. Legacy

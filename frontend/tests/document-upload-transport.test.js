@@ -190,3 +190,16 @@ test('upload reports a network failure distinctly from a server error', async ()
   assert.equal(error.name, 'Error')
   assert.match(error.message, /网络/)
 })
+
+test('upload requires a document ID before accepting a successful HTTP response', async () => {
+  restoreTransport = installTransport()
+
+  for (const body of ['', 'synthetic non-JSON response', null, {}, { document_id: ' ' }]) {
+    FakeXMLHttpRequest.reset()
+    const pending = documentsApi.upload(syntheticFile(), METADATA)
+    FakeXMLHttpRequest.instances[0].respond({ status: 201, body })
+
+    const error = await captureError(pending)
+    assert.equal(error.message, '无法确认文档登记结果，请刷新文档列表后再试。')
+  }
+})

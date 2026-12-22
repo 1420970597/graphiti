@@ -7,7 +7,8 @@ export function normalizeSupportedExtensions(extensions) {
     .sort()
 }
 
-// Matches the server MAX_DOCUMENT_BYTES and the nginx client_max_body_size.
+// Matches the server's per-file MAX_DOCUMENT_BYTES. Proxies can limit the whole
+// multipart body, including its metadata and framing.
 // The server exposes the authoritative value on /documents/formats; this is the
 // fallback for older servers that only return extensions.
 export const DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES = 512 * 1024 * 1024
