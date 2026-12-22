@@ -3,18 +3,17 @@
 The benchmark builds an isolated synthetic graph (unique group ids, cleaned up
 afterwards), then measures the production search path
 (``SearchOperations.node_fulltext_search`` / ``edge_fulltext_search``) with and
-without ``GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT``. It also profiles the exact
-Cypher that the production path executed to report database hits.
+without ``GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT``. It reports the number of
+index matches from a separate count query and the returned result rows.
 
 Example (inside the development container, against a disposable Neo4j)::
 
     python scripts/benchmark_neo4j_fulltext_candidates.py \
         --uri bolt://neo4j:7687 --user neo4j --password testpass
 
-The dataset is deterministic for a given set of arguments: UUIDs and group ids
-are derived from a seed, and counts and text shapes are fixed. Run it against a
-dedicated Neo4j instance; the generated groups are removed at the end unless
-``--keep`` is passed.
+Counts and text shapes are fixed for a given set of arguments. UUIDs and group
+ids use a unique prefix for each run. Run it against a disposable Neo4j
+instance; the generated groups are removed at the end unless ``--keep`` is passed.
 """
 
 from __future__ import annotations

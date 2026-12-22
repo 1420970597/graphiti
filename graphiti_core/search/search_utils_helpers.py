@@ -32,8 +32,10 @@ MAX_QUERY_LENGTH = 128
 # Unset (the default) keeps the exact post-filter semantics; see
 # docs/neo4j-fulltext-candidate-limit.md for the tradeoff.
 NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV = 'GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT'
+# Neo4j 5.26 only uses bounded collection when skip + limit < Integer.MAX_VALUE.
+_NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT = 2_147_483_646
 
-_warned_invalid_candidate_limits: set[str] = set()
+_warned_invalid_candidate_limit = False
 
 
 def neo4j_fulltext_candidate_limit() -> int | None:
@@ -44,24 +46,27 @@ def neo4j_fulltext_candidate_limit() -> int | None:
     explicit opt-in: an unset or invalid value keeps the default of no index
     limit, which preserves recall and ordering for filtered results.
     """
+    global _warned_invalid_candidate_limit
+
     raw = os.environ.get(NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV)
-    if raw is None or raw.strip() == '':
+    if raw is None or not raw.strip():
         return None
     try:
         parsed = int(raw)
-        if parsed <= 0:
-            raise ValueError('non-positive')
     except ValueError:
-        if raw not in _warned_invalid_candidate_limits:
-            _warned_invalid_candidate_limits.add(raw)
-            logger.warning(
-                'Ignoring invalid %s=%r; expected a positive integer. '
-                'Using the default of no index-level limit.',
-                NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV,
-                raw,
-            )
-        return None
-    return parsed
+        parsed = 0
+    if 1 <= parsed <= _NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT:
+        return parsed
+
+    if not _warned_invalid_candidate_limit:
+        _warned_invalid_candidate_limit = True
+        logger.warning(
+            'Ignoring invalid %s; expected an integer from 1 to %d. '
+            'Using the default of no index-level limit.',
+            NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV,
+            _NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT,
+        )
+    return None
 
 
 def calculate_cosine_similarity(vector1: list[float], vector2: list[float]) -> float:

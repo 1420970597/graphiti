@@ -19,8 +19,9 @@ Graphiti's fulltext indexes (`graphiti_core/graph_queries.py`) cover:
 | `community_name` | `c.name`, `c.group_id` |
 
 `graphiti_core/search/search_utils_helpers.py:fulltext_query` already pushes the
-group scope into the Lucene query (`(group_id:"g1" OR group_id:"g2") AND (...)`),
-so unauthorized groups are excluded by the index itself.
+group scope into the Lucene query (`(group_id:"g1" OR group_id:"g2") AND (...)`).
+The fulltext analyzer may normalize group values, so the exact Cypher
+`group_id IN $group_ids` predicate on yielded records enforces group scope.
 
 After `YIELD node|relationship, score`, `SearchOperations` applies the remaining
 `SearchFilters` (labels, edge types, dates, endpoints) and then:
@@ -70,17 +71,19 @@ is not the default.
 
 - Unset or empty: no index-level limit. This is the default and preserves
   exact post-filter recall and ordering.
-- Positive integer `N`: every Neo4j fulltext procedure call for nodes, edges,
+- Integer `N` from 1 through 2,147,483,646: every Neo4j fulltext procedure call for nodes, edges,
   episodes and communities uses `{limit: $fulltext_candidate_limit}` with
-  `N`. Negative, zero and non-numeric values are ignored with one warning and
-  the exact default is kept.
+  `N`. Neo4j 5.26 uses bounded collection when `skip + limit` is below the
+  signed 32-bit maximum. Graphiti sends no `skip`. Invalid or out-of-range
+  values produce one warning per process and use the default.
 - The cap applies only to Neo4j. FalkorDB, Relate and Neptune query shapes are
   unchanged.
 - The cap only bounds index hits; the final `LIMIT $limit` and the
   `ORDER BY score DESC, uuid ASC` ordering are unchanged. If `N` is smaller
   than the requested limit, fewer results are returned.
-- The cap never widens access: group scope is part of the Lucene query, so the
-  cap is spent inside the authorized groups only.
+- Exact Cypher group filtering still applies to every candidate. Analyzed
+  group matches that the exact predicate rejects can consume the cap and
+  reduce recall.
 
 With a cap set, results are the best `N` index hits by Lucene score, filtered
 and ordered afterwards. Expect missing valid results when filters reject many
@@ -89,6 +92,11 @@ benchmark for your graph and filters, or leave it unset for exact semantics.
 
 `search.py` requests `2 * limit` fulltext candidates per scope by default, so
 a useful cap is at least twice the largest search limit you serve.
+
+Set the variable in the environment of each application process that runs
+Neo4j searches. With the business Compose deployment, pass it under
+`environment` for `business-api` and `business-worker` in a Compose override.
+The base Compose file does not forward this variable from `.env.business`.
 
 ## Synthetic benchmark
 

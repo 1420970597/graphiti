@@ -164,7 +164,7 @@ async def test_candidate_limit_does_not_change_relate_queries(
     assert 'fulltext_candidate_limit' not in executor.params
 
 
-@pytest.mark.parametrize('raw', ('', '0', '-1', 'many'))
+@pytest.mark.parametrize('raw', ('', '0', '-1', 'many', '2147483647', '9223372036854775808'))
 def test_invalid_candidate_limit_keeps_exact_default(
     raw: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -174,10 +174,11 @@ def test_invalid_candidate_limit_keeps_exact_default(
     assert neo4j_fulltext_candidate_limit() is None
 
 
-def test_candidate_limit_reads_positive_integer(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv(NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV, '2500')
+@pytest.mark.parametrize('limit', (1, 2500, 2_147_483_646))
+def test_candidate_limit_reads_positive_integer(limit: int, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV, str(limit))
 
-    assert neo4j_fulltext_candidate_limit() == 2500
+    assert neo4j_fulltext_candidate_limit() == limit
 
 
 @pytest.mark.asyncio
