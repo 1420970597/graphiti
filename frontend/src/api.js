@@ -2,6 +2,13 @@ import { isVerifiedSessionIdentity } from './api-data.js'
 
 const API_ROOT = '/api/v1'
 
+// Every business fetch must settle, including while reading a response body.
+// Ordinary reads, writes and polling use the short budget; endpoints that run a
+// long job synchronously opt into the long budget explicitly.
+const REQUEST_TIMEOUT_MS = 30_000
+const LONG_REQUEST_TIMEOUT_MS = 10 * 60_000
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
 const SAFE_VALIDATION_LOCATION = 'request'
 const SAFE_CUSTOM_VALIDATION_MESSAGE = 'Invalid input'
 const SAFE_LOCATION_ROOTS = new Set(['body', 'query', 'path', 'header', 'cookie'])
@@ -151,48 +158,101 @@ function formatApiError(payload, fallback, status) {
 async function readErrorMessage(response, fallback) {
   try {
     return formatApiError(await response.json(), fallback, response.status)
-  } catch {
+  } catch (error) {
+    // A cancelled or timed-out body read must stay a cancellation, not a fake
+    // HTTP message built from an unread response.
+    if (isAbortError(error)) throw error
     return fallback
   }
 }
 
-async function request(path, options = {}) {
-  const token = sessionStorage.getItem('graphitiBusinessToken')
-  const response = await fetch(`${API_ROOT}${path}`, {
-    ...options,
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...options.headers,
-    },
-  })
-
-  if (!response.ok) {
-    const message = await readErrorMessage(response, `请求失败 (${response.status})`)
-    const requestError = new Error(message)
-    requestError.status = response.status
-    throw requestError
-  }
-
-  return response.status === 204 ? null : response.json()
+function createTimeoutError(method) {
+  const isWrite = WRITE_METHODS.has(String(method ?? 'GET').toUpperCase())
+  const error = new Error(isWrite
+    ? '请求超时，服务端可能已处理，请刷新确认后再操作'
+    : '请求超时，请稍后重试')
+  error.name = 'TimeoutError'
+  return error
 }
 
-async function requestBlob(path) {
+// Bounds headers and body consumption together, while still honoring a caller
+// signal. The timer and the caller listener are always released on settlement.
+async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS, readResponse } = {}) {
+  const callerSignal = options.signal
+  const controller = new AbortController()
+  let timedOut = false
+  let callerAborted = false
+  let timer
+  const abortFromCaller = () => {
+    callerAborted = true
+    controller.abort(callerSignal?.reason)
+  }
+  if (callerSignal?.aborted) {
+    controller.abort(callerSignal.reason)
+  } else {
+    callerSignal?.addEventListener('abort', abortFromCaller, { once: true })
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
+  try {
+    return await readResponse(await fetch(url, { ...options, signal: controller.signal }))
+  } catch (error) {
+    if (timedOut && !callerAborted && isAbortError(error)) throw createTimeoutError(options.method)
+    throw error
+  } finally {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', abortFromCaller)
+  }
+}
+
+async function request(path, options = {}) {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
   const token = sessionStorage.getItem('graphitiBusinessToken')
-  const response = await fetch(`${API_ROOT}${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  return fetchBounded(`${API_ROOT}${path}`, {
+    ...fetchOptions,
+    headers: {
+      ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...fetchOptions.headers,
+    },
+  }, {
+    timeoutMs,
+    readResponse: async (response) => {
+      if (!response.ok) {
+        const message = await readErrorMessage(response, `请求失败 (${response.status})`)
+        const requestError = new Error(message)
+        requestError.status = response.status
+        throw requestError
+      }
+      return response.status === 204 ? null : response.json()
+    },
   })
-  if (!response.ok) {
-    const message = await readErrorMessage(response, `下载失败 (${response.status})`)
-    throw new Error(message)
-  }
-  const disposition = response.headers.get('Content-Disposition') ?? ''
-  return {
-    blob: await response.blob(),
-    fileName: disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? 'dataset.jsonl',
-    schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
-    exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
-  }
+}
+
+async function requestBlob(path, options = {}) {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
+  const token = sessionStorage.getItem('graphitiBusinessToken')
+  return fetchBounded(`${API_ROOT}${path}`, {
+    ...fetchOptions,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }, {
+    timeoutMs,
+    readResponse: async (response) => {
+      if (!response.ok) {
+        const message = await readErrorMessage(response, `下载失败 (${response.status})`)
+        throw new Error(message)
+      }
+      const disposition = response.headers.get('Content-Disposition') ?? ''
+      return {
+        blob: await response.blob(),
+        fileName: disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? 'dataset.jsonl',
+        schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
+        exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
+      }
+    },
+  })
 }
 
 export function isAbortError(error) {
@@ -423,40 +483,49 @@ export const datasetsApi = {
     return request('/datasets/export/preview', {
       method: 'POST',
       body: JSON.stringify(values),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
-  async export(values) {
+  async export(values, options = {}) {
     const token = sessionStorage.getItem('graphitiBusinessToken')
-    const response = await fetch(`${API_ROOT}/datasets/export`, {
+    return fetchBounded(`${API_ROOT}/datasets/export`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(values),
+      signal: options.signal,
+    }, {
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      readResponse: async (response) => {
+        if (!response.ok) {
+          const error = new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
+          error.status = response.status
+          throw error
+        }
+        const disposition = response.headers.get('Content-Disposition') ?? ''
+        const extension = values.format === 'grpo'
+          ? 'parquet'
+          : ['llamafactory_sft', 'llamafactory_dpo'].includes(values.format) ? 'zip' : 'jsonl'
+        const fileName = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? `dataset.${extension}`
+        return {
+          blob: await response.blob(),
+          fileName,
+          schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
+          exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
+        }
+      },
     })
-    if (!response.ok) {
-      const error = new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
-      error.status = response.status
-      throw error
-    }
-    const disposition = response.headers.get('Content-Disposition') ?? ''
-    const extension = values.format === 'grpo'
-      ? 'parquet'
-      : ['llamafactory_sft', 'llamafactory_dpo'].includes(values.format) ? 'zip' : 'jsonl'
-    const fileName = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? `dataset.${extension}`
-    return {
-      blob: await response.blob(),
-      fileName,
-      schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
-      exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
-    }
   },
   listExports() {
     return request('/datasets/exports?limit=100')
   },
-  downloadExport(exportId) {
-    return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`)
+  downloadExport(exportId, options = {}) {
+    return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`, {
+      ...options,
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    })
   },
   revokeExport(exportId, reason) {
     return request(`/datasets/exports/${encodeURIComponent(exportId)}/revoke`, {
@@ -551,6 +620,7 @@ export const documentsApi = {
     return request(`/documents/${encodeURIComponent(documentId)}/chunk-preview`, {
       method: 'POST',
       body: JSON.stringify(profile),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
   applyChunkProfile(documentId, values) {
@@ -559,9 +629,10 @@ export const documentsApi = {
       body: JSON.stringify(values),
     })
   },
-  pageImage(documentId, pageNumber) {
+  pageImage(documentId, pageNumber, options = {}) {
     return requestBlob(
       `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/image`,
+      options,
     )
   },
   async upload(file, metadata, options = {}) {
@@ -576,7 +647,7 @@ export const documentsApi = {
   enrichPage(documentId, pageNumber) {
     return request(
       `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/enrich`,
-      { method: 'POST' },
+      { method: 'POST', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
     )
   },
   enrichPages(documentId, pageNumbers) {
@@ -607,7 +678,7 @@ export const graphApi = {
   },
   search(graphScope, query, limit = 10) {
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
-    return request(`/graph/search?${parameters}`)
+    return request(`/graph/search?${parameters}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS })
   },
   reviewRelation(edgeUuid, graphScope, values) {
     const parameters = new URLSearchParams({ graph_scope: graphScope })
