@@ -41,6 +41,12 @@ services:
     networks:
       - application
       - graph
+    healthcheck:
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8000/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -100,10 +106,11 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
     deploy:
       resources:
         limits:

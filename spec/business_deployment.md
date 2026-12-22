@@ -74,6 +74,8 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
 
 `business-worker` 在 `depends_on` 中同时要求 `neo4j` 和 `business-api` 达到 `service_healthy`，`business-api` 也要求 `neo4j` 健康。因此在受支持的 `docker compose up` 冷启动顺序中，Neo4j 先健康，API 完成启动与自身 schema 初始化并通过健康检查后，worker 才启动。这是 Compose 的启动编排。
 
+业务 API 与 worker 的 `/healthcheck` 保持未认证进程存活契约（进程存活时返回 200）。`/readyz` 是未认证的限定时间就绪检查：分别执行轻量 SQLite 查询与已配置 Neo4j 的只读 `RETURN 1 AS ok` 查询，不调用外部 LLM/嵌入服务，失败时仅返回组件状态而不暴露异常、路径或凭据细节；未配置为 Neo4j 后端时不要求 Neo4j。worker 的 `/readyz` 还要求所有槽位的实际循环心跳在有效期内：空闲轮询、可重试 SQLite 退避、认领/对账以及长时间任务租约续期期间都会更新心跳，避免正常空闲或长任务被误判为不就绪。共享业务镜像的 `HEALTHCHECK` 使用 `graph_service.business.health_probe`，根据容器入口探测 API 的 `127.0.0.1:8000/readyz` 或 worker 的 `127.0.0.1:8081/readyz`，因此脱离 Compose 单独运行 worker 时也使用同一就绪语义；开发与生产 Compose 的 `business-api` 和 `business-worker` 探针同样探测 `/readyz`，worker 的健康端口仍只绑定容器内回环地址，不发布宿主机端口。`/api/v1/health` 需要 bearer 会话，并检查业务 SQLite 连接就绪状态。
+
 代码侧并非完全没有保护：`BusinessRepository.initialize()` 与 `SQLiteJobQueue._initialize()` 等 schema 初始化在 `BEGIN IMMEDIATE` 事务内执行，队列与身份存储启用 WAL、`busy_timeout` 和锁冲突重试。`server/tests/test_business_concurrent_startup.py` 覆盖单节点 API 与 worker 并发冷启动及旧库迁移，属于单节点启动回归，不是多副本并发迁移或生产容灾验证。各模块仍各自执行建表或局部迁移（仓储、队列、身份、文档、来源策略等），没有覆盖全部模块的统一迁移协调器、全局迁移锁或跨模块版本编排；生产备份恢复、故障切换、多副本并发迁移和容灾演练均未完成。因此不能把该单节点回归等同于多副本安全或生产容灾能力，也不应只依赖 Compose 顺序；后续仍需统一迁移管理并补做生产恢复与并发验证。
 
 开发与业务 Compose 的 Neo4j 健康检查都使用镜像内已有的 `wget` 和 `jq`，在容器内解析 `NEO4J_AUTH` 认证后向 `http://localhost:7474/db/neo4j/tx/commit` 提交只读 `RETURN 1 AS ok` 查询，并同时校验 HTTP 请求成功、响应 `errors` 为空、列名和结果行符合预期；不启动 `cypher-shell` JVM，也不把端口连通或首页 200 当作健康。认证信息写入权限受限的临时 `wget` 配置并在退出时清理，不进入命令行参数或健康日志；容器变量在 Compose 中转义，避免被宿主环境插值误读。两项检查均设置 `interval: 10s`、`timeout: 5s`、`retries: 12`、`start_period: 30s`，不安装依赖，也不改变现有端口绑定、网络隔离或对外暴露。
