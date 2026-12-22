@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { datasetsApi, documentsApi, jobsApi } from '../src/api.js'
+import { datasetsApi, documentsApi, jobsApi, samplesApi } from '../src/api.js'
 
 // Mirrors the transport policy in api.js: ordinary reads/writes/polling settle
 // in 30s, synchronously long operations get 10 minutes.
@@ -166,25 +166,47 @@ test('a caller abort settles the request immediately without a timeout', async (
   }
 })
 
-test('a synchronous long operation survives the ordinary budget and stops at the long one', async (t) => {
+test('synchronous long writes survive the ordinary budget and stop at the long one', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const fixture = setupTransport(({ signal }) => hangUntilAbort(signal))
   try {
-    const pending = datasetsApi.export({ format: 'grpo' })
-    let settled = false
-    pending.catch(() => {
-      settled = true
-    })
+    const pending = [
+      datasetsApi.export({ format: 'grpo' }),
+      samplesApi.score('sample-1', {}),
+      documentsApi.applyChunkProfile('doc-1', {}),
+    ]
+    const settlements = Promise.all(pending.map((request) => assert.rejects(request, {
+      name: 'TimeoutError',
+      message: /服务端可能已处理/,
+    })))
     t.mock.timers.tick(ORDINARY_TIMEOUT_MS)
-    assert.equal(fixture.calls[0].signal.aborted, false, 'export uses the long budget')
-    assert.equal(settled, false)
+    const earlyAborts = fixture.calls.filter(({ signal }) => signal.aborted).map(({ url }) => url)
     t.mock.timers.tick(LONG_TIMEOUT_MS - ORDINARY_TIMEOUT_MS)
-    await assert.rejects(pending, (error) => {
-      assert.equal(error.name, 'TimeoutError')
-      assert.match(error.message, /服务端可能已处理/)
-      return true
-    })
-    assert.equal(fixture.calls.length, 1, 'a timed-out write must not be retried')
+    await settlements
+    assert.deepEqual(earlyAborts, [], 'all three synchronous writes use the long budget')
+    assert.equal(fixture.calls.length, 3, 'timed-out writes must not be retried')
+  } finally {
+    fixture.restore()
+  }
+})
+
+test('a caller cancellation reason survives reading an HTTP error body', async () => {
+  const controller = new AbortController()
+  const reason = new Error('synthetic caller cancellation')
+  let bodyStarted = false
+  const fixture = setupTransport(({ signal }) => Promise.resolve({
+    ok: false,
+    status: 503,
+    json: () => {
+      bodyStarted = true
+      return hangUntilAbort(signal)
+    },
+  }))
+  try {
+    const pending = datasetsApi.export({}, { signal: controller.signal })
+    await waitFor(() => bodyStarted)
+    controller.abort(reason)
+    await assert.rejects(pending, (error) => error === reason)
   } finally {
     fixture.restore()
   }

@@ -159,8 +159,6 @@ async function readErrorMessage(response, fallback) {
   try {
     return formatApiError(await response.json(), fallback, response.status)
   } catch (error) {
-    // A cancelled or timed-out body read must stay a cancellation, not a fake
-    // HTTP message built from an unread response.
     if (isAbortError(error)) throw error
     return fallback
   }
@@ -180,26 +178,20 @@ function createTimeoutError(method) {
 async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS, readResponse } = {}) {
   const callerSignal = options.signal
   const controller = new AbortController()
-  let timedOut = false
-  let callerAborted = false
   let timer
-  const abortFromCaller = () => {
-    callerAborted = true
-    controller.abort(callerSignal?.reason)
-  }
+  const abortFromCaller = () => controller.abort(callerSignal?.reason)
   if (callerSignal?.aborted) {
-    controller.abort(callerSignal.reason)
+    abortFromCaller()
   } else {
     callerSignal?.addEventListener('abort', abortFromCaller, { once: true })
-    timer = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, timeoutMs)
+    timer = setTimeout(() => controller.abort(createTimeoutError(options.method)), timeoutMs)
   }
   try {
+    controller.signal.throwIfAborted()
     return await readResponse(await fetch(url, { ...options, signal: controller.signal }))
   } catch (error) {
-    if (timedOut && !callerAborted && isAbortError(error)) throw createTimeoutError(options.method)
+    // Fetch may reject an interrupted body read with its own error.
+    controller.signal.throwIfAborted()
     throw error
   } finally {
     clearTimeout(timer)
@@ -468,6 +460,7 @@ export const samplesApi = {
     return request(`/samples/${encodeURIComponent(sampleId)}/score`, {
       method: 'POST',
       body: JSON.stringify(values),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
   review(sampleId, values) {
@@ -627,6 +620,7 @@ export const documentsApi = {
     return request(`/documents/${encodeURIComponent(documentId)}/chunk-profile`, {
       method: 'PUT',
       body: JSON.stringify(values),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
   pageImage(documentId, pageNumber, options = {}) {
