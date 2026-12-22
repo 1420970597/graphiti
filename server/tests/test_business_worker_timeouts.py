@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
+from threading import Event as ThreadEvent
 from types import SimpleNamespace
 
 import pytest
 from business_core.documents import DocumentChunk, PageContent, SourceLocator
 
+from graph_service.business import documents_router as documents_router_module
 from graph_service.business import worker as worker_module
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
@@ -108,16 +110,46 @@ def test_progress_watch_resets_idle_deadline_only_on_real_progress():
     assert watch.note_progress('stage-a', 10) is False
     assert watch.expired_reason() is None
 
-    clock[0] = 8.0
+    clock[0] = 7.5
+    # A new stage starts a new progress domain even at the same value.
+    assert watch.note_progress('stage-b', 10) is True
+
+    clock[0] = 12.5
     assert watch.expired_reason() == 'idle'
 
-    clock[0] = 8.5
-    assert watch.note_progress('stage-b', 10) is True
-    assert watch.expired_reason() is None
+    clock[0] = 12.6
+    # Expiration is irreversible: neither a new stage nor a higher value can
+    # resurrect an attempt whose idle deadline already passed.
+    assert watch.note_progress('stage-c', 50) is False
+    assert watch.expired_reason() == 'idle'
 
-    clock[0] = 13.0
-    assert watch.note_progress('stage-b', 11) is True
-    assert watch.expired_reason() is None
+
+def test_progress_watch_rejects_stage_round_trip_at_unchanged_progress():
+    clock = [0.0]
+    watch = worker_module._JobProgressWatch(
+        worker_module.JobTimeLimit(total_seconds=60.0, idle_seconds=5.0),
+        clock=lambda: clock[0],
+    )
+
+    assert watch.note_progress('parse', 40) is True
+    clock[0] = 1.0
+    assert watch.note_progress('embed', 40) is True
+    clock[0] = 2.0
+    # A -> B -> A at an unchanged value is a repeated report, not progress.
+    assert watch.note_progress('parse', 40) is False
+    clock[0] = 3.0
+    assert watch.note_progress('parse', 41) is True
+
+
+@pytest.mark.asyncio
+async def test_progress_watch_late_report_does_not_extend_real_deadline():
+    watch = worker_module._JobProgressWatch(
+        worker_module.JobTimeLimit(total_seconds=5.0, idle_seconds=0.05)
+    )
+    waiting = asyncio.create_task(watch.wait())
+    await asyncio.sleep(0.08)
+    assert watch.note_progress('late-stage', 100) is False
+    assert await asyncio.wait_for(waiting, timeout=1) == 'idle'
 
 
 def test_progress_watch_reports_total_deadline_before_idle_deadline():
@@ -282,6 +314,60 @@ async def test_lease_loss_proactively_cancels_stale_dispatch(worker_env, monkeyp
     assert current.status is JobStatus.RUNNING
     assert current.lease_owner == 'replacement-worker'
     assert current.attempt == 2
+
+
+@pytest.mark.asyncio
+async def test_lease_loss_with_absorbed_cancellation_returns_without_waiting_for_watchdog(
+    worker_env, monkeypatch, tmp_path
+):
+    queue, _, _, worker = worker_env
+    monkeypatch.setattr(worker_module, 'LEASE_SECONDS', 0.05)
+    monkeypatch.setattr(worker_module, 'CANCEL_DRAIN_SECONDS', 0.05)
+    _use_limit(monkeypatch, 'test_job', total=600.0, idle=600.0)
+    job = queue.enqueue('test_job', {}, max_attempts=2)
+    competitor = SQLiteJobQueue(str(tmp_path / 'business.db'))
+    release = asyncio.Event()
+
+    async def stubborn(_job, _cancelled, _watch):
+        while not release.is_set():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                continue
+        return {'released': True}
+
+    async def reclaim_after_expiry() -> None:
+        await asyncio.sleep(0.03)
+        replacement = competitor.claim_next(
+            'replacement-worker',
+            lease_seconds=60,
+            now=datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=5),
+        )
+        assert replacement is not None and replacement.job_id == job.job_id
+
+    monkeypatch.setattr(worker, '_dispatch', stubborn)
+    reclaiming = asyncio.create_task(reclaim_after_expiry())
+    try:
+        # The idle watchdog is 600 seconds away; the stopped lease heartbeat must
+        # end the attempt promptly on its own.
+        assert await asyncio.wait_for(worker.run_once(), timeout=3) is True
+        await reclaiming
+        assert len(worker._undrained_tasks) == 1
+    finally:
+        release.set()
+        for task in list(worker._undrained_tasks):
+            task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(*list(worker._undrained_tasks), return_exceptions=True), timeout=2
+        )
+        competitor.close()
+
+    current = queue.get(job.job_id)
+    assert current.status is JobStatus.RUNNING
+    assert current.lease_owner == 'replacement-worker'
+    assert current.error is None
+    await asyncio.sleep(0)
+    assert worker._undrained_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -506,7 +592,7 @@ async def test_undrained_capacity_blocks_further_claims(worker_env):
     second = asyncio.create_task(asyncio.Event().wait())
     worker._retain_undrained(first)
     worker._retain_undrained(second)
-    reserving = asyncio.create_task(worker._reserve_undrained_capacity())
+    reserving = asyncio.create_task(worker._reserve_dispatch_capacity('timeout-worker-1'))
     await asyncio.sleep(0.02)
     assert not reserving.done()
 
@@ -516,6 +602,116 @@ async def test_undrained_capacity_blocks_further_claims(worker_env):
 
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_capacity_counts_retained_work_plus_a_normal_dispatch(worker_env):
+    _, _, _, worker = worker_env
+    retained = asyncio.create_task(asyncio.Event().wait())
+    worker._retain_undrained(retained)
+    # One retained task alone leaves room in a two-slot worker...
+    await asyncio.wait_for(worker._reserve_dispatch_capacity('timeout-worker-1'), timeout=1)
+
+    active = asyncio.create_task(asyncio.Event().wait())
+    worker._track_dispatch(active)
+    # ...but a normal dispatch on top of it fills the worker, so a second
+    # orphaned slot cannot start another job.
+    reserving = asyncio.create_task(worker._reserve_dispatch_capacity('timeout-worker-2'))
+    await asyncio.sleep(0.02)
+    assert not reserving.done()
+
+    active.cancel()
+    await asyncio.gather(active, return_exceptions=True)
+    await asyncio.wait_for(reserving, timeout=1)
+
+    retained.cancel()
+    await asyncio.gather(retained, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_blocked_reservation_keeps_slot_heartbeat_alive(worker_env, monkeypatch):
+    _, _, _, worker = worker_env
+    monkeypatch.setattr(worker_module, 'WORKER_HEARTBEAT_INTERVAL_SECONDS', 0.01)
+    beats = 0
+    original = worker.health_tracker.record_heartbeat
+
+    def counting(worker_id):
+        nonlocal beats
+        beats += 1
+        original(worker_id)
+
+    monkeypatch.setattr(worker.health_tracker, 'record_heartbeat', counting)
+    tasks = [asyncio.create_task(asyncio.Event().wait()) for _ in range(2)]
+    for task in tasks:
+        worker._track_dispatch(task)
+    reserving = asyncio.create_task(worker._reserve_dispatch_capacity('timeout-worker-1'))
+    await asyncio.sleep(0.05)
+    assert not reserving.done()
+    assert beats >= 2
+
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.wait_for(reserving, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_slots_bound_dispatch_overlap(worker_env, monkeypatch):
+    queue, _, _, worker = worker_env
+    _use_limit(monkeypatch, 'test_job', total=10.0, idle=0.05)
+    monkeypatch.setattr(worker_module, 'CANCEL_DRAIN_SECONDS', 0.05)
+    for _ in range(3):
+        queue.enqueue('test_job', {})
+    release = asyncio.Event()
+    active = 0
+    maximum_active = 0
+    started: list[str] = []
+
+    async def dispatch(job, _cancelled, watch):
+        nonlocal active, maximum_active
+        active += 1
+        maximum_active = max(maximum_active, active)
+        started.append(str(job.job_id))
+        try:
+            if len(started) == 1:
+                # The first dispatch absorbs cancellation like blocked native
+                # work, so its slot retains it and later loops for capacity.
+                while not release.is_set():
+                    try:
+                        await asyncio.sleep(3600)
+                    except asyncio.CancelledError:
+                        continue
+                return {'released': True}
+            for index in range(10):
+                await asyncio.sleep(0.02)
+                watch.note_progress('working', index)
+            return {'job': str(job.job_id)}
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(worker, '_dispatch', dispatch)
+    slots = [asyncio.create_task(worker._run_slot(slot)) for slot in range(2)]
+    try:
+        # The retained dispatch plus the other slot fill both slots, so the
+        # third queued job must not start while either is still running.
+        for _ in range(300):
+            if len(started) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(started) == 2
+        await asyncio.sleep(0.1)
+        assert len(started) == 2
+        assert maximum_active == 2
+    finally:
+        release.set()
+        for slot in slots:
+            slot.cancel()
+        await asyncio.gather(*slots, return_exceptions=True)
+        for task in list(worker._undrained_tasks):
+            task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(*list(worker._undrained_tasks), return_exceptions=True), timeout=2
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -598,3 +794,143 @@ async def test_page_enrichment_progress_extends_idle_deadline(worker_env, monkey
 
     assert await asyncio.wait_for(worker.run_once(), timeout=5) is True
     assert queue.get(job.job_id).status is JobStatus.SUCCEEDED
+
+
+# ---------------------------------------------------------------------------
+# Queued page enrichment keeps ownership of blocked native work
+# ---------------------------------------------------------------------------
+
+
+def _enrichable_document(document_id: str = 'document-1') -> StoredDocument:
+    document = _stored_document(document_id)
+    page = document.pages[0].model_copy(update={'image_status': 'unresolved'})
+    return document.model_copy(update={'pages': [page]})
+
+
+def _install_blocked_page_work(
+    monkeypatch,
+    *,
+    render_started: ThreadEvent,
+    release_render: ThreadEvent,
+    render_finished: ThreadEvent,
+    enrich_calls: list[int],
+) -> None:
+    class BlockingParser:
+        def render_page(self, _pdf_bytes, _page_number):
+            render_started.set()
+            release_render.wait(timeout=10)
+            render_finished.set()
+            return 'page text', b'rendered-page', True
+
+    class RecordingEnricher:
+        def __init__(self, **_kwargs):
+            pass
+
+        def enrich(self, **kwargs):
+            enrich_calls.append(kwargs['page_number'])
+            raise AssertionError('a cancelled page must not call the model')
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', RecordingEnricher)
+    monkeypatch.setattr(
+        documents_router_module,
+        '_read_verified_pdf_bytes',
+        lambda _repository, _document: b'%PDF-1.4 synthetic',
+    )
+
+
+def _enqueue_page_enrichment(queue, document: StoredDocument, *, max_attempts: int = 2):
+    return queue.enqueue(
+        'page_enrichment',
+        {
+            'document_id': document.document_id,
+            'corpus_id': document.corpus_id,
+            'graph_scope': document.group_id,
+            'page_numbers': [1],
+            'model_id': 'test-model',
+            'base_url': None,
+        },
+        max_attempts=max_attempts,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_page_enrichment_keeps_ownership_of_blocked_render_thread(
+    worker_env, monkeypatch
+):
+    queue, _, store, worker = worker_env
+    document = store.save(_enrichable_document())[0]
+    monkeypatch.setattr(worker_module, 'LEASE_SECONDS', 0.05)
+    monkeypatch.setattr(worker_module, 'CANCEL_DRAIN_SECONDS', 0.05)
+    render_started = ThreadEvent()
+    release_render = ThreadEvent()
+    render_finished = ThreadEvent()
+    enrich_calls: list[int] = []
+    _install_blocked_page_work(
+        monkeypatch,
+        render_started=render_started,
+        release_render=release_render,
+        render_finished=render_finished,
+        enrich_calls=enrich_calls,
+    )
+    job = _enqueue_page_enrichment(queue, document)
+    running = asyncio.create_task(worker.run_once())
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(render_started.wait, 5), timeout=6)
+        queue.request_cancel(job.job_id)
+        assert await asyncio.wait_for(running, timeout=3) is True
+        # Cancelling the asyncio child must not release the blocked native
+        # render: the dispatch stays retained until the thread really returns.
+        assert not render_finished.is_set()
+        assert len(worker._undrained_tasks) == 1
+        cancelled = queue.get(job.job_id)
+        assert cancelled.status is JobStatus.CANCELLED
+        assert cancelled.domain_reconciled is True
+        assert enrich_calls == []
+        assert store.get(document.document_id).pages == document.pages
+    finally:
+        release_render.set()
+        await asyncio.wait_for(
+            asyncio.gather(*list(worker._undrained_tasks), return_exceptions=True), timeout=5
+        )
+    assert render_finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_timed_out_page_enrichment_retains_ownership_of_blocked_render_thread(
+    worker_env, monkeypatch
+):
+    queue, _, store, worker = worker_env
+    document = store.save(_enrichable_document())[0]
+    _use_limit(monkeypatch, 'page_enrichment', total=10.0, idle=0.1)
+    monkeypatch.setattr(worker_module, 'CANCEL_DRAIN_SECONDS', 0.05)
+    render_started = ThreadEvent()
+    release_render = ThreadEvent()
+    render_finished = ThreadEvent()
+    enrich_calls: list[int] = []
+    _install_blocked_page_work(
+        monkeypatch,
+        render_started=render_started,
+        release_render=release_render,
+        render_finished=render_finished,
+        enrich_calls=enrich_calls,
+    )
+    job = _enqueue_page_enrichment(queue, document, max_attempts=3)
+    running = asyncio.create_task(worker.run_once())
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(render_started.wait, 5), timeout=6)
+        assert await asyncio.wait_for(running, timeout=3) is True
+        assert not render_finished.is_set()
+        assert len(worker._undrained_tasks) == 1
+        failed = queue.get(job.job_id)
+        # Undrained native work is terminal, never a concurrent retry.
+        assert failed.status is JobStatus.FAILED
+        assert failed.error == worker_module.JOB_TIMEOUT_ERRORS['idle']
+        assert enrich_calls == []
+        assert store.get(document.document_id).pages == document.pages
+    finally:
+        release_render.set()
+        await asyncio.wait_for(
+            asyncio.gather(*list(worker._undrained_tasks), return_exceptions=True), timeout=5
+        )
+    assert render_finished.is_set()

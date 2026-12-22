@@ -132,7 +132,10 @@ JOB_TIMEOUT_ERRORS = {
 class _JobProgressWatch:
     """Track monotonic total and no-progress deadlines for one job attempt.
 
-    Only a new stage or a higher progress value counts as progress; lease
+    Expiration is final: once a deadline is reached, later reports cannot
+    resurrect the attempt. A stage is its own progress domain, and within one
+    stage only a higher value counts, so repeated callbacks at an unchanged
+    parser count or integer percent are not mistaken for heartbeats. Lease
     heartbeats never touch this clock.
     """
 
@@ -147,15 +150,19 @@ class _JobProgressWatch:
         started = clock()
         self._total_deadline = started + limit.total_seconds
         self._last_progress_at = started
-        self._stage: str | None = None
-        self._progress = -1
+        self._stage_progress: dict[str, int] = {}
         self._progress_event = asyncio.Event()
 
     def note_progress(self, stage: str | None, progress: int) -> bool:
-        if stage == self._stage and progress <= self._progress:
+        # Once a deadline has passed it is irreversible: a late report must not
+        # move the no-progress clock back into the future.
+        if self.expired_reason() is not None:
             return False
-        self._stage = stage
-        self._progress = progress
+        key = stage or ''
+        previous = self._stage_progress.get(key)
+        if previous is not None and progress <= previous:
+            return False
+        self._stage_progress[key] = progress
         self._last_progress_at = self._clock()
         self._progress_event.set()
         return True
@@ -335,6 +342,7 @@ class BusinessJobWorker:
             )
         self.concurrency = concurrency
         self._undrained_tasks: set[asyncio.Task[Any]] = set()
+        self._active_dispatches: set[asyncio.Task[Any]] = set()
         self.health_tracker = WorkerHeartbeatTracker(
             f'{self.worker_id}-{slot + 1}' for slot in range(self.concurrency)
         )
@@ -402,7 +410,7 @@ class BusinessJobWorker:
         consecutive_queue_errors = 0
         while True:
             self.health_tracker.record_heartbeat(worker_id)
-            await self._reserve_undrained_capacity()
+            await self._reserve_dispatch_capacity(worker_id)
             try:
                 processed = await self.run_once(worker_id=worker_id)
             except sqlite3.OperationalError as error:
@@ -438,15 +446,13 @@ class BusinessJobWorker:
         cancelled = Event()
         watch = _JobProgressWatch(self._job_time_limit(job.job_type))
         dispatch = asyncio.create_task(self._dispatch(job, cancelled, watch))
-
-        def stop_dispatch() -> None:
-            if not dispatch.done():
-                dispatch.cancel()
-
-        heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled, on_stop=stop_dispatch))
+        self._track_dispatch(dispatch)
+        heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled))
         watchdog = asyncio.create_task(watch.wait())
         try:
-            done, _ = await asyncio.wait({dispatch, watchdog}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {dispatch, heartbeat, watchdog}, return_when=asyncio.FIRST_COMPLETED
+            )
             if dispatch in done:
                 watchdog.cancel()
                 await asyncio.gather(watchdog, return_exceptions=True)
@@ -460,13 +466,20 @@ class BusinessJobWorker:
                     self._handle_attempt_error(job, error)
                 else:
                     self._commit_attempt_result(job, result)
+            elif heartbeat in done:
+                # The lease heartbeat stopped because the job was cancelled, the lease
+                # was lost or re-claimed, or renewal failed. That is its own supervisor
+                # signal: do not wait for the normal watchdog deadline, and do not turn
+                # an already cancelled or re-claimed job into a timeout failure.
+                await self._settle_stopped_lease(job, dispatch)
             else:
                 heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
                 await self._handle_attempt_timeout(job, dispatch, watchdog.result())
         except asyncio.CancelledError:
             # Normal service shutdown: stop the downstream, keep the durable job running
             # so its lease can expire and another worker can reclaim it after restart.
-            dispatch.cancel()
+            self._cancel_dispatch(dispatch)
             try:
                 drained = await self._drain_task(dispatch, CANCEL_DRAIN_SECONDS)
             except asyncio.CancelledError:
@@ -481,11 +494,49 @@ class BusinessJobWorker:
             await asyncio.gather(watchdog, return_exceptions=True)
         return True
 
+    async def _settle_stopped_lease(self, job: Job, dispatch: asyncio.Task[Any]) -> None:
+        """Stop a dispatch whose lease heartbeat already stopped.
+
+        The job may be cancelled, re-claimed by another worker, or terminal. The
+        dispatch stays owned until it stops, so slow or absorbed cancellation is
+        retained as undrained work instead of being retried in parallel.
+        """
+        self._cancel_dispatch(dispatch)
+        drained = await self._drain_task(dispatch, CANCEL_DRAIN_SECONDS)
+        if dispatch.done() and not dispatch.cancelled():
+            # Late completion wins: never discard a result the dispatch committed.
+            try:
+                result = dispatch.result()
+            except JobAuthorizationError as error:
+                self._cancel_revoked_authorization(job, error)
+            except (JobCancelledError, LeaseLostError, asyncio.CancelledError):
+                self._settle_cancelled_attempt(job)
+            except Exception as error:
+                self._handle_attempt_error(job, error)
+            else:
+                self._commit_attempt_result(job, result)
+            return
+        if not drained:
+            self._retain_undrained(dispatch)
+            logger.warning(
+                'business job %s did not stop after its lease heartbeat stopped; '
+                'keeping it fenced without retrying it in parallel',
+                job.job_id,
+            )
+        self._settle_cancelled_attempt(job)
+
+    @staticmethod
+    def _cancel_dispatch(task: asyncio.Task[Any]) -> None:
+        # Owned work survives a second cancellation, but there is no reason to
+        # deliver one: the first request already starts the bounded drain.
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
     async def _handle_attempt_timeout(
         self, job: Job, dispatch: asyncio.Task[Any], reason: str
     ) -> None:
         logger.warning('business job %s exceeded its %s time limit', job.job_id, reason)
-        dispatch.cancel()
+        self._cancel_dispatch(dispatch)
         drained = await self._drain_task(dispatch, CANCEL_DRAIN_SECONDS)
         if dispatch.done() and not dispatch.cancelled():
             # Late completion wins: never turn an already committed result into a failure.
@@ -612,7 +663,16 @@ class BusinessJobWorker:
         done, _ = await asyncio.wait({task}, timeout=timeout)
         return task in done
 
+    def _track_dispatch(self, task: asyncio.Task[Any]) -> None:
+        if task in self._active_dispatches:
+            return
+        self._active_dispatches.add(task)
+        task.add_done_callback(self._active_dispatches.discard)
+
     def _retain_undrained(self, task: asyncio.Task[Any]) -> None:
+        self._track_dispatch(task)
+        if task in self._undrained_tasks:
+            return
         self._undrained_tasks.add(task)
         task.add_done_callback(self._release_undrained)
 
@@ -623,18 +683,32 @@ class BusinessJobWorker:
         with suppress(Exception):
             task.exception()
 
-    async def _reserve_undrained_capacity(self) -> None:
+    async def _reserve_dispatch_capacity(self, worker_id: str) -> None:
+        """Wait until in-flight work leaves room for another dispatch.
+
+        Retained drain work still owns a coroutine or a native thread, so it
+        keeps consuming one concurrency slot until it actually finishes. That
+        bounds normal slots plus orphaned drain work at the configured
+        concurrency instead of only bounding retained tasks against each other.
+        Heartbeats continue while a slot is blocked so waiting for capacity does
+        not make the worker look unhealthy.
+        """
         while True:
-            for task in list(self._undrained_tasks):
+            for task in list(self._active_dispatches):
                 if task.done():
-                    self._undrained_tasks.discard(task)
-            if len(self._undrained_tasks) < self.concurrency:
+                    self._active_dispatches.discard(task)
+            if len(self._active_dispatches) < self.concurrency:
                 return
             logger.warning(
-                'waiting for %s uncancellable job task(s) to drain before claiming more work',
-                len(self._undrained_tasks),
+                'waiting for %s in-flight job task(s) to drain before claiming more work',
+                len(self._active_dispatches),
             )
-            await asyncio.wait(set(self._undrained_tasks), return_when=asyncio.FIRST_COMPLETED)
+            self.health_tracker.record_heartbeat(worker_id)
+            await asyncio.wait(
+                set(self._active_dispatches),
+                timeout=WORKER_HEARTBEAT_INTERVAL_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
 
     async def _dispatch(
         self, job: Job, cancelled: Event, watch: _JobProgressWatch
@@ -880,19 +954,13 @@ class BusinessJobWorker:
             on_progress=progress,
         )
 
-    async def _maintain_lease(
-        self,
-        job: Job,
-        cancelled: Event,
-        *,
-        on_stop: Callable[[], None] | None = None,
-    ) -> None:
-        worker_id = job.lease_owner
+    async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
+        """Renew the lease until the job is cancelled, lost, or renewal fails.
 
-        def stop() -> None:
-            cancelled.set()
-            if on_stop is not None:
-                on_stop()
+        Returning is a supervisor signal: run_once stops the dispatch and
+        settles the attempt against the queue's current state.
+        """
+        worker_id = job.lease_owner
 
         while True:
             await self._sleep_with_heartbeat(worker_id, LEASE_SECONDS / 3)
@@ -909,14 +977,14 @@ class BusinessJobWorker:
                     self.health_tracker.record_heartbeat(worker_id)
                     break
                 except JobCancelledError:
-                    stop()
+                    cancelled.set()
                     return
                 except LeaseLostError:
-                    stop()
+                    cancelled.set()
                     return
                 except sqlite3.OperationalError as error:
                     if not _is_retryable_sqlite_error(error):
-                        stop()
+                        cancelled.set()
                         raise
                     consecutive_queue_errors += 1
                     delay = _queue_error_backoff(consecutive_queue_errors)
@@ -928,7 +996,7 @@ class BusinessJobWorker:
                     )
                     await self._sleep_with_heartbeat(worker_id, delay)
                 except Exception:
-                    stop()
+                    cancelled.set()
                     raise
 
     def _cancel_revoked_authorization(self, job: Job, error: JobAuthorizationError) -> None:

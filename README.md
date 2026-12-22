@@ -369,8 +369,8 @@ persistent defaults:
   deadlines (generation 1 h/5 min, document ingestion 4 h/15 min, page enrichment 2 h/15 min); lease renewal is not
   progress, and a timed-out attempt is cancelled first, then retried only when it drained or failed terminally when
   it did not. Native threads (PDF rendering, synchronous SDK calls) cannot be force-killed, so business writes stay
-  fenced by the job lease and at most `BUSINESS_WORKER_CONCURRENCY` undrained tasks are retained before new claims
-  pause.
+  fenced by the job lease and at most `BUSINESS_WORKER_CONCURRENCY` attempts run at once, counting both normal slots
+  and retained undrained tasks; new claims pause while that capacity is occupied.
 - `BUSINESS_GRAPH_INGESTION_WINDOW` (1–64, default 4) bounds concurrent ingestion units per graph in each API/worker
   process.
 - `BUSINESS_GRAPH_INGESTION_STATE_PATH` left empty derives `/data/business.db.graphiti-ingestion.sqlite3` next to
