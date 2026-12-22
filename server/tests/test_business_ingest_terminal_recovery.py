@@ -793,3 +793,13 @@ async def test_worker_still_dispatches_while_malformed_terminal_job_persists(tmp
         ).fetchone()
         assert malformed_after is not None
         assert malformed_after['domain_reconciled'] == 0
+        assert (
+            len(
+                [
+                    record
+                    for record in caplog.records
+                    if 'skipping malformed unreconciled terminal job row' in record.getMessage()
+                ]
+            )
+            == 1
+        )

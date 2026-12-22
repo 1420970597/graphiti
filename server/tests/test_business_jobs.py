@@ -5,6 +5,7 @@ from threading import Barrier
 
 import pytest
 
+from graph_service.business import jobs as jobs_module
 from graph_service.business.jobs import (
     ActiveResourceConflictError,
     IdempotencyConflictError,
@@ -335,7 +336,7 @@ def test_final_expired_lease_becomes_reconcilable_failure(tmp_path):
 def _insert_stored_terminal_job(
     queue: SQLiteJobQueue,
     *,
-    job_id: str,
+    job_id: str | None,
     payload: str,
     updated_at: str = '2000-01-01T00:00:00.000000+00:00',
     created_at: str | None = None,
@@ -461,6 +462,118 @@ def test_list_unreconciled_terminal_jobs_isolates_malformed_rows_across_limits(t
         )
         assert secret not in caplog.text
         assert 'skipping malformed unreconciled terminal job row' in caplog.text
+    finally:
+        queue.close()
+
+
+def test_list_unreconciled_terminal_jobs_paginates_null_ids_at_same_timestamp(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    timestamp = '2100-01-01T00:00:00.000000+00:00'
+    stop = datetime(2100, 1, 1, tzinfo=UTC)
+    secret = 'null-id-pagination-secret'
+    try:
+        for _ in range(100):
+            _insert_stored_terminal_job(
+                queue,
+                job_id=None,
+                payload=f'{{"secret":"{secret}"}}',
+                updated_at=timestamp,
+            )
+
+        failed = queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-failed'},
+            max_attempts=1,
+            now=stop,
+        )
+        failed_claim = _claim(queue, 'failed-worker', now=stop)
+        queue.fail(
+            failed.job_id,
+            _token(failed_claim),
+            'ingestion failed',
+            retryable=False,
+            now=stop,
+        )
+        cancelled = queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-cancelled'},
+            now=stop,
+        )
+        queue.request_cancel(cancelled.job_id, now=stop)
+
+        expected = sorted((failed.job_id, cancelled.job_id), key=str)
+        first_page = queue.list_unreconciled_terminal_jobs(limit=1)
+        assert [job.job_id for job in first_page] == [expected[0]]
+        both = queue.list_unreconciled_terminal_jobs(limit=2)
+        assert [job.job_id for job in both] == expected
+        assert [job.job_id for job in queue.list_unreconciled_terminal_jobs(limit=3)] == expected
+
+        null_rows = queue._connection.execute(
+            'SELECT domain_reconciled FROM business_jobs WHERE job_id IS NULL'
+        ).fetchall()
+        assert len(null_rows) == 100
+        assert all(row['domain_reconciled'] == 0 for row in null_rows)
+        assert secret not in caplog.text
+    finally:
+        queue.close()
+
+
+def test_list_unreconciled_terminal_jobs_bounds_malformed_row_logging(
+    tmp_path, caplog, monkeypatch
+):
+    caplog.set_level('WARNING')
+    clock = [1000.0]
+    monkeypatch.setattr(jobs_module, '_monotonic', lambda: clock[0])
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    secret = 'bounded-log-secret'
+    try:
+        _insert_stored_terminal_job(
+            queue,
+            job_id='11111111-1111-1111-1111-111111111111',
+            payload=f'{{"secret":"{secret}"',
+        )
+        _insert_stored_terminal_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload=f'{{"secret":"{secret}"}}',
+        )
+
+        def summary_warnings() -> list[str]:
+            return [
+                record.getMessage()
+                for record in caplog.records
+                if 'skipping malformed unreconciled terminal job row' in record.getMessage()
+            ]
+
+        queue.list_unreconciled_terminal_jobs()
+        warnings = summary_warnings()
+        assert len(warnings) == 1
+        assert '2 row(s)' in warnings[0]
+        assert 'JSONDecodeError=1, ValueError=1' in warnings[0]
+
+        for _ in range(5):
+            assert queue.list_unreconciled_terminal_jobs() == []
+        assert len(summary_warnings()) == 1
+
+        clock[0] += jobs_module._MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS - 1
+        queue.list_unreconciled_terminal_jobs()
+        assert len(summary_warnings()) == 1
+
+        _insert_stored_terminal_job(
+            queue,
+            job_id='22222222-2222-2222-2222-222222222222',
+            payload=f'{{"secret":"{secret}"',
+        )
+        queue.list_unreconciled_terminal_jobs()
+        assert len(summary_warnings()) == 1
+
+        clock[0] += 1
+        queue.list_unreconciled_terminal_jobs()
+        warnings = summary_warnings()
+        assert len(warnings) == 2
+        assert '3 row(s)' in warnings[1]
+        assert secret not in caplog.text
     finally:
         queue.close()
 
