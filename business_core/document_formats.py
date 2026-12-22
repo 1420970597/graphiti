@@ -83,7 +83,9 @@ class DocumentParseError(ValueError):
 
 
 TextDocumentParser = Callable[[bytes, str], ParsedTextDocument]
+TextDocumentFileParser = Callable[[Path, str], ParsedTextDocument]
 DOCUMENT_FORMAT_ADAPTERS: dict[str, TextDocumentParser] = {}
+DOCUMENT_FORMAT_FILE_ADAPTERS: dict[str, TextDocumentFileParser] = {}
 
 
 def register_document_format_adapter(
@@ -100,6 +102,26 @@ def register_document_format_adapter(
     if normalized in DOCUMENT_FORMAT_ADAPTERS and not replace:
         raise ValueError(f'document adapter already registered for {normalized}')
     DOCUMENT_FORMAT_ADAPTERS[normalized] = parser
+    if replace:
+        DOCUMENT_FORMAT_FILE_ADAPTERS.pop(normalized, None)
+
+
+def register_document_format_file_adapter(
+    extension: str,
+    parser: TextDocumentFileParser,
+    *,
+    replace: bool = False,
+) -> None:
+    """Register an optional file-path parser for a supported non-PDF extension."""
+
+    normalized = extension.strip().lower()
+    if not re.fullmatch(r'\.[a-z0-9]+', normalized) or normalized == '.pdf':
+        raise ValueError('document adapter extension must be a non-PDF dotted suffix')
+    if normalized not in DOCUMENT_FORMAT_ADAPTERS:
+        raise ValueError(f'document adapter extension is not registered: {normalized}')
+    if normalized in DOCUMENT_FORMAT_FILE_ADAPTERS and not replace:
+        raise ValueError(f'document file adapter already registered for {normalized}')
+    DOCUMENT_FORMAT_FILE_ADAPTERS[normalized] = parser
 
 
 def supported_document_extensions() -> frozenset[str]:
@@ -122,6 +144,36 @@ def parse_text_document(
         raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
     try:
         return adapter(content, document_id)
+    except ValidationError as error:
+        raise DocumentParseError(
+            'document parser returned an invalid format or source locator'
+        ) from error
+
+
+def parse_text_document_file(
+    file_name: str,
+    file_path: str | Path,
+    *,
+    document_id: str,
+) -> ParsedTextDocument:
+    """Parse a supported non-PDF file from a staged path.
+
+    DOCX and legacy DOC adapters read the source path directly. Text, HTML, Markdown,
+    and byte-only custom adapters materialize the file bytes inside the caller's bounded
+    worker because those parsers decode normalized text or consume the existing byte
+    interface in memory.
+    """
+
+    extension = Path(file_name).suffix.lower()
+    adapter = DOCUMENT_FORMAT_ADAPTERS.get(extension)
+    if adapter is None:
+        raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+    path = Path(file_path)
+    file_adapter = DOCUMENT_FORMAT_FILE_ADAPTERS.get(extension)
+    try:
+        if file_adapter is not None:
+            return file_adapter(path, document_id)
+        return adapter(path.read_bytes(), document_id)
     except ValidationError as error:
         raise DocumentParseError(
             'document parser returned an invalid format or source locator'
@@ -688,21 +740,37 @@ def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
     except zipfile.BadZipFile as error:
         raise DocumentParseError('DOCX package is invalid') from error
     with archive:
-        members = archive.infolist()
-        if len(members) > _DOCX_MAX_MEMBERS:
-            raise DocumentParseError('DOCX package contains too many members')
-        total_size = sum(item.file_size for item in members)
-        if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
-            raise DocumentParseError('DOCX package expands beyond the allowed size')
-        if any(
-            item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
-            for item in members
-        ):
-            raise DocumentParseError('DOCX package has a suspicious compression ratio')
-        try:
-            xml_bytes = archive.read('word/document.xml')
-        except KeyError as error:
-            raise DocumentParseError('DOCX package has no main document content') from error
+        return _parse_docx_archive(archive, document_id=document_id)
+
+
+def _parse_docx_file(path: Path, *, document_id: str) -> ParsedTextDocument:
+    with path.open('rb') as stream:
+        if stream.read(2) != b'PK':
+            raise DocumentParseError('DOCX input is missing the ZIP package signature')
+    try:
+        archive = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as error:
+        raise DocumentParseError('DOCX package is invalid') from error
+    with archive:
+        return _parse_docx_archive(archive, document_id=document_id)
+
+
+def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> ParsedTextDocument:
+    members = archive.infolist()
+    if len(members) > _DOCX_MAX_MEMBERS:
+        raise DocumentParseError('DOCX package contains too many members')
+    total_size = sum(item.file_size for item in members)
+    if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
+        raise DocumentParseError('DOCX package expands beyond the allowed size')
+    if any(
+        item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
+        for item in members
+    ):
+        raise DocumentParseError('DOCX package has a suspicious compression ratio')
+    try:
+        xml_bytes = archive.read('word/document.xml')
+    except KeyError as error:
+        raise DocumentParseError('DOCX package has no main document content') from error
     if len(xml_bytes) > _DOCX_MAX_XML_BYTES:
         raise DocumentParseError('DOCX main document content is too large')
     if b'<!DOCTYPE' in xml_bytes.upper() or b'<!ENTITY' in xml_bytes.upper():
@@ -817,13 +885,39 @@ def _parse_doc(content: bytes, *, document_id: str) -> ParsedTextDocument:
         raise DocumentParseError('DOC input is missing the legacy Microsoft Office signature')
     if len(content) > _DOC_MAX_INPUT_BYTES:
         raise DocumentParseError('DOC input exceeds the legacy parser size limit')
-    executable = shutil.which('antiword')
-    if executable is None:
-        raise DocumentParseError('antiword is required to extract legacy DOC files')
+    executable = _require_antiword()
     with tempfile.TemporaryDirectory(prefix='graphiti-doc-') as temp_dir:
         source_path = Path(temp_dir) / 'source.doc'
         source_path.write_bytes(content)
         stdout, stderr, return_code = _run_antiword(executable, source_path)
+    return _parsed_doc_output(stdout, stderr, return_code, document_id=document_id)
+
+
+def _parse_doc_file(path: Path, *, document_id: str) -> ParsedTextDocument:
+    with path.open('rb') as stream:
+        if not stream.read(len(_DOC_OLE_MAGIC)).startswith(_DOC_OLE_MAGIC):
+            raise DocumentParseError('DOC input is missing the legacy Microsoft Office signature')
+    if path.stat().st_size > _DOC_MAX_INPUT_BYTES:
+        raise DocumentParseError('DOC input exceeds the legacy parser size limit')
+    executable = _require_antiword()
+    stdout, stderr, return_code = _run_antiword(executable, path)
+    return _parsed_doc_output(stdout, stderr, return_code, document_id=document_id)
+
+
+def _require_antiword() -> str:
+    executable = shutil.which('antiword')
+    if executable is None:
+        raise DocumentParseError('antiword is required to extract legacy DOC files')
+    return executable
+
+
+def _parsed_doc_output(
+    stdout: bytes,
+    stderr: bytes,
+    return_code: int,
+    *,
+    document_id: str,
+) -> ParsedTextDocument:
     if return_code != 0:
         detail = stderr[:500].decode('utf-8', errors='replace').strip()
         raise DocumentParseError(
@@ -963,6 +1057,14 @@ def _parse_doc_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     return _parse_doc(content, document_id=document_id)
 
 
+def _parse_docx_file_adapter(path: Path, document_id: str) -> ParsedTextDocument:
+    return _parse_docx_file(path, document_id=document_id)
+
+
+def _parse_doc_file_adapter(path: Path, document_id: str) -> ParsedTextDocument:
+    return _parse_doc_file(path, document_id=document_id)
+
+
 def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     text, encoding = _decode_text(content)
     parser = _StructuredHtmlParser(document_id=document_id)
@@ -1011,3 +1113,9 @@ for _extension, _adapter in (
     ('.txt', _parse_plain_text_adapter),
 ):
     register_document_format_adapter(_extension, _adapter)
+
+for _extension, _file_adapter in (
+    ('.doc', _parse_doc_file_adapter),
+    ('.docx', _parse_docx_file_adapter),
+):
+    register_document_format_file_adapter(_extension, _file_adapter)
