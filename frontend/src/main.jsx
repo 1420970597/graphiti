@@ -2362,6 +2362,7 @@ function App() {
       setScenarioError(`字段格式无效：${error.message}`)
       return
     }
+    const epoch = sessionEpoch.current
     setScenarioSaving(true)
     setScenarioError('')
     try {
@@ -2374,46 +2375,57 @@ function App() {
       } else {
         await scenariosApi.create(values)
       }
+      if (sessionEpoch.current !== epoch) return
       setScenarioDialog(null)
       setScenarioSearch('')
       const result = await scenariosApi.list()
+      if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setScenarioError(error.message)
     } finally {
-      setScenarioSaving(false)
+      if (sessionEpoch.current === epoch) setScenarioSaving(false)
     }
   }
 
   async function publishScenario(templateId, version) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
     if (!window.confirm(`确认发布场景版本 v${version}？发布后才能用于创建场景快照。`)) return
+    const epoch = sessionEpoch.current
     const actionKey = `${templateId}:${version}:publish`
     setScenarioAction(actionKey)
     try {
       await scenariosApi.publish(templateId, version)
+      if (sessionEpoch.current !== epoch) return
       const result = await scenariosApi.list(scenarioSearch.trim())
+      if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       notify('danger', `发布失败：${error.message}`)
     } finally {
-      setScenarioAction('')
+      if (sessionEpoch.current === epoch) setScenarioAction('')
     }
   }
 
   async function submitScenarioForReview(templateId, version) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
     if (!window.confirm(`确认提交场景版本 v${version} 供审核？提交后需要审核通过才能发布。`)) return
+    const epoch = sessionEpoch.current
     const actionKey = `${templateId}:${version}:submit`
     setScenarioAction(actionKey)
     try {
       await scenariosApi.submitForReview(templateId, version)
+      if (sessionEpoch.current !== epoch) return
       const result = await scenariosApi.list(scenarioSearch.trim())
+      if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       notify('danger', `提交审核失败：${error.message}`)
     } finally {
-      setScenarioAction('')
+      if (sessionEpoch.current === epoch) setScenarioAction('')
     }
   }
 
@@ -2438,6 +2450,7 @@ function App() {
       setScenarioReviewError('拒绝场景版本时必须填写审核理由。')
       return
     }
+    const epoch = sessionEpoch.current
     setScenarioReviewSaving(true)
     setScenarioReviewError('')
     try {
@@ -2446,17 +2459,20 @@ function App() {
         scenarioReviewDialog.version,
         { approved, note },
       )
+      if (sessionEpoch.current !== epoch) return
       setScenarioReviewDialog(null)
       setScenarioReviewNote('')
       await reloadScenarios()
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setScenarioReviewError(error.message)
     } finally {
-      setScenarioReviewSaving(false)
+      if (sessionEpoch.current === epoch) setScenarioReviewSaving(false)
     }
   }
 
   async function loadScenarioDiff(templateId, name, fromVersion, toVersion) {
+    const epoch = sessionEpoch.current
     setScenarioDiff({
       templateId,
       name,
@@ -2468,12 +2484,14 @@ function App() {
     })
     try {
       const result = await scenariosApi.diff(templateId, fromVersion, toVersion)
+      if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
         && current.toVersion === toVersion
         && current.fromVersion === fromVersion
         ? { ...current, changes: result.changes ?? [], loading: false }
         : current)
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
         && current.toVersion === toVersion
         && current.fromVersion === fromVersion
@@ -3232,6 +3250,7 @@ function App() {
       graph_scopes: graphScopes,
     }
     if (password) payload.password = password
+    const epoch = sessionEpoch.current
     setUserSaving(true)
     setUserError('')
     try {
@@ -3244,12 +3263,14 @@ function App() {
           password,
         })
       }
+      if (sessionEpoch.current !== epoch) return
       setUserDialog(null)
       reloadUsers()
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setUserError(error.message)
     } finally {
-      setUserSaving(false)
+      if (sessionEpoch.current === epoch) setUserSaving(false)
     }
   }
 
@@ -3258,14 +3279,17 @@ function App() {
       setUsersState({ loading: false, error: '当前账号无用户管理权限。' })
       return
     }
+    const epoch = sessionEpoch.current
     setUserSaving(true)
     try {
       await usersApi.update(user.user_id, { is_active: !user.is_active })
+      if (sessionEpoch.current !== epoch) return
       reloadUsers()
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setUsersState({ loading: false, error: error.message })
     } finally {
-      setUserSaving(false)
+      if (sessionEpoch.current === epoch) setUserSaving(false)
     }
   }
 

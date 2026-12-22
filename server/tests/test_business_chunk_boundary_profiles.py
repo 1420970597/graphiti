@@ -17,6 +17,7 @@ from business_core.documents import (
     SourceLocator,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    effective_chunk_overlap,
     sha256_bytes,
     source_blocks_sha256,
 )
@@ -979,3 +980,110 @@ async def test_historical_heading_only_snapshot_remains_readable_without_rewrite
     assert stored is not None
     assert stored.chunks == [legacy_chunk]
     assert validate_document_source(stored)
+
+
+@pytest.mark.asyncio
+async def test_high_overlap_profile_reports_target_effective_overlap_and_replays_source(
+    client, document_store
+):
+    source = (
+        '# Fleet\n\n'
+        'Short alpha.\n\n'
+        '| Name | Value |\n'
+        '| --- | --- |\n'
+        + '\n'.join(f'| Row{index} | {"word " * 12} |' for index in range(5))
+        + '\n\nCafe\u0301 ' + 'e\u0301' * 30 + ' ' + '👨‍👩‍👧‍👦' * 3
+        + '\n\n' + 'Supercalifragilistic' * 8 + '\n'
+    )
+    uploaded = await _upload_text(
+        client,
+        content=source,
+        file_name='profile.md',
+        chunk_min_characters=0,
+        chunk_max_characters=256,
+        chunk_overlap_characters=200,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    document_id = summary['document_id']
+    assert summary['chunk_overlap_characters'] == 200
+    stored_before = document_store.get(document_id)
+    assert stored_before is not None
+    assert stored_before.chunk_overlap_characters == 200
+    assert validate_document_source(stored_before)
+    payload_before = _stored_payload(document_store, document_id)
+    stored_chunks = stored_before.chunks
+    assert len(stored_chunks) > 1
+    assert all(chunk.text for chunk in stored_chunks)
+    assert all(len(chunk.text) <= 256 for chunk in stored_chunks)
+    assert all(
+        chunk.overlap_characters <= effective_chunk_overlap(200, 256) == 85
+        for chunk in stored_chunks
+    )
+    assert 0 < max(chunk.overlap_characters for chunk in stored_chunks) <= 85
+    assert all(
+        chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in stored_chunks
+    )
+    for chunk in stored_chunks:
+        if any(locator.kind == 'table_row' for locator in chunk.source_locators):
+            assert chunk.text.count('Name | Value') == 1
+
+    profile = {
+        'chunk_min_characters': 0,
+        'chunk_max_characters': 256,
+        'chunk_overlap_characters': 200,
+    }
+    preview = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=profile
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body['chunk_overlap_characters'] == 200
+    assert body['effective_overlap_characters'] == 85
+    assert body['diagnostics']['overlap_characters'] == 200
+    assert body['diagnostics']['effective_overlap_characters'] == 85
+    assert body['chunks'] == [chunk.model_dump(mode='json') for chunk in stored_chunks]
+    assert not any(
+        key in body for key in ('storage_key', 'ingest_lease_token', 'source_blocks')
+    )
+    assert _stored_payload(document_store, document_id) == payload_before
+
+    repeat = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview', json=profile
+    )
+    assert repeat.status_code == 200
+    assert repeat.json() == body
+
+    sentence_first = await client.post(
+        f'/api/v1/documents/{document_id}/chunk-preview',
+        json={**profile, 'chunking_strategy_version': SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION},
+    )
+    assert sentence_first.status_code == 200, sentence_first.text
+    sentence_body = sentence_first.json()
+    assert sentence_body['chunking_strategy_version'] == (
+        SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+    )
+    assert sentence_body['diagnostics']['overlap_characters'] == 200
+    assert sentence_body['diagnostics']['effective_overlap_characters'] == 85
+    assert all(len(chunk['text']) <= 256 for chunk in sentence_body['chunks'])
+    assert all(chunk['overlap_characters'] <= 85 for chunk in sentence_body['chunks'])
+    assert all(
+        chunk['chunking_strategy_version'] == SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
+        for chunk in sentence_body['chunks']
+    )
+    assert _stored_payload(document_store, document_id) == payload_before
+
+    adopted = await client.put(
+        f'/api/v1/documents/{document_id}/chunk-profile',
+        json={
+            **profile,
+            'source_blocks_sha256': body['source_blocks_sha256'],
+            'preview_sha256': body['preview_sha256'],
+        },
+    )
+    assert adopted.status_code == 200, adopted.text
+    stored_after = document_store.get(document_id)
+    assert stored_after is not None
+    assert stored_after.chunk_overlap_characters == 200
+    assert stored_after.chunks == stored_chunks
+    assert validate_document_source(stored_after)
