@@ -134,7 +134,31 @@ test('session cleanup still removes the bearer token when localStorage throws', 
   assert.equal(otherSessionValues.has('graphitiBusinessToken'), false)
 })
 
+test('session reset drops prior jobs and a late poll cannot restore or dispatch them', () => {
+  const terminal = []
+  const session = createJobSession({ onTerminal: (job) => terminal.push(job) })
+  session.track({
+    job_id: 'job-old-session',
+    job_type: 'document_ingest',
+    status: 'running',
+  })
+  const poll = session.beginPoll('job-old-session')
+  session.reset()
+
+  assert.deepEqual(session.getJobs(), [])
+  const outcome = session.applyPollResponse('job-old-session', {
+    job_id: 'job-old-session',
+    job_type: 'document_ingest',
+    status: 'succeeded',
+  }, poll.seq)
+  assert.equal(outcome.applied, false)
+  assert.deepEqual(session.getJobs(), [])
+  assert.deepEqual(terminal, [])
+})
+
 test('workspace jobs stay empty and never read or persist the legacy browser cache', () => {
+  // Absence contract for the App entry: no code path may reintroduce the
+  // browser job cache. The tolerant removal itself runs behaviorally above.
   assert.match(mainSource, /const \[jobs, setJobs\] = useState\(\[\]\)/)
   assert.doesNotMatch(mainSource, /readStoredJobs/)
   assert.doesNotMatch(mainSource, /JOB_STORAGE_KEY/)
@@ -589,6 +613,9 @@ test('session epoch guards reject late job results and errors after logout', () 
 })
 
 test('job list, polling, cancellation, and tracked submissions use session epoch guards', () => {
+  // Thin App effect wiring: the session transitions are exercised behaviorally
+  // above and the poll path in app-wiring.test.js. These checks only pin the
+  // epoch-guard placement a DOM-less harness cannot drive directly.
   const listStart = mainSource.indexOf('jobsApi.list({ limit: 100 }).then((remoteJobs) => {')
   assert.ok(listStart > 0)
   const listEnd = mainSource.indexOf('}, [tokenPresent, identityKey])', listStart)
