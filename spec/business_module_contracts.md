@@ -8,7 +8,7 @@
 
 运行时入口为 [business_app.py](../server/graph_service/business_app.py)（FastAPI 模块化单体 API）和 [worker.py](../server/graph_service/business/worker.py)（队列 worker）。参考服务 `server/graph_service/main.py`、`routers/`、`dto/` 与 `mcp_server/` 不属于业务运行时和部署拓扑。
 
-- **身份与权限**：[auth.py](../server/graph_service/business/auth.py)、`auth_router.py`、`identity.py` 管理用户、角色、语料/图谱范围、可撤销 bearer 会话和登录限流。`get_business_principal` 按请求读取角色范围，各路由调用 `require_roles`、`require_corpus_scope`、`require_graph_scope`，无中央授权模块。`audit_repository` 复用时共用仓储连接写审计。每个账户最多保留 10 个有效会话（未撤销且未过期）：登录在同一 `BEGIN IMMEDIATE` 事务内插入新会话，并按 `created_at`、`token_hash` 顺序撤销最旧的多余会话，因此并发登录串行化且不会超过上限；已过期或已撤销的会话不占名额，刚签发的会话不参与本次淘汰。自助接口 `/api/v1/auth/sessions`（查看自己的会话）、`DELETE /api/v1/auth/sessions/{session_id}`（撤销自己的单个会话，含当前会话）、`POST /api/v1/auth/sessions/revoke-others`（撤销其他有效会话）和 `POST /api/v1/auth/password`（校验现有密码后改密，保留当前会话并撤销其他有效会话）只要求已认证，不扩大管理员权限。会话描述只含不透明 `session_id`、创建/到期时间和 `current` 标记，不返回 bearer token、token 摘要、密码哈希或其他账户的数据；自助写操作在其事务内写审计，失败回滚。
+- **身份与权限**：[auth.py](../server/graph_service/business/auth.py)、`auth_router.py`、`identity.py` 管理用户、角色、语料/图谱范围、可撤销 bearer 会话和登录限流。`get_business_principal` 按请求读取角色范围，各路由调用 `require_roles`、`require_corpus_scope`、`require_graph_scope`，无中央授权模块。`audit_repository` 复用时共用仓储连接写审计。
 - **文档解析与存储**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、`document_integrity.py`、`page_enrichment.py` 及 `business_core` 文档模块提供登记、解析、分块预览/应用、页面图像、单页增强和入图路由。`enrich_document_pages_work`、`ingest_document_work` 仍在 `documents_router.py`。`business_core` 提供无服务端依赖的解析、分块、来源定位与完整性契约。
 - **模型供应商绑定**：`provider_config.py` 为队列页增强与单轮生成任务校验并规范化绝对 HTTP/HTTPS 有效非敏感 provider 目标（含默认 base URL 解析；拒绝 userinfo、query/fragment、非法主机/端口、内部空白与控制字符，保留显式 scheme、路径与端口）、模型 ID 与 SHA-256 配置指纹；不存储或哈希密钥。非法当前配置在路由入队前返回固定脱敏 503；队列为页增强/生成任务保留等价升级前原始有效载荷的内部请求身份以兼容幂等键与活动资源重放，持久载荷仍为规范化绑定与指纹且不影响其他任务类型。同目标密钥轮换允许，漂移、非法当前/旧配置或不可验证状态在构造模型/图客户端前以固定脱敏原因非重试失败。
 - **图谱构建与检索**：[graph_router.py](../server/graph_service/business/graph_router.py)、`graph_ingestion.py`、`graph_resolution.py`、`graph_corrections.py`、`graph_extraction_profiles.py`、`graph_review.py`、`provenance.py`、`ingestion_diagnostics.py`、`retrieval.py`、`embedding.py` 经 [zep_graphiti.py](../server/graph_service/zep_graphiti.py) 适配 Graphiti/Neo4j，提供搜索、来源核对、抽取配置版本、入图恢复、失败诊断与重试分类、端点修订、关系复核、检索与嵌入。`provenance.py` 对 episode 元数据与持久化证据核对 `author`/`source_url`/`authorization_note`/`usage_note`：完全缺少声明键的旧 episode 保持历史兼容并取登记文档声明；一旦记录任一声明键，四个字段须与登记文档精确一致（缺失字段仅在登记值为空时接受），非法或冲突值拒绝且不回写元数据。旧持久化证据缺少声明字段时按空默认值比对，仅登记声明也为空时接受；校验不回溯、不回填。
@@ -41,7 +41,20 @@
 | `SQLiteJobQueue` | `business_jobs`、`business_job_events`、`business_job_queue_migrations` | 保存任务、持久事件和队列迁移状态。 |
 | `BusinessRepository` | `scenario_templates`、`scenario_snapshots`、`dataset_tasks`、`dataset_samples`、`dataset_exports`、`graph_relation_reviews`、`graph_relation_endpoint_corrections`、`graph_relation_endpoint_provenance`、`audit_events`、`schema_migrations` | 初始化并主要管理这些表。`save_graph_relation_review` 同事务检查端点修订、写复核并写审计，`scenario_snapshots`、`audit_events` 和修订表有不可变/追加触发器。 |
 | `source_policy.py` | `source_export_policies`（经仓储连接懒创建） | `set_source_export_policy` 同事务写策略、按 manifest 来源扫描/撤销并清空 `dataset_exports`、写审计，`disabled_export_sources` 为只读辅助。 |
-| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见第 1 节身份与权限。 |
+| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见 2.4。 |
+
+### 2.4 会话上限与自助账户管理（当前）
+
+`BusinessUserStore` 对每个账户最多保留 10 个有效会话（未撤销且未过期）。登录在同一 `BEGIN IMMEDIATE` 事务内插入新会话，并按 `created_at`、`token_hash` 顺序撤销最旧的多余会话，因此并发登录串行化且不会超过上限；已过期或已撤销的会话不占名额，刚签发的会话不参与本次淘汰。`business_sessions.session_id` 是迁移补列的不透明描述 ID，不是凭据。
+
+自助接口只要求已认证，不扩大管理员权限：
+
+- `GET /api/v1/auth/sessions`：列出调用者自己的有效会话，只含 `session_id`、创建/到期时间和 `current` 标记，不返回 bearer token、token 摘要、密码哈希或其他账户的数据。
+- `DELETE /api/v1/auth/sessions/{session_id}`：撤销调用者自己的单个会话；撤销当前会话会立即使其失效，其他账户的会话 ID 返回 404。
+- `POST /api/v1/auth/sessions/revoke-others`：撤销调用者除当前会话外的其他有效会话。
+- `POST /api/v1/auth/password`：校验现有密码后改密，保留当前会话并撤销其他有效会话；并发改密以事务内哈希复核为准，不覆盖管理员重置。
+
+自助写操作在各自事务内写审计并在审计失败时回滚，审计不含密码、token 或摘要。
 
 ## 3. 今后规则（拟议，尚未全部落实）
 
