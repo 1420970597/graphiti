@@ -10,10 +10,22 @@ export function normalizeRecordList(value) {
   return Array.isArray(value) ? value.filter(isRecord) : []
 }
 
+function strictStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function nullableStrictStringArray(value) {
+  return value === null || strictStringArray(value)
+}
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []
+}
+
 // Roles only grant capabilities when they arrive as exact strings in an array.
 // Never coerce a scalar, object, or substring into a role.
 export function normalizeRoleList(value) {
-  return Array.isArray(value) ? value.filter((role) => typeof role === 'string') : []
+  return stringList(value)
 }
 
 export function normalizeIdentity(value) {
@@ -46,6 +58,30 @@ export function normalizeRewardTotal(value) {
   return null
 }
 
+// Keep only display fields that React can safely render. A missing or dirty
+// total becomes null, and dimensions are dropped when they cannot be
+// serialized (circular values, BigInt) so rendering never throws.
+export function normalizeReward(value) {
+  if (!isRecord(value)) return null
+  let dimensions = null
+  if (isRecord(value.dimensions)) {
+    try {
+      if (typeof JSON.stringify(value.dimensions) === 'string') dimensions = value.dimensions
+    } catch {
+      dimensions = null
+    }
+  }
+  return {
+    ...value,
+    total: normalizeRewardTotal(value.total),
+    rationale: typeof value.rationale === 'string' ? value.rationale : '',
+    reward_model_version: typeof value.reward_model_version === 'string'
+      ? value.reward_model_version
+      : '',
+    dimensions,
+  }
+}
+
 export function formatRewardScore(reward) {
   const total = normalizeRewardTotal(isRecord(reward) ? reward.total : null)
   return total === null ? '未评分' : total.toFixed(3)
@@ -71,6 +107,7 @@ export function normalizeCompletionList(value) {
     completion_id: typeof item.completion_id === 'string' ? item.completion_id : '',
     answer: typeof item.answer === 'string' ? item.answer : '',
     think: typeof item.think === 'string' ? item.think : '',
+    reward: normalizeReward(item.reward),
   }))
 }
 
@@ -78,6 +115,7 @@ export function normalizeSample(value) {
   if (!isRecord(value)) return null
   return {
     ...value,
+    sample_id: typeof value.sample_id === 'string' ? value.sample_id : '',
     completions: normalizeCompletionList(value.completions),
     evidence: Array.isArray(value.evidence) ? value.evidence.filter(isRecord) : [],
   }
@@ -87,19 +125,24 @@ export function normalizeSampleList(value) {
   return Array.isArray(value) ? value.map(normalizeSample).filter(Boolean) : []
 }
 
+// Display values stay readable for every record. mutationSafe is the separate
+// gate for edit/toggle requests: a row with a missing user_id, mixed role or
+// scope arrays, or non-nullable dirty scopes must never submit a mutation with
+// a synthetic identity or a silent scope/role default.
 export function normalizeUser(value) {
   if (!isRecord(value)) return null
+  const userId = typeof value.user_id === 'string' ? value.user_id.trim() : ''
   return {
     ...value,
-    user_id: typeof value.user_id === 'string' ? value.user_id : '',
+    user_id: userId,
     username: typeof value.username === 'string' ? value.username : '',
     roles: normalizeRoleList(value.roles),
-    corpus_ids: Array.isArray(value.corpus_ids)
-      ? value.corpus_ids.filter((item) => typeof item === 'string')
-      : null,
-    graph_scopes: Array.isArray(value.graph_scopes)
-      ? value.graph_scopes.filter((item) => typeof item === 'string')
-      : null,
+    corpus_ids: Array.isArray(value.corpus_ids) ? stringList(value.corpus_ids) : null,
+    graph_scopes: Array.isArray(value.graph_scopes) ? stringList(value.graph_scopes) : null,
+    mutationSafe: Boolean(userId)
+      && strictStringArray(value.roles)
+      && nullableStrictStringArray(value.corpus_ids)
+      && nullableStrictStringArray(value.graph_scopes),
   }
 }
 

@@ -9,6 +9,7 @@ import {
   formatGraphSearchError,
   graphRelationRetrievalMeta,
   graphRelationRetrievalRank,
+  graphRelationMutationId,
   graphRelationRrfScore,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
@@ -564,4 +565,17 @@ test('dirty graph results fall back to empty safe containers instead of crashing
   const relation = normalizeGraphRelation({ uuid: 'r1', evidence: null })
   assert.deepEqual(relation.evidence, [])
   assert.equal(relation.evidence_review, null)
+})
+
+test('graph mutation identity requires a real relation uuid', () => {
+  assert.equal(graphRelationMutationId({ uuid: ' relation-1 ' }), 'relation-1')
+  assert.equal(graphRelationMutationId({ uuid: '' }), '')
+  assert.equal(graphRelationMutationId({ uuid: 7 }), '')
+  assert.equal(graphRelationMutationId({}), '')
+  assert.equal(graphRelationMutationId(null), '')
+
+  // Placeholder identities stay display-only and never reach the review write.
+  assert.match(mainSource, /if \(!graphRelationMutationId\(relation\)\)/)
+  assert.match(mainSource, /const relationUuid = graphRelationMutationId\(graphReviewDialog\)/)
+  assert.match(mainSource, /graphApi\.reviewRelation\(\s*relationUuid,/)
 })

@@ -78,9 +78,9 @@ function renderDocumentRow(document, jobs = []) {
 
 test('successful login restores session UI without a duplicate workspace-connected toast', () => {
   const loginBody = sourceBetween('async function login(event)', 'function openUserForm(')
-  assert.match(loginBody, /const result = await authApi\.login\(username, password\)/)
+  assert.match(loginBody, /const result = await authApi\.login\(username, password, \{/)
   assert.match(loginBody, /resetPrivateWorkspaceState\(\)/)
-  assert.match(loginBody, /setIdentity\(verifiedIdentity\)/)
+  assert.match(loginBody, /setIdentity\(normalizeIdentity\(result\)\)/)
   assert.match(loginBody, /setTokenPresent\(true\)/)
   assert.match(loginBody, /setLoginOpen\(false\)/)
   assert.match(loginBody, /setLoginError\(''\)/)

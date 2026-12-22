@@ -44,6 +44,7 @@ import {
   GRAPH_RETRIEVAL_NOTICE,
   deriveGraphScopeOptions,
   formatGraphSearchError,
+  graphRelationMutationId,
   graphRelationRetrievalMeta,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
@@ -372,11 +373,21 @@ export function buildSampleReviewUpdate({ status, reason, chosen, rejected, comp
     if (trimmedReason) values.reason = trimmedReason
     return values
   }
-  if (!chosen || !rejected) throw new Error('DPO 偏好对必须同时选择 chosen 和 rejected 两个候选。')
-  if (chosen === rejected) throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
-  const candidates = Array.isArray(completions) ? completions : []
-  const chosenCandidate = candidates.find((item) => item.completion_id === chosen)
-  const rejectedCandidate = candidates.find((item) => item.completion_id === rejected)
+  const chosenId = typeof chosen === 'string' ? chosen.trim() : ''
+  const rejectedId = typeof rejected === 'string' ? rejected.trim() : ''
+  if (!chosenId || !rejectedId) throw new Error('DPO 偏好对必须同时选择 chosen 和 rejected 两个候选。')
+  if (chosenId === rejectedId) throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
+  const candidates = Array.isArray(completions)
+    ? completions.filter((item) => (
+      item
+      && typeof item.completion_id === 'string'
+      && item.completion_id
+      && typeof item.answer === 'string'
+      && item.answer
+    ))
+    : []
+  const chosenCandidate = candidates.find((item) => item.completion_id === chosenId)
+  const rejectedCandidate = candidates.find((item) => item.completion_id === rejectedId)
   if (!chosenCandidate || !rejectedCandidate || chosenCandidate.answer === rejectedCandidate.answer) {
     throw new Error('DPO 偏好对必须选择两个不同的已评分候选答案。')
   }
@@ -1035,7 +1046,7 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
   >{label}</Button>
 }
 
-function AppContent() {
+function AppContent({ sessionEpoch }) {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
   const pageRef = useRef(page)
   const pageFocusRequest = useRef(null)
@@ -1186,7 +1197,6 @@ function AppContent() {
   const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
   const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
-  const sessionEpoch = React.useRef(0)
   const authVerificationRequest = useRef(0)
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
@@ -2167,6 +2177,10 @@ function AppContent() {
 
   async function openGraphReview(relation) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).graphReview) return
+    if (!graphRelationMutationId(relation)) {
+      setGraphState((current) => ({ ...current, error: '该关系记录缺少有效标识，无法复核。' }))
+      return
+    }
     if (isRelationCorrectionStale(relation)) return
     const requestId = ++graphReviewRequest.current
     setGraphReviewDialog(relation)
@@ -2202,8 +2216,13 @@ function AppContent() {
       return
     }
     if (!graphReviewDialog || !graphResults) return
+    const relationUuid = graphRelationMutationId(graphReviewDialog)
+    if (!relationUuid) {
+      setGraphReviewError('该关系记录缺少有效标识，无法复核。')
+      return
+    }
     const currentRelation = graphResults.relations.find(
-      (relation) => relation.uuid === graphReviewDialog.uuid,
+      (relation) => graphRelationMutationId(relation) === relationUuid,
     )
     if (
       isRelationCorrectionStale(graphReviewDialog)
@@ -2238,7 +2257,6 @@ function AppContent() {
     }
     const epoch = sessionEpoch.current
     const searchRequestId = graphSearchRequest.current
-    const relationUuid = graphReviewDialog.uuid
     const reviewScope = graphResults.graph_scope
     const expectedEvidenceSha256 = graphReviewDialog.evidence_sha256
     const isCurrent = () => sessionEpoch.current === epoch
@@ -2933,6 +2951,11 @@ function AppContent() {
       setScoreError('当前账号无教师评分权限。')
       return
     }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setScoreError('样本缺少有效标识，无法评分。')
+      return
+    }
     const form = new FormData(event.currentTarget)
     let dimensions
     let weights
@@ -2970,7 +2993,6 @@ function AppContent() {
     const epoch = sessionEpoch.current
     const detailToken = sampleDetailRequest.current
     const requestId = ++sampleScoreRequest.current
-    const sampleId = selectedSample.sample_id
     setScoreSaving(true)
     setScoreError('')
     try {
@@ -3006,6 +3028,11 @@ function AppContent() {
       setReviewError('当前账号无样本审核权限。')
       return
     }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setReviewError('样本缺少有效标识，无法审核。')
+      return
+    }
     const actionLabel = status === 'approved' ? '批准并允许进入合规导出候选集' : '拒绝样本'
     let values
     try {
@@ -3024,7 +3051,6 @@ function AppContent() {
     if (!window.confirm(`确认${actionLabel}${preferenceNote}？操作将写入审核状态并保留样本的证据与来源信息。`)) return
     const epoch = sessionEpoch.current
     const detailToken = sampleDetailRequest.current
-    const sampleId = selectedSample.sample_id
     setReviewSaving(true)
     setReviewError('')
     try {
@@ -3218,14 +3244,27 @@ function AppContent() {
     const formData = new FormData(event.currentTarget)
     const username = String(formData.get('username') ?? '').trim()
     const password = String(formData.get('password') ?? '')
+    const epoch = sessionEpoch.current
     setLoginSaving(true)
     setLoginError('')
     try {
-      const result = await authApi.login(username, password)
-      const verifiedIdentity = normalizeIdentity(result)
-      if (!verifiedIdentity) throw new Error('登录响应缺少账户信息')
+      const result = await authApi.login(username, password, {
+        shouldApply: () => sessionEpoch.current === epoch,
+      })
+      if (!result) return
+      // Verify the raw /me contract before mounting a workspace. A partial
+      // object must not be normalized into a verified identity.
+      if (!isVerifiedSessionIdentity(result)) {
+        sessionStorage.removeItem(SESSION_TOKEN_KEY)
+        resetPrivateWorkspaceState()
+        setTokenPresent(false)
+        setAuthChecking(false)
+        setAuthVerificationError('')
+        setLoginOpen(true)
+        throw new Error('登录响应缺少有效账户信息')
+      }
       resetPrivateWorkspaceState()
-      setIdentity(verifiedIdentity)
+      setIdentity(normalizeIdentity(result))
       setTokenPresent(true)
       setAuthVerificationError('')
       setLoginOpen(false)
@@ -3238,6 +3277,10 @@ function AppContent() {
   }
 
   function openUserForm(user = null) {
+    if (user && !user.mutationSafe) {
+      setUsersState((current) => ({ ...current, error: '该账户记录字段不完整，只能查看，无法编辑。' }))
+      return
+    }
     setUserDialog(user ? {
       ...user,
       roles: normalizeRoleList(user.roles),
@@ -3256,6 +3299,11 @@ function AppContent() {
     event.preventDefault()
     if (resolveSettingsAccess(identity) !== 'granted') {
       setUserError('当前账号无用户管理权限。')
+      return
+    }
+    const editingUserId = typeof userDialog?.user_id === 'string' ? userDialog.user_id.trim() : ''
+    if (userDialog?.user_id !== undefined && !editingUserId) {
+      setUserError('账户记录不完整，无法保存修改。')
       return
     }
     const formData = new FormData(event.currentTarget)
@@ -3286,8 +3334,8 @@ function AppContent() {
     setUserSaving(true)
     setUserError('')
     try {
-      if (userDialog.user_id) {
-        await usersApi.update(userDialog.user_id, payload)
+      if (editingUserId) {
+        await usersApi.update(editingUserId, payload)
       } else {
         await usersApi.create({
           ...payload,
@@ -3309,6 +3357,10 @@ function AppContent() {
   async function toggleUserActive(user) {
     if (resolveSettingsAccess(identity) !== 'granted') {
       setUsersState({ loading: false, error: '当前账号无用户管理权限。' })
+      return
+    }
+    if (!user?.mutationSafe) {
+      setUsersState((current) => ({ ...current, error: '该账户记录字段不完整，只能查看，无法变更状态。' }))
       return
     }
     const epoch = sessionEpoch.current
@@ -4173,7 +4225,11 @@ function AppContent() {
   function renderReview() {
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
-    const candidateOptions = selectedDetailReady ? selectedSample.completions ?? [] : []
+    // Placeholder completion IDs are display-only: a preference pair must be
+    // backed by real, answered candidates or it would submit an ambiguous write.
+    const candidateOptions = selectedDetailReady
+      ? (selectedSample.completions ?? []).filter((item) => item.completion_id && item.answer)
+      : []
     const preferenceSelected = Boolean(preferenceSelection.chosen || preferenceSelection.rejected)
     let preferenceProblem = ''
     if (preferenceSelected) {
@@ -4182,8 +4238,8 @@ function AppContent() {
       } else if (preferenceSelection.chosen === preferenceSelection.rejected) {
         preferenceProblem = 'chosen 与 rejected 必须选择不同候选。'
       } else {
-        const chosen = (selectedSample?.completions ?? []).find((item) => item.completion_id === preferenceSelection.chosen)
-        const rejected = (selectedSample?.completions ?? []).find((item) => item.completion_id === preferenceSelection.rejected)
+        const chosen = candidateOptions.find((item) => item.completion_id === preferenceSelection.chosen)
+        const rejected = candidateOptions.find((item) => item.completion_id === preferenceSelection.rejected)
         if (!chosen || !rejected) preferenceProblem = '请选择两个已评分候选。'
         else if (chosen.answer === rejected.answer) preferenceProblem = 'chosen 与 rejected 的答案文本必须不同。'
       }
@@ -4203,9 +4259,10 @@ function AppContent() {
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
-          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample) => {
+          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample, sampleIndex) => {
             const bestScoreLabel = formatBestCompletionReward(sample.completions)
-            return <button type="button" aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
+            const selectable = Boolean(sample.sample_id)
+            return <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id || `sample-${sampleIndex}`} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
               <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
               <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
             </button>
@@ -4387,8 +4444,8 @@ function AppContent() {
             <TableCell>{user.graph_scopes?.join(' · ') || '未分配'}</TableCell>
             <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
             <TableCell className="row-actions">
-              <Button variant="secondary" size="small" disabled={userSaving} onClick={() => openUserForm(user)}>编辑</Button>
-              <Button variant="tertiary" size="small" disabled={userSaving || (user.username === identity?.subject && user.is_active)} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
+              <Button variant="secondary" size="small" disabled={userSaving || !user.mutationSafe} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => openUserForm(user)}>编辑</Button>
+              <Button variant="tertiary" size="small" disabled={userSaving || !user.mutationSafe || (user.username === identity?.subject && user.is_active)} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
             </TableCell>
           </TableRow>)}
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
@@ -5813,12 +5870,42 @@ function PlaceholderPanel({ title, description }) {
   return <section className="panel placeholder-panel"><AlertCircle size={20} /><div><h2>{title}</h2><p>{description}</p></div></section>
 }
 
+// Root-boundary logout must start the authenticated server revocation while the
+// old token is still readable, clear the same client state as an ordinary
+// logout, and never wait for a stalled response before showing the login view.
+export function beginWorkspaceRootLogout({
+  sessionEpoch,
+  logout = authApi.logout,
+  clear = clearSessionBrowserData,
+  storage = sessionStorage,
+} = {}) {
+  if (sessionEpoch) sessionEpoch.current += 1
+  let pending
+  try {
+    pending = logout()
+  } catch {
+    pending = null
+  }
+  clear(undefined, storage)
+  return pending && typeof pending.catch === 'function'
+    ? pending.catch(() => null)
+    : Promise.resolve(null)
+}
+
 function App() {
+  const sessionEpoch = React.useRef(0)
+  const invalidateSession = React.useCallback(() => {
+    sessionEpoch.current += 1
+  }, [])
+  const rootLogout = React.useCallback(() => {
+    beginWorkspaceRootLogout({ sessionEpoch })
+  }, [sessionEpoch])
   return <WorkspaceRootErrorBoundary
     onHome={() => { window.location.hash = '#overview' }}
-    onLogout={() => { sessionStorage.removeItem(SESSION_TOKEN_KEY) }}
+    onLogout={rootLogout}
+    onSessionInvalidate={invalidateSession}
   >
-    <AppContent />
+    <AppContent sessionEpoch={sessionEpoch} />
   </WorkspaceRootErrorBoundary>
 }
 

@@ -174,6 +174,29 @@ test('approval defaults to no DPO pair and only submits an explicit distinct cho
   })
 })
 
+test('approval never pairs placeholder completion identities', () => {
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved',
+    reason: 'why',
+    chosen: 'candidate-a',
+    rejected: 'candidate-b',
+    completions: [
+      { completion_id: '', answer: 'answer A' },
+      { completion_id: '', answer: 'answer B' },
+    ],
+  }), /已评分候选/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved',
+    reason: 'why',
+    chosen: 'candidate-a',
+    rejected: 'candidate-b',
+    completions: [
+      { completion_id: 'candidate-a', answer: '' },
+      { completion_id: 'candidate-b', answer: 'answer B' },
+    ],
+  }), /已评分候选/)
+})
+
 test('rejection keeps its reason and never inherits an incomplete preference pair', () => {
   assert.equal(typeof buildSampleReviewUpdate, 'function')
   assert.deepEqual(buildSampleReviewUpdate({

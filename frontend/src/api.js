@@ -378,7 +378,7 @@ export const datasetsApi = {
 }
 
 export const authApi = {
-  async login(username, password) {
+  async login(username, password, { shouldApply } = {}) {
     sessionStorage.removeItem('graphitiBusinessToken')
     try {
       const result = await request('/auth/login', {
@@ -389,7 +389,16 @@ export const authApi = {
         throw new Error('登录响应缺少访问凭据')
       }
       sessionStorage.setItem('graphitiBusinessToken', result.access_token)
-      return await request('/me')
+      const identity = await request('/me')
+      if (typeof shouldApply === 'function' && !shouldApply()) {
+        // The shell that started this login is gone. Discard the credential it
+        // issued, but never touch a token another flow has since installed.
+        if (sessionStorage.getItem('graphitiBusinessToken') === result.access_token) {
+          sessionStorage.removeItem('graphitiBusinessToken')
+        }
+        return null
+      }
+      return identity
     } catch (error) {
       sessionStorage.removeItem('graphitiBusinessToken')
       throw error

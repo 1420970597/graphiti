@@ -287,6 +287,12 @@ function normalizeEvidenceReview(value) {
   }
 }
 
+// Mutations must use a real relation identifier. A normalized placeholder
+// (empty uuid) is display-only and must never reach review or correction APIs.
+export function graphRelationMutationId(relation) {
+  return typeof relation?.uuid === 'string' ? relation.uuid.trim() : ''
+}
+
 export function normalizeGraphRelation(value) {
   if (!isRecord(value)) return null
   return {

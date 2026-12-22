@@ -56,7 +56,6 @@ test('fallback keeps navigation context and exposes retry and home recovery acti
   let retries = 0
   let homes = 0
   const fallback = WorkspacePageErrorFallback({
-    error: new Error('ScenarioInstanceFields 渲染失败'),
     onRetry: () => { retries += 1 },
     onHome: () => { homes += 1 },
   })
@@ -66,8 +65,7 @@ test('fallback keeps navigation context and exposes retry and home recovery acti
   assert.match(markup, /页面内容无法显示/)
   assert.match(markup, /当前页面渲染失败，工作区导航仍可使用/)
   assert.match(markup, /页面渲染错误/)
-  assert.match(markup, /页面渲染遇到意外错误（Error）/)
-  assert.doesNotMatch(markup, /ScenarioInstanceFields 渲染失败/)
+  assert.match(markup, /页面渲染遇到意外错误/)
   assert.match(markup, /重试当前页面/)
   assert.match(markup, /返回工作台/)
 
@@ -85,6 +83,7 @@ test('error boundary catches render errors, logs component context, and keeps th
   assert.equal(renderToStaticMarkup(boundary.render()), '<span>child content</span>')
 
   const failure = new Error('generated content failed')
+  failure.name = 'SyntheticAlnumErrorName'
   const logged = []
   const originalConsoleError = console.error
   console.error = (...args) => logged.push(args)
@@ -94,7 +93,8 @@ test('error boundary catches render errors, logs component context, and keeps th
     const markup = renderToStaticMarkup(boundary.render())
     assert.match(markup, /role="alert"/)
     assert.doesNotMatch(markup, /generated content failed/)
-    assert.match(markup, /页面渲染遇到意外错误（Error）/)
+    assert.doesNotMatch(markup, /SyntheticAlnumErrorName/)
+    assert.match(markup, /页面渲染遇到意外错误/)
     assert.match(markup, /重试当前页面/)
     assert.match(markup, /返回工作台/)
     assert.equal(logged.length, 1)
@@ -104,9 +104,22 @@ test('error boundary catches render errors, logs component context, and keeps th
   } finally {
     console.error = originalConsoleError
   }
-  assert.match(describeWorkspacePageError(new Error('  ')), /页面渲染遇到意外错误（Error）/)
-  assert.match(describeWorkspacePageError({ name: 'TypeError' }), /（TypeError）/)
-  assert.match(describeWorkspacePageError({ name: '<script>alert(1)</script>' }), /（Error）/)
+})
+
+test('a falsy thrown value is still caught instead of rendering the failed child again', () => {
+  for (const thrown of [null, undefined, 0, '', false]) {
+    const boundary = new WorkspacePageErrorBoundary({
+      children: React.createElement('span', null, 'child content'),
+    })
+    boundary.state = WorkspacePageErrorBoundary.getDerivedStateFromError(thrown)
+    const markup = renderToStaticMarkup(boundary.render())
+    assert.match(markup, /role="alert"/, `thrown value ${String(thrown)} must show the fallback`)
+    assert.match(markup, /页面渲染遇到意外错误/)
+    assert.doesNotMatch(markup, /child content/)
+  }
+  assert.match(describeWorkspacePageError(), /页面渲染遇到意外错误/)
+  assert.doesNotMatch(describeWorkspacePageError({ name: 'SyntheticAlnumErrorName' }), /SyntheticAlnumErrorName/)
+  assert.doesNotMatch(describeWorkspacePageError(new Error('secret-message')), /secret-message/)
 })
 
 test('root fallback offers retry, home, and sign-out without leaking the raw exception', () => {
@@ -114,7 +127,6 @@ test('root fallback offers retry, home, and sign-out without leaking the raw exc
   let homes = 0
   let logouts = 0
   const fallback = WorkspaceRootErrorFallback({
-    error: new Error('upstream rejected token=secret-value'),
     onRetry: () => { retries += 1 },
     onHome: () => { homes += 1 },
     onLogout: () => { logouts += 1 },
@@ -124,7 +136,7 @@ test('root fallback offers retry, home, and sign-out without leaking the raw exc
   assert.match(markup, /role="alert"/)
   assert.match(markup, /工作区无法加载/)
   assert.match(markup, /界面渲染错误/)
-  assert.match(markup, /页面渲染遇到意外错误（Error）/)
+  assert.match(markup, /页面渲染遇到意外错误/)
   assert.doesNotMatch(markup, /token=secret-value/)
   assert.match(markup, /重试加载/)
   assert.match(markup, /返回工作台/)
@@ -141,9 +153,11 @@ test('root fallback offers retry, home, and sign-out without leaking the raw exc
 test('root boundary catches shell failures and recovers through retry, home, and sign-out', () => {
   let homes = 0
   let logouts = 0
+  let invalidations = 0
   const boundary = new WorkspaceRootErrorBoundary({
     onHome: () => { homes += 1 },
     onLogout: () => { logouts += 1 },
+    onSessionInvalidate: () => { invalidations += 1 },
     children: React.createElement('span', null, 'shell content'),
   })
   assert.equal(renderToStaticMarkup(boundary.render()), '<span>shell content</span>')
@@ -162,6 +176,7 @@ test('root boundary catches shell failures and recovers through retry, home, and
     assert.equal(logged[0][0], '工作区渲染失败')
     assert.equal(logged[0][1], failure)
     assert.match(logged[0][2], /AppContent/)
+    assert.equal(invalidations, 1)
 
     // An unmounted boundary cannot commit state in a unit test, but every
     // recovery action must be wired to the fallback controls.
@@ -176,6 +191,12 @@ test('root boundary catches shell failures and recovers through retry, home, and
     assert.equal(logouts, 1)
   } finally {
     console.error = originalConsoleError
+  }
+
+  for (const thrown of [null, undefined, 0, false]) {
+    const falsyBoundary = new WorkspaceRootErrorBoundary({ children: 'child' })
+    falsyBoundary.state = WorkspaceRootErrorBoundary.getDerivedStateFromError(thrown)
+    assert.match(renderToStaticMarkup(falsyBoundary.render()), /工作区无法加载/)
   }
 })
 
@@ -218,9 +239,10 @@ test('workspace shell keeps navigation outside the page error boundary and reset
 })
 
 test('root boundary wraps the workspace shell and keeps session recovery inside the app', () => {
+  assert.match(mainSource, /function App\(\) \{\s*const sessionEpoch = React\.useRef\(0\)/)
   assert.match(
     mainSource,
-    /function App\(\) \{\s*return <WorkspaceRootErrorBoundary\s*onHome=\{\(\) => \{ window\.location\.hash = '#overview' \}\}\s*onLogout=\{\(\) => \{ sessionStorage\.removeItem\(SESSION_TOKEN_KEY\) \}\}\s*>\s*<AppContent \/>\s*<\/WorkspaceRootErrorBoundary>/,
+    /<WorkspaceRootErrorBoundary\s*onHome=\{\(\) => \{ window\.location\.hash = '#overview' \}\}\s*onLogout=\{rootLogout\}\s*onSessionInvalidate=\{invalidateSession\}\s*>\s*<AppContent sessionEpoch=\{sessionEpoch\} \/>\s*<\/WorkspaceRootErrorBoundary>/,
   )
   assert.match(mainSource, /createRoot\(document\.getElementById\('app'\)\)\.render\(<App \/>\)/)
 })

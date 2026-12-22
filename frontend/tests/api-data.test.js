@@ -6,6 +6,7 @@ import {
   formatRewardScore,
   normalizeIdentity,
   normalizeRecordList,
+  normalizeReward,
   normalizeRoleList,
   normalizeSample,
   normalizeSampleList,
@@ -42,6 +43,27 @@ test('reward scores reject dirty totals without dropping valid completions', () 
   ]), '最高分 0.800')
   assert.equal(formatBestCompletionReward([{ reward: { total: null } }]), '未评分')
   assert.equal(formatBestCompletionReward('dirty'), '未评分')
+})
+
+test('reward normalization keeps nested display fields React-safe', () => {
+  const circular = { round: 1 }
+  circular.self = circular
+  const reward = normalizeReward({
+    total: '0.7',
+    rationale: 'kept',
+    reward_model_version: 7,
+    dimensions: { accuracy: 1 },
+  })
+  assert.equal(reward.total, 0.7)
+  assert.equal(reward.rationale, 'kept')
+  assert.equal(reward.reward_model_version, '')
+  assert.deepEqual(reward.dimensions, { accuracy: 1 })
+
+  const dirty = normalizeReward({ total: Number.NaN, dimensions: circular })
+  assert.equal(dirty.total, null)
+  assert.equal(dirty.dimensions, null)
+  assert.equal(normalizeReward({ total: 1, dimensions: { big: 10n } }).dimensions, null)
+  assert.equal(normalizeReward('dirty'), null)
 })
 
 test('roles only come from exact strings inside a real array', () => {
@@ -96,6 +118,37 @@ test('user records keep legacy fields while dirty roles and scopes stay display-
   assert.equal(user.graph_scopes, null)
   assert.equal(user.is_active, true)
   assert.equal(user.created_at, '2026-01-01')
+  assert.equal(user.mutationSafe, false)
+
+  const valid = normalizeUser({
+    user_id: 'user-2',
+    username: 'bob',
+    roles: ['read_only'],
+    corpus_ids: null,
+    graph_scopes: [],
+  })
+  assert.equal(valid.mutationSafe, true)
+  assert.equal(normalizeUser({
+    user_id: 'user-3',
+    username: 'carol',
+    roles: ['read_only', null],
+    corpus_ids: [],
+    graph_scopes: null,
+  }).mutationSafe, false)
+  assert.equal(normalizeUser({
+    user_id: 42,
+    username: 'dave',
+    roles: ['read_only'],
+    corpus_ids: null,
+    graph_scopes: null,
+  }).mutationSafe, false)
+  assert.equal(normalizeUser({
+    user_id: 'user-5',
+    username: 'erin',
+    roles: ['read_only'],
+    corpus_ids: 'corpus-a',
+    graph_scopes: null,
+  }).mutationSafe, false)
 
   assert.equal(normalizeUser('dirty'), null)
   const list = normalizeUserList([
@@ -124,7 +177,8 @@ test('sample normalization keeps valid completions and evidence arrays safe', ()
   assert.equal(sample.sample_id, 'sample-1')
   assert.equal(sample.answer, 'kept')
   assert.equal(sample.completions.length, 2)
-  assert.deepEqual(sample.completions[0].reward, { total: 0.4 })
+  assert.equal(sample.completions[0].reward.total, 0.4)
+  assert.equal(sample.completions[0].reward.dimensions, null)
   assert.equal(sample.completions[1].completion_id, '')
   assert.equal(sample.completions[1].answer, '')
   assert.deepEqual(sample.evidence, [])
