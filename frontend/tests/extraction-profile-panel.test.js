@@ -221,6 +221,26 @@ test('keeps profile errors, loading state, and saving state visible and accessib
   assert.match(submitButton, /正在创建…/)
 })
 
+test('drives editable fields and the submit button from the shared can-submit decision', () => {
+  const blocked = renderPanel({ extractionProfileCanSubmit: false })
+  const blockedDetails = detailsMarkup(blocked)
+  const blockedTextareas = blockedDetails.body.match(/<textarea\b[^>]*>/g) ?? []
+  assert.equal(blockedTextareas.length, 4)
+  for (const textarea of blockedTextareas) assert.match(textarea, /\breadonly=""/i)
+  const blockedButton = blocked.match(/<button\b[^>]*type="submit"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+  assert.ok(blockedButton)
+  assert.match(blockedButton, /\bdisabled=""/)
+
+  const allowed = renderPanel({ extractionProfileCanSubmit: true })
+  const allowedDetails = detailsMarkup(allowed)
+  const allowedTextareas = allowedDetails.body.match(/<textarea\b[^>]*>/g) ?? []
+  assert.equal(allowedTextareas.length, 4)
+  for (const textarea of allowedTextareas) assert.doesNotMatch(textarea, /\breadonly=""/i)
+  const allowedButton = allowed.match(/<button\b[^>]*type="submit"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+  assert.ok(allowedButton)
+  assert.doesNotMatch(allowedButton, /\bdisabled=""/)
+})
+
 test('valid save wiring preserves existing parse, request, version, and pinning behavior', () => {
   const saveStart = mainSource.indexOf('async function createExtractionProfile(event)')
   const saveEnd = mainSource.indexOf('useEffect(() => {', saveStart)

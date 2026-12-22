@@ -128,6 +128,107 @@ export function isExtractionProfileDraftCurrent(draft, scope) {
   )
 }
 
+export function resolveExtractionProfileSubmitBlocker({
+  scope,
+  currentScope,
+  meta,
+  draft,
+  loading = false,
+  saving = false,
+  canWrite = true,
+} = {}) {
+  const normalizedScope = normalizeExtractionProfileScope(scope)
+  if (!canWrite) return '当前账号无图谱抽取配置修改权限。'
+  if (!normalizedScope) return '请先填写图谱范围。'
+  if (normalizedScope !== normalizeExtractionProfileScope(currentScope)) {
+    return '当前图谱范围已变更，请刷新后重试。'
+  }
+  if (!isExtractionProfileMetaCurrent(meta, normalizedScope)) {
+    return '当前图谱范围的抽取配置尚未加载完成，请刷新后重试。'
+  }
+  if (meta.locked) return '该图谱范围的抽取配置已锁定，不能创建新版本。'
+  if (!isExtractionProfileDraftCurrent(draft, normalizedScope)) {
+    return '当前图谱范围的抽取配置草稿已变更，请刷新后重试。'
+  }
+  if (loading) return '当前图谱范围的抽取配置正在加载，请稍候。'
+  if (saving) return '当前图谱范围的抽取配置正在保存，请稍候。'
+  return ''
+}
+
+export function isExtractionProfileSaving(saves, scope, session) {
+  const entry = saves instanceof Map
+    ? saves.get(normalizeExtractionProfileScope(scope))
+    : null
+  return Boolean(entry && entry.session === session)
+}
+
+export function beginExtractionProfileSave(saves, { scope, session, requestId } = {}) {
+  if (!(saves instanceof Map)) return false
+  const normalizedScope = normalizeExtractionProfileScope(scope)
+  if (!normalizedScope) return false
+  if (isExtractionProfileSaving(saves, normalizedScope, session)) return false
+  saves.set(normalizedScope, { session, requestId })
+  return true
+}
+
+export function finishExtractionProfileSave(saves, { scope, session, requestId } = {}) {
+  if (!(saves instanceof Map)) return false
+  const normalizedScope = normalizeExtractionProfileScope(scope)
+  const entry = saves.get(normalizedScope)
+  if (!entry || entry.session !== session || entry.requestId !== requestId) return false
+  saves.delete(normalizedScope)
+  return true
+}
+
+export function prepareExtractionProfileSubmit({
+  saves,
+  scope,
+  session,
+  requestId,
+  currentScope,
+  meta,
+  draft,
+  loading = false,
+  canWrite = true,
+} = {}) {
+  const blocker = resolveExtractionProfileSubmitBlocker({
+    scope,
+    currentScope,
+    meta,
+    draft,
+    loading,
+    saving: isExtractionProfileSaving(saves, scope, session),
+    canWrite,
+  })
+  if (blocker) return { started: false, blocker }
+  if (!beginExtractionProfileSave(saves, { scope, session, requestId })) {
+    return { started: false, blocker: '当前图谱范围的抽取配置正在保存，请稍候。' }
+  }
+  return { started: true, blocker: '' }
+}
+
+function extractionProfileVersion(meta) {
+  if (meta?.version === null || meta?.version === undefined || meta?.version === '') return -1
+  const version = Number(meta.version)
+  return Number.isFinite(version) ? version : -1
+}
+
+export function compareExtractionProfileMeta(current, next) {
+  const currentVersion = extractionProfileVersion(current)
+  const nextVersion = extractionProfileVersion(next)
+  if (nextVersion !== currentVersion) return nextVersion > currentVersion ? 1 : -1
+  const currentHash = typeof current?.sha256 === 'string' ? current.sha256.trim() : ''
+  const nextHash = typeof next?.sha256 === 'string' ? next.sha256.trim() : ''
+  if (currentHash === nextHash) return 0
+  if (!currentHash) return 1
+  return -1
+}
+
+export function shouldApplyExtractionProfileMeta(currentMeta, nextMeta, scope) {
+  if (!isExtractionProfileMetaCurrent(currentMeta, scope)) return true
+  return compareExtractionProfileMeta(currentMeta, nextMeta) >= 0
+}
+
 export function normalizeExtractionProfileResponse(response) {
   const hasCanonicalProfile = response && Object.hasOwn(response, 'profile')
   const raw = hasCanonicalProfile
@@ -184,6 +285,7 @@ export function resolveExtractionProfileView({
   savingScope = '',
   error = '',
   errorScope = '',
+  canWrite = true,
 } = {}) {
   const scope = normalizeExtractionProfileScope(graphScope)
   const currentMeta = isExtractionProfileMetaCurrent(meta, scope) ? meta : null
@@ -195,6 +297,15 @@ export function resolveExtractionProfileView({
   const currentSaving = Boolean(saving && savingScope === scope)
   const currentError = errorScope === scope ? error : ''
   const ready = Boolean(currentMeta) && draftCurrent
+  const submitBlocker = resolveExtractionProfileSubmitBlocker({
+    scope,
+    currentScope: scope,
+    meta: currentMeta,
+    draft: currentDraft,
+    loading: Boolean(currentState.loading),
+    saving: currentSaving,
+    canWrite,
+  })
   return {
     scope,
     meta: currentMeta,
@@ -204,10 +315,8 @@ export function resolveExtractionProfileView({
     error: currentError,
     ready,
     locked: Boolean(currentMeta?.locked),
-    canSubmit: ready
-      && !currentMeta.locked
-      && !currentState.loading
-      && !currentSaving,
+    canSubmit: !submitBlocker,
+    submitBlocker,
   }
 }
 
