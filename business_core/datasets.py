@@ -13,12 +13,12 @@ import zlib
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, get_args
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 
 
 class DatasetValidationError(ValueError):
@@ -345,6 +345,8 @@ def _validate_completion_reward(
 SOURCE_LOCATOR_KINDS = frozenset(
     {'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'}
 )
+# The reader accepts exactly the evidence kinds declared by EvidenceRef.kind.
+EVIDENCE_REFERENCE_KINDS = frozenset(get_args(EvidenceRef.model_fields['kind'].annotation))
 GENERATION_STAGE_SETS = (
     frozenset({'question', 'answer'}),
     frozenset({'question', 'think', 'answer'}),
@@ -369,9 +371,29 @@ def _valid_nonblank_string_list(value: Any) -> bool:
     return isinstance(value, tuple | list) and all(_is_nonblank(item) for item in value)
 
 
+def _valid_source_locator_part_fields(locator: Any) -> bool:
+    """Validate optional DOCX part descriptors with the SourceLocator contract."""
+
+    part_path = _locator_value(locator, 'part_path')
+    part_role = _locator_value(locator, 'part_role')
+    if part_path is None and part_role is None:
+        return True
+    if isinstance(locator, Mapping):
+        payload: Any = dict(locator)
+    elif isinstance(locator, BaseModel):
+        payload = locator.model_dump()
+    else:
+        return False
+    try:
+        SourceLocator.model_validate(payload)
+    except ValueError:
+        return False
+    return True
+
+
 def _valid_structural_locator(locator: Any) -> bool:
     kind = _locator_value(locator, 'kind')
-    if kind not in SOURCE_LOCATOR_KINDS:
+    if not isinstance(kind, str) or kind not in SOURCE_LOCATOR_KINDS:
         return False
     for start_field, end_field, minimum in (
         ('block_start', 'block_end', 0),
@@ -400,6 +422,8 @@ def _valid_structural_locator(locator: Any) -> bool:
         return False
     enrichment_model_ids = _locator_value(locator, 'enrichment_model_ids')
     if enrichment_model_ids is not None and not _valid_nonblank_string_list(enrichment_model_ids):
+        return False
+    if not _valid_source_locator_part_fields(locator):
         return False
     return (
         _locator_value(locator, 'block_start') is not None
@@ -444,8 +468,13 @@ def _has_evidence_provenance(
 def _validate_evidence_reference_payload(reference: Any, *, context: str) -> None:
     if not isinstance(reference, Mapping):
         raise DatasetValidationError(f'{context}: evidence reference must be an object')
-    if not _is_nonblank(reference.get('kind')) or not _is_nonblank(reference.get('source_id')):
-        raise DatasetValidationError(f'{context}: evidence reference requires kind and source_id')
+    kind = reference.get('kind')
+    if not _is_nonblank(kind) or kind not in EVIDENCE_REFERENCE_KINDS:
+        raise DatasetValidationError(
+            f'{context}: evidence reference kind must be one of {sorted(EVIDENCE_REFERENCE_KINDS)}'
+        )
+    if not _is_nonblank(reference.get('source_id')):
+        raise DatasetValidationError(f'{context}: evidence reference requires source_id')
     locators: Any = reference.get('source_locators')
     if locators is None:
         locators = []
@@ -549,6 +578,10 @@ def _validate_generation_stages(stages: Any, *, context: str) -> None:
         ):
             raise DatasetValidationError(
                 f'{context}: provenance generation stages require model_id and prompt_version'
+            )
+        if 'parameters' in stage and not isinstance(stage.get('parameters'), Mapping):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stage parameters must be an object'
             )
 
 
@@ -775,24 +808,23 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
     """Read and validate DPO preference JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='DPO')
-    required = {'prompt', 'chosen', 'rejected', 'system', 'metadata'}
+    required = {'prompt', 'chosen', 'rejected', 'metadata'}
     seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
         context = f'DPO record {index}'
         if not required <= record.keys():
-            if required - record.keys() == {'system'}:
-                raise DatasetValidationError(f'{context} system must be a string or null')
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
-        if set(record) - required:
+        if set(record) - required - {'system'}:
             raise DatasetValidationError(f'DPO record {index} contains unexpected fields')
-        text_fields = required - {'metadata', 'system'}
+        text_fields = required - {'metadata'}
         if any(
             not isinstance(record[field], str) or not record[field].strip() for field in text_fields
         ):
             raise DatasetValidationError(
                 f'DPO record {index} text fields must be non-empty strings'
             )
-        if record['system'] is not None and not isinstance(record['system'], str):
+        system = record.get('system')
+        if system is not None and not isinstance(system, str):
             raise DatasetValidationError(f'{context} system must be a string or null')
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')

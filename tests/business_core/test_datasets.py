@@ -650,18 +650,35 @@ def test_sharegpt_reader_preserves_optional_system_turn() -> None:
     validate_export_content('sharegpt', content)
 
 
-def test_dpo_reader_requires_system_key_and_string_or_null_value() -> None:
+def test_dpo_reader_preserves_absent_system_and_validates_present_value() -> None:
     content = DpoExporter.to_jsonl([_dpo_sample()]).encode('utf-8')
 
     without_system = json.loads(content)
     without_system.pop('system')
-    with pytest.raises(DatasetValidationError, match='system must be a string or null'):
-        read_dpo_jsonl(_jsonl(without_system))
+    assert 'system' not in read_dpo_jsonl(_jsonl(without_system))[0]
+    validate_export_content('dpo', _jsonl(without_system))
 
-    invalid_system = json.loads(content)
-    invalid_system['system'] = 1
+    null_system = json.loads(content)
+    null_system['system'] = None
+    assert read_dpo_jsonl(_jsonl(null_system))[0]['system'] is None
+
+    string_system = json.loads(content)
+    string_system['system'] = '系统说明'
+    assert read_dpo_jsonl(_jsonl(string_system))[0]['system'] == '系统说明'
+
+    for invalid_system in (1, [], {}):
+        invalid = json.loads(content)
+        invalid['system'] = invalid_system
+        with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+            read_dpo_jsonl(_jsonl(invalid))
+
+
+def test_llamafactory_dpo_zip_still_requires_the_system_column() -> None:
+    records = DpoExporter.to_records([_dpo_sample()])
+    records[0].pop('system')
+
     with pytest.raises(DatasetValidationError, match='system must be a string or null'):
-        read_dpo_jsonl(_jsonl(invalid_system))
+        read_llamafactory_dpo_zip(_llamafactory_v1_zip(records, dpo=True))
 
 
 def test_llamafactory_zip_entry_points_reject_unverified_metadata() -> None:
@@ -702,6 +719,231 @@ def test_llamafactory_zip_entry_points_reject_unverified_metadata() -> None:
         read_llamafactory_sft_zip(legacy_zip)
     with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
         validate_export_content('llamafactory_sft', legacy_zip)
+
+
+def _docx_part_evidence() -> EvidenceRef:
+    return EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:docx-parts',
+        document_id='book',
+        source_locators=(
+            SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=2,
+                char_start=0,
+                char_end=12,
+                part_path='word/header1.xml',
+                part_role='header',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=3,
+                block_end=4,
+                part_path='word/footnotes.xml',
+                part_role='footnote',
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'export', 'reader', 'make_sample'),
+    [
+        (
+            'alpaca',
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'sharegpt',
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'dpo',
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda: _dpo_sample(evidence=[_docx_part_evidence()]),
+        ),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_accept_canonical_docx_part_locators(
+    format_name: str,
+    export: Callable[[list[DatasetSample]], str],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    make_sample: Callable[[], DatasetSample],
+) -> None:
+    content = export([make_sample()]).encode('utf-8')
+
+    records = reader(content)
+    locators = records[0]['metadata']['evidence_refs'][0]['source_locators']
+    assert [(locator['part_path'], locator['part_role']) for locator in locators] == [
+        ('word/header1.xml', 'header'),
+        ('word/footnotes.xml', 'footnote'),
+    ]
+    validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'part_role': None},
+        {'part_path': None},
+        {'part_role': 'footer'},
+        {'part_path': 'word/header.xml'},
+        {'part_role': 'body'},
+        {'part_role': 1},
+        {'part_path': 'x' * 201},
+    ],
+    ids=[
+        'path-without-role',
+        'role-without-path',
+        'role-path-mismatch',
+        'non-canonical-path',
+        'unsupported-role',
+        'non-string-role',
+        'overlong-path',
+    ],
+)
+def test_jsonl_readers_reject_inconsistent_docx_part_locators(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'kind': ['paragraph']},
+        {'kind': {'paragraph': True}},
+        {'kind': 1},
+        {'kind': None},
+        {'block_start': '1', 'block_end': 2},
+        {'block_start': True, 'block_end': 2},
+        {'page_start': True, 'page_end': 2},
+        {'char_start': 1.0, 'char_end': 2},
+        {'section_path': 'Chapter 1'},
+        {'table_index': '1'},
+        {'row_index': -1},
+        {'enrichment_model_ids': [1]},
+    ],
+    ids=[
+        'list-kind',
+        'object-kind',
+        'integer-kind',
+        'null-kind',
+        'string-block-start',
+        'boolean-block-start',
+        'boolean-page-start',
+        'float-char-start',
+        'string-section-path',
+        'string-table-index',
+        'negative-row-index',
+        'non-string-enrichment-model',
+    ],
+)
+def test_jsonl_readers_reject_locator_field_type_errors_as_dataset_errors(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['document_chunk', 'graph_node', 'graph_edge', 'episode', 'scenario_field'],
+)
+def test_jsonl_reader_accepts_every_evidence_kind_declared_by_the_contract(kind: str) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    exported = read_alpaca_jsonl(_jsonl(record))
+    assert exported[0]['metadata']['evidence_refs'][0]['kind'] == kind
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['made_up', 'DOCUMENT_CHUNK', ['document_chunk'], {'document_chunk': True}, 1, None],
+)
+def test_jsonl_reader_rejects_undeclared_evidence_kinds(kind: Any) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    with pytest.raises(DatasetValidationError, match='evidence reference kind must be one of'):
+        read_alpaca_jsonl(_jsonl(record))
+
+
+@pytest.mark.parametrize(
+    'parameters',
+    ['not-an-object', [], None, 1, True],
+    ids=['string', 'list', 'null', 'integer', 'boolean'],
+)
+def test_jsonl_reader_rejects_non_object_generation_stage_parameters(
+    parameters: Any,
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    record['metadata']['provenance']['generation_stages']['question']['parameters'] = parameters
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        validate_export_content('alpaca', content)
+
+
+def test_grpo_reader_rejects_non_object_generation_stage_parameters() -> None:
+    pytest.importorskip('pyarrow')
+    row = GrpoExporter.to_rows([_grpo_sample()])[0]
+    stages = json.loads(row['provenance']['generation_stages_json'])
+    stages['question']['parameters'] = 'not-an-object'
+    row['provenance']['generation_stages_json'] = json.dumps(stages)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_grpo_parquet(_parquet_with_rows([row]))
+
+
+def test_jsonl_reader_preserves_empty_and_parameterless_generation_stages() -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    provenance = record['metadata']['provenance']
+
+    provenance['generation_stages'] = {}
+    assert read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages'] == {}
+
+    provenance['generation_stages'] = {
+        'question': {'model_id': 'question-model', 'prompt_version': 'question.v1'},
+        'answer': {'model_id': 'answer-model', 'prompt_version': 'answer.v1'},
+    }
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert set(stages) == {'question', 'answer'}
+
+
+def test_jsonl_reader_accepts_arbitrary_json_generation_stage_parameter_values() -> None:
+    parameters = {
+        'nested': {'items': [1, None, True, '文字'], 'empty': {}},
+        'flag': False,
+        'count': 0,
+    }
+    record = SftAlpacaExporter.to_records([_with_provenance_parameters(_sample(), parameters)])[0]
+
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert stages['question']['parameters'] == parameters
 
 
 @pytest.mark.parametrize(
