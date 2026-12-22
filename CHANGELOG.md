@@ -5,16 +5,14 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [1.1.0] - 2026-12-22
 
-Minor release. Public Python signatures are unchanged (every new parameter has
-a default), but several **default behaviors** of extraction and edge
-de-duplication changed. Those changes were previously shipped under the patch
-version 1.0.1, which understated their impact, so the version now moves to
-1.1.0.
+The business branch previously carried extraction and edge de-duplication
+changes under version 1.0.1. Version 1.1.0 records those default-behavior
+changes. New parameters on the public graph APIs have defaults.
 
 ### Changed
 
 - **Multi-episode attribution is explicit.**
-  - *Before (1.0.1):* an omitted `episode_indices` field fell back to the
+  - *Previous fallback:* an omitted `episode_indices` field fell back to the
     model default `[0]`, so the fact or entity was attached to the first
     episode. Empty or out-of-range lists were clamped to the valid range, and
     an empty result was attributed to all episodes.
@@ -32,7 +30,7 @@ version 1.0.1, which understated their impact, so the version now moves to
     whose response omits `episode_indices`.
 
 - **Custom extraction instructions can no longer override grounding rules.**
-  - *Before (1.0.1):* `<CUSTOM INSTRUCTIONS>` stated that a custom instruction
+  - *Previous prompt:* `<CUSTOM INSTRUCTIONS>` stated that a custom instruction
     wins when it conflicts with a rule above.
   - *After:* custom instructions still refine extraction preferences, but they
     cannot override source grounding, evidence scope, entity endpoints,
@@ -50,11 +48,12 @@ version 1.0.1, which understated their impact, so the version now moves to
     target, or outcome that the source does not state, requires preserving the
     source's certainty and attribution, and asks for the narrowest relation the
     evidence supports.
-  - *Impact:* higher precision for extracted facts; recall can drop when the
-    source only implies a detail. Expected, not a regression.
+  - *Impact:* the prompt targets higher precision. Recall may drop for facts
+    that require interpreting an implied detail.
 
 - **`EdgeDuplicate` requires both decisions again.**
-  - *Before (1.0.1):* `duplicate_facts` and `contradicted_facts` defaulted to
+  - *Previous business-branch behavior:* `duplicate_facts` and
+    `contradicted_facts` defaulted to
     empty lists, so a response that omitted either field was silently treated
     as "no duplicates / no contradictions".
   - *After:* both fields are required (`graphiti_core/prompts/dedupe_edges.py`).
@@ -72,11 +71,15 @@ version 1.0.1, which understated their impact, so the version now moves to
 
 ### Rollback
 
-- **Whole release:** pin `graphiti-core==1.0.1` in the consuming project.
-- **Prompt behavior:** override `extract_nodes_and_edges.extract_message` (or
-  `dedupe_edges.resolve_edge`) with the 1.0.1 prompt text through
-  `create_prompt_library` / `LLMPromptOverrides`; prompt overrides are covered
-  by `tests/utils/maintenance/test_configurable_prompts.py`.
+- **Whole release:** consumers of the upstream package can pin
+  [`graphiti-core==1.0.1`](https://pypi.org/project/graphiti-core/1.0.1/).
+  Deployments that need the previous business build can rebuild their
+  last known working business revision and use that build for both the API
+  and worker.
+- **Combined extraction prompt:** supply the earlier
+  `extract_nodes_and_edges.extract_message` function through
+  `create_prompt_library` or `LLMPromptOverrides`. The response and
+  episode-index validation still run after the prompt.
 - **Attribution:** always emit explicit `episode_indices` in extraction
   responses; a single-episode response that omits the field still defaults to
   `[0]`.
