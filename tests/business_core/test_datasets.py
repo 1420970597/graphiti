@@ -321,6 +321,33 @@ def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
     assert [message['from'] for message in record['conversations']] == ['system', 'human', 'gpt']
 
 
+@pytest.mark.parametrize(
+    ('instruction', 'expected_turns', 'expected_system'),
+    [
+        ('', ['human', 'gpt'], None),
+        (' \t\n ', ['human', 'gpt'], None),
+        (' 按模板回答。 ', ['system', 'human', 'gpt'], ' 按模板回答。 '),
+    ],
+    ids=['empty', 'whitespace-only', 'nonblank'],
+)
+def test_sharegpt_export_omits_only_blank_system_instructions(
+    instruction: str, expected_turns: list[str], expected_system: str | None
+) -> None:
+    sample = _sample(instruction=instruction)
+    record = SftShareGptExporter.to_records([sample])[0]
+    assert [message['from'] for message in record['conversations']] == expected_turns
+    if expected_system is None:
+        assert all(message['from'] != 'system' for message in record['conversations'])
+    else:
+        assert record['conversations'][0]['value'] == expected_system
+    assert record['metadata']['schema_version'] == SftShareGptExporter.schema_version
+
+    content = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    exported_record = read_sharegpt_jsonl(content)[0]
+    assert exported_record['conversations'] == record['conversations']
+    validate_export_content('sharegpt', content)
+
+
 def test_jsonl_readers_round_trip_real_export_bytes() -> None:
     sample = _sample()
     alpaca = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
