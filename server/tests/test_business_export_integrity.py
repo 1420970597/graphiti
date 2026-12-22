@@ -259,9 +259,7 @@ async def test_duplicate_gate_ignores_think_only_when_output_omits_it(export_sta
     second = first.model_copy(update={'sample_id': str(uuid4()), 'think': '另一个推理过程。'})
     export_state.samples.create_many([second])
 
-    omitted_preview = await preview(
-        export_state, export_request(export_state, include_think=False)
-    )
+    omitted_preview = await preview(export_state, export_request(export_state, include_think=False))
     with pytest.raises(HTTPException) as error:
         await formal_export(export_state, export_request(export_state, include_think=False))
 
@@ -285,9 +283,7 @@ async def test_duplicate_gate_ignores_think_only_when_output_omits_it(export_sta
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('format_name', ['alpaca', 'llamafactory_sft'])
-async def test_duplicate_gate_for_sft_ignores_scoring_only_differences(
-    export_state, format_name
-):
+async def test_duplicate_gate_for_sft_ignores_scoring_only_differences(export_state, format_name):
     first = approved_sample(
         str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
     )
@@ -1380,3 +1376,54 @@ async def test_disabled_think_is_not_leaked_in_preview_or_formal_export(
         assert record['metadata']['include_think'] is False
         assert sample.think not in json.dumps(record, ensure_ascii=False)
     assert export_state.exports.list()[0].validation['passed'] is True
+
+
+@pytest.mark.asyncio
+async def test_embedded_think_marker_blocks_preview_and_export(export_state):
+    think_open = '<' + 'think>'
+    think_close = '</' + 'think>'
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'answer': f'visible {think_open} hidden {think_close} suffix'})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 0
+    assert result.invalid_sample_count == 1
+    assert any('reserved think boundary' in message for message in result.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert 'reserved think boundary' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+async def test_metadata_think_marker_is_scoped_to_disabled_think(export_state):
+    think_close = '</' + 'think>'
+    base = approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot)
+    sample = base.model_copy(
+        update={
+            'metadata': {
+                **base.metadata,
+                'nested': {'trace': f'prefix {think_close} suffix'},
+            }
+        }
+    )
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    omitted = await preview(export_state, export_request(export_state, include_think=False))
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted.invalid_sample_count == 1
+    assert any('metadata.nested.trace' in message for message in omitted.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    response = await formal_export(export_state, export_request(export_state))
+    assert response.status_code == 200

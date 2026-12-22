@@ -1398,28 +1398,76 @@ def _checked_samples(
     return checked
 
 
+THINK_OPEN_MARKER = '<think>'
+THINK_CLOSE_MARKER = '</think>'
+RESERVED_THINK_MARKERS = (THINK_OPEN_MARKER, THINK_CLOSE_MARKER)
+MAX_REPORTED_MARKER_PATHS = 5
+
+
+def _reserved_think_markers(text: str) -> list[str]:
+    """Return the reserved think boundary markers present in a text value."""
+
+    return [marker for marker in RESERVED_THINK_MARKERS if marker in text]
+
+
+def _require_marker_free(text: str, *, context: str, field: str) -> str:
+    """Reject reserved think boundaries in a field the format renders as text.
+
+    ``think`` is an explicit structural property: exporters add exactly one
+    ``<think>...</think>`` block around it. A reserved marker anywhere else
+    makes the serialized record ambiguous on readback, so the contract rejects
+    it with a fixed, actionable error instead of guessing which part is
+    reasoning.
+    """
+
+    markers = _reserved_think_markers(text)
+    if markers:
+        rendered = ', '.join(repr(marker) for marker in markers)
+        raise DatasetValidationError(
+            f'{context}: {field} must not contain reserved think boundary markers '
+            f'({rendered}); keep reasoning in the think field and remove the '
+            'markers from ordinary content'
+        )
+    return text
+
+
+def _render_think_block(think: str, answer: str, *, context: str) -> str:
+    """Render one leading think block from the explicit think property."""
+
+    rendered_think = _require_marker_free(think, context=context, field='think')
+    return f'{THINK_OPEN_MARKER}{rendered_think}{THINK_CLOSE_MARKER}\n{answer}'
+
+
 def _render_output(sample: DatasetSample, include_think: bool) -> str:
+    answer = _require_marker_free(sample.answer, context=sample.sample_id, field='answer')
     if include_think and sample.think:
-        return f'<think>{sample.think}</think>\n{sample.answer}'
-    return sample.answer
+        return _render_think_block(sample.think, answer, context=sample.sample_id)
+    return answer
 
 
-def _render_candidate(completion: CandidateCompletion, include_think: bool) -> str:
+def _render_candidate(completion: CandidateCompletion, include_think: bool, *, context: str) -> str:
+    field_context = f'{context} completion {completion.completion_id}'
+    answer = _require_marker_free(completion.answer, context=field_context, field='answer')
     if include_think and completion.think:
-        return f'<think>{completion.think}</think>\n{completion.answer}'
-    return completion.answer
+        return _render_think_block(completion.think, answer, context=field_context)
+    return answer
 
 
 DEFAULT_SFT_INSTRUCTION = '请依据给定证据和场景信息生成规范回答。'
+
+
+def _instruction_text(sample: DatasetSample, *, default: str | None = None) -> str:
+    instruction = sample.instruction if sample.instruction.strip() else (default or '')
+    if not instruction:
+        return ''
+    return _require_marker_free(instruction, context=sample.sample_id, field='instruction')
 
 
 def _alpaca_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str]:
     """Render the Alpaca SFT fields that trainers actually consume."""
 
     return {
-        'instruction': (
-            sample.instruction if sample.instruction.strip() else DEFAULT_SFT_INSTRUCTION
-        ),
+        'instruction': _instruction_text(sample, default=DEFAULT_SFT_INSTRUCTION),
         'input': _join_input(sample),
         'output': _render_output(sample, include_think),
     }
@@ -1431,8 +1479,9 @@ def _sharegpt_training_fields(
     """Render the ShareGPT conversation that trainers actually consume."""
 
     conversations: list[dict[str, str]] = []
-    if sample.instruction.strip():
-        conversations.append({'from': 'system', 'value': sample.instruction})
+    instruction = _instruction_text(sample)
+    if instruction:
+        conversations.append({'from': 'system', 'value': instruction})
     conversations.append({'from': 'human', 'value': _join_input(sample)})
     conversations.append({'from': 'gpt', 'value': _render_output(sample, include_think)})
     return {'conversations': conversations}
@@ -1444,11 +1493,14 @@ def _render_dpo_fields(
     rejected: CandidateCompletion,
     include_think: bool,
 ) -> dict[str, str | None]:
+    system = sample.instruction or None
+    if system is not None:
+        _require_marker_free(system, context=sample.sample_id, field='instruction')
     return {
         'prompt': _join_input(sample),
-        'chosen': _render_candidate(chosen, include_think),
-        'rejected': _render_candidate(rejected, include_think),
-        'system': sample.instruction or None,
+        'chosen': _render_candidate(chosen, include_think, context=sample.sample_id),
+        'rejected': _render_candidate(rejected, include_think, context=sample.sample_id),
+        'system': system,
     }
 
 
@@ -1479,7 +1531,7 @@ def _grpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[st
         'rubric': sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
         'completions': [
             {
-                'text': _render_candidate(completion, include_think),
+                'text': _render_candidate(completion, include_think, context=sample.sample_id),
                 'reward': {
                     'total': completion.reward.total,
                     'dimensions': dict(completion.reward.dimensions),
@@ -1705,7 +1757,7 @@ class GrpoExporter:
             completions = [
                 {
                     'completion_id': completion.completion_id,
-                    'text': _render_candidate(completion, include_think),
+                    'text': _render_candidate(completion, include_think, context=sample.sample_id),
                     'reward': completion.reward.model_dump(mode='json'),
                 }
                 for completion in sample.completions
@@ -2402,9 +2454,13 @@ def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> byt
 
 
 def _join_input(sample: DatasetSample) -> str:
+    question = _require_marker_free(sample.question, context=sample.sample_id, field='question')
     if sample.scenario_context:
-        return f'{sample.scenario_context}\n\n问题：{sample.question}'
-    return sample.question
+        scenario_context = _require_marker_free(
+            sample.scenario_context, context=sample.sample_id, field='scenario_context'
+        )
+        return f'{scenario_context}\n\n问题：{question}'
+    return question
 
 
 THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})
@@ -2424,12 +2480,48 @@ def _scrub_think_metadata(value: Any) -> Any:
     return value
 
 
+def _metadata_marker_paths(value: Any, *, path: str, found: list[str]) -> None:
+    if len(found) >= MAX_REPORTED_MARKER_PATHS:
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _metadata_marker_paths(item, path=f'{path}.{key}', found=found)
+            if len(found) >= MAX_REPORTED_MARKER_PATHS:
+                return
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _metadata_marker_paths(item, path=f'{path}[{index}]', found=found)
+            if len(found) >= MAX_REPORTED_MARKER_PATHS:
+                return
+    elif isinstance(value, str) and _reserved_think_markers(value):
+        found.append(path)
+
+
+def _reject_metadata_think_markers(metadata: Mapping[str, Any], *, context: str) -> None:
+    """Reject think boundaries left in free-form metadata when think is omitted.
+
+    Key-based scrubbing removes explicit think values. This value-level scan
+    covers markers nested in other strings without turning metadata into a
+    whitelist or truncating arbitrary payloads.
+    """
+
+    found: list[str] = []
+    _metadata_marker_paths(metadata, path='metadata', found=found)
+    if found:
+        raise DatasetValidationError(
+            f'{context}: metadata contains reserved think boundary markers at '
+            f'{", ".join(found)}; remove those values or export with include_think enabled'
+        )
+
+
 def _metadata(
     sample: DatasetSample, schema_version: str, *, include_think: bool = True
 ) -> dict[str, Any]:
-    base_metadata: dict[str, Any] = (
-        {**sample.metadata} if include_think else _scrub_think_metadata(sample.metadata)
-    )
+    if include_think:
+        base_metadata: dict[str, Any] = {**sample.metadata}
+    else:
+        base_metadata = _scrub_think_metadata(sample.metadata)
+        _reject_metadata_think_markers(base_metadata, context=sample.sample_id)
     base_metadata.update(
         {
             'sample_id': sample.sample_id,
