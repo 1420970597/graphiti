@@ -143,7 +143,7 @@ test('saved-token verification covers loading, failure, and logout reset with ep
   assert.match(authEffect, /resetPrivateWorkspaceState\(\)/)
   assert.match(authEffect, /setTokenPresent\(false\)/)
   assert.match(authEffect, /setLoginOpen\(true\)/)
-  assert.match(authEffect, /setLoginError\(error\?\.message \|\| '登录状态已失效，请重新登录'\)/)
+  assert.match(authEffect, /setLoginError\('登录状态已失效，请重新登录'\)/)
 
   const logout = sourceBetween('  function logout() {', '\n  }\n')
   assert.match(logout, /clearSessionBrowserData\(undefined, sessionStorage\)/)

@@ -1086,14 +1086,14 @@ function App() {
       setIdentity(result)
       setTokenPresent(true)
       setAuthChecking(false)
-    }).catch((error) => {
+    }).catch(() => {
       if (!active || sessionEpoch.current !== epoch) return
       clearSessionBrowserData(undefined, sessionStorage)
       resetPrivateWorkspaceState()
       setTokenPresent(false)
       setAuthChecking(false)
       setLoginOpen(true)
-      setLoginError(error?.message || '登录状态已失效，请重新登录')
+      setLoginError('登录状态已失效，请重新登录')
     })
     return () => { active = false }
   }, [])
@@ -4106,9 +4106,18 @@ function App() {
     return (
       <div className="auth-gate">
         {authView === 'loading' && (
-          <div className="auth-loading" role="status" aria-live="polite">
-            <span className="brand-mark" aria-hidden="true">G</span>
-            <span>正在验证登录状态…</span>
+          <div className="auth-loading">
+            <div className="auth-loading-status" role="status" aria-live="polite">
+              <span className="brand-mark" aria-hidden="true">G</span>
+              <span>正在验证登录状态…</span>
+            </div>
+            <Button
+              type="button"
+              className="auth-relogin-action"
+              variant="secondary"
+              size="small"
+              onClick={logout}
+            >重新登录</Button>
           </div>
         )}
         {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
