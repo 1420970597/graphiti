@@ -13,8 +13,8 @@ It checks that:
 - the upload route admits a body exactly at its whole-request cap and rejects
   one byte above it with 413 before contacting the upstream;
 - other API routes keep the lower whole-request cap;
-- the upload body is streamed: the upstream receives bytes while the client is
-  still sending (``proxy_request_buffering off``);
+- fixed-length and chunked uploads both reach the upstream before the client
+  finishes sending the body;
 - the upstream receives exactly the declared bytes.
 
 Only synthetic bytes are sent. No real document, service, credential, or
@@ -28,6 +28,8 @@ import http.server
 import socket
 import threading
 import time
+from collections.abc import Iterator
+from typing import TypedDict
 
 UPSTREAM = ('127.0.0.1', 9000)
 PROXY = ('127.0.0.1', 8080)
@@ -41,11 +43,11 @@ UPLOAD_CAP = 3 * MIB
 METADATA_FIELDS = {
     'corpus_id': 'c' * 200,
     'group_id': 'g' * 200,
-    'title': 't' * 500,
+    'title': '例' * 500,
     'author': 'a' * 500,
     'source_url': 'https://example.invalid/' + 's' * 1975,
-    'authorization_note': 'r' * 2000,
-    'usage_note': 'u' * 2000,
+    'authorization_note': '授' * 2000,
+    'usage_note': '📝' * 2000,
     'chunk_min_characters': '0',
     'chunk_max_characters': '4000',
     'chunk_overlap_characters': '400',
@@ -53,31 +55,52 @@ METADATA_FIELDS = {
 }
 BOUNDARY = 'synthetic-upload-smoke-boundary'
 
+
+class _UpstreamState(TypedDict):
+    received: int
+    requests: list[dict[str, object]]
+
+
 _state_lock = threading.Lock()
-_state = {'received': 0, 'requests': []}
+_state: _UpstreamState = {'received': 0, 'requests': []}
 
 
 class _Upstream(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib handler name
-        length = int(self.headers.get('Content-Length', '0'))
-        digest = hashlib.sha256()
-        remaining = length
+    def _read_bytes(self, remaining: int) -> Iterator[bytes]:
         while remaining > 0:
             chunk = self.rfile.read(min(READ_SIZE, remaining))
             if not chunk:
-                break
-            digest.update(chunk)
+                raise EOFError('synthetic request ended before its declared length')
             remaining -= len(chunk)
+            yield chunk
+
+    def _body_chunks(self) -> Iterator[bytes]:
+        if self.headers.get('Transfer-Encoding') != 'chunked':
+            yield from self._read_bytes(int(self.headers.get('Content-Length', '0')))
+            return
+        while size := int(self.rfile.readline(), 16):
+            yield from self._read_bytes(size)
+            self.rfile.read(2)  # Chunk terminator.
+        self.rfile.readline()  # End of the empty trailer section.
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler name
+        digest = hashlib.sha256()
+        received = 0
+        for chunk in self._body_chunks():
+            digest.update(chunk)
+            received += len(chunk)
             with _state_lock:
                 _state['received'] += len(chunk)
         with _state_lock:
             _state['requests'].append(
                 {
                     'path': self.path,
-                    'bytes': length - remaining,
+                    'bytes': received,
                     'sha256': digest.hexdigest(),
+                    'host': self.headers.get('Host'),
+                    'client_ip': self.headers.get('X-Real-IP'),
                 }
             )
         body = b'{"accepted": true}'
@@ -87,7 +110,7 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *_args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
 
@@ -112,12 +135,13 @@ def _multipart(file_bytes: bytes) -> bytes:
     return b''.join(parts)
 
 
-def _request_head(path: str, length: int) -> bytes:
+def _request_head(path: str, length: int | None) -> bytes:
+    framing = 'Transfer-Encoding: chunked' if length is None else f'Content-Length: {length}'
     return (
         f'POST {path} HTTP/1.1\r\n'
         'Host: web\r\n'
         f'Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n'
-        f'Content-Length: {length}\r\n'
+        f'{framing}\r\n'
         'Connection: close\r\n\r\n'
     ).encode()
 
@@ -137,29 +161,40 @@ def _read_status(sock: socket.socket) -> int | None:
     return int(data.split(b'\r\n', 1)[0].split()[1])
 
 
-def _wait_for_upstream() -> bool:
+def _wait_for_upstream(previous_bytes: int) -> bool:
     deadline = time.monotonic() + STREAM_WAIT_SECONDS
     while time.monotonic() < deadline:
         with _state_lock:
-            if _state['received'] > 0:
+            if _state['received'] > previous_bytes:
                 return True
         time.sleep(0.01)
     return False
 
 
 def _send(
-    path: str, body: bytes, *, probe_bytes: int | None = None
+    path: str, body: bytes, *, streaming: bool = False, chunked: bool = False
 ) -> tuple[int | None, bool | None]:
+    def send_part(sock: socket.socket, part: bytes) -> None:
+        if chunked:
+            sock.sendall(f'{len(part):x}\r\n'.encode() + part + b'\r\n')
+        else:
+            sock.sendall(part)
+
+    with _state_lock:
+        previous_bytes = _state['received']
     sock = socket.create_connection(PROXY, timeout=SOCKET_TIMEOUT_SECONDS)
     try:
-        sock.sendall(_request_head(path, len(body)))
+        sock.sendall(_request_head(path, None if chunked else len(body)))
         streamed = None
-        if probe_bytes is not None:
-            sock.sendall(body[:probe_bytes])
-            streamed = _wait_for_upstream()
-            sock.sendall(body[probe_bytes:])
+        if streaming:
+            middle = len(body) // 2
+            send_part(sock, body[:middle])
+            streamed = _wait_for_upstream(previous_bytes)
+            send_part(sock, body[middle:])
         else:
-            sock.sendall(body)
+            send_part(sock, body)
+        if chunked:
+            sock.sendall(b'0\r\n\r\n')
         return _read_status(sock), streamed
     finally:
         sock.close()
@@ -238,20 +273,27 @@ def main() -> None:
             'the upstream receives the unchanged URI and query string',
         )
         _check(
+            requests[-1]['host'] == 'web' and requests[-1]['client_ip'] == '127.0.0.1',
+            'the upload inherits proxy Host and X-Real-IP headers',
+        )
+        _check(
             requests[-1]['sha256'] == hashlib.sha256(body).hexdigest(),
             'the upstream receives the multipart bytes unmodified',
         )
 
-        # Streaming: the upstream sees bytes while the client is still sending.
+        # For both request framings, the upstream must see newly received bytes
+        # before the client sends the remainder.
         body = _multipart(b'g' * OUTER_CAP)
-        status, streamed = _send('/api/v1/documents', body, probe_bytes=len(body) // 2)
-        count, requests = _upstream_snapshot()
-        _check(streamed is True, 'the upstream receives bytes before the client finishes sending')
-        _check(status == 200, 'the streamed upload completes with 200')
-        _check(
-            count == 4 and requests[-1]['bytes'] == len(body),
-            'the streamed upload forwards the whole body',
-        )
+        for chunked, framing in [(False, 'Content-Length'), (True, 'chunked')]:
+            status, streamed = _send('/api/v1/documents', body, streaming=True, chunked=chunked)
+            _, requests = _upstream_snapshot()
+            _check(streamed is True, f'{framing}: upstream receives bytes before upload finishes')
+            _check(status == 200, f'{framing}: streamed upload completes with 200')
+            _check(
+                requests[-1]['bytes'] == len(body)
+                and requests[-1]['sha256'] == hashlib.sha256(body).hexdigest(),
+                f'{framing}: upstream receives the exact streamed body',
+            )
     finally:
         upstream.shutdown()
         upstream.server_close()

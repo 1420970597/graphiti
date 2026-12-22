@@ -8,7 +8,7 @@ set -euo pipefail
 #    multipart request whose file part is at the per-file cap;
 #  - the upload route rejects one byte above its cap with 413 before reaching
 #    the upstream, and other routes keep the lower cap;
-#  - the upload body is streamed instead of being buffered in the web tmpfs.
+#  - fixed-length and chunked upload bodies both stream to the upstream.
 # The upstream and client run in a container sharing the web container's
 # loopback namespace on a `none` network. Writable nginx paths are tmpfs mounts
 # so the smoke also works on hosts with a full or read-only container layer.
@@ -41,8 +41,7 @@ docker run --rm --network none \
   --entrypoint nginx "$nginx_image" -t
 
 # --- Scaled fixture ------------------------------------------------------
-# Keep the real structure and scale both caps by the same factor so the
-# boundary checks use small synthetic bodies.
+# Keep the same locations and 1 MiB headroom with a smaller file-size fixture.
 grep -q 'client_max_body_size 512m;' frontend/nginx.conf \
   || { echo 'expected the server-level 512m cap in frontend/nginx.conf' >&2; exit 1; }
 grep -q 'client_max_body_size 513m;' frontend/nginx.conf \

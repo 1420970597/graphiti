@@ -75,7 +75,7 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 | API 单文件 | 512 MiB | 超过时返回 413；路由按 1 MiB 分块暂存到 `BUSINESS_STORAGE_PATH` 并原子发布 |
 | API `/tmp` | 600 MiB tmpfs | Starlette 对超过 1 MiB 的文件部分按请求暂存；一个最大文件可容纳 |
 
-512 MiB 是代码上限而非业务确认规模。本次没有下调它：文档登记路由只需比文件上限多 1 MiB，就能容纳实际 multipart 开销，其他路由行为不变；下调会同时改变前端提示、格式接口和已有文档契约。元数据字段的最坏情况由 `DocumentRegistrationFields` 的长度上限约束（字段值合计约 7.4 KiB），加上边界与头部仍远小于 1 MiB 余量。
+512 MiB 是代码上限。文档登记路径预留 1 MiB，用于正常 multipart 请求的元数据、边界和字段头。`DocumentRegistrationFields` 的文本字段上限合计 7,400 个字符，按每字符最多 4 个 UTF-8 字节计，字段值约占 29 KiB，另外还有少量数值和枚举字段。该路径使用 HTTP/1.1 向上游转发，使带 `Content-Length` 和分块传输的请求都可流式转发。
 
 资源权衡：`business-api` 保持 2 GiB 内存上限与 600 MiB `/tmp`。两个并发最大上传的 multipart 暂存会超过 600 MiB；每进程 2 个登记信号量在解析后才生效，不是聚合暂存上限。扩大 tmpfs 会占用同一内存预算并挤压 PDF 解析所需内存，因此保持现配额并明确该边界。`web` 容器保持 768 MiB 内存与 600 MiB `/tmp`，文档登记请求体不再占用其 tmpfs；其他路由仍按各自整请求上限缓冲。若部署在外层 TLS 代理之后，该代理的请求体上限也必须至少允许 513 MiB，并应同样流式转发，否则文档登记仍会在更外层被拒绝。
 

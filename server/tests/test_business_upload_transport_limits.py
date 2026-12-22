@@ -51,12 +51,11 @@ def _directive_values(block: str, name: str) -> list[str]:
     return values
 
 
-def _worst_case_multipart_metadata_bytes() -> int:
-    """Upper bound for the metadata #142 sends beside the file part.
+def _multipart_metadata_budget_bytes() -> int:
+    """Budget for the registration fields and standard multipart framing.
 
-    Field values are bounded by the declared Pydantic maxima; integer and enum
-    fields fit in a short token. Framing covers one boundary and header set per
-    part plus the file part's filename and content type.
+    Pydantic bounds string lengths in characters, each requiring up to four
+    UTF-8 bytes. Numeric and enum values use short tokens.
     """
     fields = DocumentRegistrationFields.model_fields
     field_bytes = 0
@@ -66,7 +65,7 @@ def _worst_case_multipart_metadata_bytes() -> int:
             candidate = getattr(metadata, 'max_length', None)
             if isinstance(candidate, int):
                 max_length = max(max_length, candidate)
-        field_bytes += max_length or 32
+        field_bytes += 4 * max_length if max_length else 32
     framing_bytes = (len(fields) + 1) * 256 + 1024
     return field_bytes + framing_bytes
 
@@ -81,12 +80,14 @@ def test_nginx_upload_route_admits_the_file_limit_plus_multipart_overhead():
     upload_caps = _directive_values(upload_block, 'client_max_body_size')
     assert upload_caps == ['513m']
     assert _nginx_size(upload_caps[0]) == NGINX_UPLOAD_ROUTE_CAP
-    assert _worst_case_multipart_metadata_bytes() <= NGINX_UPLOAD_ROUTE_CAP - MAX_DOCUMENT_BYTES
+    assert _multipart_metadata_budget_bytes() <= NGINX_UPLOAD_ROUTE_CAP - MAX_DOCUMENT_BYTES
 
     # The upload route streams the body instead of buffering it in the web
     # container's tmpfs; no other route changes its buffering behavior.
     assert _directive_values(upload_block, 'proxy_request_buffering') == ['off']
-    assert text.count('proxy_request_buffering') == 1
+    assert _directive_values(text, 'proxy_request_buffering') == ['off']
+    assert _directive_values(upload_block, 'proxy_http_version') == ['1.1']
+    assert _directive_values(text, 'proxy_http_version') == ['1.1']
 
     # URI, host, and client address semantics stay with the enclosing route.
     parent_block = api_block.replace(upload_block, '')
@@ -112,4 +113,4 @@ def test_business_api_tmpfs_holds_one_maximum_multipart_spool():
 
     # FastAPI/Starlette spools each multipart file into the process temporary
     # directory before the route's per-process registration bound applies.
-    assert sizes['/tmp'] >= MAX_DOCUMENT_BYTES + _worst_case_multipart_metadata_bytes()
+    assert sizes['/tmp'] >= MAX_DOCUMENT_BYTES + _multipart_metadata_budget_bytes()
