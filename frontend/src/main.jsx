@@ -3588,7 +3588,7 @@ function App() {
           </div>
           {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
           {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
-          {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.json（标准 JSON 数组）与 dataset_info.json（官方列映射）；只包含当前筛选的已批准样本。" />}
+          {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
           <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
           {currentExportPreview?.warnings?.map((warning) => <Callout key={warning} variant="warning" title="预检提醒" description={warning} />)}
@@ -3714,8 +3714,8 @@ function App() {
             <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
-            <div><dt>LLaMA-Factory SFT</dt><dd>ZIP，包含 data.json（标准 JSON 数组）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，think 遵循导出选项。</dd></div>
-            <div><dt>LLaMA-Factory DPO</dt><dd>ZIP，包含 data.json（标准 JSON 数组）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射。</dd></div>
+            <div><dt>LLaMA-Factory SFT</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
+            <div><dt>LLaMA-Factory DPO</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
           </dl>
         </section>
         <section className="manual-section">

@@ -4062,8 +4062,8 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
         ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
         ('grpo', True, False, 'grpo.parquet.v7'),
         ('dpo', False, True, 'dpo.preference.v3'),
-        ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v1'),
-        ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v1'),
+        ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
+        ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
     ],
 )
 async def test_export_preview_validates_all_formats_without_creating_exports(
@@ -4644,10 +4644,10 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
     expected_packages = (
         (
             sft_export,
-            'llamafactory.sft.zip.v1',
+            'llamafactory.sft.zip.v2',
             {
                 'graphiti_sft': {
-                    'file_name': 'data.json',
+                    'file_name': 'data.jsonl',
                     'columns': {
                         'prompt': 'instruction',
                         'query': 'input',
@@ -4659,10 +4659,10 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
         ),
         (
             dpo_export,
-            'llamafactory.dpo.zip.v1',
+            'llamafactory.dpo.zip.v2',
             {
                 'graphiti_dpo': {
-                    'file_name': 'data.json',
+                    'file_name': 'data.jsonl',
                     'ranking': True,
                     'columns': {
                         'prompt': 'prompt',
@@ -4681,14 +4681,24 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
         assert response.headers['content-disposition'] == 'attachment; filename="dataset.zip"'
         assert response.headers['x-dataset-schema-version'] == schema_version
         with ZipFile(BytesIO(response.content)) as archive:
-            assert archive.namelist() == ['data.json', 'dataset_info.json']
-            records = json.loads(archive.read('data.json'))
+            assert archive.namelist() == ['data.jsonl', 'dataset_info.json']
+            data_lines = [
+                line
+                for line in archive.read('data.jsonl').decode('utf-8').split('\n')
+                if line.strip()
+            ]
+            records = [json.loads(line) for line in data_lines]
             dataset_info = json.loads(archive.read('dataset_info.json'))
         assert isinstance(records, list) and len(records) == 1
         assert dataset_info == expected_info
-        assert records[0]['metadata']['sample_id'] == sample.sample_id
-        assert records[0]['metadata']['status'] == 'approved'
-        assert records[0]['metadata']['schema_version'] == record_schema_version
+        assert set(records[0]) == {'metadata_json'} | set(
+            dataset_info[next(iter(dataset_info))]['columns'].values()
+        )
+        assert all(isinstance(value, str) for value in records[0].values())
+        metadata = json.loads(records[0]['metadata_json'])
+        assert metadata['sample_id'] == sample.sample_id
+        assert metadata['status'] == 'approved'
+        assert metadata['schema_version'] == record_schema_version
 
         export_id = response.headers['x-dataset-export-id']
         manifest = next(item for item in history if item['export_id'] == export_id)
