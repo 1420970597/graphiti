@@ -28,8 +28,6 @@ def load_matrix(path: Path) -> dict[str, Any]:
 
 
 def _is_recognized_test_path(path: str) -> bool:
-    if path == TEST_MANIFEST:
-        return True
     name = path.rsplit('/', maxsplit=1)[-1]
     if path.startswith(('tests/', 'server/tests/')):
         return name.startswith('test_') and name.endswith('.py')
@@ -111,6 +109,7 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
             ):
                 errors.append(f'{prefix}.{field} must contain one or more paths')
                 continue
+            has_test_file = False
             for value in values:
                 resolved, reference_errors = _resolve_reference(value, root, reference_owner)
                 errors.extend(reference_errors)
@@ -118,14 +117,19 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
                     continue
                 lexical_path = Path(value).as_posix()
                 resolved_path = resolved.relative_to(root).as_posix()
-                if not (
-                    _is_recognized_test_path(lexical_path)
-                    and _is_recognized_test_path(resolved_path)
+                if _is_recognized_test_path(lexical_path) and _is_recognized_test_path(
+                    resolved_path
                 ):
+                    has_test_file = True
+                elif lexical_path != TEST_MANIFEST or resolved_path != TEST_MANIFEST:
                     errors.append(
                         f'{reference_owner}: test reference must be a recognized '
                         f'repository test file: {value}'
                     )
+            if field == 'tests' and not has_test_file:
+                errors.append(
+                    f'{reference_owner}: tests must include at least one repository test file'
+                )
         if not isinstance(item.get('gaps'), str):
             errors.append(f'{prefix}.gaps must be a string')
     return errors

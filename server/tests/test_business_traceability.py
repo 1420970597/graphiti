@@ -258,6 +258,15 @@ def test_traceability_accepts_repository_test_path_conventions(tmp_path: Path) -
     assert traceability.validate_matrix(matrix, root) == []
 
 
+def test_traceability_requires_test_file_beside_runner_manifest(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+    matrix = _matrix(_entry(status='done', gaps='', tests=['frontend/package.json']))
+
+    assert traceability.validate_matrix(matrix, root) == [
+        'FR-01: tests must include at least one repository test file'
+    ]
+
+
 def test_traceability_markdown_escapes_table_control_characters() -> None:
     matrix = {
         'source': 'spec|requirements\n.md',
