@@ -1285,8 +1285,19 @@ async def test_sample_counts_and_page_bound_in_sql_without_hydrating_payloads(
     }
     assert hydrated == []
 
-    first_page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 1})
+    page_statements: list[str] = []
+    connection = synthetic_api.repository._connection
+    connection.set_trace_callback(page_statements.append)
+    try:
+        first_page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 1})
+    finally:
+        connection.set_trace_callback(None)
     assert first_page.status_code == 200, first_page.text
+    assert any(
+        query.startswith('SELECT COUNT(*) FROM dataset_samples AS sample_record')
+        for query in page_statements
+    )
+    assert not any(query.startswith('SELECT status, task_id') for query in page_statements)
     first_payload = first_page.json()
     assert [item['sample_id'] for item in first_payload['items']] == ['sample-a']
     assert first_payload['total'] == 2

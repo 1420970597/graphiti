@@ -1643,10 +1643,7 @@ async def list_sample_page(
         return DatasetSamplePage(items=[], total=0, limit=limit, offset=offset)
     # Counts and the scan share the same SQL candidate predicates, so an offset
     # always addresses the same ordered candidate set in both queries.
-    total = sum(
-        int(row['sample_count'])
-        for row in repository.counts(**filters, require_authorized_corrections=True)
-    )
+    total = repository.count(**filters, require_authorized_corrections=True)
     items: list[DatasetSample] = []
     scan_offset = offset
     scanned = 0

@@ -1413,6 +1413,15 @@ class DatasetSampleRepository:
         rows = self.connection.execute(query, values).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 
+    def count(self, **filters: Any) -> int:
+        """Return the total for the same candidates that list can fetch."""
+        where, values = self._filter_sql(**filters)
+        return int(
+            self.connection.execute(
+                f'SELECT COUNT(*) FROM dataset_samples AS sample_record{where}', values
+            ).fetchone()[0]
+        )
+
     def counts(
         self,
         *,

@@ -2,6 +2,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
+import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
+import {
+  beginRequest,
+  createRequestState,
+  invalidateRequest,
+  settleRequest,
+} from '../src/request-state.js'
+
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 function flowBody(startMarker, endMarker) {
@@ -55,4 +63,53 @@ test('large workspace lists expose bounded page controls and explicit truncation
   assert.match(mainSource, /上一页/)
   assert.match(mainSource, /下一页/)
   assert.match(mainSource, /已加载 \$\{reviewSamples\.length\}/)
+})
+
+test('reopening the same task ignores a page from the previous dialog', async () => {
+  const body = flowBody(
+    'async function openGenerationTaskDetails(',
+    'async function createGenerationTask(',
+  )
+  const makeHandlers = new Function('context', `with (context) {
+    ${body}
+    return { openGenerationTaskDetails, loadMoreGenerationTaskSamples }
+  }`)
+  const emptyGenerationTaskDetail = () => ({ samples: [], nextOffset: null })
+  const pages = []
+  const context = {
+    DEFAULT_PAGE_SIZE,
+    beginRequest,
+    invalidateRequest,
+    settleRequest,
+    pageRequestKey,
+    emptyGenerationTaskDetail,
+    generationTaskDetail: emptyGenerationTaskDetail(),
+    generationTaskDetailRequest: { current: createRequestState() },
+    sessionEpoch: { current: 1 },
+    setGenerationTaskDetail(update) {
+      context.generationTaskDetail = typeof update === 'function'
+        ? update(context.generationTaskDetail)
+        : update
+    },
+    generationApi: { getTask: async (taskId) => ({ task_id: taskId }) },
+    samplesApi: { page: () => new Promise((resolve) => pages.push(resolve)) },
+    normalizeSampleList: (items) => items,
+  }
+  const handlers = makeHandlers(context)
+  const page = (sampleId, nextOffset) => ({ items: [{ sample_id: sampleId }], total: 2, next_offset: nextOffset })
+
+  const firstOpen = handlers.openGenerationTaskDetails('task-a')
+  pages[0](page('first-open', 1))
+  await firstOpen
+
+  const oldNextPage = handlers.loadMoreGenerationTaskSamples()
+  context.setGenerationTaskDetail(emptyGenerationTaskDetail())
+  const secondOpen = handlers.openGenerationTaskDetails('task-a')
+  pages[2](page('second-open', 1))
+  await secondOpen
+  pages[1](page('stale-next-page', null))
+  await oldNextPage
+
+  assert.deepEqual(context.generationTaskDetail.samples, [{ sample_id: 'second-open' }])
+  assert.equal(context.generationTaskDetail.nextOffset, 1)
 })

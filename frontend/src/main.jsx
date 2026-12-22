@@ -1255,6 +1255,7 @@ function AppContent({ sessionEpoch }) {
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
+  const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
@@ -3249,14 +3250,14 @@ function AppContent({ sessionEpoch }) {
   }
 
   async function openGenerationTaskDetails(taskId) {
-    const epoch = sessionEpoch.current
+    const settle = beginGenerationTaskPageRequest(taskId, 0)
     setGenerationTaskDetail({ ...emptyGenerationTaskDetail(), open: true, loading: true, taskId })
     try {
       const [task, samplePageResult] = await Promise.all([
         generationApi.getTask(taskId),
         samplesApi.page({ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 }),
       ])
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? {
             ...current,
@@ -3272,7 +3273,7 @@ function AppContent({ sessionEpoch }) {
           }
         : current)
     } catch (error) {
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
         : current)
@@ -3280,17 +3281,17 @@ function AppContent({ sessionEpoch }) {
   }
 
   async function loadMoreGenerationTaskSamples() {
-    const epoch = sessionEpoch.current
     const { taskId, nextOffset } = generationTaskDetail
-    if (!taskId || nextOffset === null || generationTaskDetail.loadingMore) return
-    setGenerationTaskDetail((current) => ({ ...current, loadingMore: true }))
+    if (!taskId || nextOffset === null || generationTaskDetailRequest.current.active) return
+    const settle = beginGenerationTaskPageRequest(taskId, nextOffset)
+    setGenerationTaskDetail((current) => ({ ...current, loadingMore: true, error: '' }))
     try {
       const result = await samplesApi.page({
         taskId,
         limit: DEFAULT_PAGE_SIZE,
         offset: nextOffset,
       })
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
         ...current,
         loadingMore: false,
@@ -3299,11 +3300,23 @@ function AppContent({ sessionEpoch }) {
         nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
       })
     } catch (error) {
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loadingMore: false, error: `读取更多样本失败：${error.message}` }
         : current)
     }
+  }
+
+  function beginGenerationTaskPageRequest(taskId, offset) {
+    const key = pageRequestKey({ taskId, offset })
+    const state = generationTaskDetailRequest.current
+    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key })
+    return () => settleRequest(state, request, { sessionEpoch: sessionEpoch.current, key })
+  }
+
+  function closeGenerationTaskDetails() {
+    invalidateRequest(generationTaskDetailRequest.current)
+    setGenerationTaskDetail(emptyGenerationTaskDetail())
   }
 
   async function createGenerationTask(event) {
@@ -4052,7 +4065,7 @@ function AppContent({ sessionEpoch }) {
     setTemplateState({ loading: false, error: '' })
     setGenerationTasks([])
     setGenerationTaskState({ loading: false, error: '' })
-    setGenerationTaskDetail(emptyGenerationTaskDetail())
+    closeGenerationTaskDetails()
     setGenerationSaving(false)
     setGenerationError('')
     setGenerationResult(null)
@@ -4808,7 +4821,7 @@ function AppContent({ sessionEpoch }) {
           </section>
         </TabsContent>
       </Tabs>
-      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={() => setGenerationTaskDetail(emptyGenerationTaskDetail())}>
+      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={closeGenerationTaskDetails}>
         {generationTaskDetail.loading && <div className="loading-state">正在读取任务详情…</div>}
         {generationTaskDetail.error && <Callout variant="danger" title="任务详情不可用" description={generationTaskDetail.error} />}
         {generationTaskDetail.task && <div className="generation-task-detail">
