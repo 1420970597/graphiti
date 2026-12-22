@@ -1212,6 +1212,8 @@ async def generate_task_samples(
         'actor': principal.subject,
     }
     payload = {**request_fields, **provider_config.payload_fields()}
+    if principal.user_id is not None:
+        payload['actor_user_id'] = principal.user_id
     request_identity_payload = {
         **request_fields,
         'model_id': settings.model_name,

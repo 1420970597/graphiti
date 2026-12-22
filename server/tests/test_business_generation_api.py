@@ -3203,7 +3203,9 @@ async def _unexpected_llm_call(_: str) -> str:
 @pytest.fixture
 def api_app(app_state, monkeypatch, tmp_path):
     repository, samples, _, _ = app_state
-    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    # The queue and repository share one database in production; the cancel
+    # route reconciles the task and the job record in one repository transaction.
+    queue = SQLiteJobQueue(repository.database_path)
     api = FastAPI()
     api.state.job_queue = queue
     api.include_router(router)
@@ -3263,6 +3265,70 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
+    assert api_app.state.job_queue.get(job_id).domain_reconciled is True
+
+
+def enqueue_generation_for_task(queue: SQLiteJobQueue, task: Any) -> Any:
+    return queue.enqueue(
+        'dataset_generation',
+        {
+            'task_id': str(task.task_id),
+            'graph_scope': 'books-graph',
+            'corpus_ids': ['books'],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_api_preserves_committed_output_and_newer_job_state(
+    client, app_state, api_app
+):
+    repository, _, _, task = app_state
+    queue = api_app.state.job_queue
+
+    committed = enqueue_generation_for_task(queue, task)
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    response = await client.post(f'/api/v1/jobs/{committed.job_id}/cancel')
+    assert response.status_code == 200, response.text
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is TaskStatus.REVIEW
+    assert stored.progress == 90
+    assert queue.get(committed.job_id).domain_reconciled is True
+
+    _, newer_task = create_snapshot_and_task(repository)
+    obsolete = enqueue_generation_for_task(queue, newer_task)
+    assert queue.request_cancel(obsolete.job_id).status is JobStatus.CANCELLED
+    enqueue_generation_for_task(queue, newer_task)
+    repository.update_task(newer_task.task_id, TaskStatus.ANSWER_GENERATION, 55)
+    response = await client.post(f'/api/v1/jobs/{obsolete.job_id}/cancel')
+    assert response.status_code == 200, response.text
+    current = repository.get_task(newer_task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.ANSWER_GENERATION
+    assert current.progress == 55
+    assert queue.get(obsolete.job_id).domain_reconciled is True
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_settles_task_left_pending_by_earlier_failure(
+    client, app_state, api_app
+):
+    repository, _, _, task = app_state
+    queue = api_app.state.job_queue
+    job = enqueue_generation_for_task(queue, task)
+    assert queue.request_cancel(job.job_id).status is JobStatus.CANCELLED
+    assert queue.get(job.job_id).domain_reconciled is False
+    assert repository.get_task(task.task_id).status is TaskStatus.QUEUED
+
+    response = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')
+
+    assert response.status_code == 200, response.text
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is TaskStatus.CANCELLED
+    assert stored.error == 'Cancelled by user'
+    assert queue.get(job.job_id).domain_reconciled is True
 
 
 @pytest.mark.asyncio

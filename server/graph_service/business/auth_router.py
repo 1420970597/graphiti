@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
@@ -20,9 +20,14 @@ from graph_service.business.identity import (
     LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
     LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
     LOGIN_AUDIT_OUTCOME_SUCCESS,
+    USERNAME_MAX_LENGTH,
+    USERNAME_MIN_LENGTH,
     BusinessAuditPersistenceError,
     BusinessUserStore,
+    validate_new_username,
+    validate_scope_assignment,
 )
+from graph_service.business.request_limits import request_limit_error
 from graph_service.config import get_settings
 
 router = APIRouter(prefix='/api/v1', tags=['authentication'])
@@ -40,22 +45,40 @@ class LoginResponse(BaseModel):
     expires_at: datetime
 
 
+def _validate_user_scope_input(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, list | tuple | set | frozenset):
+        try:
+            validate_scope_assignment(value, field_name=info.field_name or 'scope')
+        except ValueError as error:
+            raise request_limit_error(str(error)) from error
+    return value
+
+
+UserScopeAssignment = Annotated[set[str], BeforeValidator(_validate_user_scope_input)]
+
+
 class UserCreateRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    username: str = Field(min_length=3, max_length=64)
+    username: str = Field(min_length=USERNAME_MIN_LENGTH, max_length=USERNAME_MAX_LENGTH)
     password: str = Field(min_length=12, max_length=1024)
     roles: set[BusinessRole] = Field(min_length=1)
-    corpus_ids: set[str] | None = None
-    graph_scopes: set[str] | None = None
+    corpus_ids: UserScopeAssignment | None = None
+    graph_scopes: UserScopeAssignment | None = None
 
-    @field_validator('username')
+    @field_validator('username', mode='before')
     @classmethod
-    def normalize_username(cls, value: str) -> str:
-        normalized = value.strip()
-        if len(normalized) < 3:
-            raise ValueError('username must be at least 3 characters')
-        return normalized
+    def validate_username(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        if not USERNAME_MIN_LENGTH <= len(value) <= USERNAME_MAX_LENGTH:
+            raise request_limit_error(
+                f'username must be between {USERNAME_MIN_LENGTH} and {USERNAME_MAX_LENGTH} characters'
+            )
+        try:
+            return validate_new_username(value)
+        except ValueError as error:
+            raise request_limit_error(str(error)) from error
 
 
 class UserUpdateRequest(BaseModel):
@@ -63,8 +86,8 @@ class UserUpdateRequest(BaseModel):
 
     password: str | None = Field(default=None, min_length=12, max_length=1024)
     roles: set[BusinessRole] | None = Field(default=None, min_length=1)
-    corpus_ids: set[str] | None = None
-    graph_scopes: set[str] | None = None
+    corpus_ids: UserScopeAssignment | None = None
+    graph_scopes: UserScopeAssignment | None = None
     is_active: bool | None = None
 
 

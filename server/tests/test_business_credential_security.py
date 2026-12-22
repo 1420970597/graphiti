@@ -382,7 +382,10 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     queue = SQLiteJobQueue(':memory:')
-    repository = SimpleNamespace(get_task=lambda _task_id: None)
+    repository = SimpleNamespace(
+        get_task=lambda _task_id: None,
+        reconcile_generation_task=lambda *_args, **_kwargs: None,
+    )
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=cast(Any, repository),
@@ -422,7 +425,9 @@ async def test_worker_redacts_credentials_from_public_passthrough_errors(
     task_updates = []
     repository = SimpleNamespace(
         get_task=lambda received_task_id: task if received_task_id == task_id else None,
-        update_task=lambda *args: task_updates.append(args),
+        reconcile_generation_task=lambda received_task_id, **kwargs: task_updates.append(
+            (received_task_id, kwargs)
+        ),
     )
     worker = BusinessJobWorker(
         queue=queue,

@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.jobs import (
+    GENERATION_JOB_TYPE,
+    GENERATION_TASK_JOB_FILTER,
+    generation_resource_key,
+)
 from graph_service.business.models import (
     DatasetTask,
     ScenarioInstance,
@@ -37,6 +42,14 @@ SCENARIO_INSTANTIATION_COLUMNS = (
     'input_parameters',
     'overrides',
     'instantiation_diff',
+)
+GENERATION_OWNED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.QUESTION_GENERATION,
+        TaskStatus.THINK_GENERATION,
+        TaskStatus.ANSWER_GENERATION,
+    }
 )
 
 
@@ -1351,6 +1364,94 @@ class BusinessRepository:
         )
         self._connection.commit()
         return self.get_task(task_id)  # type: ignore[return-value]
+
+    def reconcile_generation_task(
+        self,
+        task_id: UUID,
+        *,
+        job_id: UUID,
+        task_status: TaskStatus,
+        progress: int | None = None,
+        error: str | None = None,
+        required_job_status: str | None = None,
+        required_job_attempt: int | None = None,
+    ) -> DatasetTask | None:
+        """Apply one generation job outcome to its task atomically.
+
+        Re-reads the task and the generation job history for ``task_id`` on this
+        repository's SQLite connection inside one ``BEGIN IMMEDIATE`` write
+        transaction. ``job_id`` must still be the newest job for the task, so a
+        stale terminal job cannot overwrite newer job progress or committed
+        ``review``/``completed`` output. ``required_job_status`` and
+        ``required_job_attempt`` fence retry-wait synchronization: when a newer
+        attempt of the same job has already been claimed, the stored status or
+        attempt no longer matches and the task is left untouched.
+
+        The queue connection and its mutex are never used here, so ownership is
+        checked without inverting the queue/repository lock order. State that
+        has left generation ownership is preserved and returned unchanged.
+        Unexpected database errors propagate so the caller can keep the job
+        unreconciled and retry.
+        """
+        if progress is not None and not 0 <= progress <= 100:
+            raise ValueError('progress must be between 0 and 100')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                if row is None:
+                    self._connection.commit()
+                    return None
+                task = self._task_from_row(row)
+                if task.status not in GENERATION_OWNED_TASK_STATUSES:
+                    self._connection.commit()
+                    return task
+                owning_job = self._connection.execute(
+                    'SELECT job_id, status, attempt FROM business_jobs '
+                    f'WHERE {GENERATION_TASK_JOB_FILTER} '
+                    'ORDER BY created_at DESC, job_id DESC LIMIT 1',
+                    (
+                        GENERATION_JOB_TYPE,
+                        generation_resource_key(str(task_id)),
+                        str(task_id),
+                    ),
+                ).fetchone()
+                if owning_job is None or owning_job['job_id'] != str(job_id):
+                    self._connection.commit()
+                    return task
+                if (
+                    required_job_status is not None and owning_job['status'] != required_job_status
+                ) or (
+                    required_job_attempt is not None
+                    and owning_job['attempt'] != required_job_attempt
+                ):
+                    self._connection.commit()
+                    return task
+                updated = self._connection.execute(
+                    'UPDATE dataset_tasks SET status = ?, progress = ?, error = ?, '
+                    'updated_at = ? WHERE task_id = ? AND status = ?',
+                    (
+                        task_status.value,
+                        task.progress if progress is None else progress,
+                        error,
+                        utc_now().isoformat(),
+                        str(task_id),
+                        task.status.value,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    self._connection.commit()
+                    return task
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                self._connection.commit()
+                return self._task_from_row(row) if row is not None else None
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     @staticmethod
     def _template_from_row(row: sqlite3.Row) -> ScenarioTemplate:

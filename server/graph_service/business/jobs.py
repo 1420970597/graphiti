@@ -27,6 +27,26 @@ MAX_IDEMPOTENCY_KEY_LENGTH = 200
 MAX_IDEMPOTENCY_ALIASES_PER_JOB = 8
 DOCUMENT_INGEST_JOB_TYPE = 'document_ingest'
 PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
+GENERATION_JOB_TYPE = 'dataset_generation'
+GENERATION_RESOURCE_KEY_PREFIX = 'dataset-generation:'
+# One predicate for every generation job of a task, shared by the queue and by
+# the repository's reconciliation transaction so both read the same history on
+# their own SQLite connection.
+GENERATION_TASK_JOB_FILTER = (
+    'job_type = ? AND resource_key = ? AND '
+    'CASE WHEN json_valid(payload) THEN CASE WHEN '
+    "json_type(payload, '$.task_id') = 'text' THEN "
+    "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END"
+)
+
+
+def generation_resource_key(task_id: str) -> str:
+    """Return the active-resource key shared by all jobs for one generation task."""
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError('task_id must be a non-empty string')
+    return f'{GENERATION_RESOURCE_KEY_PREFIX}{task_id}'
+
+
 QUEUE_CAPACITY_EXCEEDED_ERROR = 'job queue is at capacity; retry later'
 ACTOR_QUOTA_EXCEEDED_ERROR = 'active job limit reached for this account; retry later'
 ACTIVE_RESOURCE_OVERLAP_ERROR = 'requested work overlaps an active job for the same resource'
@@ -129,6 +149,17 @@ class Job(BaseModel):
     available_at: datetime
     created_at: datetime
     updated_at: datetime
+
+
+def generation_task_id(job: Job) -> UUID | None:
+    """Return the task UUID recorded on a generation job payload, if it is valid."""
+    task_id = job.payload.get('task_id')
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    try:
+        return UUID(task_id)
+    except ValueError:
+        return None
 
 
 class JobEvent(BaseModel):
@@ -476,7 +507,7 @@ class SQLiteJobQueue:
         task_id = payload.get('task_id') if isinstance(payload, dict) else None
         if not isinstance(task_id, str) or not task_id:
             return None
-        return f'dataset-generation:{task_id}'
+        return generation_resource_key(task_id)
 
     def _migrate_document_resource_keys(self) -> None:
         migration = 'resource_key_backfill_v2'
@@ -706,10 +737,10 @@ class SQLiteJobQueue:
                 f'idempotency_key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'
             )
         effective_resource_key = resource_key
-        if effective_resource_key is None and job_type == 'dataset_generation':
+        if effective_resource_key is None and job_type == GENERATION_JOB_TYPE:
             task_id = payload.get('task_id')
             if isinstance(task_id, str) and task_id:
-                effective_resource_key = f'dataset-generation:{task_id}'
+                effective_resource_key = generation_resource_key(task_id)
         if effective_resource_key is not None and (
             not isinstance(effective_resource_key, str)
             or not effective_resource_key
@@ -982,12 +1013,9 @@ class SQLiteJobQueue:
             return []
         with self._lock:
             rows = self._connection.execute(
-                'SELECT * FROM business_jobs WHERE job_type = ? AND resource_key = ? AND '
-                'CASE WHEN json_valid(payload) THEN CASE WHEN '
-                "json_type(payload, '$.task_id') = 'text' THEN "
-                "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END "
+                f'SELECT * FROM business_jobs WHERE {GENERATION_TASK_JOB_FILTER} '
                 'ORDER BY created_at, job_id',
-                ('dataset_generation', f'dataset-generation:{task_id}', task_id),
+                (GENERATION_JOB_TYPE, generation_resource_key(task_id), task_id),
             ).fetchall()
         jobs: list[Job] = []
         for row in rows:
@@ -1359,6 +1387,39 @@ class SQLiteJobQueue:
                     self._append_event(connection, updated, 'cancellation_requested', now=current)
             else:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+        return self.get(job_id)
+
+    def cancel_revoked_authorization(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        *,
+        error: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> Job:
+        """Cancel one claimed job whose actor authorization no longer holds.
+
+        The caller supplies fixed, sanitized text. The reason is a bounded
+        machine code persisted in the job event, never an account name or a
+        scope value. Existing payload, result and earlier events stay readable.
+        """
+        if not isinstance(error, str) or not error or len(error) > 1000:
+            raise ValueError('error must contain 1 to 1000 characters')
+        if not isinstance(reason, str) or not reason or len(reason) > 100:
+            raise ValueError('reason must contain 1 to 100 characters')
+        with self._transaction() as connection:
+            current = _iso(now or _utc_now())
+            row = self._require_lease(connection, job_id, lease_token, current)
+            self._set_terminal(
+                connection,
+                row,
+                JobStatus.CANCELLED,
+                'authorization_revoked',
+                error=error,
+                detail_json=_canonical_json({'reason': reason}),
+                now=current,
+            )
         return self.get(job_id)
 
     def complete(
