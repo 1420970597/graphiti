@@ -351,8 +351,11 @@ export function createJobSession({
       commit([])
     },
 
-    track(job, context = {}) {
-      const seq = nextSeq()
+    beginEnqueue() {
+      return nextSeq()
+    },
+
+    track(job, context = {}, seq = nextSeq()) {
       const current = find(job.job_id)
       const localContext = {}
       for (const [field, value] of Object.entries(context ?? {})) {
@@ -361,8 +364,7 @@ export function createJobSession({
         }
       }
       const candidate = withServerJobSeq({
-        ...mergeJobServerRecord(current ?? {}, job),
-        ...localContext,
+        ...mergeJobServerRecord({ ...current, ...localContext }, job),
         sessionTracked: true,
       }, seq)
       if (current && !shouldAcceptServerJob(current, candidate)) return current
@@ -383,10 +385,15 @@ export function createJobSession({
         hasGenerationResult: alreadyRestored,
         snapshotSeq,
       })
-      commit(reconciled.jobs)
+      // Jobs restored while active still need to refresh their documents or
+      // restore their generation result when they finish during this session.
+      const nextJobs = reconciled.jobs.map((job) => (
+        isActiveJob(job) && !job.sessionTracked ? { ...job, sessionTracked: true } : job
+      ))
+      commit(nextJobs)
       for (const job of reconciled.appliedJobs) dispatchTerminal(job)
       if (reconciled.generationJob) onGenerationJob(reconciled.generationJob)
-      return reconciled
+      return { ...reconciled, jobs: nextJobs }
     },
 
     beginPoll(jobId) {
@@ -449,10 +456,10 @@ export function createJobSession({
         next = { ...current, cancellationSaving: false, cancellationRequestSeq: null }
       }
       let applied = false
-      if (latest && typeof latest === 'object') {
-        const merged = mergeJobServerRecord(next, latest)
-        if (shouldAcceptServerJob(current, merged)) {
-          next = withServerJobSeq(merged, request.token)
+      if (latest?.job_id === request.jobId) {
+        const candidate = withServerJobSeq(mergeJobServerRecord(next, latest), request.token)
+        if (shouldAcceptServerJob(current, candidate)) {
+          next = candidate
           applied = true
         }
       }

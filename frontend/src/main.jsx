@@ -1374,8 +1374,7 @@ function AppContent({ sessionEpoch }) {
     if (!tokenPresent || !identity) return undefined
     let active = true
     const epoch = sessionEpoch.current
-    // The sequence is captured when the request is issued: any server response
-    // applied while this snapshot is in flight is newer than the snapshot.
+    // Request order breaks ties when job records have no distinct server time.
     const snapshotSeq = jobSession.beginList()
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
@@ -1875,8 +1874,8 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
-  function trackJob(job, context = {}) {
-    return jobSession.track(job, context)
+  function trackJob(job, context, requestSeq) {
+    return jobSession.track(job, context, requestSeq)
   }
 
   async function cancelJob(job) {
@@ -2773,9 +2772,10 @@ function AppContent({ sessionEpoch }) {
       for (let offset = 0; offset < orderedPages.length; offset += MAX_PAGE_ENRICHMENT_BATCH) {
         if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
         const batch = orderedPages.slice(offset, offset + MAX_PAGE_ENRICHMENT_BATCH)
+        const requestSeq = jobSession.beginEnqueue()
         const accepted = await documentsApi.enrichPages(documentId, batch)
         if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
-        trackJob(accepted, { page_numbers: batch })
+        trackJob(accepted, { page_numbers: batch }, requestSeq)
         lastAccepted = accepted
       }
       return lastAccepted
@@ -2804,13 +2804,14 @@ function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     setIngestSubmittingIds((current) => new Set(current).add(document.document_id))
     try {
+      const requestSeq = jobSession.beginEnqueue()
       const accepted = await documentsApi.ingest(
         document.document_id,
         allowUnresolved,
         makeIdempotencyKey(`ingest-${document.document_id}`),
       )
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      trackJob(accepted, { document_title: document.title || document.file_name })
+      trackJob(accepted, { document_title: document.title || document.file_name }, requestSeq)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       notify('danger', formatIngestionSubmitFailure(error))
@@ -2967,13 +2968,14 @@ function AppContent({ sessionEpoch }) {
       })
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
+      const requestSeq = jobSession.beginEnqueue()
       const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         ...generationRequest,
       }, makeIdempotencyKey(`generation-${task.task_id}`))
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      trackJob(accepted, { snapshot, graphScope })
+      trackJob(accepted, { snapshot, graphScope }, requestSeq)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationError(task

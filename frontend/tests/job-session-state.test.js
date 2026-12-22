@@ -696,7 +696,7 @@ test('unresolved-page ingest confirmation describes extracted-text coverage with
   )
   assert.ok(ingestIndex > cancelIndex, 'ingest request should follow confirmation handling')
   assert.match(block, /documentsApi\.ingest\(\s*document\.document_id,\s*allowUnresolved,/)
-  assert.match(block, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
+  assert.match(block, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}, requestSeq\)/)
   assert.doesNotMatch(
     block,
     /notify\([^)]*入图任务已排队|文档图谱入库任务已排队/,
@@ -1031,4 +1031,68 @@ test('local UI context is backfilled from the current record, not a request-time
   assert.deepEqual(merged.snapshot, { scenario_id: 'current' })
   assert.equal(merged.pollError, '')
   assert.equal(merged.updated_at, t(5))
+})
+
+test('in-flight jobs restored from the list receive terminal effects once', () => {
+  const ui = createUiFixture()
+  const running = activeJob({ job_type: 'dataset_generation', updated_at: t(1) })
+  ui.session.applyList([running], { snapshotSeq: ui.session.beginList() })
+  assert.equal(ui.terminal.length, 0)
+
+  const poll = ui.session.beginPoll(running.job_id)
+  const completed = {
+    ...running,
+    status: 'succeeded',
+    updated_at: t(2),
+    result: { task_id: 'task-restored', sample_ids: ['sample-restored'] },
+  }
+  ui.session.applyPollResponse(running.job_id, completed, poll.seq)
+  ui.session.applyList([completed], {
+    snapshotSeq: ui.session.beginList(),
+    hasGenerationResult: true,
+  })
+  assert.equal(ui.terminal.length, 1)
+  assert.equal(ui.generationResult.task_id, 'task-restored')
+})
+
+test('equal-time cancel responses cannot replace a later poll record', () => {
+  const ui = createUiFixture()
+  const running = activeJob({ progress: 10, updated_at: t(1) })
+  ui.session.track(running)
+  const cancel = ui.session.beginCancel(running.job_id)
+  const poll = ui.session.beginPoll(running.job_id)
+  ui.session.applyPollResponse(running.job_id, { ...running, progress: 80 }, poll.seq)
+
+  const outcome = ui.session.settleCancel(cancel, { latest: running })
+  assert.equal(outcome.applied, false)
+  assert.equal(ui.jobs()[0].progress, 80)
+  assert.equal(ui.jobs()[0].serverSeq, poll.seq)
+  assert.equal(ui.jobs()[0].cancellationSaving, false)
+})
+
+test('enqueue context only fills pages the server omitted', () => {
+  const ui = createUiFixture()
+  const running = activeJob({ job_type: 'document_page_enrichment' })
+  assert.deepEqual(
+    ui.session.track({ ...running, page_numbers: [2] }, { page_numbers: [1, 2] }).page_numbers,
+    [2],
+  )
+  assert.equal(
+    ui.session.track({ ...running, page_numbers: null }, { page_numbers: [1, 2] }).page_numbers,
+    null,
+  )
+  assert.deepEqual(ui.session.track(running, { page_numbers: [1, 2] }).page_numbers, [1, 2])
+})
+
+test('equal-time enqueue uses its request start order when it settles after a poll', () => {
+  const ui = createUiFixture()
+  const running = activeJob({ progress: 10, updated_at: t(1) })
+  ui.session.track(running)
+  const enqueueSeq = ui.session.beginEnqueue()
+  const poll = ui.session.beginPoll(running.job_id)
+  ui.session.applyPollResponse(running.job_id, { ...running, progress: 80 }, poll.seq)
+  ui.session.track(running, {}, enqueueSeq)
+
+  assert.equal(ui.jobs()[0].progress, 80)
+  assert.equal(ui.jobs()[0].serverSeq, poll.seq)
 })
