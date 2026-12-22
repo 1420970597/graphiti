@@ -125,6 +125,18 @@ queue and worker.
   `POST /api/v1/documents/{document_id}/chunk-preview` before graph ingestion starts to preview a proposed profile, then
   `PUT /api/v1/documents/{document_id}/chunk-profile` to apply it; parameter, strategy, or source changes and ingestion
   start invalidate previews.
+- **Overlap budget and boundary alignment:** the effective profile overlap target is capped at
+  `(chunk_max_characters - 1) // 3`, so a full core keeps at least twice as many new characters as repeated ones; section
+  prefixes, synthetic table headers, and short source fragments may reduce a chunk's measured
+  `overlap_characters` further. Chunk diagnostics and previews keep the configured `overlap_characters` target alongside
+  `effective_overlap_characters`, and the UI labels configured target, effective cap, measured range, and impact
+  separately. Saved profiles keep their configured values and remain readable and replayable. A saved result that
+  predates `effective_overlap_characters` does not get a newly derived cap: the UI shows only a recorded value, while a
+  fresh preview, report, or explicitly marked re-cut prediction may show the current rule's cap. Source splitting and
+  overlap truncation use the Unicode extended-grapheme-cluster rules (UAX #29) from the `regex` package, declared as a
+  direct dependency with the locked `>=2025.11.3,<2026` range (currently resolved to 2025.11.3), and prefer legal word
+  boundaries before clusters; when one word or cluster cannot fit the hard maximum, a deterministic code-point
+  fallback still preserves bounded non-empty chunks, exact source locators, and hashes.
 - **Ingestion snapshot and resubmission:** queueing `POST /api/v1/documents/{document_id}/ingest` pins
   `source_snapshot_sha256` (plus the embedding and extraction profiles). While the document remains `not_started`
   (queued but not yet claimed), changing a chunk profile or enriching pages is still allowed, but it invalidates that

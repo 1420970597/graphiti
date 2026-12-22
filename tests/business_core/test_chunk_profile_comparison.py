@@ -1477,3 +1477,34 @@ def test_analyze_chunk_strategy_reports_measured_diagnostics_without_source_text
     serialized = json.dumps(stats, sort_keys=True)
     assert marker not in serialized
     assert 'Short body.' not in serialized
+
+
+def test_compare_document_pages_high_overlap_reports_bounded_overlap_and_coverage() -> None:
+    text = ' '.join(f'word{index:02d}' for index in range(60))
+    report = comparison.compare_document_pages(
+        document_id=DOC_ID,
+        declared_page_count=1,
+        pages=[PageContent(document_id=DOC_ID, page_number=1, text=text)],
+        min_characters=0,
+        max_characters=256,
+        overlap_characters=200,
+        parser_version=PARSER_VERSION,
+        baseline_version=BASELINE_STRATEGY,
+        candidate_version=CANDIDATE_STRATEGY,
+    )
+
+    assert report['status'] == 'ok'
+    assert report['effective_block_count'] == 1
+    for role in ('baseline', 'candidate'):
+        stats = report['strategies'][role]
+        assert stats['chunk_count'] > 1
+        assert stats['coverage']['nonwhitespace_coverage_complete'] is True
+        assert stats['integrity']['total_anomalies'] == 0
+        assert stats['length']['exceeds_max_count'] == 0
+        assert stats['length']['max'] <= 256
+        assert stats['overlap']['exceeds_configured_count'] == 0
+        assert stats['overlap']['exceeds_half_core_count'] == 0
+        assert stats['overlap']['bound_violation_count'] == 0
+        assert 0 < stats['overlap']['max'] <= 85
+        assert stats['diagnostics']['overlap_characters'] == 200
+        assert stats['diagnostics']['effective_overlap_characters'] == 85

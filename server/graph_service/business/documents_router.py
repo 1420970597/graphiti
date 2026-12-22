@@ -36,11 +36,16 @@ from business_core.documents import (
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    effective_chunk_overlap,
     sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
 )
-from business_core.parsers import PyMuPdfPageParser
+from business_core.parsers import (
+    PDF_HEADER_PROBE_BYTES,
+    PyMuPdfPageParser,
+    has_pdf_header,
+)
 from fastapi import (
     APIRouter,
     Depends,
@@ -236,8 +241,8 @@ async def _stage_document_upload(
                 if byte_count > max_bytes:
                     raise HTTPException(status_code=413, detail=DOCUMENT_UPLOAD_LIMIT_DETAIL)
                 digest.update(chunk)
-                if len(header) < 5:
-                    header = (header + chunk)[:5]
+                if len(header) < PDF_HEADER_PROBE_BYTES:
+                    header = (header + chunk)[:PDF_HEADER_PROBE_BYTES]
                 await _await_owned_work(
                     run_in_threadpool(_write_staging_chunk, staging_file, chunk)
                 )
@@ -383,6 +388,7 @@ class ChunkProfilePreview(BaseModel):
     chunk_min_characters: int
     chunk_max_characters: int
     chunk_overlap_characters: int
+    effective_overlap_characters: int = Field(ge=0)
     chunking_strategy_version: str
     chunks: list[DocumentChunk]
     diagnostics: ChunkDiagnostics
@@ -601,7 +607,7 @@ async def register_document(
             text_encoding: str | None = None
             declared_page_count = 0
             if extension == '.pdf':
-                if not staged.header.startswith(b'%PDF-'):
+                if not has_pdf_header(staged.header):
                     raise HTTPException(
                         status_code=415, detail='file extension and PDF content do not match'
                     )
@@ -614,6 +620,10 @@ async def register_document(
                             document_id=document_id,
                         )
                     )
+                except MemoryError as error:
+                    raise HTTPException(
+                        status_code=503, detail='PDF parsing temporarily unavailable'
+                    ) from error
                 except RuntimeError as error:
                     raise HTTPException(
                         status_code=503,
@@ -871,6 +881,9 @@ async def preview_document_chunks(
         chunk_min_characters=request.chunk_min_characters,
         chunk_max_characters=request.chunk_max_characters,
         chunk_overlap_characters=request.chunk_overlap_characters,
+        effective_overlap_characters=effective_chunk_overlap(
+            request.chunk_overlap_characters, request.chunk_max_characters
+        ),
         chunking_strategy_version=resolved_strategy_version,
         chunks=chunks,
         diagnostics=diagnostics,

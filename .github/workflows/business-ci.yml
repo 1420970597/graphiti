@@ -99,3 +99,14 @@ jobs:
           persist-credentials: false
       - name: Validate Compose configs with synthetic values
         run: bash scripts/check_business_compose_config.sh
+
+  container-smoke:
+    name: Business container pins and Neo4j probe smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Smoke digest pins, healthcheck tools and Neo4j probe
+        run: bash scripts/check_business_container_smoke.sh
