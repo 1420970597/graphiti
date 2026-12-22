@@ -9,6 +9,7 @@ import pytest
 
 from business_core.documents import SourceLocator
 from business_core.graph_evaluation import (
+    MAX_GRAPH_GOLD_SET_BYTES,
     EntityPrediction,
     EvidenceLocator,
     GoldEntityAnnotation,
@@ -531,9 +532,126 @@ def test_zero_precision_recall_sum_has_undefined_f1() -> None:
     assert no_gold_items.metrics.relations.recall is None
     assert no_gold_items.metrics.entity_types is not None
     assert no_gold_items.metrics.entity_types.f1 is None
-    assert no_gold_items.classification_metrics_are_valid
+    assert not no_gold_items.classification_metrics_are_valid
+    assert serialized['classification_metric_status'] == 'not_evaluated_no_annotations'
+    assert serialized['retrieval_metric_status'] == 'not_evaluated_no_queries'
+
+
+def test_retrieval_only_gold_set_keeps_classification_metrics_explicitly_empty() -> None:
+    base = _reviewed_gold_set()
+    example = base.examples[0].model_copy(
+        update={
+            'annotation_completeness': 'exhaustive',
+            'entities': (),
+            'relations': (),
+            'retrieval_queries': (
+                GoldRetrievalQuery(
+                    query_id='query-only',
+                    query='Which relation is absent?',
+                    relevant_relation_ids=(),
+                    relevance_complete=True,
+                ),
+            ),
+        }
+    )
+    gold_set = base.model_copy(update={'examples': (example,)})
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={'example-a': GraphExamplePrediction()},
+        ranked_retrieval_ids={'query-only': []},
+    )
+
+    assert not report.classification_metrics_are_valid
+    assert report.retrieval_relevance_is_complete
+    serialized = graph_evaluation_report_to_dict(report)
+    assert serialized['classification_metric_status'] == 'not_evaluated_no_annotations'
+    assert serialized['retrieval_metric_status'] == 'complete'
+
+
+def test_exhaustive_negative_gold_set_with_false_positives_reports_valid_precision() -> None:
+    base = _reviewed_gold_set()
+    gold_set = base.model_copy(
+        update={
+            'examples': (
+                base.examples[0].model_copy(
+                    update={
+                        'annotation_completeness': 'exhaustive',
+                        'entities': (),
+                        'relations': (),
+                        'retrieval_queries': (),
+                    }
+                ),
+            )
+        }
+    )
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(EntityPrediction('False Entity', 'Unit'),),
+                relations=(RelationTriple('False Entity', 'supports', 'Other Entity'),),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert report.classification_metrics_are_valid
+    assert report.metrics.entities.true_positive == 0
+    assert report.metrics.entities.predicted == 1
+    assert report.metrics.entities.gold == 0
+    assert report.metrics.entities.precision == 0.0
+    assert report.metrics.entities.recall is None
+    assert report.metrics.entities.f1 is None
+    assert report.metrics.relations.true_positive == 0
+    assert report.metrics.relations.predicted == 1
+    assert report.metrics.relations.gold == 0
+    assert report.metrics.relations.precision == 0.0
+    assert report.metrics.relations.recall is None
+    assert report.metrics.relations.f1 is None
+    assert report.metrics.entity_types is not None
+    assert report.metrics.entity_types.extra == 1
+    assert report.metrics.entity_types.precision == 0.0
+    assert report.metrics.entity_types.recall is None
+    assert report.metrics.entity_types.f1 is None
+    serialized = graph_evaluation_report_to_dict(report)
     assert serialized['classification_metric_status'] == 'valid'
     assert serialized['retrieval_metric_status'] == 'not_evaluated_no_queries'
+
+
+def test_incomplete_negative_gold_set_with_false_positives_stays_diagnostic() -> None:
+    base = _reviewed_gold_set()
+    gold_set = base.model_copy(
+        update={
+            'examples': (
+                base.examples[0].model_copy(
+                    update={
+                        'annotation_completeness': 'targeted',
+                        'entities': (),
+                        'relations': (),
+                        'retrieval_queries': (),
+                    }
+                ),
+            )
+        }
+    )
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=('False Entity',),
+                relations=(RelationTriple('False Entity', 'supports', 'Other Entity'),),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert not report.classification_metrics_are_valid
+    assert report.metrics.entities.precision == 0.0
+    assert report.metrics.entities.recall is None
+    assert report.metrics.relations.precision == 0.0
+    assert report.metrics.relations.recall is None
+    serialized = graph_evaluation_report_to_dict(report)
+    assert serialized['classification_metric_status'] == 'diagnostic_only_incomplete_labels'
 
 
 def test_missed_gold_relation_remains_in_evidence_locator_denominator() -> None:
@@ -1767,6 +1885,122 @@ def test_gold_set_rejects_ambiguous_entity_aliases() -> None:
     values['examples'][0]['entities'][1]['aliases'] = ['Shared alias']
     with pytest.raises(ValueError, match='entity alias is ambiguous'):
         GraphGoldSet.model_validate(values)
+
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values['examples'][0]['entities'][0]['aliases'] = [' Shared alias ']
+    values['examples'][0]['entities'][1]['aliases'] = ['SHARED ALIAS']
+    with pytest.raises(ValueError, match='entity alias is ambiguous'):
+        GraphGoldSet.model_validate(values)
+
+
+def test_gold_set_alias_validation_preserves_canonical_precedence() -> None:
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values['examples'][0]['entities'][0]['aliases'] = ['  BETA  ']
+    with pytest.raises(ValueError, match='entity alias conflicts with a canonical name'):
+        GraphGoldSet.model_validate(values)
+
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values['examples'][0]['entities'][0]['aliases'] = ['  alpha  ']
+    validated = GraphGoldSet.model_validate(values)
+    assert validated.examples[0].entities[0].aliases == ('  alpha  ',)
+
+
+def test_gold_set_alias_validation_normalizes_linearly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import business_core.graph_evaluation as graph_evaluation
+
+    base = _reviewed_gold_set()
+    example = base.examples[0]
+    entity_count = 80
+    entities = tuple(
+        GoldEntityAnnotation(
+            entity_id=f'entity-{index}',
+            name=f'Entity {index}',
+            entity_type='Unit',
+            aliases=(f'Alias {index}', f'Alt {index}'),
+            evidence=(_locator(page_start=5, page_end=5),),
+        )
+        for index in range(entity_count)
+    )
+    gold_set = base.model_copy(
+        update={
+            'examples': (
+                example.model_copy(
+                    update={
+                        'entities': entities,
+                        'relations': (),
+                        'retrieval_queries': (),
+                    }
+                ),
+            )
+        }
+    )
+    payload = gold_set.model_dump(mode='json')
+    calls = 0
+    original_normalize = graph_evaluation.normalize_label
+
+    def counting_normalize(value: str) -> str:
+        nonlocal calls
+        calls += 1
+        return original_normalize(value)
+
+    monkeypatch.setattr(graph_evaluation, 'normalize_label', counting_normalize)
+    validated = GraphGoldSet.model_validate(payload)
+    alias_count = sum(len(entity.aliases) for entity in validated.examples[0].entities)
+    linear_budget = 4 * (entity_count + alias_count + len(validated.predicate_aliases))
+    assert calls <= linear_budget
+
+
+def test_load_graph_gold_set_rejects_oversized_file(tmp_path: Path) -> None:
+    path = tmp_path / 'oversized-gold-set.json'
+    with path.open('wb') as file:
+        file.truncate(MAX_GRAPH_GOLD_SET_BYTES + 1)
+    with pytest.raises(ValueError, match='size limit'):
+        load_graph_gold_set(path)
+
+
+def test_save_graph_gold_set_matches_byte_limit_before_creating_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    import business_core.graph_evaluation as graph_evaluation
+
+    gold_set = _reviewed_gold_set()
+    payload = (
+        json.dumps(
+            gold_set.model_dump(mode='json'),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + '\n'
+    ).encode('utf-8')
+    monkeypatch.setattr(graph_evaluation, 'MAX_GRAPH_GOLD_SET_BYTES', len(payload))
+
+    exact_path = tmp_path / 'exact-gold-set.json'
+    digest = save_graph_gold_set(exact_path, gold_set)
+    assert exact_path.read_bytes() == payload
+    assert load_graph_gold_set(exact_path) == gold_set
+    assert digest == graph_gold_set_sha256(gold_set)
+
+    monkeypatch.setattr(graph_evaluation, 'MAX_GRAPH_GOLD_SET_BYTES', len(payload) - 1)
+    with pytest.raises(ValueError, match='size limit'):
+        load_graph_gold_set(exact_path)
+
+    oversized_dir = tmp_path / 'oversized'
+    oversized_dir.mkdir()
+    oversized_path = oversized_dir / 'oversized-gold-set.json'
+
+    def forbidden_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        raise AssertionError('size-limited save must not create a temporary file')
+
+    monkeypatch.setattr(tempfile, 'mkstemp', forbidden_mkstemp)
+    with pytest.raises(ValueError, match='size limit'):
+        save_graph_gold_set(oversized_path, gold_set)
+    assert not oversized_path.exists()
+    assert list(oversized_dir.iterdir()) == []
 
 
 def test_gold_set_rejects_example_referencing_unknown_document() -> None:
