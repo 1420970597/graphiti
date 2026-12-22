@@ -2593,10 +2593,16 @@ async def test_cancelling_page_enrichment_job_does_not_change_ingest_status(
     document_id = uploaded.json()['document_id']
     queued = await client.post(f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={})
 
+    assert queued.status_code == 202, queued.text
+    queued_at = datetime.fromisoformat(queued.json()['updated_at'].replace('Z', '+00:00'))
     cancelled = await client.post(f'/api/v1/jobs/{queued.json()["job_id"]}/cancel')
 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
+    # The enqueue projection carries the server record version, and the cancel
+    # response never reports an older version than the record it replaced.
+    cancelled_at = datetime.fromisoformat(cancelled.json()['updated_at'].replace('Z', '+00:00'))
+    assert cancelled_at >= queued_at
     assert document_store.get(document_id).ingest_status == 'not_started'
 
 
@@ -2966,6 +2972,9 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(client, documen
     assert document_store.get(document_id).ingest_status == 'not_started'
     job = job_queue.get(queued.json()['job_id'])
     assert job.job_type == 'document_ingest'
+    assert (
+        datetime.fromisoformat(queued.json()['updated_at'].replace('Z', '+00:00')) == job.updated_at
+    )
     assert job.payload['corpus_id'] == 'public-books'
     assert job.payload['graph_extraction_profile'] == {
         'version': None,
@@ -2979,6 +2988,10 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(client, documen
 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
+    assert (
+        datetime.fromisoformat(cancelled.json()['updated_at'].replace('Z', '+00:00'))
+        >= job.updated_at
+    )
     assert document_store.get(document_id).ingest_status == 'failed'
 
 

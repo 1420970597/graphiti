@@ -30,6 +30,9 @@ from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti
 
 EXPORT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+BUSINESS_AUDIT_DEGRADED_HEADER = 'X-Business-Audit'
+BUSINESS_AUDIT_DEGRADED_VALUE = 'degraded'
+_SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
 logger = logging.getLogger(__name__)
 
 
@@ -95,6 +98,16 @@ app.include_router(source_policy_router)
 
 @app.middleware('http')
 async def audit_business_request(request: Request, call_next):
+    """Audit authenticated business requests after their handler has responded.
+
+    This request-level audit is not the transactional audit that protects a
+    domain write: handlers such as login, user/role management, exports and
+    graph corrections write their own audit inside the same transaction and
+    fail closed there. Once a handler has produced a response, replacing it
+    with a generic 503 would invite clients to retry an operation that may
+    already have committed, so non-safe methods keep the real response and
+    expose the audit degradation through a fixed header instead.
+    """
     response = await call_next(request)
     principal = getattr(request.state, 'business_principal', None)
     if principal is not None and request.url.path.startswith('/api/v1/'):
@@ -107,10 +120,17 @@ async def audit_business_request(request: Request, call_next):
                 status_code=response.status_code,
             )
         except Exception:
-            return JSONResponse(
-                content={'detail': 'business audit record could not be persisted'},
-                status_code=503,
+            logger.warning(
+                'business request audit could not be persisted (method=%s, status=%s)',
+                request.method,
+                response.status_code,
             )
+            if request.method in _SAFE_HTTP_METHODS:
+                return JSONResponse(
+                    content={'detail': 'business audit record could not be persisted'},
+                    status_code=503,
+                )
+            response.headers[BUSINESS_AUDIT_DEGRADED_HEADER] = BUSINESS_AUDIT_DEGRADED_VALUE
     return response
 
 
