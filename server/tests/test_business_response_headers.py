@@ -440,7 +440,7 @@ async def test_business_app_ordinary_audited_write_has_no_degraded_header(
     assert response.json()['username'] == 'synthetic-audited-writer'
     assert DEGRADED_AUDIT_HEADER not in response.headers
     rows = stack.repository._connection.execute(
-        "SELECT action, status_code FROM audit_events WHERE action IN "
+        'SELECT action, status_code FROM audit_events WHERE action IN '
         "('business_user_created', 'POST') ORDER BY event_id"
     ).fetchall()
     assert [(row['action'], row['status_code']) for row in rows] == [

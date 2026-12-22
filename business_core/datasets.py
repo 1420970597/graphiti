@@ -2493,6 +2493,39 @@ def _join_input(sample: DatasetSample) -> str:
 
 THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})
 
+# Explicit export metadata allowlist. Only keys that the generation, review,
+# preview, and reader workflows actually produce or consume leave the system in
+# an export artifact; everything else stays on the stored sample and the
+# ordinary business API. Evidence and provenance travel through their canonical
+# export fields rather than through this mapping.
+EXPORT_METADATA_KEYS = frozenset(
+    {
+        'answer_template_snapshot',
+        'answer_template_version',
+        'chosen_completion_id',
+        'coverage_goals',
+        'correction_document_ids',
+        'generated_at',
+        'graph_scope',
+        'preference_decided_at',
+        'preference_reason',
+        'preference_reviewer',
+        'preference_source',
+        'rejected_completion_id',
+        'scenario_evidence_version',
+        'stage_sources',
+        'stage_sources_version',
+        'teacher_scoring',
+        'think_template_snapshot',
+        'think_template_version',
+    }
+)
+
+# The think template snapshot is free-form template text. It is trace metadata
+# for a stage that an omit-think export does not run, so it is redacted from the
+# export while the stored sample keeps it for audit and the business API.
+OMITTED_THINK_EXPORT_METADATA_KEYS = frozenset({'think_template_snapshot'})
+
 
 def _scrub_think_metadata(value: Any) -> Any:
     if isinstance(value, Mapping):
@@ -2551,19 +2584,35 @@ def _reject_exported_think_markers(
             )
 
 
+def _export_sample_metadata(sample: DatasetSample, *, include_think: bool) -> dict[str, Any]:
+    """Return the allowlisted subset of stored sample metadata for one export.
+
+    The stored metadata is never modified: this filter only shapes the artifact.
+    Omission exports additionally scrub explicit think keys and redact the
+    free-form think template snapshot, which belongs to a stage they do not run.
+    """
+
+    metadata = {key: value for key, value in sample.metadata.items() if key in EXPORT_METADATA_KEYS}
+    if include_think:
+        return metadata
+    scrubbed = _scrub_think_metadata(metadata)
+    for key in OMITTED_THINK_EXPORT_METADATA_KEYS:
+        scrubbed.pop(key, None)
+    return scrubbed
+
+
 def _metadata(
     sample: DatasetSample, schema_version: str, *, include_think: bool = True
 ) -> dict[str, Any]:
     """Assemble canonical sample metadata.
 
-    Omission exports scrub explicit think keys here. The canonical writers scan
-    the fully assembled row afterwards because this function cannot see fields
-    the DPO and GRPO writers add later.
+    Only the documented export metadata allowlist is carried over from the
+    stored sample. Omission exports scrub explicit think keys here. The
+    canonical writers scan the fully assembled row afterwards because this
+    function cannot see fields the DPO and GRPO writers add later.
     """
 
-    base_metadata: dict[str, Any] = (
-        {**sample.metadata} if include_think else _scrub_think_metadata(sample.metadata)
-    )
+    base_metadata = _export_sample_metadata(sample, include_think=include_think)
     base_metadata.update(
         {
             'sample_id': sample.sample_id,

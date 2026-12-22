@@ -6,7 +6,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -1525,7 +1525,7 @@ class GenerationService:
                         'coverage_goals': request.coverage_goals,
                         'graph_scope': scope,
                         'generated_at': utc_now().isoformat(),
-                        'scenario_evidence_version': 'snapshot-fields.v1',
+                        'scenario_evidence_version': SCENARIO_EVIDENCE_VERSION,
                         'stage_sources_version': STAGE_SOURCES_VERSION,
                         'stage_sources': stage_sources,
                         'answer_template_snapshot': request.answer_template,
@@ -2028,38 +2028,228 @@ async def score_candidates(
     )
 
 
+SCENARIO_FIELD_MAX_DEPTH = 64
+SCENARIO_FIELD_MAX_PATH_LENGTH = 500
+SCENARIO_FIELD_EXCERPT_LIMIT = 2_000
+SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK = '…[truncated]'
+SCENARIO_EVIDENCE_VERSION_V1 = 'snapshot-fields.v1'
+SCENARIO_EVIDENCE_VERSION_V2 = 'snapshot-fields.v2'
+SCENARIO_EVIDENCE_VERSION = SCENARIO_EVIDENCE_VERSION_V2
+SCENARIO_EVIDENCE_VERSIONS = frozenset({SCENARIO_EVIDENCE_VERSION_V1, SCENARIO_EVIDENCE_VERSION_V2})
+# '#' is the JSON Pointer URI fragment of the empty pointer, so it names the
+# root value unambiguously. A child whose key is empty is '/', never '#'.
+SCENARIO_ROOT_FIELD_PATH = '#'
+_EXACT_JSON_STRING_CHUNK = 4_096
+
+
+def _iter_exact_json_string(value: str) -> Iterator[str]:
+    """Yield one JSON string literal exactly as ``json.dumps`` would, in bounded pieces.
+
+    Escaping is context-free per character, so encoding fixed-size chunks and
+    concatenating them is byte-identical to encoding the whole string while a
+    caller that stops early never materializes the full literal.
+    """
+
+    yield '"'
+    for start in range(0, len(value), _EXACT_JSON_STRING_CHUNK):
+        chunk = value[start : start + _EXACT_JSON_STRING_CHUNK]
+        yield json.dumps(chunk, ensure_ascii=False)[1:-1]
+    yield '"'
+
+
+def _iter_bounded_json_string(value: str) -> Iterator[str]:
+    yield json.dumps(value[:SCENARIO_FIELD_EXCERPT_LIMIT], ensure_ascii=False)
+
+
+def _iter_json_text(
+    value: Any, *, encode_string: Callable[[str], Iterator[str]] = _iter_exact_json_string
+) -> Iterator[str]:
+    """Yield ``json.dumps(value, ensure_ascii=False)`` text piece by piece.
+
+    The walk is an explicit stack machine: container children are pulled one at
+    a time and strings are handed to ``encode_string``, so a consumer that stops
+    early never materializes the full serialization of an arbitrarily large
+    value and never recurses on nesting depth.
+    """
+
+    # Frames are ('raw', text), ('key', key), ('value', item),
+    # ('dict_items', iterator, is_first) or ('list_items', iterator, is_first).
+    stack: list[tuple[Any, ...]] = [('value', value)]
+    while stack:
+        frame = stack.pop()
+        kind = frame[0]
+        if kind == 'raw':
+            yield frame[1]
+        elif kind == 'key':
+            yield from encode_string(str(frame[1]))
+        elif kind == 'value':
+            item = frame[1]
+            if isinstance(item, dict):
+                if not item:
+                    yield '{}'
+                    continue
+                yield '{'
+                stack.append(('raw', '}'))
+                stack.append(
+                    (
+                        'dict_items',
+                        iter(sorted(item.items(), key=lambda entry: str(entry[0]))),
+                        True,
+                    )
+                )
+            elif isinstance(item, (list, tuple)):
+                if not item:
+                    yield '[]'
+                    continue
+                yield '['
+                stack.append(('raw', ']'))
+                stack.append(('list_items', iter(item), True))
+            elif isinstance(item, str):
+                yield from encode_string(item)
+            else:
+                yield json.dumps(item, ensure_ascii=False)
+        elif kind == 'dict_items':
+            iterator, is_first = frame[1], frame[2]
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                continue
+            if not is_first:
+                yield ', '
+            stack.append(('dict_items', iterator, False))
+            stack.append(('value', child))
+            stack.append(('raw', ': '))
+            stack.append(('key', key))
+        else:
+            iterator, is_first = frame[1], frame[2]
+            try:
+                item = next(iterator)
+            except StopIteration:
+                continue
+            if not is_first:
+                yield ', '
+            stack.append(('list_items', iterator, False))
+            stack.append(('value', item))
+
+
+def _bounded_scenario_excerpt(value: Any) -> str:
+    """Serialize a scenario value up to the excerpt limit with a truncation mark."""
+
+    limit = SCENARIO_FIELD_EXCERPT_LIMIT
+    marker = SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK
+    pieces: list[str] = []
+    size = 0
+    for piece in _iter_json_text(value, encode_string=_iter_bounded_json_string):
+        remaining = limit - size
+        if len(piece) > remaining:
+            pieces.append(piece[:remaining])
+            return ''.join(pieces)[: limit - len(marker)] + marker
+        pieces.append(piece)
+        size += len(piece)
+    return ''.join(pieces)
+
+
+def scenario_field_source_id(snapshot: ScenarioSnapshot, field_path: str) -> str:
+    """Return the stable identity of one scenario-field reference."""
+
+    return (
+        f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
+        f'{_content_digest(field_path)}'
+    )
+
+
 def scenario_field_evidence(snapshot: ScenarioSnapshot) -> list[EvidenceRef]:
-    """Return stable, exact references for every value supplied from a scenario snapshot."""
+    """Return stable, exact references for every value supplied from a scenario snapshot.
+
+    This is the ``snapshot-fields.v2`` writer. Traversal is iterative depth-first
+    in sorted key order, so nested input cannot exhaust the Python stack. It
+    stops descending at ``SCENARIO_FIELD_MAX_DEPTH`` or when a child field path
+    would exceed the EvidenceRef path bound; the remaining subtree is then
+    represented by one reference at the deepest exact path with a bounded,
+    marked excerpt. Values that fit the excerpt limit serialize exactly as
+    before. The root value is identified by ``SCENARIO_ROOT_FIELD_PATH`` ('#'),
+    which is distinct from the '/' path of a child with an empty key.
+    """
+
     references: list[EvidenceRef] = []
+    pending: list[tuple[Any, str, int]] = [(snapshot.data, '', 0)]
+    while pending:
+        value, path, depth = pending.pop()
+        if isinstance(value, dict) and value and depth < SCENARIO_FIELD_MAX_DEPTH:
+            children = sorted(value.items(), key=lambda item: str(item[0]))
+            child_paths = [
+                (child, f'{path}/{str(key).replace("~", "~0").replace("/", "~1")}')
+                for key, child in children
+            ]
+            if all(
+                len(child_path) <= SCENARIO_FIELD_MAX_PATH_LENGTH for _, child_path in child_paths
+            ):
+                for child, child_path in reversed(child_paths):
+                    pending.append((child, child_path, depth + 1))
+                continue
+        elif isinstance(value, list) and value and depth < SCENARIO_FIELD_MAX_DEPTH:
+            last_path = f'{path}/{len(value) - 1}'
+            if len(last_path) <= SCENARIO_FIELD_MAX_PATH_LENGTH:
+                for index in range(len(value) - 1, -1, -1):
+                    pending.append((value[index], f'{path}/{index}', depth + 1))
+                continue
 
-    def visit(value: Any, path: str) -> None:
-        if isinstance(value, dict) and value:
-            for key, child in sorted(value.items(), key=lambda item: str(item[0])):
-                escaped_key = str(key).replace('~', '~0').replace('/', '~1')
-                visit(child, f'{path}/{escaped_key}')
-            return
-        if isinstance(value, list) and value:
-            for index, child in enumerate(value):
-                visit(child, f'{path}/{index}')
-            return
-
-        field_path = path or '/'
-        if len(field_path) > 500:
-            raise ValueError('scenario snapshot contains a field path exceeding 500 characters')
+        field_path = path or SCENARIO_ROOT_FIELD_PATH
         references.append(
             EvidenceRef(
                 kind='scenario_field',
-                source_id=(
-                    f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
-                    f'{_content_digest(field_path)}'
-                ),
+                source_id=scenario_field_source_id(snapshot, field_path),
                 field_path=field_path,
-                excerpt=json.dumps(value, ensure_ascii=False, sort_keys=True),
+                excerpt=_bounded_scenario_excerpt(value),
             )
         )
-
-    visit(snapshot.data, '')
     return references
+
+
+def iter_legacy_scenario_field_values(data: Any) -> Iterator[tuple[str, Any]]:
+    """Yield ``(field_path, value)`` exactly as the original ``snapshot-fields.v1`` writer.
+
+    The root value is '/', every other path is the escaped JSON Pointer built by
+    the original recursive walk, and a path longer than the evidence bound raises
+    ``ValueError`` just as v1 did. Traversal is iterative so deep input cannot
+    exhaust the stack; the caller turns the error into a validation failure
+    instead of letting it escape.
+    """
+
+    pending: list[tuple[Any, str]] = [(data, '')]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, dict) and value:
+            children = sorted(value.items(), key=lambda item: str(item[0]))
+            for key, child in reversed(children):
+                escaped = str(key).replace('~', '~0').replace('/', '~1')
+                pending.append((child, f'{path}/{escaped}'))
+            continue
+        if isinstance(value, list) and value:
+            for index in range(len(value) - 1, -1, -1):
+                pending.append((value[index], f'{path}/{index}'))
+            continue
+        field_path = path or '/'
+        if len(field_path) > SCENARIO_FIELD_MAX_PATH_LENGTH:
+            raise ValueError('scenario snapshot contains a field path exceeding 500 characters')
+        yield field_path, value
+
+
+def scenario_field_excerpt_matches(value: Any, excerpt: str) -> bool:
+    """Compare a stored v1 excerpt with the exact serialization, bounded by its length.
+
+    The exact text is streamed and matched against the stored excerpt, stopping
+    as soon as the two differ or the stored excerpt would be exceeded, so a
+    mismatching huge value is never fully materialized.
+    """
+
+    size = 0
+    limit = len(excerpt)
+    for piece in _iter_json_text(value):
+        if size + len(piece) > limit or not excerpt.startswith(piece, size):
+            return False
+        size += len(piece)
+    return size == limit
 
 
 def _scoring_prompt(sample: DatasetSample, rubric: Rubric, candidate: ScoringCandidateInput) -> str:

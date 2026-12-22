@@ -91,8 +91,14 @@ registration completed on the server.
   `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
   Alpaca/ShareGPT/GRPO/DPO exports plus LLaMA-Factory SFT/DPO ZIP packages (`llamafactory.sft.zip.v2`,
   `llamafactory.dpo.zip.v2`). LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
-  documented custom-dataset column mappings; each JSONL record keeps the full trace metadata in a `metadata_json`
-  string column that is not a training field and is absent after official preprocessing. Project readers still
+  documented custom-dataset column mappings; each JSONL record keeps the documented export metadata allowlist in a
+  `metadata_json` string column that is not a training field and is absent after official preprocessing. Stored
+  samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think
+  export also drops the free-form think template snapshot. New scenario-field evidence is written as
+  `snapshot-fields.v2` with excerpts bounded to 2,000 characters and a truncation mark, the root value
+  identified by `#` (an empty-key child stays `/`), and deep or over-long scenario paths collapsed to one
+  reference at the deepest exact path. Historical `snapshot-fields.v1` and unmarked samples keep their
+  original exact, unbounded references and remain readable and exportable. Project readers still
   accept legacy `data.json` packages. In an isolated offline container with synthetic fixtures, LLaMA-Factory 0.9.5
   officially read and tokenized all four v2 cases (SFT/DPO with think on/off) through `get_dataset_list`,
   `_get_merged_dataset`, and `get_dataset`; v1 `data.json` with heterogeneous same-key metadata failed official
