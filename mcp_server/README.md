@@ -105,7 +105,7 @@ uv sync --extra providers
 
 ## Configuration
 
-The server can be configured using a `config.yaml` file, environment variables, or command-line arguments (in order of precedence).
+The server can be configured using a `config.yaml` file, environment variables, or command-line arguments (in order of precedence). The configuration file is selected by explicit `--config`, then a non-empty `CONFIG_PATH` environment variable, then the module-relative default `config/config.yaml` in the `mcp_server` directory (even when launched from another working directory).
 
 ### Default Configuration
 
@@ -251,6 +251,7 @@ The MCP server automatically uses these entity types during episode ingestion to
 
 The config files support `${VAR_NAME}` and `${VAR_NAME:default}` expansion. Set these variables for the providers and databases that you use.
 
+- `CONFIG_PATH`: Sets the path to the YAML configuration file. An explicit `--config` argument takes precedence; if both are unset or empty, `config/config.yaml` relative to the `mcp_server` directory is used.
 - `NEO4J_URI`: Sets the Neo4j connection URI.
 - `NEO4J_USER`: Sets the Neo4j username.
 - `NEO4J_PASSWORD`: Sets the Neo4j password.
@@ -351,7 +352,7 @@ uv run main.py --config config/config-docker-falkordb.yaml
 
 ### Available Command-Line Arguments
 
-- `--config`: Load configuration from a YAML file.
+- `--config`: Load configuration from a YAML file (overrides `CONFIG_PATH`; defaults to `CONFIG_PATH` or `config/config.yaml`).
 - `--transport`: Select `http` or `stdio`.
 - `--host`: Set the server host.
 - `--port`: Set the server port.
