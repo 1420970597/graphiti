@@ -37,6 +37,7 @@ PURE_BUSINESS_MODULES = (
     'graph_corrections',
     'graph_extraction_profiles',
     'graph_ingestion',
+    'ingestion_diagnostics',
     'graph_resolution',
     'graph_review',
     'provenance',

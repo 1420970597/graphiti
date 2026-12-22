@@ -44,7 +44,9 @@ def _make_worker(tmp_path, monkeypatch, graph, inside_ingest):
         settings=SimpleNamespace(business_worker_concurrency=1),
         worker_id='worker-test',
     )
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
 
     async def ingest_document_work(document_id, document_store, graphiti, **kwargs):
         assert document_id == 'doc-1'

@@ -1392,3 +1392,88 @@ def test_cli_restores_streams_when_comparison_raises(
     assert exit_code == 2
     assert captured.out == ''
     assert captured.err == 'compare_chunk_profiles: RuntimeError\n'
+
+
+def test_analyze_chunk_strategy_reports_measured_diagnostics_without_source_text() -> None:
+    marker = 'SECRET_HEADING_MATERIAL'
+    blocks = [
+        _block(
+            marker,
+            block_type='heading',
+            locator_kind='heading',
+            sequence=0,
+            section_path=(marker,),
+        ),
+        _block('Short body.', sequence=1, section_path=('Section',)),
+        _block(
+            'H | V',
+            block_type='table_row',
+            locator_kind='table_row',
+            sequence=2,
+            section_path=('Section',),
+            table_index=0,
+            row_index=0,
+        ),
+        _block(
+            'A | B',
+            block_type='table_row',
+            locator_kind='table_row',
+            sequence=3,
+            section_path=('Section',),
+            table_index=0,
+            row_index=1,
+        ),
+    ]
+    scope = CorpusScope(
+        corpus_id=comparison.DEFAULT_CORPUS_ID,
+        group_id=comparison.DEFAULT_GROUP_ID,
+        display_name='test',
+    )
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=PARSER_VERSION,
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=50,
+    )
+    stats = _analyze(
+        blocks,
+        chunks,
+        min_characters=50,
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    diagnostics = stats['diagnostics']
+    assert diagnostics['min_characters'] == 50
+    assert diagnostics['max_characters'] == 256
+    assert diagnostics['overlap_characters'] == 0
+    assert diagnostics['chunk_count'] == len(chunks) == stats['chunk_count']
+    assert diagnostics['below_min_chunk_count'] == len(diagnostics['below_min_chunks'])
+    assert diagnostics['below_min_chunk_count'] == stats['length']['below_min_count'] > 0
+    chunks_by_sequence = {chunk.sequence: chunk for chunk in chunks}
+    for item in diagnostics['below_min_chunks']:
+        chunk = chunks_by_sequence[item['sequence']]
+        assert item['length'] == len(chunk.text) < 50
+        assert item['overlap_characters'] == chunk.overlap_characters
+        assert item['reason'] == 'structure_boundary'
+    assert diagnostics['dropped_header_only_block_count'] == 1
+    assert diagnostics['dropped_header_only_blocks'] == [
+        {
+            'document_id': DOC_ID,
+            'sequence': 0,
+            'block_start': 0,
+            'block_end': 0,
+            'kind': 'heading',
+            'char_start': 0,
+            'char_end': len(marker),
+            'page_start': 1,
+            'page_end': 1,
+            'length': len(marker),
+            'reason': 'no_adjacent_content',
+        }
+    ]
+    serialized = json.dumps(stats, sort_keys=True)
+    assert marker not in serialized
+    assert 'Short body.' not in serialized

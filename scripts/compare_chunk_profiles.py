@@ -29,6 +29,7 @@ from business_core.documents import (
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
+    build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_source_blocks,
     sha256_bytes,
@@ -370,6 +371,13 @@ def analyze_chunk_strategy(
             )
 
     target_count = len(target_blocks)
+    diagnostics = build_chunk_diagnostics(
+        source_blocks,
+        list(chunks),
+        min_characters=min_characters,
+        max_characters=max_characters,
+        overlap_characters=overlap_characters,
+    )
     return {
         'chunking_strategy_version': strategy_version,
         'returned_strategy_versions': sorted(returned_versions),
@@ -389,6 +397,7 @@ def analyze_chunk_strategy(
             'bound_violation_count': overlap_bound_violations,
         },
         'boundary_punctuation': _boundary_punctuation_stats(chunks),
+        'diagnostics': diagnostics.model_dump(mode='json'),
         'integrity': {
             **counters,
             'total_anomalies': sum(counters.values()),

@@ -11,7 +11,7 @@
 - **身份与权限**：[auth.py](../server/graph_service/business/auth.py)、`auth_router.py`、`identity.py` 管理用户、角色、语料/图谱范围、可撤销 bearer 会话和登录限流。`get_business_principal` 按请求读取角色范围，各路由调用 `require_roles`、`require_corpus_scope`、`require_graph_scope`，无中央授权模块。`audit_repository` 复用时共用仓储连接写审计。
 - **文档解析与存储**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、`document_integrity.py`、`page_enrichment.py` 及 `business_core` 文档模块提供登记、解析、分块预览/应用、页面图像、单页增强和入图路由。`enrich_document_pages_work`、`ingest_document_work` 仍在 `documents_router.py`。`business_core` 提供无服务端依赖的解析、分块、来源定位与完整性契约。
 - **模型供应商绑定**：`provider_config.py` 为队列页增强与单轮生成任务校验并规范化绝对 HTTP/HTTPS 有效非敏感 provider 目标（含默认 base URL 解析；拒绝 userinfo、query/fragment、非法主机/端口、内部空白与控制字符，保留显式 scheme、路径与端口）、模型 ID 与 SHA-256 配置指纹；不存储或哈希密钥。非法当前配置在路由入队前返回固定脱敏 503；队列为页增强/生成任务保留等价升级前原始有效载荷的内部请求身份以兼容幂等键与活动资源重放，持久载荷仍为规范化绑定与指纹且不影响其他任务类型。同目标密钥轮换允许，漂移、非法当前/旧配置或不可验证状态在构造模型/图客户端前以固定脱敏原因非重试失败。
-- **图谱构建与检索**：[graph_router.py](../server/graph_service/business/graph_router.py)、`graph_ingestion.py`、`graph_resolution.py`、`graph_corrections.py`、`graph_extraction_profiles.py`、`graph_review.py`、`provenance.py`、`retrieval.py`、`embedding.py` 经 [zep_graphiti.py](../server/graph_service/zep_graphiti.py) 适配 Graphiti/Neo4j，提供搜索、来源核对、抽取配置版本、入图恢复、端点修订、关系复核、检索与嵌入。`provenance.py` 对 episode 元数据与持久化证据核对 `author`/`source_url`/`authorization_note`/`usage_note`：完全缺少声明键的旧 episode 保持历史兼容并取登记文档声明；一旦记录任一声明键，四个字段须与登记文档精确一致（缺失字段仅在登记值为空时接受），非法或冲突值拒绝且不回写元数据。旧持久化证据缺少声明字段时按空默认值比对，仅登记声明也为空时接受；校验不回溯、不回填。
+- **图谱构建与检索**：[graph_router.py](../server/graph_service/business/graph_router.py)、`graph_ingestion.py`、`graph_resolution.py`、`graph_corrections.py`、`graph_extraction_profiles.py`、`graph_review.py`、`provenance.py`、`ingestion_diagnostics.py`、`retrieval.py`、`embedding.py` 经 [zep_graphiti.py](../server/graph_service/zep_graphiti.py) 适配 Graphiti/Neo4j，提供搜索、来源核对、抽取配置版本、入图恢复、失败诊断与重试分类、端点修订、关系复核、检索与嵌入。`provenance.py` 对 episode 元数据与持久化证据核对 `author`/`source_url`/`authorization_note`/`usage_note`：完全缺少声明键的旧 episode 保持历史兼容并取登记文档声明；一旦记录任一声明键，四个字段须与登记文档精确一致（缺失字段仅在登记值为空时接受），非法或冲突值拒绝且不回写元数据。旧持久化证据缺少声明字段时按空默认值比对，仅登记声明也为空时接受；校验不回溯、不回填。
 - **场景、生成与审核**：[router.py](../server/graph_service/business/router.py)、`repository.py`、`models.py`、`generation.py`、[generation_router.py](../server/graph_service/business/generation_router.py) 提供模板草稿/版本/审核/发布/停用/差异、显式实例化/不可变快照、数据集任务、生成/覆盖报告/教师评分/样本状态机。审核评分集中在上述生成模块和仓储。
 - **导出与来源治理**：[exports.py](../server/graph_service/business/exports.py)、[source_policy.py](../server/graph_service/business/source_policy.py) 提供导出 manifest、归档 BLOB、到期/撤销清理和下载，`source_policy.py` 同时含 HTTP 路由和领域辅助。
 - **任务队列、审计与运维**：[jobs.py](../server/graph_service/business/jobs.py)、[jobs_router.py](../server/graph_service/business/jobs_router.py)、[business_app.py](../server/graph_service/business_app.py) 提供 SQLite 任务队列（幂等键、资源互斥、认领、租约续期/回收、进度、取消、重试、终态）、`/api/v1/jobs` 查询/取消、追加式哈希链 `audit_events` 及禁止更新/删除触发器。`business_app.py` 是组合根，负责启动初始化、来源策略表初始化、导出过期清理和认证请求审计中间件。
@@ -21,7 +21,7 @@
 ### 2.1 依赖方向（当前）
 
 - `business_core` 以标准库、Pydantic 和自身模块为基础，并按需延迟导入 `pymupdf`/`pypdf` 解析 PDF、`pyarrow` 读写 Parquet；旧 DOC 经 `subprocess` 调用外部 `antiword`。它不导入 `server`、`graph_service`、`graphiti_core` 或 `fastapi`。`graphiti_core` 不反向引用 `business_core`、`graph_service` 或 `server`，业务侧经 `zep_graphiti` 和图谱模块调用它。AST 回归只限定 Python 导入方向，不覆盖上述可选库或外部 `antiword` 依赖。
-- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`identity`、`exports`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放而不改变其他任务类型哈希。
+- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`identity`、`exports`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放而不改变其他任务类型哈希。
 - HTTP router/适配层（`auth_router`、`documents_router`、`generation_router`、`graph_router`、`jobs_router`、`router` 和混合的 `source_policy`）依赖认证、领域服务、仓储、配置和 Graphiti 适配器，由 `business_app.py` 装配。业务模块没有消息总线，队列事件表即持久事件流，任务进度经 `/api/v1` 查询，不依赖浏览器长连接。
 
 ### 2.2 当前例外与非隔离事实
@@ -78,7 +78,7 @@
 
 `JobResponse` 不返回内部字段 `payload`、`request_hash`、`attempt`、`max_attempts`、`domain_reconciled`、`idempotency_key`、`resource_key`、`lease_owner`、`lease_token`、`lease_expires_at`、`available_at`、`created_at`、`updated_at`。`result` 和公开错误 `error` 会返回，模型未设置 `additionalProperties: false`，由 `response_model` 只序列化声明字段。
 
-`JobEvent` 字段固定为 `event_id`、`job_id`、`event_type`、`status`（`JobStatus` 枚举）、`stage`（可空）、`progress`（0–100）、`attempt`（≥0）、`detail`（可空对象）和 `occurred_at`（日期时间）。模型设置 `extra='forbid'`，OpenAPI 为 `additionalProperties: false`。`detail` 是 worker 写入的阶段/进度诊断（如已完成分块、页或样本计数），不是内部 payload 通道。API 不返回任务队列行的 payload、租约和幂等字段。
+`JobEvent` 字段固定为 `event_id`、`job_id`、`event_type`、`status`（`JobStatus` 枚举）、`stage`（可空）、`progress`（0–100）、`attempt`（≥0）、`detail`（可空对象）和 `occurred_at`（日期时间）。模型设置 `extra='forbid'`，OpenAPI 为 `additionalProperties: false`。`detail` 是 worker 写入的阶段/进度诊断（如已完成分块、页或样本计数；入图失败/重试事件可带 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`、`document_id`、`chunk_id`、`page_start`、`page_end`），不是内部 payload 通道。文档 API 响应新增可选 `ingest_diagnostic`（固定脱敏模型：`code`、`stage`、`retryable`、`summary`、`guidance`、可空 `document_id`/`chunk_id`/`page_start`/`page_end`），持久化于文档 payload，旧记录默认 `null`。API 不返回任务队列行的 payload、租约和幂等字段。
 
 ### 4.3 状态、事件、阶段与取消
 
@@ -110,7 +110,15 @@
 - 成功作业返回 failed 结果时恢复“最近生成结果”，toast 提示“未生成样本：请查看覆盖报告和停止原因”，标题状态显示“处理失败”，并在覆盖详情前显示“未生成样本原因：<中文停止原因>”；未知停止原因原样回退，缺失字段显示“不可用”而非 0。
 - 指标区分“有效候选数”（各覆盖目标 `generated_question_count` 之和，不是关系单元数）、“二次检索证据”（`retrieved_evidence_count`，只统计逐问题答案生成的二次检索，不含目标初检）和“已入库样本”（`sample_ids` 长度；旧结果缺该字段时才回退 `question_count`）；另列近重复过滤、无证据问题与场景快照。覆盖详情显示“X / Y 个关系单元，Z 个未覆盖”、停止原因、未覆盖配置目标、未覆盖关系单元（失败时无事实标签，只显示单元 ID）和逐目标覆盖表。
 
-### 4.5 HTTP 错误、OpenAPI 与版本演进
+### 4.5 文档入图失败诊断与重试分类
+
+入图异常在来源处分类并携带 `IngestionDiagnostic`，worker 仅对该显式诊断使用来源给出的是否可重试结论，不改变其他任务类型的通用重试规则。`documents_router.py` 的预检失败（文档缺失/范围不匹配、来源或快照完整性、嵌入/抽取配置、前置条件）与分块处理失败均转成固定错误码、阶段、可空文档/分块定位、摘要和修复建议；仅稳定标识（受限字符集）与页码进入诊断，不包含原始供应商响应、文档正文、章节标题、URL 或凭据。`graph_ingestion.py` 标记图谱查询/写入/校验阶段，并把已有事实内容、来源或范围冲突定义为确定性冲突错误。
+
+- **确定性失败（不自动重试）**：模型拒绝、模型输出 JSON 结构/内容校验失败（含无效 JSON 或结构异常）、模型 4xx 认证/请求拒绝、来源快照/完整性校验失败、嵌入/抽取配置漂移、向量维度冲突、入图前置条件失败、模式范围冲突、图谱状态歧义（不重复抽取）等。
+- **临时失败（保留有界重试）**：429、5xx、连接/超时、空响应、以及通用图谱读写暂时失败，仍按队列 `max_attempts` 与退避/`Retry-After` 重试；取消、租约围栏与现有范围/来源检查不改变。
+- **展示**：文档列表/详情和入图任务进度展示失败阶段、错误码、可用的文档/分块/页码、是否可重试及处理建议，并提供复制脱敏诊断文本入口；处理记录/日志展示事件与诊断码，不展示原始错误文本。前端仅按已知错误码映射中文文案，未知码使用固定泛化文案而不回显服务端任意文本。对应回归见 `server/tests/test_business_ingest_failure_diagnostics.py` 与 `frontend/tests/ingestion-diagnostics.test.js`。
+
+### 4.6 HTTP 错误、OpenAPI 与版本演进
 
 - 4.1 说明 401、403、404 的触发条件与固定 detail。非法 UUID、越界 `limit`、未知 `status`、空或超长 `job_type` 等参数校验返回 422 `HTTPValidationError`。jobs 路由不返回 409，创建接口的幂等/资源冲突由各自创建路由处理。
 - `business_app.py` 审计中间件在已认证 `/api/v1` 请求审计落库失败时返回 503 `business audit record could not be persisted`，属于应用级中间件语义，不在 jobs 路由 OpenAPI 响应声明内。
@@ -124,4 +132,5 @@
 - [test_business_ingest_cancellation.py](../server/tests/test_business_ingest_cancellation.py) 覆盖取消/失败对账的同 job 租约切换、重复取消、来源变更、后续 job、已完成/失败/越范围文档保护及旧负载缺快照兼容。
 - [test_business_worker.py](../server/tests/test_business_worker.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 覆盖生成作业 `succeeded`/业务结果 `failed` 的三个停止原因、取消优先于空结果诊断、覆盖与空白候选标签、无样本写入/不送审，以及 worker 取消与终态对账。
 - [test_business_provenance.py](../server/tests/test_business_provenance.py) 覆盖来源声明元数据/持久化证据校验及旧 episode 与旧证据的历史兼容。
+- [test_business_ingest_failure_diagnostics.py](../server/tests/test_business_ingest_failure_diagnostics.py) 以合成模型与图客户端双件覆盖确定性校验失败不重试、临时模型失败有界重试后成功、来源冲突确定性失败、固定脱敏诊断目录/阶段映射及不泄漏原始响应/正文/章节/URL/凭据；[ingestion-diagnostics.test.js](../frontend/tests/ingestion-diagnostics.test.js) 覆盖前端解析、安全标识过滤、复制文本与文档行/重试进度展示。
 - 仍缺：私有表访问禁令的全面实施、worker 与 `documents_router` work 函数解耦、`source_policy`/`documents_router` 混合职责拆分、跨模块事务统一边界或 outbox/saga（取消/失败对账仍是 `domain_reconciled` 补偿）、FR-12 全部阶段的可恢复队列化、jobs 之外的模块 API/事件契约测试，以及多副本队列与生产恢复演练。上述未完成项不因本文或回归通过而视为已验收。

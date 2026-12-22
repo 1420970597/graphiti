@@ -251,7 +251,9 @@ async def test_worker_completes_generation_and_persists_result(tmp_path, monkeyp
         async def __call__(self, prompt):
             return next(answers)
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -467,7 +469,9 @@ async def test_document_ingest_retry_keeps_progress_monotonic_and_chunk_details(
         return SimpleNamespace(model_dump=lambda mode: {'document_id': 'book-1'})
 
     monkeypatch.setattr(queue, 'fail', retry_immediately)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'ingest_document_work', ingest_with_retry)
 
     try:
@@ -496,7 +500,9 @@ async def test_worker_completes_no_evidence_diagnostic_and_fails_generation_task
     tmp_path, monkeypatch
 ):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
 
     assert await worker.run_once() is True
 
@@ -526,7 +532,9 @@ async def test_worker_completes_no_usable_questions_diagnostic_and_fails_generat
             prompts.append(prompt)
             return '[]'
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -610,7 +618,9 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
                 return '["What relationship is documented?"]'
             raise AssertionError('think and answer stages must not be called without evidence')
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -706,7 +716,9 @@ async def test_worker_cancellation_precedes_empty_question_diagnostic(tmp_path, 
         return updated
 
     monkeypatch.setattr(queue, 'update_progress', update_progress_then_cancel)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -736,7 +748,9 @@ async def test_worker_checks_cancellation_after_graph_retrieval(tmp_path, monkey
         tmp_path, on_search=cancel_current_job
     )
     captured.update(queue=queue, job_id=job.job_id)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
 
     assert await worker.run_once() is True
 
@@ -880,7 +894,9 @@ async def test_worker_preserves_completed_samples_after_late_cancel_request(tmp_
         queue.request_cancel(job.job_id)
 
     monkeypatch.setattr(DatasetSampleRepository, 'create_many', persist_then_cancel)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -917,7 +933,9 @@ async def test_worker_finalizes_cancellation_before_sample_persistence(tmp_path,
         return original_create_many(sample_repository, generated, **kwargs)
 
     monkeypatch.setattr(DatasetSampleRepository, 'create_many', cancel_before_persist)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True

@@ -23,6 +23,7 @@ from business_core.document_formats import (
     supported_document_extensions,
 )
 from business_core.documents import (
+    ChunkDiagnostics,
     ChunkingStrategyVersion,
     CorpusScope,
     DocumentChunk,
@@ -31,6 +32,7 @@ from business_core.documents import (
     DocumentSourceBlock,
     PageContent,
     SourceFormat,
+    build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
@@ -52,7 +54,6 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 from graphiti_core.embedder.client import EMBEDDING_DIM
-from graphiti_core.llm_client.errors import RefusalError
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -74,6 +75,8 @@ from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
     DocumentIntegrityError,
+    DocumentSourceSnapshotFormatError,
+    DocumentSourceSnapshotMismatchError,
     validate_document_source,
     verify_document_chunk,
 )
@@ -96,6 +99,24 @@ from graph_service.business.graph_extraction_profiles import (
 from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
+)
+from graph_service.business.ingestion_diagnostics import (
+    INGEST_DOCUMENT_IN_PROGRESS,
+    INGEST_DOCUMENT_NOT_FOUND,
+    INGEST_DOCUMENT_NOT_READY,
+    INGEST_EMBEDDING_CONFIG_CHANGED,
+    INGEST_EMBEDDING_PROFILE_CONFLICT,
+    INGEST_EXTRACTION_PROFILE_INVALID,
+    INGEST_NO_CHUNKS,
+    INGEST_SOURCE_INTEGRITY_FAILED,
+    INGEST_SOURCE_SNAPSHOT_INVALID,
+    INGEST_SOURCE_SNAPSHOT_MISMATCH,
+    INGEST_VECTOR_DIMENSION_MISMATCH,
+    IngestionDiagnostic,
+    classify_ingestion_failure,
+    ingestion_http_status,
+    make_ingestion_diagnostic,
+    retry_after_headers,
 )
 from graph_service.business.jobs import (
     IdempotencyConflictError,
@@ -283,6 +304,7 @@ class DocumentSummary(BaseModel):
     parse_status: str
     ingest_status: str
     ingest_error: str | None = None
+    ingest_diagnostic: IngestionDiagnostic | None = None
     unresolved_pages: list[int] = Field(default_factory=list)
     integrity_report: DocumentIntegrityReport
 
@@ -363,6 +385,7 @@ class ChunkProfilePreview(BaseModel):
     chunk_overlap_characters: int
     chunking_strategy_version: str
     chunks: list[DocumentChunk]
+    diagnostics: ChunkDiagnostics
 
 
 @lru_cache
@@ -380,6 +403,44 @@ class _StoredPdfMissingError(ValueError):
 
 class _StoredPdfIntegrityError(ValueError):
     """The stored original PDF no longer matches its registered digest."""
+
+
+class IngestionWorkError(HTTPException):
+    """An HTTP error carrying the sanitized ingestion diagnostic for worker/UI consumers."""
+
+    def __init__(
+        self,
+        diagnostic: IngestionDiagnostic,
+        *,
+        status_code: int | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.ingestion_diagnostic = diagnostic
+        super().__init__(
+            status_code=status_code or ingestion_http_status(diagnostic),
+            detail=diagnostic.public_message(),
+            headers=headers,
+        )
+
+
+def _ingestion_work_error(
+    code: str,
+    *,
+    document_id: str | None,
+    chunk: Any = None,
+    status_code: int | None = None,
+) -> IngestionWorkError:
+    chunk_id = getattr(chunk, 'chunk_id', None) if chunk is not None else None
+    page_start = getattr(chunk, 'page_start', None) if chunk is not None else None
+    page_end = getattr(chunk, 'page_end', None) if chunk is not None else None
+    diagnostic = make_ingestion_diagnostic(
+        code,
+        document_id=document_id,
+        chunk_id=chunk_id,
+        page_start=page_start,
+        page_end=page_end,
+    )
+    return IngestionWorkError(diagnostic, status_code=status_code)
 
 
 def _require_matching_document_id(
@@ -457,6 +518,7 @@ def _summary(document: StoredDocument) -> DocumentSummary:
         parse_status=document.status,
         ingest_status=document.ingest_status,
         ingest_error=document.ingest_error,
+        ingest_diagnostic=document.ingest_diagnostic,
         unresolved_pages=unresolved,
         integrity_report=(
             document.integrity_report
@@ -785,6 +847,13 @@ async def preview_document_chunks(
         min_characters=request.chunk_min_characters,
         chunking_strategy_version=resolved_strategy_version,
     )
+    diagnostics = build_chunk_diagnostics(
+        document.source_blocks,
+        chunks,
+        min_characters=request.chunk_min_characters,
+        max_characters=request.chunk_max_characters,
+        overlap_characters=request.chunk_overlap_characters,
+    )
     source_digest = source_blocks_sha256(document.source_blocks)
     return ChunkProfilePreview(
         source_blocks_sha256=source_digest,
@@ -804,6 +873,7 @@ async def preview_document_chunks(
         chunk_overlap_characters=request.chunk_overlap_characters,
         chunking_strategy_version=resolved_strategy_version,
         chunks=chunks,
+        diagnostics=diagnostics,
     )
 
 
@@ -1361,7 +1431,7 @@ async def ingest_document_work(
 ) -> DocumentSummary | DocumentIngestionResult:
     document = repository.get(document_id)
     if document is None:
-        raise HTTPException(status_code=404, detail='document not found')
+        raise _ingestion_work_error(INGEST_DOCUMENT_NOT_FOUND, document_id=document_id)
     try:
         validate_document_source(
             document,
@@ -1370,7 +1440,13 @@ async def ingest_document_work(
             compute_snapshot=expected_source_snapshot_sha256 is not MISSING_SOURCE_SNAPSHOT,
         )
     except DocumentIntegrityError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        if isinstance(error, DocumentSourceSnapshotMismatchError):
+            code = INGEST_SOURCE_SNAPSHOT_MISMATCH
+        elif isinstance(error, DocumentSourceSnapshotFormatError):
+            code = INGEST_SOURCE_SNAPSHOT_INVALID
+        else:
+            code = INGEST_SOURCE_INTEGRITY_FAILED
+        raise _ingestion_work_error(code, document_id=document_id) from error
     if document.ingest_status == 'completed':
         return DocumentIngestionResult(
             **_summary(document).model_dump(),
@@ -1390,16 +1466,19 @@ async def ingest_document_work(
         expected_embedding_profile_id is not None
         and embedding_profile_id != expected_embedding_profile_id
     ):
-        raise HTTPException(
-            status_code=409,
-            detail='embedding configuration changed after this job was queued; create a new job',
+        raise _ingestion_work_error(
+            INGEST_EMBEDDING_CONFIG_CHANGED,
+            document_id=document.document_id,
         )
     try:
         await validate_graph_embedding_dimension(
             graphiti, document.group_id, expected_dimension=EMBEDDING_DIM
         )
     except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _ingestion_work_error(
+            INGEST_VECTOR_DIMENSION_MISMATCH,
+            document_id=document.document_id,
+        ) from error
     try:
         repository.claim_embedding_profile(
             group_id=document.group_id,
@@ -1408,7 +1487,10 @@ async def ingest_document_work(
             dimension=EMBEDDING_DIM,
         )
     except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _ingestion_work_error(
+            INGEST_EMBEDDING_PROFILE_CONFLICT,
+            document_id=document.document_id,
+        ) from error
 
     extraction_snapshot = (
         expected_graph_extraction_profile
@@ -1442,7 +1524,10 @@ async def ingest_document_work(
             profile_hash=expected_hash,
         )
     except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _ingestion_work_error(
+            INGEST_EXTRACTION_PROFILE_INVALID,
+            document_id=document.document_id,
+        ) from error
 
     try:
         claimed = repository.claim_ingestion(
@@ -1453,11 +1538,21 @@ async def ingest_document_work(
             expected_source_snapshot_sha256=expected_source_snapshot_sha256,
         )
     except DocumentIngestionPreconditionError as error:
-        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        code = INGEST_NO_CHUNKS if error.status_code == 422 else INGEST_DOCUMENT_NOT_READY
+        raise _ingestion_work_error(
+            code,
+            document_id=document.document_id,
+            status_code=error.status_code,
+        ) from error
     except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        code = (
+            INGEST_DOCUMENT_IN_PROGRESS
+            if 'already in progress' in str(error)
+            else INGEST_DOCUMENT_NOT_READY
+        )
+        raise _ingestion_work_error(code, document_id=document.document_id) from error
     if claimed is None:
-        raise HTTPException(status_code=404, detail='document not found')
+        raise _ingestion_work_error(INGEST_DOCUMENT_NOT_FOUND, document_id=document_id)
     if claimed.ingest_status == 'completed':
         return DocumentIngestionResult(
             **_summary(claimed).model_dump(),
@@ -1552,6 +1647,12 @@ async def ingest_document_work(
     except LeaseLostError:
         raise
     except Exception as error:
+        diagnostic = classify_ingestion_failure(
+            error,
+            document_id=document_id,
+            chunk=failed_chunk,
+            phase=getattr(error, 'ingestion_phase', None),
+        )
         if on_progress and failed_chunk is not None:
             try:
                 on_progress(
@@ -1569,8 +1670,8 @@ async def ingest_document_work(
                         'chunk_status': 'failed',
                         'page_start': failed_chunk.page_start,
                         'page_end': failed_chunk.page_end,
-                        'section_path': list(failed_chunk.section_path),
                         'failure_type': type(error).__name__,
+                        **diagnostic.event_detail(),
                     },
                 )
             except (JobCancelledError, LeaseLostError):
@@ -1596,42 +1697,27 @@ async def ingest_document_work(
             issue_codes = ''
         logger.error(
             'Graphiti ingestion failed for document %s in graph scope %s: %s '
-            'at chunk %s (pages %s-%s, sections %s, HTTP %s, validation codes %s)',
+            'at chunk %s (pages %s-%s, HTTP %s, validation codes %s, error code %s)',
             document_id,
             document.group_id,
             type(error).__name__,
             failed_chunk.chunk_id if failed_chunk else 'unknown',
             failed_chunk.page_start if failed_chunk else 'unknown',
             failed_chunk.page_end if failed_chunk else 'unknown',
-            '/'.join(failed_chunk.section_path)
-            if failed_chunk and failed_chunk.section_path
-            else '',
             getattr(error, 'status_code', None),
             issue_codes,
+            diagnostic.code,
         )
-        failed_range = ''
-        if (
-            failed_chunk
-            and failed_chunk.page_start is not None
-            and failed_chunk.page_end is not None
-        ):
-            failed_range = f' for pages {failed_chunk.page_start}-{failed_chunk.page_end}'
-        elif failed_chunk and failed_chunk.section_path:
-            failed_range = f' in section {" / ".join(failed_chunk.section_path)}'
-        if isinstance(error, RefusalError):
-            detail = f'configured LLM refused to process a document chunk{failed_range}'
-            failure_status = status.HTTP_422_UNPROCESSABLE_ENTITY
-        else:
-            detail = f'Graphiti ingestion failed{failed_range}'
-            failure_status = status.HTTP_502_BAD_GATEWAY
+        detail = diagnostic.public_message()
         repository.set_ingest_status(
             document_id,
             'failed',
             detail,
+            diagnostic=diagnostic,
             expected_job_id=ingestion_job_id,
             expected_lease_token=ingestion_lease_token,
         )
-        raise HTTPException(status_code=failure_status, detail=detail) from None
+        raise IngestionWorkError(diagnostic, headers=retry_after_headers(error)) from None
     ingested = repository.set_ingest_status(
         document_id,
         'completed',

@@ -37,6 +37,7 @@ from graph_service.business.graph_extraction_profiles import (
     GraphExtractionProfile,
     profile_sha256,
 )
+from graph_service.business.ingestion_diagnostics import IngestionDiagnostic
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 
 SUPPORTED_CHUNKING_STRATEGY_VERSIONS: tuple[str, ...] = get_args(ChunkingStrategyVersion)
@@ -75,6 +76,7 @@ class DocumentResponse(DocumentManifest):
     integrity_report: DocumentIntegrityReport | None = None
     ingest_status: Literal['not_started', 'processing', 'completed', 'failed'] = 'not_started'
     ingest_error: str | None = None
+    ingest_diagnostic: IngestionDiagnostic | None = None
     ingest_job_id: str | None = None
 
     @classmethod
@@ -1001,6 +1003,11 @@ class DocumentStore:
             COALESCE(json_extract(payload, '$.ingest_status'), 'not_started')
                 AS ingest_status,
             json_extract(payload, '$.ingest_error') AS ingest_error,
+            CASE
+                WHEN json_type(payload, '$.ingest_diagnostic') = 'object'
+                THEN json_extract(payload, '$.ingest_diagnostic')
+                ELSE NULL
+            END AS ingest_diagnostic,
             COALESCE((
                 SELECT json_group_array(page_number)
                 FROM (
@@ -1123,6 +1130,15 @@ class DocumentStore:
                 report = json.loads(report_payload)
             unresolved_payload = row['unresolved_pages']
             unresolved_pages = json.loads(unresolved_payload) if unresolved_payload else []
+            diagnostic_payload = row['ingest_diagnostic']
+            try:
+                diagnostic = json.loads(diagnostic_payload) if diagnostic_payload else None
+                if diagnostic is not None:
+                    diagnostic = IngestionDiagnostic.model_validate(diagnostic).model_dump(
+                        mode='json'
+                    )
+            except ValueError:
+                diagnostic = None
             summaries.append(
                 {
                     'document_id': row['document_id'],
@@ -1148,6 +1164,7 @@ class DocumentStore:
                     'parse_status': row['parse_status'],
                     'ingest_status': row['ingest_status'],
                     'ingest_error': row['ingest_error'],
+                    'ingest_diagnostic': diagnostic,
                     'unresolved_pages': unresolved_pages,
                     'integrity_report': report,
                 }
@@ -1160,6 +1177,7 @@ class DocumentStore:
         status: Literal['not_started', 'processing', 'completed', 'failed'],
         error: str | None = None,
         *,
+        diagnostic: IngestionDiagnostic | None = None,
         expected_job_id: str | None = None,
         expected_lease_token: str | None = None,
         only_if_unclaimed: bool = False,
@@ -1216,6 +1234,7 @@ class DocumentStore:
                     update={
                         'ingest_status': status,
                         'ingest_error': error,
+                        'ingest_diagnostic': diagnostic if status == 'failed' else None,
                         'ingest_job_id': document.ingest_job_id if status == 'processing' else None,
                         'ingest_lease_token': (
                             document.ingest_lease_token if status == 'processing' else None
@@ -1320,6 +1339,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'processing',
                         'ingest_error': None,
+                        'ingest_diagnostic': None,
                         'ingest_job_id': job_id,
                         'ingest_lease_token': lease_token,
                     }
@@ -1465,6 +1485,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'failed',
                         'ingest_error': error,
+                        'ingest_diagnostic': None,
                         'ingest_job_id': None,
                         'ingest_lease_token': None,
                     }
@@ -1491,6 +1512,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'failed',
                         'ingest_error': 'Ingestion interrupted by service restart; retry available',
+                        'ingest_diagnostic': None,
                         'ingest_job_id': None,
                         'ingest_lease_token': None,
                     }
