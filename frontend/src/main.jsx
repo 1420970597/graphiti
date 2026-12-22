@@ -2,7 +2,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
-  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
+  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronLeft, ChevronRight, CircleHelp,
   ClipboardCheck, Eye, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
@@ -116,6 +116,7 @@ import {
   validateScenarioName,
 } from './scenario-editor-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
+import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
   buildScenarioInstanceRequest,
@@ -552,6 +553,18 @@ export function buildDocumentUploadMetadata(formData) {
   )
 }
 
+export const DOCUMENT_CORPUS_ID_REQUIRED_ERROR = '请填写语料库 ID 后再上传，不能为空或只包含空格。'
+export const DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR = '请填写图谱范围 ID 后再上传，不能为空或只包含空格。'
+
+export function validateDocumentUploadScopes(metadata = {}) {
+  const corpusId = String(metadata?.corpus_id ?? '').trim()
+  const groupId = String(metadata?.group_id ?? '').trim()
+  const errors = {}
+  if (!corpusId) errors.corpus_id = DOCUMENT_CORPUS_ID_REQUIRED_ERROR
+  if (!groupId) errors.group_id = DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR
+  return errors
+}
+
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
 }
@@ -807,6 +820,24 @@ export function DocumentListRow({
   </TableRow>
 }
 
+export function WorkspaceIdentityMark() {
+  return <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div></div>
+}
+
+export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
+  const label = tokenPresent ? '退出登录' : '登录'
+  return <Button
+    type="button"
+    className="topbar-session-action"
+    variant="tertiary"
+    size="small"
+    aria-label={label}
+    title={label}
+    iconLeft={tokenPresent ? <LogOut size={15} aria-hidden="true" /> : <KeyRound size={15} aria-hidden="true" />}
+    onClick={tokenPresent ? onLogout : onLogin}
+  >{label}</Button>
+}
+
 function App() {
   const [page, setPage] = useState(() => window.location.hash.slice(1) || 'overview')
   const [tokenPresent, setTokenPresent] = useState(() => Boolean(sessionStorage.getItem('graphitiBusinessToken')))
@@ -822,6 +853,9 @@ function App() {
   const [scenarioNameError, setScenarioNameError] = useState('')
   const scenarioNameInput = useRef(null)
   const [scenarioAction, setScenarioAction] = useState('')
+  const [scenarioDeactivateTarget, setScenarioDeactivateTarget] = useState(null)
+  const scenarioDeactivateReturnFocus = useRef(null)
+  const scenarioDeactivateInFlight = useRef(false)
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
   const [scenarioReviewError, setScenarioReviewError] = useState('')
@@ -883,6 +917,10 @@ function App() {
   const [documentFormatsError, setDocumentFormatsError] = useState('')
   const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
   const [documentError, setDocumentError] = useState('')
+  const [documentCorpusIdError, setDocumentCorpusIdError] = useState('')
+  const [documentGraphScopeIdError, setDocumentGraphScopeIdError] = useState('')
+  const documentCorpusIdInput = useRef(null)
+  const documentGraphScopeIdInput = useRef(null)
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
@@ -2086,20 +2124,55 @@ function App() {
     }
   }
 
-  async function deactivateScenario(templateId, version) {
+  function requestDeactivateScenario(scenario, triggerElement = null) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
-    if (!window.confirm(`确认停用场景版本 v${version}？已有快照和任务不会被修改，但新任务将不能再使用该版本。`)) return
-    const actionKey = `${templateId}:${version}:deactivate`
+    scenarioDeactivateReturnFocus.current = triggerElement
+    setScenarioDeactivateTarget({
+      templateId: scenario.template_id,
+      version: scenario.version,
+      name: scenario.name,
+      error: '',
+    })
+  }
+
+  async function confirmDeactivateScenario() {
+    const target = scenarioDeactivateTarget
+    if (!target) return
+    if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) {
+      setScenarioDeactivateTarget((current) => current ? { ...current, error: '当前账号无场景模板管理权限。' } : current)
+      return
+    }
+    if (scenarioAction || scenarioDeactivateInFlight.current) return
+    const epoch = sessionEpoch.current
+    const actionKey = `${target.templateId}:${target.version}:deactivate`
+    scenarioDeactivateInFlight.current = true
     setScenarioAction(actionKey)
+    setScenarioDeactivateTarget((current) => current ? { ...current, error: '' } : current)
     try {
-      await scenariosApi.deactivate(templateId, version)
-      const result = await scenariosApi.list(scenarioSearch.trim())
-      setScenarios(result.items ?? [])
-      setToast(`v${version} 已停用`)
+      if (sessionEpoch.current !== epoch) return
+      await scenariosApi.deactivate(target.templateId, target.version)
+      if (sessionEpoch.current !== epoch) return
+      setScenarioDeactivateTarget(null)
+      setToast(`v${target.version} 已停用`)
+      if (sessionEpoch.current !== epoch) return
+      try {
+        const result = await scenariosApi.list(scenarioSearch.trim())
+        if (sessionEpoch.current !== epoch) return
+        setScenarios(result.items ?? [])
+        setScenarioState({ loading: false, error: '' })
+      } catch (error) {
+        if (sessionEpoch.current !== epoch) return
+        setScenarioState({ loading: false, error: `场景列表刷新失败：${error.message}` })
+      }
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setScenarioDeactivateTarget((current) => current ? { ...current, error: error.message } : current)
       setToast(`停用失败：${error.message}`)
     } finally {
-      setScenarioAction('')
+      if (sessionEpoch.current === epoch) {
+        scenarioDeactivateInFlight.current = false
+        setScenarioAction('')
+      }
     }
   }
 
@@ -2107,6 +2180,8 @@ function App() {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) return
     const epoch = sessionEpoch.current
     setDocumentError('')
+    setDocumentCorpusIdError('')
+    setDocumentGraphScopeIdError('')
     setDocumentChunkStrategy(DEFAULT_CHUNK_STRATEGY_VERSION)
     setDocumentFormatsError('')
     setDocumentFormatsLoading(true)
@@ -2124,6 +2199,28 @@ function App() {
     } finally {
       if (sessionEpoch.current === epoch) setDocumentFormatsLoading(false)
     }
+  }
+
+  function handleDocumentCorpusIdChange(event) {
+    if (documentCorpusIdError && event.target.value.trim()) setDocumentCorpusIdError('')
+  }
+
+  function handleDocumentGraphScopeIdChange(event) {
+    if (documentGraphScopeIdError && event.target.value.trim()) setDocumentGraphScopeIdError('')
+  }
+
+  function handleDocumentScopeInvalid(event) {
+    event.preventDefault()
+    const form = event.currentTarget.form
+    const scopeErrors = validateDocumentUploadScopes({
+      corpus_id: form?.elements?.corpus_id?.value,
+      group_id: form?.elements?.group_id?.value,
+    })
+    setDocumentError('')
+    setDocumentCorpusIdError(scopeErrors.corpus_id ?? '')
+    setDocumentGraphScopeIdError(scopeErrors.group_id ?? '')
+    if (scopeErrors.corpus_id) documentCorpusIdInput.current?.focus()
+    else if (scopeErrors.group_id) documentGraphScopeIdInput.current?.focus()
   }
 
   async function uploadDocument(event) {
@@ -2149,6 +2246,15 @@ function App() {
       return
     }
     const metadata = buildDocumentUploadMetadata(formData)
+    const scopeErrors = validateDocumentUploadScopes(metadata)
+    setDocumentCorpusIdError(scopeErrors.corpus_id ?? '')
+    setDocumentGraphScopeIdError(scopeErrors.group_id ?? '')
+    if (scopeErrors.corpus_id || scopeErrors.group_id) {
+      setDocumentError('')
+      if (scopeErrors.corpus_id) documentCorpusIdInput.current?.focus()
+      else documentGraphScopeIdInput.current?.focus()
+      return
+    }
     const epoch = sessionEpoch.current
     setDocumentSaving(true)
     setDocumentError('')
@@ -2842,6 +2948,9 @@ function App() {
     setScenarioSaving(false)
     setScenarioError('')
     setScenarioAction('')
+    setScenarioDeactivateTarget(null)
+    scenarioDeactivateReturnFocus.current = null
+    scenarioDeactivateInFlight.current = false
     setScenarioReviewDialog(null)
     setScenarioReviewNote('')
     setScenarioReviewError('')
@@ -3033,6 +3142,17 @@ function App() {
     const roles = identity?.roles ?? []
     const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
     const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
+    const scenarioDeactivatePending = Boolean(
+      scenarioDeactivateTarget
+      && scenarioAction === `${scenarioDeactivateTarget.templateId}:${scenarioDeactivateTarget.version}:deactivate`,
+    )
+    const scenarioDeactivateDetails = scenarioDeactivateTarget
+      ? scenarioDeactivateConfirmation({
+        template_id: scenarioDeactivateTarget.templateId,
+        name: scenarioDeactivateTarget.name,
+        version: scenarioDeactivateTarget.version,
+      })
+      : null
     return (
       <>
         <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
@@ -3053,44 +3173,20 @@ function App() {
                 <TableCell><time dateTime={scenario.updated_at}>{formatDisplayDateTime(scenario.updated_at)}</time></TableCell>
                 <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
                 <TableCell className="row-actions">
-                  {canManageScenarios && scenario.status === 'draft' && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => submitScenarioForReview(scenario.template_id, scenario.version)}
-                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:submit` ? '提交中…' : '提交审核'}</Button>}
-                  {canReviewScenarios && scenario.status === 'in_review' && <Button
-                    variant="primary"
-                    size="small"
-                    disabled={Boolean(scenarioAction) || scenarioReviewSaving}
-                    onClick={() => openScenarioReview(scenario)}
-                  >审核</Button>}
-                  {canManageScenarios && scenario.status === 'approved' && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => publishScenario(scenario.template_id, scenario.version)}
-                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:publish` ? '发布中…' : '发布版本'}</Button>}
-                  {canManageScenarios && ['approved', 'published', 'inactive', 'rejected'].includes(scenario.status) && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => openScenarioForm(scenario)}
-                  >复制为新版本</Button>}
-                  {canManageScenarios && scenario.status === 'published' && <>
-                    <Button
-                      variant="tertiary"
-                      size="small"
-                      disabled={Boolean(scenarioAction)}
-                      onClick={() => deactivateScenario(scenario.template_id, scenario.version)}
-                    >{scenarioAction === `${scenario.template_id}:${scenario.version}:deactivate` ? '停用中…' : '停用版本'}</Button>
-                  </>}
-                  {scenario.version > 1 && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={scenarioDiff?.loading}
-                    onClick={() => loadScenarioDiff(scenario.template_id, scenario.name, scenario.version - 1, scenario.version)}
-                  >查看差异</Button>}
+                  <ScenarioRowActions
+                    scenario={scenario}
+                    canManageScenarios={canManageScenarios}
+                    canReviewScenarios={canReviewScenarios}
+                    scenarioAction={scenarioAction}
+                    scenarioReviewSaving={scenarioReviewSaving}
+                    scenarioDiffLoading={Boolean(scenarioDiff?.loading)}
+                    onReview={openScenarioReview}
+                    onSubmitForReview={submitScenarioForReview}
+                    onPublish={publishScenario}
+                    onClone={openScenarioForm}
+                    onDeactivate={requestDeactivateScenario}
+                    onViewDiff={loadScenarioDiff}
+                  />
                 </TableCell>
               </TableRow>
             })}
@@ -3124,6 +3220,34 @@ function App() {
               <Button variant="secondary" type="button" onClick={() => setScenarioReviewDialog(null)} disabled={scenarioReviewSaving}>取消</Button>
               <Button variant="tertiary" type="button" onClick={() => decideScenarioReview(false)} disabled={scenarioReviewSaving || !scenarioReviewNote.trim()} iconLeft={<X size={15} />}>{scenarioReviewSaving ? '正在保存…' : '退回修改'}</Button>
               <Button variant="primary" type="button" onClick={() => decideScenarioReview(true)} disabled={scenarioReviewSaving} iconLeft={<Check size={15} />}>{scenarioReviewSaving ? '正在保存…' : '审核通过'}</Button>
+            </div>
+          </div>
+        </Modal>}
+        {scenarioDeactivateTarget && <Modal
+          title={scenarioDeactivateDetails.title}
+          description="停用前请核对目标场景与版本；停用操作不会修改已有快照和任务，但新任务将不能再使用该版本。"
+          onClose={() => setScenarioDeactivateTarget(null)}
+          closeDisabled={scenarioDeactivatePending}
+          onCloseAutoFocus={(event) => {
+            const trigger = scenarioDeactivateReturnFocus.current
+            scenarioDeactivateReturnFocus.current = null
+            if (trigger?.isConnected) {
+              event.preventDefault()
+              trigger.focus()
+            }
+          }}
+        >
+          <div className="form-grid">
+            <div className="detail-block">
+              <h3>停用目标</h3>
+              <p><strong>{scenarioDeactivateDetails.target}</strong></p>
+              {scenarioDeactivateDetails.templateLabel && <p className="muted-copy">{scenarioDeactivateDetails.templateLabel}</p>}
+            </div>
+            <Callout variant="danger" title="停用影响" description={scenarioDeactivateDetails.impact} />
+            {scenarioDeactivateTarget.error && <Callout variant="danger" title="停用未完成" description={scenarioDeactivateTarget.error} />}
+            <div className="modal-actions">
+              <Button variant="secondary" type="button" disabled={scenarioDeactivatePending} onClick={() => setScenarioDeactivateTarget(null)}>取消</Button>
+              <Button variant="primary" buttonType="destructive" type="button" disabled={scenarioDeactivatePending} onClick={() => confirmDeactivateScenario()}>{scenarioDeactivatePending ? '停用中…' : '确认停用'}</Button>
             </div>
           </div>
         </Modal>}
@@ -3433,7 +3557,15 @@ function App() {
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://（可选）" /></Field>
             <Field label="来源与权利说明"><Input name="authorization_note" maxLength={2000} placeholder="记录来源、权利或授权信息（可选）" /></Field>
             <Field label="用途说明"><Input name="usage_note" maxLength={2000} placeholder="记录使用范围、场景或用途限制（可选）" /></Field>
-            <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
+            <DocumentRegistrationScopeFields
+              corpusIdError={documentCorpusIdError}
+              graphScopeIdError={documentGraphScopeIdError}
+              corpusIdInputRef={documentCorpusIdInput}
+              graphScopeIdInputRef={documentGraphScopeIdInput}
+              onCorpusIdChange={handleDocumentCorpusIdChange}
+              onGraphScopeIdChange={handleDocumentGraphScopeIdChange}
+              onScopeInvalid={handleDocumentScopeInvalid}
+            />
             <details className="advanced-fields"><summary>分块参数</summary>
               <div className="form-grid">
                 <DropdownField label="分块策略" name="chunking_strategy_version" value={documentChunkStrategy} onValueChange={setDocumentChunkStrategy} options={CHUNK_STRATEGY_OPTIONS} disabled={documentSaving} required />
@@ -3944,13 +4076,13 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
-        <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div><ChevronDown size={14} /></div>
+        <WorkspaceIdentityMark />
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
             <WorkspacePageContent renderPage={renderCurrentPage} />
@@ -3964,6 +4096,41 @@ function App() {
       </Modal>}
     </div>
   )
+}
+
+export function DocumentRegistrationScopeFields({
+  corpusIdError = '',
+  graphScopeIdError = '',
+  corpusIdInputRef,
+  graphScopeIdInputRef,
+  onCorpusIdChange,
+  onGraphScopeIdChange,
+  onScopeInvalid,
+}) {
+  return <div className="form-two-col">
+    <Field label="语料库 ID" error={corpusIdError}>
+      <Input
+        ref={corpusIdInputRef}
+        name="corpus_id"
+        required
+        maxLength={200}
+        placeholder="必填，例如 team-handbooks"
+        onChange={onCorpusIdChange}
+        onInvalid={onScopeInvalid}
+      />
+    </Field>
+    <Field label="图谱范围 ID" error={graphScopeIdError}>
+      <Input
+        ref={graphScopeIdInputRef}
+        name="group_id"
+        required
+        maxLength={200}
+        placeholder="必填，例如 team-knowledge"
+        onChange={onGraphScopeIdChange}
+        onInvalid={onScopeInvalid}
+      />
+    </Field>
+  </div>
 }
 
 function Field({ label, children, error = '' }) {
@@ -4378,12 +4545,13 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
   </article>
 }
 
-function Modal({ title, description, onClose, closeDisabled = false, className = '', children }) {
+function Modal({ title, description, onClose, closeDisabled = false, className = '', onCloseAutoFocus, children }) {
   return <DialogPrimitive.Root open onOpenChange={(open) => { if (!open && !closeDisabled) onClose() }}>
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="modal-backdrop" />
       <DialogPrimitive.Content
         className={`modal-panel ${className}`}
+        onCloseAutoFocus={onCloseAutoFocus}
         onEscapeKeyDown={(event) => { if (closeDisabled) event.preventDefault() }}
         onInteractOutside={(event) => { if (closeDisabled) event.preventDefault() }}
       >

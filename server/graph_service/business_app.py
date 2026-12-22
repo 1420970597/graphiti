@@ -15,6 +15,11 @@ from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
+from graph_service.business.health import (
+    CHECK_UNAVAILABLE,
+    ReadinessReport,
+    check_readiness,
+)
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
@@ -184,6 +189,19 @@ app.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
 @app.get('/healthcheck')
 async def healthcheck() -> JSONResponse:
-    get_business_repository()
-    get_document_store()
     return JSONResponse(content={'status': 'healthy'}, status_code=200)
+
+
+@app.get('/readyz')
+async def readiness() -> JSONResponse:
+    try:
+        settings = get_settings()
+        report = await check_readiness(settings)
+    except Exception:
+        report = ReadinessReport(
+            checks={
+                'sqlite': CHECK_UNAVAILABLE,
+                'neo4j': CHECK_UNAVAILABLE,
+            }
+        )
+    return JSONResponse(content=report.as_dict(), status_code=report.status_code)

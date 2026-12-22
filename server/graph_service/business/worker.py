@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -41,6 +42,12 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     validate_stored_generation_result,
 )
+from graph_service.business.health import (
+    WORKER_HEARTBEAT_INTERVAL_SECONDS,
+    ReadinessReport,
+    WorkerHeartbeatTracker,
+    check_readiness,
+)
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_SCOPE_MISMATCH,
     INGEST_SOURCE_INTEGRITY_FAILED,
@@ -71,6 +78,10 @@ QUEUE_ERROR_BACKOFF_SECONDS = 0.25
 MAX_QUEUE_ERROR_BACKOFF_SECONDS = 30.0
 BASE_RETRY_DELAY_SECONDS = 5.0
 MAX_RETRY_DELAY_SECONDS = 60.0
+WORKER_HEALTH_HOST = '127.0.0.1'
+WORKER_HEALTH_PORT = 8081
+WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
+MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -218,6 +229,21 @@ class BusinessJobWorker:
                 f'business_worker_concurrency must be between 1 and {MAX_WORKER_CONCURRENCY}'
             )
         self.concurrency = concurrency
+        self.health_tracker = WorkerHeartbeatTracker(
+            f'{self.worker_id}-{slot + 1}' for slot in range(self.concurrency)
+        )
+
+    async def _sleep_with_heartbeat(self, worker_id: str | None, duration: float) -> None:
+        if duration <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration
+        while True:
+            self.health_tracker.record_heartbeat(worker_id)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(remaining, WORKER_HEARTBEAT_INTERVAL_SECONDS))
 
     @staticmethod
     def _token(job: Job) -> str:
@@ -233,6 +259,7 @@ class BusinessJobWorker:
         progress: int,
         detail: dict[str, Any] | None,
     ) -> None:
+        self.health_tracker.record_heartbeat(job.lease_owner)
         current_progress = self.queue.get(job.job_id).progress
         self.queue.update_progress(
             job.job_id,
@@ -243,6 +270,7 @@ class BusinessJobWorker:
         )
 
     def _check_job(self, job: Job, stop_requested: Event) -> None:
+        self.health_tracker.record_heartbeat(job.lease_owner)
         if stop_requested.is_set():
             latest = self.queue.get(job.job_id)
             if latest.status is JobStatus.CANCELLED:
@@ -264,6 +292,7 @@ class BusinessJobWorker:
         worker_id = f'{self.worker_id}-{slot + 1}'
         consecutive_queue_errors = 0
         while True:
+            self.health_tracker.record_heartbeat(worker_id)
             try:
                 processed = await self.run_once(worker_id=worker_id)
             except sqlite3.OperationalError as error:
@@ -278,18 +307,20 @@ class BusinessJobWorker:
                     consecutive_queue_errors,
                     delay,
                 )
-                await asyncio.sleep(delay)
+                await self._sleep_with_heartbeat(worker_id, delay)
                 continue
 
             consecutive_queue_errors = 0
+            self.health_tracker.record_heartbeat(worker_id)
             if not processed:
-                await asyncio.sleep(POLL_SECONDS)
+                await self._sleep_with_heartbeat(worker_id, POLL_SECONDS)
 
     async def run_once(self, *, worker_id: str | None = None) -> bool:
         self._reconcile_terminal_jobs()
         job = self.queue.claim_next(worker_id or self.worker_id, lease_seconds=LEASE_SECONDS)
         if job is None:
             return False
+        self.health_tracker.record_heartbeat(job.lease_owner)
         cancelled = Event()
         heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled))
         try:
@@ -589,8 +620,10 @@ class BusinessJobWorker:
         )
 
     async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
+        worker_id = job.lease_owner
         while True:
-            await asyncio.sleep(LEASE_SECONDS / 3)
+            await self._sleep_with_heartbeat(worker_id, LEASE_SECONDS / 3)
+            self.health_tracker.record_heartbeat(worker_id)
             consecutive_queue_errors = 0
             while True:
                 try:
@@ -600,6 +633,7 @@ class BusinessJobWorker:
                         self._token(job),
                         lease_seconds=LEASE_SECONDS,
                     )
+                    self.health_tracker.record_heartbeat(worker_id)
                     break
                 except JobCancelledError:
                     cancelled.set()
@@ -619,7 +653,7 @@ class BusinessJobWorker:
                         job.job_id,
                         delay,
                     )
-                    await asyncio.sleep(delay)
+                    await self._sleep_with_heartbeat(worker_id, delay)
                 except Exception:
                     cancelled.set()
                     raise
@@ -735,21 +769,114 @@ async def main() -> None:
             document_store=document_store,
             settings=settings,
         )
-        async with await asyncio.start_server(_health_probe, '127.0.0.1', 8081):
+        async with await _start_worker_health_server(worker, settings):
             await worker.run_forever()
     finally:
         queue.close()
         repository.close()
 
 
-async def _health_probe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def _start_worker_health_server(
+    worker: BusinessJobWorker,
+    settings: Any,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+) -> asyncio.Server:
+    async def readiness_check() -> ReadinessReport:
+        return await check_readiness(
+            settings,
+            worker_heartbeats=worker.health_tracker,
+            include_worker=True,
+        )
+
+    async def handle_request(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        await _health_probe(reader, writer, readiness_check)
+
+    return await asyncio.start_server(
+        handle_request,
+        WORKER_HEALTH_HOST if host is None else host,
+        WORKER_HEALTH_PORT if port is None else port,
+        limit=MAX_WORKER_HEALTH_REQUEST_BYTES,
+    )
+
+
+def _http_health_response(status_code: int, payload: dict[str, Any]) -> bytes:
+    reasons = {
+        200: 'OK',
+        404: 'Not Found',
+        405: 'Method Not Allowed',
+        503: 'Service Unavailable',
+    }
+    body = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    headers = (
+        f'HTTP/1.1 {status_code} {reasons.get(status_code, "OK")}\r\n'
+        'Content-Type: application/json\r\n'
+        f'Content-Length: {len(body)}\r\n'
+        'Cache-Control: no-store\r\n'
+        'X-Content-Type-Options: nosniff\r\n'
+        'Connection: close\r\n'
+        '\r\n'
+    ).encode('ascii')
+    return headers + body
+
+
+async def _health_probe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    readiness_check: Callable[[], Awaitable[ReadinessReport]] | None = None,
+) -> None:
     try:
-        await reader.read(1024)
-        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
+        try:
+            request = await asyncio.wait_for(
+                reader.readuntil(b'\r\n\r\n'),
+                timeout=WORKER_HEALTH_READ_TIMEOUT_SECONDS,
+            )
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            ConnectionError,
+            TimeoutError,
+        ):
+            return
+        request_line = request.split(b'\r\n', 1)[0].decode('latin-1', errors='replace')
+        parts = request_line.split()
+        method = parts[0].upper() if parts else ''
+        target = parts[1].split('?', 1)[0] if len(parts) >= 2 else ''
+        status_code: int
+        payload: dict[str, Any]
+        if method != 'GET':
+            status_code, payload = 405, {'status': 'method_not_allowed'}
+        elif target == '/healthcheck':
+            status_code, payload = 200, {'status': 'healthy'}
+        elif target == '/readyz':
+            report: ReadinessReport | None = None
+            if readiness_check is not None:
+                try:
+                    report = await readiness_check()
+                except Exception:
+                    report = None
+            if report is None:
+                status_code = 503
+                payload = {
+                    'status': 'not_ready',
+                    'checks': {'worker': 'unavailable'},
+                }
+            else:
+                status_code, payload = report.status_code, report.as_dict()
+        else:
+            status_code, payload = 404, {'status': 'not_found'}
+        writer.write(_http_health_response(status_code, payload))
         await writer.drain()
+    except (ConnectionError, OSError):
+        pass
     finally:
         writer.close()
-        await writer.wait_closed()
+        with suppress(ConnectionError, OSError):
+            await writer.wait_closed()
 
 
 if __name__ == '__main__':

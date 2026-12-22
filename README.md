@@ -13,20 +13,26 @@ reference REST/MCP notes are retained below and are separate from this authentic
 ## Quick start (development)
 
 Application services and checks run in Docker containers. If `.llm_config` already exists, leave it unchanged: it is
-gitignored and may contain real provider credentials. Create it from the sample only when absent, then edit it with
-your provider credentials and model identifiers:
+gitignored and may contain real provider credentials. Create it from the sample only when absent, restrict it to the
+owner, then edit it with your provider credentials and model identifiers:
 
 ```sh
 if [ ! -e .llm_config ]; then
   cp .llm_config.example .llm_config
+  chmod 600 .llm_config
 fi
 ```
 
+Compose delivers `.llm_config` through `env_file` and parses it with its dotenv parser, not as a shell script.
+Single-quote values containing `$`, `#`, spaces, or quotes (see
+[Environment values, quoting, and optional settings](#environment-values-quoting-and-optional-settings)).
+
 Set `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` in an untracked root `.env` file or the
-environment before starting a new development database. Use a unique password of at least 12 characters. These values
-are used only while the user database is empty; manage later accounts in the application. Development Compose keeps
-its existing default project name (`graphiti` in this checkout); do not use that project name for the business
-deployment.
+environment before starting a new development database. Use a unique password of at least 12 characters. Compose parses
+the root `.env` as dotenv too, so single-quote values containing `$`, `#`, spaces, or quotes (see
+[Environment values, quoting, and optional settings](#environment-values-quoting-and-optional-settings)). These values
+are used only while the user database is empty; manage later accounts in the application. Development Compose keeps its
+existing default project name (`graphiti` in this checkout); do not use that project name for the business deployment.
 
 ```sh
 docker compose -f docker-compose.dev.yml --profile integration up --build -d \
@@ -41,8 +47,10 @@ application's runtime or deployment topology.
 
 The application is a modular monolith with document/dataset core modules, versioned FastAPI `/api/v1` routes, a
 React/OpenUI frontend, a SQLite-backed job queue and worker, and Neo4j, deployed as separate web, API, worker, and Neo4j
-containers. Worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`); batch page enrichment
-defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct single-page enrichment
+containers. Graph ingestion concurrency per graph defaults to 4 units (1–64 via
+`BUSINESS_GRAPH_INGESTION_WINDOW`); worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`);
+batch page enrichment defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct
+single-page enrichment
 (`POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`), document registration/parsing, teacher scoring,
 and dataset export preview/export run synchronously in API requests. Document registration bounds its own per-process
 staging, parsing, chunking, and synchronous metadata persistence to two concurrent requests, stages bounded chunks into
@@ -168,8 +176,10 @@ Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_ad
 - Export listing is visible to all roles within visible scopes; archive download is restricted as above.
 
 All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
-`GET /healthcheck` is unauthenticated process liveness; `GET /api/v1/health` checks database readiness and requires a
-bearer session.
+`GET /healthcheck` is unauthenticated process liveness; `GET /readyz` is unauthenticated bounded readiness for SQLite
+and configured Neo4j (the worker additionally requires fresh worker-loop heartbeats and exposes the same readiness
+check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a bearer
+session.
 
 - **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
 - **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk
@@ -265,10 +275,58 @@ if [ ! -e "$BUSINESS_ENV" ]; then
 fi
 ```
 
-Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials, the
-initial administrator account, and `BUSINESS_CODE_VERSION` (the actual release or source revision; formal export
-rejects missing or `unknown`). Optionally set `VCS_REF` in the same file to supply the shared backend image's build
-revision.
+Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials and the
+initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
+`VCS_REF` when building the shared backend image.
+
+### Environment values, quoting, and optional settings
+
+Compose reads `$BUSINESS_ENV` through `--env-file` with its dotenv parser, not as a shell script. In unquoted or
+double-quoted dotenv values, Compose expands `$NAME`/`${NAME}` (an unset name warns and becomes empty), treats a `#`
+preceded by whitespace as a comment in unquoted values, strips leading/trailing whitespace from unquoted values, and
+otherwise preserves internal spaces. A literal `$` in unquoted or double-quoted values must be written `$$` (or `\$`
+inside double quotes); double quotes also interpret backslash escapes. Wrap values containing `$`, `#`, spaces, or
+quotes in single quotes instead:
+
+```dotenv
+LLM_API_KEY='replace-with-$value # and spaces'
+NEO4J_PASSWORD='replace-with-$value # and spaces'
+```
+
+Inside single quotes every character is literal, including `$`, `#`, spaces, and double quotes. Do not also double `$`
+to `$$` inside single quotes: that would put two literal dollar signs in the value. If a value contains a single quote,
+use double quotes with escapes, for example
+`BUSINESS_AUTH_BOOTSTRAP_PASSWORD="it's a \$ecret # 1"` (escape `\` as `\\` and `"` as `\"`). Do not `source` dotenv
+files as shell scripts; the same dotenv quoting rules apply to the development root `.env` and `.llm_config`. Shell
+environment variables override `--env-file` values, and Compose substitutes those values without dotenv re-parsing;
+quote them with shell rules instead (`export NEO4J_PASSWORD='pa$word # with spaces'`). In a shell, double quotes still
+expand `$` and `$$` is the process ID, so do not copy `$$` escaping into shell assignments.
+
+The env file configures only values explicitly forwarded by `docker-compose.business.yml`. `LLM_API_KEY` and
+`NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set for first startup and can be
+emptied after the first administrator exists. Formal export uses `BUSINESS_CODE_VERSION`, falling back to the image's
+`VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
+remain available. The remaining settings are optional because Compose supplies defaults or the application derives
+persistent defaults:
+
+- `BUSINESS_WORKER_CONCURRENCY` (1–16, default 4) and `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` (1–4, default 2) apply
+  to `business-worker` jobs and batch page enrichment.
+- `BUSINESS_GRAPH_INGESTION_WINDOW` (1–64, default 4) bounds concurrent ingestion units per graph in each API/worker
+  process.
+- `BUSINESS_GRAPH_INGESTION_STATE_PATH` left empty derives `/data/business.db.graphiti-ingestion.sqlite3` next to
+  `/data/business.db` on the persistent `business_data` volume; if set, it must be a persistent SQLite path separate
+  from `/data/business.db`.
+- `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
+  (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
+  the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
+  `EMBEDDING_BASE_URL`.
+- `BUSINESS_WEB_PORT` (default 8080) changes only the host port mapped to the web container's 8080 listener, and
+  `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and fallback.
+
+Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
+`BUSINESS_TRUST_PROXY_HEADERS=true`; settings not forwarded by `docker-compose.business.yml`, such as the server's
+session TTL, keep their built-in defaults.
 
 New deployments use the explicit isolated project `-p graphiti-business` and this protected env file outside the
 repository. Business deployments must not share a project name with the development (`graphiti`) or reference stack.

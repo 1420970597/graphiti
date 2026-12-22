@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-开发 Compose 从仓库根目录的 `.llm_config` 读取 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL_ID`，并可选读取 `EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`。首次配置可复制 `.llm_config.example` 并将权限限制为仅当前用户可读。该文件不进入 Git 或 Docker 构建上下文。外部嵌入模型的向量维度需通过 `EMBEDDING_DIM` 配置，当前测试模型为 4096 维；本地多语言后备模型会补零到此维度。
+开发 Compose 从仓库根目录的 `.llm_config` 读取 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL_ID`，并可选读取 `EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`。首次配置仅在文件不存在时复制 `.llm_config.example` 到 `.llm_config`，并执行 `chmod 600 .llm_config` 将权限限制为仅当前用户可读；已有文件保持不动。`.llm_config` 由 Compose `env_file` 按 dotenv 规则解析，不是 shell 脚本：含 `$`、`#`、空格或引号的值应整体使用单引号（见下文“环境变量引号与转义”）。该文件不进入 Git 或 Docker 构建上下文。外部嵌入模型的向量维度需通过 `EMBEDDING_DIM` 配置，当前测试模型为 4096 维；本地多语言后备模型会补零到此维度。
 
 启动本地容器：
 
@@ -14,7 +14,7 @@ docker compose -f docker-compose.dev.yml --profile integration up -d neo4j busin
 
 开发 Compose 的 `business-api` 通过 `depends_on` 以 `service_healthy` 等待 `neo4j` 后再启动，并设置 `restart: unless-stopped`；因此上述启用 `integration` profile 的冷启动不会在 Neo4j 建库期间先建索引失败。`neo4j` 仍仅在 `integration` profile 中启用，依赖声明使用 `required: false` 以保留未启用该 profile 的 `app-dev`、测试和 `--no-deps` 调用。开发 Compose 保持原有默认项目名（本仓库目录下为 `graphiti`）；不要与业务部署或根目录参考 Compose 共用项目名和卷。
 
-开发页面绑定 `0.0.0.0:5173`，可通过 Docker 主机地址访问 `http://<host-address>:5173/`。首次启动时，在未跟踪的 `.env` 文件或部署环境中配置 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 和高强度 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，不要将真实密码提交到 Git。用户表为空且未配置 bootstrap 凭据时，API 启动失败关闭。首个管理员创建后可从部署环境移除这两个变量，已有用户数据库启动不再依赖它们。开发 API 端口仅映射到宿主机回环地址 `127.0.0.1:8010`。图谱服务使用 Graphiti 的 Neo4j 驱动。
+开发页面绑定 `0.0.0.0:5173`，可通过 Docker 主机地址访问 `http://<host-address>:5173/`。首次启动时，在未跟踪的 `.env` 文件或部署环境中配置 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 和高强度 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，不要将真实密码提交到 Git。根 `.env` 也按 Compose dotenv 解析：含 `$`、`#`、空格或引号的值整体使用单引号（见下文规则）。用户表为空且未配置 bootstrap 凭据时，API 启动失败关闭。首个管理员创建后可从部署环境移除这两个变量，已有用户数据库启动不再依赖它们。开发 API 端口仅映射到宿主机回环地址 `127.0.0.1:8010`。图谱服务使用 Graphiti 的 Neo4j 驱动。
 
 外部嵌入模型未配置时，服务使用缓存于持久卷的本地多语言 FastEmbed 模型。图谱范围会绑定嵌入服务、模型和向量维度；更改配置后必须使用新范围或先迁移已有图谱数据。外部嵌入服务通过 `EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY` 和 `EMBEDDING_BASE_URL` 配置，当前已验证模型输出为 4096 维。未配置有效外部聊天模型密钥时，PDF 仍可解析并留存在业务库中，但 Graphiti episode 抽取不会成功。API 会保留失败状态，不能把“上传成功”解释为“已入图谱”。扫描页 OCR 和图片描述通过文档页面操作提交页面视觉识别任务调用外部视觉模型。入图前默认阻止含未完成识别页面的文档；只有显式确认仅摄取当前已提取文本后才会入图，已提取的文本仍参与入图，尚未识别的内容不纳入。
 
@@ -42,6 +42,24 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
   -f docker-compose.business.yml up --build -d
 ```
 
+### 环境变量引号与转义
+
+`.env.business` 由 `docker compose --env-file` 以 Compose dotenv 解析，不是 shell 脚本。在未加引号或双引号的 dotenv 值中，Compose 会展开 `$NAME`/`${NAME}`（未设置时警告并置空），未加引号值中空白后的 `#` 开始注释、首尾空白被裁剪，其余内部空格保留；未加引号或双引号中的字面 `$` 必须写成 `$$`（双引号内也可写 `\$`），双引号还会解释反斜杠转义。含 `$`、`#`、空格或引号的值应优先整体使用单引号，例如 `NEO4J_PASSWORD='pa$word # with spaces'`。
+
+单引号内所有字符均为字面量，包括 `$`、`#`、空格和双引号；不要再在单引号内把 `$` 写成 `$$`，否则会得到两个字面 `$`。值本身含单引号时，可改用双引号并转义 `\`、`"`、`$`，例如 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD="it's a \$ecret # 1"`。不要把 dotenv 文件当作 shell 脚本 `source`；开发根 `.env` 与 `.llm_config`（`env_file`）遵循相同的 Compose dotenv 引号规则。shell 环境变量优先于 `--env-file`，且 Compose 替换时不会再次按 dotenv 解析其值；通过 shell 设置时应遵循 shell 引号规则（如 `export NEO4J_PASSWORD='pa$word # with spaces'`）。交互式 shell 的双引号仍会展开 `$`，且 shell 中 `$$` 是进程号，不能把 Compose dotenv 的 `$$` 转义照搬到 shell 赋值。
+
+### 可选配置与默认值
+
+`.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
+
+- `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。
+- `BUSINESS_GRAPH_INGESTION_WINDOW`（1-64，默认 4）限制每个 API/worker 进程内单图谱并发摄取单元数。
+- `BUSINESS_GRAPH_INGESTION_STATE_PATH` 留空时在持久 `business_data` 卷内派生 `/data/business.db.graphiti-ingestion.sqlite3`，与 `/data/business.db` 位于同一目录且文件名不同；如显式配置，必须使用持久 SQLite 路径并与 `BUSINESS_DATABASE_PATH` 分离。
+- `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
+- `BUSINESS_WEB_PORT`（默认 8080）仅改变宿主机到 web 容器 8080 监听端口的映射；`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
+
+Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENABLED=false` 和 `BUSINESS_TRUST_PROXY_HEADERS=true`；未由 `docker-compose.business.yml` 转发的设置（例如服务端会话 TTL）保持代码内置默认值。
+
 新部署统一使用显式独立项目 `-p graphiti-business` 与上述仓库外受保护 env 文件。已有部署升级必须沿用其现有项目名和卷，不能盲目换名、重建或删卷，也不能与开发或参考栈共用项目名；旧部署若仍与开发或参考栈同名，应先备份并规划隔离迁移，不要直接切换项目名或删除数据卷。
 
 前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS 并限制访问来源；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
@@ -55,6 +73,8 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 Compose 只通过服务是否加入非 internal 网络提供默认出站能力，并未按目的地址、域名或端口做限制，也不是只允许 worker 访问外部模型。部署方仍须在宿主机防火墙、代理或网络策略中限制未授权的入站访问，并按提供方地址、端口及组织策略放行或收紧 API、worker 所需的出站 HTTPS（同时考虑 `web` 所在的 `application` 网络）；需要代理时应配置转发规则和 DNS，禁止绕过代理的直连出口，不得为了模型访问而公开 Neo4j。
 
 `business-worker` 在 `depends_on` 中同时要求 `neo4j` 和 `business-api` 达到 `service_healthy`，`business-api` 也要求 `neo4j` 健康。因此在受支持的 `docker compose up` 冷启动顺序中，Neo4j 先健康，API 完成启动与自身 schema 初始化并通过健康检查后，worker 才启动。这是 Compose 的启动编排。
+
+业务 API 与 worker 的 `/healthcheck` 保持未认证进程存活契约（进程存活时返回 200）。`/readyz` 是未认证的限定时间就绪检查：分别执行轻量 SQLite 查询与已配置 Neo4j 的只读 `RETURN 1 AS ok` 查询，不调用外部 LLM/嵌入服务，失败时仅返回组件状态而不暴露异常、路径或凭据细节；未配置为 Neo4j 后端时不要求 Neo4j。worker 的 `/readyz` 还要求所有槽位的实际循环心跳在有效期内：空闲轮询、可重试 SQLite 退避、认领/对账以及长时间任务租约续期期间都会更新心跳，避免正常空闲或长任务被误判为不就绪。共享业务镜像的 `HEALTHCHECK` 使用 `graph_service.business.health_probe`，根据容器入口探测 API 的 `127.0.0.1:8000/readyz` 或 worker 的 `127.0.0.1:8081/readyz`，因此脱离 Compose 单独运行 worker 时也使用同一就绪语义；开发与生产 Compose 的 `business-api` 和 `business-worker` 探针同样探测 `/readyz`，worker 的健康端口仍只绑定容器内回环地址，不发布宿主机端口。`/api/v1/health` 需要 bearer 会话，并检查业务 SQLite 连接就绪状态。
 
 代码侧并非完全没有保护：`BusinessRepository.initialize()` 与 `SQLiteJobQueue._initialize()` 等 schema 初始化在 `BEGIN IMMEDIATE` 事务内执行，队列与身份存储启用 WAL、`busy_timeout` 和锁冲突重试。`server/tests/test_business_concurrent_startup.py` 覆盖单节点 API 与 worker 并发冷启动及旧库迁移，属于单节点启动回归，不是多副本并发迁移或生产容灾验证。各模块仍各自执行建表或局部迁移（仓储、队列、身份、文档、来源策略等），没有覆盖全部模块的统一迁移协调器、全局迁移锁或跨模块版本编排；生产备份恢复、故障切换、多副本并发迁移和容灾演练均未完成。因此不能把该单节点回归等同于多副本安全或生产容灾能力，也不应只依赖 Compose 顺序；后续仍需统一迁移管理并补做生产恢复与并发验证。
 
