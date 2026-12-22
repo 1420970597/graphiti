@@ -26,7 +26,15 @@ from business_core.datasets import (
 from business_core.documents import EvidenceRef
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.graph_corrections import (
@@ -62,6 +70,7 @@ from graph_service.business.request_limits import (
     MAX_RUBRIC_JSON_NODES,
     MAX_RUBRIC_VERSION_LENGTH,
     MAX_SAMPLE_PREFERENCE_LENGTH,
+    request_limit_error,
     validate_json_value,
     validate_text_list,
 )
@@ -324,9 +333,18 @@ class SampleReview(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     status: DatasetStatus
-    chosen: str | None = Field(default=None, max_length=MAX_SAMPLE_PREFERENCE_LENGTH)
-    rejected: str | None = Field(default=None, max_length=MAX_SAMPLE_PREFERENCE_LENGTH)
+    chosen: str | None = None
+    rejected: str | None = None
     reason: str | None = Field(default=None, max_length=2_000)
+
+    @field_validator('chosen', 'rejected')
+    @classmethod
+    def validate_preference_length(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and len(value) > MAX_SAMPLE_PREFERENCE_LENGTH:
+            raise request_limit_error(
+                f'{info.field_name} must be at most {MAX_SAMPLE_PREFERENCE_LENGTH} characters'
+            )
+        return value
 
 
 class ScoringCandidateInput(BaseModel):
@@ -353,7 +371,7 @@ class ScoreCandidatesRequest(BaseModel):
     @model_validator(mode='after')
     def validate_payload_limits(self) -> ScoreCandidatesRequest:
         if len(self.rubric.version) > MAX_RUBRIC_VERSION_LENGTH:
-            raise ValueError(
+            raise request_limit_error(
                 f'rubric.version must be at most {MAX_RUBRIC_VERSION_LENGTH} characters'
             )
         validate_json_value(
@@ -720,7 +738,9 @@ class ExportRequest(BaseModel):
     @model_validator(mode='after')
     def validate_filter_limits(self) -> ExportRequest:
         if self.task_id is not None and len(self.task_id) > MAX_EXPORT_TASK_ID_LENGTH:
-            raise ValueError(f'task_id must be at most {MAX_EXPORT_TASK_ID_LENGTH} characters')
+            raise request_limit_error(
+                f'task_id must be at most {MAX_EXPORT_TASK_ID_LENGTH} characters'
+            )
         max_entries = {
             'sample_ids': 500,
             'coverage_units': 100,

@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Annotated, Any
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from business_core.datasets import DatasetStatus, Rubric
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Message, Scope
 
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessRole,
+    get_business_principal,
+)
+from graph_service.business.documents_router import MAX_DOCUMENT_BYTES, get_document_store
 from graph_service.business.generation import (
     BoundedGenerationRequest,
     ExportRequest,
@@ -28,13 +37,17 @@ from graph_service.business.models import (
     TemplateStatus,
     utc_now,
 )
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_body_limit import (
+    DOCUMENT_REGISTRATION_PATH,
     INVALID_CONTENT_LENGTH_DETAIL,
     REQUEST_BODY_TOO_LARGE_DETAIL,
-    BusinessJSONBodyLimitMiddleware,
+    BusinessRequestBodyLimitMiddleware,
 )
 from graph_service.business.request_limits import (
+    BUSINESS_REQUEST_LIMIT_ERROR_TYPE,
     MAX_BUSINESS_JSON_BODY_BYTES,
+    MAX_BUSINESS_UPLOAD_BODY_BYTES,
     MAX_SCENARIO_FORCE_COUNT,
     MAX_SCENARIO_JSON_BYTES,
     MAX_SCENARIO_JSON_DEPTH,
@@ -43,9 +56,17 @@ from graph_service.business.request_limits import (
     MAX_SCENARIO_TEXT_LENGTH,
     validate_json_value,
 )
-from graph_service.business_app import BusinessAPIResponseHeadersMiddleware
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import (
+    BusinessAPIResponseHeadersMiddleware,
+)
+from graph_service.business_app import (
+    app as business_app,
+)
+from graph_service.zep_graphiti import get_graphiti
 
 BODY_LIMIT = 15
+UPLOAD_LIMIT = 256
 VALID_BODY = b'{"value":"aaa"}'
 assert len(VALID_BODY) == BODY_LIMIT
 
@@ -373,9 +394,16 @@ async def _require_header(
         )
 
 
-def _limited_app(max_body_bytes: int = BODY_LIMIT) -> FastAPI:
+def _limited_app(
+    max_body_bytes: int = BODY_LIMIT,
+    max_upload_body_bytes: int = UPLOAD_LIMIT,
+) -> FastAPI:
     limited = FastAPI()
-    limited.add_middleware(BusinessJSONBodyLimitMiddleware, max_body_bytes=max_body_bytes)
+    limited.add_middleware(
+        BusinessRequestBodyLimitMiddleware,
+        max_body_bytes=max_body_bytes,
+        max_upload_body_bytes=max_upload_body_bytes,
+    )
     limited.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
     @limited.post('/api/v1/echo')
@@ -389,12 +417,23 @@ def _limited_app(max_body_bytes: int = BODY_LIMIT) -> FastAPI:
     async def text(request: Request) -> dict[str, int]:
         return {'size': len(await request.body())}
 
+    @limited.post(DOCUMENT_REGISTRATION_PATH)
+    async def register(request: Request) -> dict[str, int]:
+        form = await request.form()
+        upload = form['file']
+        assert isinstance(upload, StarletteUploadFile)
+        return {'size': len(await upload.read())}
+
     @limited.post('/api/v1/upload')
     async def upload(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
         return {'filename': file.filename, 'size': len(await file.read())}
 
     @limited.post('/api/v1/protected', dependencies=[Depends(_require_header)])
     async def protected() -> dict[str, bool]:
+        return {'ok': True}
+
+    @limited.get('/api/v1/read')
+    async def read() -> dict[str, bool]:
         return {'ok': True}
 
     @limited.post('/outside/echo')
@@ -406,6 +445,7 @@ def _limited_app(max_body_bytes: int = BODY_LIMIT) -> FastAPI:
 
 class _RawResponse:
     def __init__(self, messages: list[Message]) -> None:
+        self.messages = messages
         self.status = 0
         self.headers: dict[str, str] = {}
         self.body = b''
@@ -423,11 +463,38 @@ class _RawResponse:
     def detail(self) -> Any:
         return json.loads(self.body)['detail']
 
+    @property
+    def response_starts(self) -> int:
+        return sum(1 for message in self.messages if message['type'] == 'http.response.start')
+
+
+def _scope(
+    *,
+    path: str = '/api/v1/echo',
+    method: str = 'POST',
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> Scope:
+    return {
+        'type': 'http',
+        'asgi': {'version': '3.0'},
+        'http_version': '1.1',
+        'method': method,
+        'scheme': 'http',
+        'path': path,
+        'raw_path': path.encode('ascii'),
+        'query_string': b'',
+        'root_path': '',
+        'headers': headers or [],
+        'client': ('127.0.0.1', 1234),
+        'server': ('testserver', 80),
+    }
+
 
 async def _raw_request(
     app: Any,
     *,
     path: str = '/api/v1/echo',
+    method: str = 'POST',
     headers: list[tuple[bytes, bytes]] | None = None,
     messages: list[Message] | None = None,
 ) -> _RawResponse:
@@ -447,21 +514,7 @@ async def _raw_request(
     async def send(message: Message) -> None:
         sent.append(message)
 
-    scope: Scope = {
-        'type': 'http',
-        'asgi': {'version': '3.0'},
-        'http_version': '1.1',
-        'method': 'POST',
-        'scheme': 'http',
-        'path': path,
-        'raw_path': path.encode('ascii'),
-        'query_string': b'',
-        'root_path': '',
-        'headers': headers or [],
-        'client': ('127.0.0.1', 1234),
-        'server': ('testserver', 80),
-    }
-    await app(scope, receive, send)
+    await app(_scope(path=path, method=method, headers=headers), receive, send)
     return _RawResponse(sent)
 
 
@@ -477,6 +530,28 @@ def _body_messages(body: bytes, *, chunk_size: int | None = None) -> list[Messag
         }
         for index, chunk in enumerate(chunks)
     ]
+
+
+MULTIPART_BOUNDARY = b'test-boundary'
+MULTIPART_CONTENT_TYPE = b'multipart/form-data; boundary=' + MULTIPART_BOUNDARY
+
+
+def _multipart_body(file_content: bytes) -> bytes:
+    return (
+        b'--' + MULTIPART_BOUNDARY + b'\r\n'
+        b'Content-Disposition: form-data; name="file"; filename="note.txt"\r\n'
+        b'Content-Type: text/plain\r\n\r\n'
+        + file_content
+        + b'\r\n--'
+        + MULTIPART_BOUNDARY
+        + b'--\r\n'
+    )
+
+
+def _multipart_body_of_size(size: int) -> bytes:
+    overhead = len(_multipart_body(b''))
+    assert size >= overhead
+    return _multipart_body(b'x' * (size - overhead))
 
 
 @pytest.mark.asyncio
@@ -508,6 +583,7 @@ async def test_body_limit_rejects_above_boundary_with_fixed_error_and_headers() 
 
     assert response.status == 413
     assert response.detail == REQUEST_BODY_TOO_LARGE_DETAIL
+    assert response.response_starts == 1
     assert response.headers['content-type'] == 'application/json'
     assert response.headers['cache-control'] == 'no-store'
     assert response.headers['x-content-type-options'] == 'nosniff'
@@ -557,23 +633,13 @@ async def test_body_limit_rejects_declared_oversize_before_reading() -> None:
     async def send(message: Message) -> None:
         sent.append(message)
 
-    scope: Scope = {
-        'type': 'http',
-        'asgi': {'version': '3.0'},
-        'http_version': '1.1',
-        'method': 'POST',
-        'scheme': 'http',
-        'path': '/api/v1/echo',
-        'raw_path': b'/api/v1/echo',
-        'query_string': b'',
-        'root_path': '',
-        'headers': [
+    scope = _scope(
+        path='/api/v1/echo',
+        headers=[
             (b'content-type', b'application/json'),
             (b'content-length', b'1000'),
         ],
-        'client': ('127.0.0.1', 1234),
-        'server': ('testserver', 80),
-    }
+    )
     await _limited_app()(scope, receive, send)
 
     response = _RawResponse(sent)
@@ -623,6 +689,7 @@ async def test_body_limit_rejects_invalid_content_length() -> None:
 
     assert invalid.status == 400
     assert invalid.detail == INVALID_CONTENT_LENGTH_DETAIL
+    assert invalid.response_starts == 1
     assert invalid.headers['cache-control'] == 'no-store'
     assert invalid.headers['x-content-type-options'] == 'nosniff'
     assert conflicting.status == 400
@@ -630,28 +697,33 @@ async def test_body_limit_rejects_invalid_content_length() -> None:
 
 
 @pytest.mark.asyncio
-async def test_body_limit_applies_to_json_content_types_and_missing_type() -> None:
-    body = b'{"value":"aaaa"}'
-    for headers in (
-        [(b'content-type', b'application/json; charset=utf-8')],
-        [(b'content-type', b'application/vnd.api+json')],
-        [(b'content-type', b'')],
-        [],
-    ):
-        response = await _raw_request(
-            _limited_app(), headers=headers, messages=_body_messages(body)
-        )
-        assert response.status == 413, headers
+@pytest.mark.parametrize(
+    'content_type',
+    [
+        b'application/json; charset=utf-8',
+        b'application/vnd.api+json',
+        b'text/plain',
+        b'application/octet-stream',
+        b'application/x-www-form-urlencoded',
+        b'multipart/form-data; boundary=test-boundary',
+        b'',
+        None,
+    ],
+)
+async def test_body_limit_applies_to_every_declared_media_type(
+    content_type: bytes | None,
+) -> None:
+    headers = [] if content_type is None else [(b'content-type', content_type)]
+    response = await _raw_request(
+        _limited_app(), headers=headers, messages=_body_messages(b'x' * 100)
+    )
+
+    assert response.status == 413, content_type
+    assert response.detail == REQUEST_BODY_TOO_LARGE_DETAIL
 
 
 @pytest.mark.asyncio
-async def test_body_limit_skips_non_json_and_non_business_paths() -> None:
-    text = await _raw_request(
-        _limited_app(),
-        path='/api/v1/text',
-        headers=[(b'content-type', b'text/plain')],
-        messages=_body_messages(b'x' * 100),
-    )
+async def test_body_limit_skips_non_business_paths() -> None:
     outside = await _raw_request(
         _limited_app(),
         path='/outside/echo',
@@ -659,23 +731,97 @@ async def test_body_limit_skips_non_json_and_non_business_paths() -> None:
         messages=_body_messages(b'{"value":"' + b'x' * 100 + b'"}'),
     )
 
-    assert text.status == 200
-    assert json.loads(text.body) == {'size': 100}
     assert outside.status == 200
 
 
 @pytest.mark.asyncio
-async def test_body_limit_skips_multipart_uploads() -> None:
-    async with AsyncClient(
-        transport=ASGITransport(app=_limited_app()), base_url='http://test'
-    ) as client:
-        response = await client.post(
-            '/api/v1/upload',
-            files={'file': ('note.txt', b'x' * 200, 'text/plain')},
-        )
+async def test_body_limit_does_not_read_bodies_handlers_never_receive() -> None:
+    reads = 0
 
-    assert response.status_code == 200
-    assert response.json() == {'filename': 'note.txt', 'size': 200}
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        return {'type': 'http.request', 'body': b'x' * 1000, 'more_body': False}
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await _limited_app()(_scope(path='/api/v1/read', method='GET'), receive, send)
+
+    assert reads == 0
+    assert _RawResponse(sent).status == 200
+
+
+@pytest.mark.asyncio
+async def test_body_limit_exempts_only_registration_multipart() -> None:
+    body = _multipart_body_of_size(150)
+    assert BODY_LIMIT < len(body) < UPLOAD_LIMIT
+    headers = [(b'content-type', MULTIPART_CONTENT_TYPE)]
+
+    registered = await _raw_request(
+        _limited_app(),
+        path=DOCUMENT_REGISTRATION_PATH,
+        headers=headers,
+        messages=_body_messages(body, chunk_size=7),
+    )
+    other_route = await _raw_request(
+        _limited_app(),
+        path='/api/v1/upload',
+        headers=headers,
+        messages=_body_messages(body, chunk_size=7),
+    )
+    json_on_registration = await _raw_request(
+        _limited_app(),
+        path=DOCUMENT_REGISTRATION_PATH,
+        headers=[
+            (b'content-type', b'application/json'),
+            (b'content-length', b'16'),
+        ],
+        messages=_body_messages(b'{"value":"aaaa"}'),
+    )
+
+    assert registered.status == 200
+    assert json.loads(registered.body) == {'size': 150 - len(_multipart_body(b''))}
+    assert other_route.status == 413
+    assert other_route.detail == REQUEST_BODY_TOO_LARGE_DETAIL
+    assert json_on_registration.status == 413
+
+
+@pytest.mark.asyncio
+async def test_body_limit_requires_exact_registration_path_and_method() -> None:
+    headers = [
+        (b'content-type', MULTIPART_CONTENT_TYPE),
+        (b'content-length', b'1000'),
+    ]
+    for path, method in (
+        (DOCUMENT_REGISTRATION_PATH, 'GET'),
+        (f'{DOCUMENT_REGISTRATION_PATH}/', 'POST'),
+        ('/api/v1/upload', 'POST'),
+    ):
+        response = await _raw_request(_limited_app(), path=path, method=method, headers=headers)
+        assert response.status == 413, (path, method)
+
+
+@pytest.mark.asyncio
+async def test_body_limit_accepts_registration_multipart_at_upload_bound() -> None:
+    at = await _raw_request(
+        _limited_app(),
+        path=DOCUMENT_REGISTRATION_PATH,
+        headers=[(b'content-type', MULTIPART_CONTENT_TYPE)],
+        messages=_body_messages(_multipart_body_of_size(UPLOAD_LIMIT), chunk_size=11),
+    )
+    above = await _raw_request(
+        _limited_app(),
+        path=DOCUMENT_REGISTRATION_PATH,
+        headers=[(b'content-type', MULTIPART_CONTENT_TYPE)],
+        messages=_body_messages(_multipart_body_of_size(UPLOAD_LIMIT + 1), chunk_size=11),
+    )
+
+    assert at.status == 200
+    assert above.status == 413
+    assert above.detail == REQUEST_BODY_TOO_LARGE_DETAIL
 
 
 @pytest.mark.asyncio
@@ -700,11 +846,52 @@ async def test_body_limit_runs_before_auth_without_changing_normal_auth() -> Non
     assert authenticated.status_code == 200
 
 
-def test_business_app_installs_scoped_body_limit_inside_header_middleware() -> None:
-    from graph_service.business_app import app
+@pytest.mark.asyncio
+async def test_body_limit_closes_quietly_on_disconnect_without_a_response() -> None:
+    async def receive() -> Message:
+        return {'type': 'http.disconnect'}
 
-    middleware = [entry.cls for entry in app.user_middleware]
-    assert BusinessJSONBodyLimitMiddleware in middleware
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await _limited_app()(_scope(path='/api/v1/text'), receive, send)
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_body_limit_preserves_task_cancellation() -> None:
+    started = asyncio.Event()
+
+    async def receive() -> Message:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    task = asyncio.create_task(_limited_app()(_scope(path='/api/v1/text'), receive, send))
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sent == []
+
+
+# ---------------------------------------------------------------------------
+# Installed business application
+# ---------------------------------------------------------------------------
+
+
+def test_business_app_installs_body_limit_inside_header_middleware() -> None:
+    middleware = [entry.cls for entry in business_app.user_middleware]
+    assert BusinessRequestBodyLimitMiddleware in middleware
     assert BusinessAPIResponseHeadersMiddleware in middleware
     header_index = next(
         index
@@ -714,7 +901,189 @@ def test_business_app_installs_scoped_body_limit_inside_header_middleware() -> N
     body_index = next(
         index
         for index, middleware_class in enumerate(middleware)
-        if middleware_class is BusinessJSONBodyLimitMiddleware
+        if middleware_class is BusinessRequestBodyLimitMiddleware
     )
     assert header_index < body_index
     assert MAX_BUSINESS_JSON_BODY_BYTES == 16 * 1024 * 1024
+    assert MAX_BUSINESS_UPLOAD_BODY_BYTES == 513 * 1024 * 1024
+    assert MAX_BUSINESS_UPLOAD_BODY_BYTES >= MAX_DOCUMENT_BYTES + 1024 * 1024
+
+
+def test_document_registration_is_the_only_multipart_route() -> None:
+    registration_routes = [
+        route
+        for route in business_app.routes
+        if getattr(route, 'path', None) == DOCUMENT_REGISTRATION_PATH
+        and 'POST' in getattr(route, 'methods', set())
+    ]
+    trailing_slash_routes = [
+        route
+        for route in business_app.routes
+        if getattr(route, 'path', None) == f'{DOCUMENT_REGISTRATION_PATH}/'
+    ]
+
+    assert len(registration_routes) == 1
+    assert not trailing_slash_routes
+
+
+@pytest_asyncio.fixture
+async def business_client(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    overrides = {
+        get_business_repository: lambda: repository,
+        get_business_principal: lambda: BusinessPrincipal(
+            subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+        ),
+        get_document_store: lambda: object(),
+        get_graphiti: lambda: object(),
+    }
+    business_app.dependency_overrides.update(overrides)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=business_app), base_url='http://test'
+        ) as client:
+            yield client
+    finally:
+        for dependency in overrides:
+            business_app.dependency_overrides.pop(dependency, None)
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_business_route_accepts_scenario_text_at_the_limit(business_client) -> None:
+    response = await business_client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'scenario', 'objectives': ['x' * MAX_SCENARIO_TEXT_LENGTH]},
+    )
+
+    assert response.status_code == 201, response.text
+
+
+@pytest.mark.asyncio
+async def test_business_route_rejects_oversized_scenario_text_without_echo(
+    business_client,
+) -> None:
+    oversized = 'x' * (MAX_SCENARIO_TEXT_LENGTH + 1)
+    response = await business_client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'scenario', 'objectives': [oversized]},
+    )
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert len(body['detail']) == 1
+    error = body['detail'][0]
+    assert error['type'] == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+    assert error['loc'] == ['body']
+    assert 'objectives[0] must be at most' in error['msg']
+    assert 'input' not in error
+    assert 'ctx' not in error
+    assert oversized not in response.text
+
+
+@pytest.mark.asyncio
+async def test_business_route_rejects_json_budget_without_echo(business_client) -> None:
+    oversized = 'x' * (MAX_SCENARIO_JSON_BYTES + 1)
+    response = await business_client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'scenario', 'initial_situation': {'text': oversized}},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()['detail'][0]
+    assert error['type'] == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+    assert error['loc'] == ['body']
+    assert 'initial_situation must serialize to at most' in error['msg']
+    assert 'input' not in error
+    assert oversized not in response.text
+
+
+@pytest.mark.asyncio
+async def test_business_route_keeps_unserializable_rejection_serializable(
+    business_client,
+) -> None:
+    # A JSON escape decodes to a lone surrogate; echoing it back would make the
+    # 422 response itself unencodable.
+    response = await business_client.post(
+        '/api/v1/scenarios/templates',
+        content=b'{"name":"scenario","initial_situation":{"text":"\\ud800"}}',
+        headers={'content-type': 'application/json'},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()['detail'][0]
+    assert error['type'] == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+    assert 'initial_situation must contain only valid Unicode text' in error['msg']
+    assert 'input' not in error
+
+
+@pytest.mark.asyncio
+async def test_business_export_route_rejects_surrogate_filter_without_echo(
+    business_client,
+) -> None:
+    response = await business_client.post(
+        '/api/v1/datasets/export/preview',
+        content=b'{"format":"alpaca","sample_ids":["\\ud800"]}',
+        headers={'content-type': 'application/json'},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()['detail'][0]
+    assert error['type'] == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+    assert error['loc'] == ['body']
+    assert 'sample_ids[0] must contain only valid Unicode text' in error['msg']
+    assert 'input' not in error
+
+
+@pytest.mark.asyncio
+async def test_business_route_preserves_default_shape_for_other_validation_errors(
+    business_client,
+) -> None:
+    response = await business_client.post('/api/v1/scenarios/templates', json={})
+
+    assert response.status_code == 422
+    error = response.json()['detail'][0]
+    assert error['type'] == 'missing'
+    assert error['loc'] == ['body', 'name']
+    assert 'input' in error
+
+
+@pytest.mark.asyncio
+async def test_business_app_rejects_chunked_json_body_above_limit(business_client) -> None:
+    async def chunks():
+        for _ in range(17):
+            yield b'x' * (1024 * 1024)
+
+    response = await business_client.post(
+        '/api/v1/scenarios/templates',
+        content=chunks(),
+        headers={'content-type': 'application/json'},
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {'detail': REQUEST_BODY_TOO_LARGE_DETAIL}
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+
+
+@pytest.mark.asyncio
+async def test_business_app_admits_registration_multipart_above_json_limit() -> None:
+    body = _multipart_body(b'x' * (17 * 1024 * 1024))
+    headers = {'content-type': MULTIPART_CONTENT_TYPE.decode('latin-1')}
+    async with AsyncClient(
+        transport=ASGITransport(app=business_app), base_url='http://test'
+    ) as client:
+        registered = await client.post(DOCUMENT_REGISTRATION_PATH, content=body, headers=headers)
+        redirected_path = await client.post(
+            f'{DOCUMENT_REGISTRATION_PATH}/', content=body, headers=headers
+        )
+        other_route = await client.post(
+            '/api/v1/scenarios/templates', content=body, headers=headers
+        )
+
+    # Admitted by the body gate, then rejected by the normal auth contract.
+    assert registered.status_code == 401
+    assert registered.headers['www-authenticate'] == 'Bearer'
+    # Only the exact registration path gets the larger multipart bound.
+    assert redirected_path.status_code == 413
+    assert other_route.status_code == 413

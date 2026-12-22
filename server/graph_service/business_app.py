@@ -5,7 +5,11 @@ import logging
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
@@ -22,7 +26,8 @@ from graph_service.business.health import (
 )
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.request_body_limit import BusinessJSONBodyLimitMiddleware
+from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
+from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_policy import ensure_source_policy_schema
@@ -95,6 +100,38 @@ app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
+
+# The body limit is registered before the audit middleware so the audit (and
+# the framework's body parsing inside it) wraps it: an oversized body then
+# raises a normal HTTPException that the framework renders as the fixed 413
+# instead of wrapping it in a generic 400. The header middleware is added last
+# so it stays outermost and decorates the 413 as well.
+app.add_middleware(BusinessRequestBodyLimitMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def bounded_business_validation_error(
+    request: Request, exc: RequestValidationError
+) -> Response:
+    """Omit raw values from the bounded request-limit rejections.
+
+    Pydantic attaches the rejected field or whole request body to each
+    validation error as ``input`` (and the message as ``ctx``). For the
+    request-size limits that would echo the payload back and can make the 422
+    itself unserializable, so those entries keep only their bounded metadata.
+    Every other validation error keeps FastAPI's default shape.
+    """
+
+    errors = exc.errors()
+    if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):
+        return await request_validation_exception_handler(request, exc)
+    bounded = [
+        {'type': error['type'], 'loc': error['loc'], 'msg': error['msg']}
+        if error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+        else error
+        for error in errors
+    ]
+    return JSONResponse(status_code=422, content={'detail': jsonable_encoder(bounded)})
 
 
 @app.middleware('http')
@@ -205,8 +242,6 @@ class BusinessAPIResponseHeadersMiddleware:
 
 
 # Added after the audit middleware so it wraps audit-generated failures as well.
-# The JSON body limit is added first so these header rules also cover its 413.
-app.add_middleware(BusinessJSONBodyLimitMiddleware)
 app.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
 

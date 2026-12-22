@@ -17,6 +17,7 @@ from graph_service.business.request_limits import (
     MAX_SCENARIO_TEXT_BYTES,
     MAX_SCENARIO_TEXT_ENTRIES,
     MAX_SCENARIO_TEXT_LENGTH,
+    request_limit_error,
     validate_json_value,
     validate_text_list,
 )
@@ -274,7 +275,9 @@ class ScenarioTemplateCreate(ScenarioTemplateInput):
             max_bytes=MAX_SCENARIO_TEXT_BYTES,
         )
         if len(self.forces) > MAX_SCENARIO_FORCE_COUNT:
-            raise ValueError(f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries')
+            raise request_limit_error(
+                f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries'
+            )
         for index, force in enumerate(self.forces):
             validate_json_value(
                 force,

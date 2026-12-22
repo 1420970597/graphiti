@@ -28,10 +28,14 @@ JSON and 6 nested containers.
 
 These are compatibility changes for API writes only: a payload accepted
 before may now be rejected with 422, while data already persisted stays
-readable and instantiable through the lenient stored models. The separate
-``MAX_BUSINESS_JSON_BODY_BYTES`` cap applies to the JSON request body as a
-whole (see ``request_body_limit``); multipart document uploads keep their own
-512 MiB limit.
+readable and instantiable through the lenient stored models. Limit errors
+carry the ``business_request_limit`` type so the business app can return
+bounded metadata without echoing the rejected value or the whole request
+body. The separate ``MAX_BUSINESS_JSON_BODY_BYTES`` cap applies to the bytes
+the application reads from any ``/api/v1`` request body regardless of its
+declared media type (see ``request_body_limit``); the document registration
+route's multipart upload keeps the larger ``MAX_BUSINESS_UPLOAD_BODY_BYTES``
+bound and its own 512 MiB per-file limit.
 """
 
 from __future__ import annotations
@@ -40,11 +44,22 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic_core import PydanticCustomError
+
+# Errors raised for these limits carry a dedicated type so the business app can
+# return bounded metadata without echoing the rejected value or the whole body.
+BUSINESS_REQUEST_LIMIT_ERROR_TYPE = 'business_request_limit'
+
 # The largest bounded JSON DTO is a scoring request with 20 candidates of
 # 50,000-character answers and think fields; even at four UTF-8 bytes per
 # character that is 8 MB, leaving room for the rubric and JSON overhead.
-# Multipart document uploads are exempt and keep their 512 MiB stream limit.
+# The document registration multipart upload uses MAX_BUSINESS_UPLOAD_BODY_BYTES.
 MAX_BUSINESS_JSON_BODY_BYTES = 16 * 1024 * 1024
+# Document registration (POST /api/v1/documents) is the only multipart upload
+# route. The route streams one file bounded at 512 MiB, and the web proxy
+# admits 513 MiB for the file plus multipart framing and metadata. The ASGI
+# body gate mirrors that outer bound for this route only.
+MAX_BUSINESS_UPLOAD_BODY_BYTES = 513 * 1024 * 1024
 
 MAX_SCENARIO_JSON_BYTES = 256 * 1024
 MAX_SCENARIO_JSON_DEPTH = 10
@@ -70,6 +85,16 @@ MAX_RUBRIC_VERSION_LENGTH = 100
 _JSON_SCALARS = (str, int, float, bool, type(None))
 
 
+def request_limit_error(message: str) -> PydanticCustomError:
+    """Build a tagged limit error whose message never embeds request values."""
+
+    return PydanticCustomError(
+        BUSINESS_REQUEST_LIMIT_ERROR_TYPE,
+        '{message}',
+        {'message': message},
+    )
+
+
 @dataclass
 class _JsonMeasure:
     nodes: int = 0
@@ -91,12 +116,12 @@ def _utf8_size(text: str, *, field_name: str) -> int:
     try:
         return len(text.encode('utf-8'))
     except UnicodeEncodeError as error:
-        raise ValueError(f'{field_name} must contain only valid Unicode text') from error
+        raise request_limit_error(f'{field_name} must contain only valid Unicode text') from error
 
 
 def _scalar_json_size(value: Any, *, field_name: str) -> int:
     if not isinstance(value, _JSON_SCALARS):
-        raise ValueError(f'{field_name} must contain only JSON values')
+        raise request_limit_error(f'{field_name} must contain only JSON values')
     try:
         encoded = json.dumps(
             value,
@@ -105,7 +130,7 @@ def _scalar_json_size(value: Any, *, field_name: str) -> int:
             separators=(',', ':'),
         )
     except (TypeError, ValueError) as error:
-        raise ValueError(f'{field_name} must contain only finite JSON numbers') from error
+        raise request_limit_error(f'{field_name} must contain only finite JSON numbers') from error
     return _utf8_size(encoded, field_name=field_name)
 
 
@@ -121,14 +146,14 @@ def _measure_json(
 ) -> int:
     measure.nodes += 1
     if measure.nodes > max_nodes:
-        raise ValueError(_nodes_message(field_name, max_nodes))
+        raise request_limit_error(_nodes_message(field_name, max_nodes))
     if isinstance(value, dict):
         if depth > max_depth:
-            raise ValueError(_depth_message(field_name, max_depth))
+            raise request_limit_error(_depth_message(field_name, max_depth))
         total = 2
         for index, (key, item) in enumerate(value.items()):
             if not isinstance(key, str):
-                raise ValueError(f'{field_name} must contain only string object keys')
+                raise request_limit_error(f'{field_name} must contain only string object keys')
             if index:
                 total += 1
             total += _scalar_json_size(key, field_name=field_name) + 1
@@ -142,11 +167,11 @@ def _measure_json(
                 measure=measure,
             )
             if total > max_bytes:
-                raise ValueError(_bytes_message(field_name, max_bytes))
+                raise request_limit_error(_bytes_message(field_name, max_bytes))
         return total
     if isinstance(value, list | tuple):
         if depth > max_depth:
-            raise ValueError(_depth_message(field_name, max_depth))
+            raise request_limit_error(_depth_message(field_name, max_depth))
         total = 2
         for index, item in enumerate(value):
             if index:
@@ -161,7 +186,7 @@ def _measure_json(
                 measure=measure,
             )
             if total > max_bytes:
-                raise ValueError(_bytes_message(field_name, max_bytes))
+                raise request_limit_error(_bytes_message(field_name, max_bytes))
         return total
     return _scalar_json_size(value, field_name=field_name)
 
@@ -203,11 +228,13 @@ def validate_text_list(
     """Bound a list of text entries by count, per-entry length and UTF-8 bytes."""
 
     if len(values) > max_entries:
-        raise ValueError(f'{field_name} must contain at most {max_entries} entries')
+        raise request_limit_error(f'{field_name} must contain at most {max_entries} entries')
     total_bytes = 0
     for index, value in enumerate(values):
         if len(value) > max_entry_length:
-            raise ValueError(f'{field_name}[{index}] must be at most {max_entry_length} characters')
+            raise request_limit_error(
+                f'{field_name}[{index}] must be at most {max_entry_length} characters'
+            )
         total_bytes += _utf8_size(value, field_name=f'{field_name}[{index}]')
     if total_bytes > max_bytes:
-        raise ValueError(_bytes_message(field_name, max_bytes))
+        raise request_limit_error(_bytes_message(field_name, max_bytes))
