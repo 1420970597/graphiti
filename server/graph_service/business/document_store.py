@@ -179,7 +179,6 @@ class DocumentStore:
         )
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA foreign_keys = ON')
-        needs_document_scope_migration = self._document_scope_uniqueness_needs_migration()
         needs_profile_hash_migration = self._has_unique_profile_hash_index()
         self._connection.execute('BEGIN IMMEDIATE')
         try:
@@ -213,8 +212,7 @@ class DocumentStore:
                     PRIMARY KEY(group_id, version)
                 )"""
             )
-            if needs_document_scope_migration:
-                self._migrate_document_scope_uniqueness()
+            self._migrate_document_scope_uniqueness()
             if needs_profile_hash_migration:
                 self._migrate_graph_extraction_profile_hash_uniqueness()
             self._connection.execute(
@@ -276,10 +274,6 @@ class DocumentStore:
     _LEGACY_DOCUMENT_SCOPE_UNIQUE_COLUMNS = ('corpus_id', 'file_sha256')
 
     def _document_scope_uniqueness_needs_migration(self) -> bool:
-        if not self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
-        ).fetchone():
-            return False
         unique_column_sets = {
             tuple(
                 row['name']
@@ -299,8 +293,8 @@ class DocumentStore:
         )
 
     def _migrate_document_scope_uniqueness(self) -> None:
-        # The caller holds the schema write transaction. Recheck after acquiring the
-        # write lock so a concurrent constructor that already migrated is a no-op.
+        # Check while holding the schema write transaction, so a concurrent
+        # constructor that already migrated the table is a no-op.
         if not self._document_scope_uniqueness_needs_migration():
             return
         self._connection.execute(
@@ -329,21 +323,24 @@ class DocumentStore:
         with self._lock:
             self._connection.close()
 
-    def _find_by_scope(
+    def _find_scoped_duplicate(
         self, *, corpus_id: str, group_id: str, file_sha256: str
     ) -> StoredDocument | None:
         row = self._connection.execute(
-            'SELECT payload FROM business_documents '
+            'SELECT document_id, payload FROM business_documents '
             'WHERE corpus_id = ? AND group_id = ? AND file_sha256 = ?',
             (corpus_id, group_id, file_sha256),
         ).fetchone()
-        return StoredDocument.model_validate_json(row['payload']) if row else None
-
-    @staticmethod
-    def _require_scope_identity(
-        document: StoredDocument, *, corpus_id: str, group_id: str, file_sha256: str
-    ) -> None:
-        if (document.corpus_id, document.group_id, document.file_sha256) != (
+        if row is None:
+            return None
+        document = StoredDocument.model_validate_json(row['payload'])
+        if (
+            document.document_id,
+            document.corpus_id,
+            document.group_id,
+            document.file_sha256,
+        ) != (
+            row['document_id'],
             corpus_id,
             group_id,
             file_sha256,
@@ -351,19 +348,7 @@ class DocumentStore:
             raise DocumentScopeConflictError(
                 'stored document metadata does not match the requested scope'
             )
-
-    def _find_scoped_duplicate(
-        self, *, corpus_id: str, group_id: str, file_sha256: str
-    ) -> StoredDocument | None:
-        existing = self._find_by_scope(
-            corpus_id=corpus_id, group_id=group_id, file_sha256=file_sha256
-        )
-        if existing is None:
-            return None
-        self._require_scope_identity(
-            existing, corpus_id=corpus_id, group_id=group_id, file_sha256=file_sha256
-        )
-        return existing
+        return document
 
     def save(self, document: StoredDocument) -> tuple[StoredDocument, bool]:
         with self._lock:

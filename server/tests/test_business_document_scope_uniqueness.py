@@ -105,14 +105,17 @@ def test_same_scope_duplicate_returns_stored_document_unchanged(store):
     assert store.get('doc-b') is None
 
 
-def test_mismatched_payload_scope_is_rejected_without_foreign_metadata(store):
+@pytest.mark.parametrize(
+    ('field', 'value'), [('group_id', 'graph-b'), ('document_id', 'other-document')]
+)
+def test_mismatched_payload_identity_is_rejected_without_foreign_metadata(store, field, value):
     store.save(_document('doc-a'))
     stored_payload = json.loads(
         store._connection.execute(
             'SELECT payload FROM business_documents WHERE document_id = ?', ('doc-a',)
         ).fetchone()['payload']
     )
-    stored_payload['group_id'] = 'graph-b'
+    stored_payload[field] = value
     store._connection.execute(
         'UPDATE business_documents SET payload = ? WHERE document_id = ?',
         (json.dumps(stored_payload), 'doc-a'),
@@ -123,7 +126,7 @@ def test_mismatched_payload_scope_is_rejected_without_foreign_metadata(store):
         store.save(_document('doc-b'))
 
     assert 'doc-a' not in str(conflict.value)
-    assert 'graph-b' not in str(conflict.value)
+    assert value not in str(conflict.value)
     assert store.get('doc-b') is None
 
 
