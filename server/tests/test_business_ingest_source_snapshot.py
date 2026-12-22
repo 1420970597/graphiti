@@ -12,7 +12,6 @@ import pytest_asyncio
 from business_core.documents import (
     CorpusScope,
     PageContent,
-    SourceLocator,
     sha256_bytes,
 )
 from fastapi import HTTPException
@@ -633,17 +632,10 @@ async def test_explicit_empty_or_malformed_snapshot_is_not_treated_as_legacy(
 async def test_legacy_payload_without_snapshot_and_historical_page_locator_still_ingest(
     client, document_store, job_queue, monkeypatch
 ):
-    document_id = await _upload_text(client)
+    document_id = await _upload_pdf(client, ['Legacy page one source.', 'Legacy page two source.'])
     document = document_store.get(document_id)
     assert document is not None
-    legacy_chunks = [
-        chunk.model_copy(
-            update={
-                'source_locators': (SourceLocator(kind='paragraph', block_start=0, block_end=0),)
-            }
-        )
-        for chunk in document.chunks
-    ]
+    legacy_chunks = [chunk.model_copy(update={'source_locators': ()}) for chunk in document.chunks]
     legacy = document.model_copy(update={'source_blocks': [], 'chunks': legacy_chunks})
     document_store.update(legacy)
     calls = await _patch_ingest_external_calls(monkeypatch)
