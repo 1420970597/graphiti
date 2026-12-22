@@ -32,19 +32,35 @@ What is retained
   and authorization history. The table gets time and (action, object) indexes,
   and :meth:`BusinessRetention.archive_audit_events` copies a bounded prefix to
   a verified file for inspection or off-site backup without clearing it.
-  Backing up the whole SQLite database remains the supported retention path for
-  the chain.
+  ``after_event_id`` continues a previous bounded copy instead of re-reading
+  its first prefix. Backing up the whole SQLite database remains the supported
+  retention path for the chain.
+
+Bounded progression
+------------------
+Each kind keeps a keyset cursor inside one run, so a batch that is full of
+malformed or not-yet-eligible rows cannot pin the scan to the same head
+forever: the next batch continues after the last row examined. Eligible rows
+are counted at most once, ``skipped`` reports the examined but ineligible rows,
+and ``has_more`` says whether the configured batch budget may have cut the scan
+short. ``plan`` runs the same scan on a read-only SQLite connection without
+creating or migrating the database, so a missing path is an error instead of an
+empty plan.
 
 Publication and rollback
 ------------------------
-Archive files are written to ``<name>.partial``, flushed, fsynced and renamed
-into place. A sidecar manifest records the SHA-256 and row count, and the
-published file is read back and verified before any row is cleared. Clearing
-happens in one ``BEGIN IMMEDIATE`` transaction that also records the archive
-metadata, replay tombstones and the maintenance audit event; a failure rolls
-the database back and leaves the verified file as an orphan that nothing
-references and an operator may remove. A crash before commit therefore never
-loses a row. Restore verifies the same manifest, inserts only missing rows
+Archive files are streamed to ``<name>.partial`` created exclusively with
+owner-only permissions, flushed, fsynced and renamed into place; the directory
+entry is fsynced too and a failure there is a publication failure. A sidecar
+manifest records the SHA-256 and row count, and the published sidecar and data
+file are read back and bound against the expected metadata before any row is
+cleared. Total archive bytes, each record, the row count and read/restore
+memory are bounded. Clearing happens in one ``BEGIN IMMEDIATE`` transaction
+that also records the archive metadata, replay tombstones and the maintenance
+audit event; a handled failure rolls the database back and removes its
+published files. A crash before commit therefore never loses a row. Restore verifies the
+same manifest, refuses an archive superseded by a newer tombstone, preserves
+archived/non-downloadable status and revocation, inserts only missing rows
 (existing rows always win) and is idempotent.
 """
 
@@ -57,7 +73,7 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,6 +93,10 @@ DEFAULT_BATCH_SIZE = 200
 DEFAULT_MAX_BATCHES = 5
 DEFAULT_AUDIT_ARCHIVE_LIMIT = 500
 MAX_AUDIT_ARCHIVE_LIMIT = 5000
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_RECORD_BYTES = 8 * 1024 * 1024
+MAX_ARCHIVE_ROWS = 100_000
+MAX_ARCHIVE_MANIFEST_BYTES = 1024 * 1024
 # ISO-8601 text ordering differs from instant ordering at most by the UTC
 # offset range (-12:00..+14:00). Candidate prefilters therefore widen the
 # cutoff by a day and every candidate is rechecked as a parsed instant.
@@ -121,6 +141,7 @@ class RetentionKindResult:
     skipped: int = 0
     has_more: bool = False
     archive_ids: list[str] = field(default_factory=list)
+    next_after_event_id: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -186,9 +207,11 @@ def parse_timestamp(value: object) -> datetime | None:
         text = f'{text[:-1]}+00:00'
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        return _as_utc(parsed)
+    except (ValueError, OverflowError, OSError):
+        # Out-of-range years and UTC conversions that underflow are legacy
+        # garbage, reported as skipped like any other unparseable timestamp.
         return None
-    return _as_utc(parsed)
 
 
 def _prefilter_text(cutoff: datetime) -> str:
@@ -200,13 +223,15 @@ def _cutoff_text(cutoff: datetime) -> str:
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
+    """Write one small sidecar file atomically with owner-only permissions."""
+
     partial = path.with_name(f'{path.name}.partial')
     try:
-        with open(partial, 'wb') as handle:
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(partial, 0o600)
         os.replace(partial, path)
         _fsync_directory(path.parent)
     except BaseException:
@@ -215,14 +240,11 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
-    try:
-        descriptor = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
+    """Flush a directory entry change; a failure invalidates publication."""
+
+    descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)
-    except OSError:
-        pass
     finally:
         os.close(descriptor)
 
@@ -293,25 +315,36 @@ class BusinessRetention:
         *,
         before: datetime | None = None,
         limit: int = DEFAULT_AUDIT_ARCHIVE_LIMIT,
+        after_event_id: int | None = None,
     ) -> RetentionKindResult:
         """Copy a bounded audit prefix to a verified archive without clearing it.
 
         The append-only chain stays intact; this is a backup/inspection
         operation, not retention. Nothing in ``audit_events`` is updated or
-        deleted.
+        deleted. ``after_event_id`` continues a previous bounded export instead
+        of re-reading its first prefix, so repeated calls walk the whole chain.
         """
 
         if not 1 <= limit <= MAX_AUDIT_ARCHIVE_LIMIT:
             raise ValueError(f'limit must be between 1 and {MAX_AUDIT_ARCHIVE_LIMIT}')
+        if after_event_id is not None and after_event_id < 0:
+            raise ValueError('after_event_id must be non-negative')
         now = utc_now()
         cutoff = _as_utc(before) if before is not None else now
         result = RetentionKindResult(kind='audit_events', cutoff=_cutoff_text(cutoff))
         with self.repository._lock:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
+                parameters: list[object] = [_cutoff_text(cutoff)]
+                continuation = ''
+                if after_event_id is not None:
+                    continuation = ' AND event_id > ?'
+                    parameters.append(after_event_id)
+                parameters.append(limit)
                 rows = self.connection.execute(
-                    'SELECT * FROM audit_events WHERE created_at <= ? ORDER BY event_id LIMIT ?',
-                    (_cutoff_text(cutoff), limit),
+                    'SELECT * FROM audit_events WHERE created_at <= ?'
+                    f'{continuation} ORDER BY event_id LIMIT ?',
+                    parameters,
                 ).fetchall()
                 if rows:
                     records = [dict(row) for row in rows]
@@ -320,6 +353,7 @@ class BusinessRetention:
                     result.archived = len(records)
                     result.archive_ids.append(publication.archive_id)
                     result.has_more = len(rows) == limit
+                    result.next_after_event_id = int(rows[-1]['event_id'])
                     result.batches = 1
                 self.connection.commit()
             except BaseException:
@@ -338,7 +372,7 @@ class BusinessRetention:
             ).fetchone()
         if row is None:
             raise KeyError(f'unknown retention archive: {archive_id}')
-        return self._read_archive_row(row)
+        return list(self._iter_archive_row(row))
 
     def restore(self, archive_id: str, *, actor: str = 'system') -> RestoreResult:
         """Restore an archived batch, inserting only rows that are missing.
@@ -360,24 +394,15 @@ class BusinessRetention:
                 kind = str(row['kind'])
                 if kind == 'audit_events':
                     raise ValueError('audit archives are read-only; the chain is never restored')
-                records = self._read_archive_row(row)
+                records = self._iter_archive_row(row)
                 result = RestoreResult(archive_id=archive_id, kind=kind, path=str(row['path']))
-                restored_export_ids: list[str] = []
                 for record in records:
                     if kind == 'job_events':
                         self._restore_job_event(record, result)
                     elif kind == 'export_manifests':
-                        self._restore_export_manifest(record, result)
-                        restored_export_ids.append(str(record['export_id']))
+                        self._restore_export_manifest(record, result, archive_id=archive_id)
                     else:
                         raise ValueError(f'unsupported retention archive kind: {kind}')
-                if restored_export_ids:
-                    placeholders = ', '.join('?' for _ in restored_export_ids)
-                    self.connection.execute(
-                        'DELETE FROM dataset_export_manifest_tombstones '
-                        f'WHERE archive_id = ? AND export_id IN ({placeholders})',
-                        (archive_id, *restored_export_ids),
-                    )
                 now = utc_now()
                 self.connection.execute(
                     'UPDATE business_retention_archives SET restored_at = ? '
@@ -411,49 +436,94 @@ class BusinessRetention:
 
     def _run_sessions(self, now: datetime, *, dry_run: bool) -> RetentionKindResult:
         cutoff = now - self.policy.session_retention
+        # A future --now must never retire a session that is still usable.
+        cutoff = min(cutoff, utc_now())
         result = RetentionKindResult(kind='sessions', cutoff=_cutoff_text(cutoff), dry_run=dry_run)
+        expires_cursor: tuple[str, str] | None = None
+        revoked_cursor: tuple[str, str] | None = None
         for _ in range(self.policy.max_batches):
-            cleared, skipped, full = self._session_batch(cutoff, dry_run=dry_run)
+            cleared, skipped, has_more, expires_cursor, revoked_cursor = self._session_batch(
+                cutoff,
+                dry_run=dry_run,
+                expires_cursor=expires_cursor,
+                revoked_cursor=revoked_cursor,
+            )
             result.batches += 1
             result.cleared += cleared
             result.skipped += skipped
-            if not full:
+            if not has_more:
                 return result
         result.has_more = True
         return result
 
-    def _session_batch(self, cutoff: datetime, *, dry_run: bool) -> tuple[int, int, bool]:
+    def _session_batch(
+        self,
+        cutoff: datetime,
+        *,
+        dry_run: bool,
+        expires_cursor: tuple[str, str] | None,
+        revoked_cursor: tuple[str, str] | None,
+    ) -> tuple[int, int, bool, tuple[str, str] | None, tuple[str, str] | None]:
         prefilter = _prefilter_text(cutoff)
         candidate_limit = self.policy.batch_size * SESSION_CANDIDATE_FACTOR
+        expires_sql = (
+            'SELECT token_hash, expires_at, revoked_at FROM business_sessions WHERE expires_at <= ?'
+        )
+        expires_params: list[object] = [prefilter]
+        if expires_cursor is not None:
+            expires_sql += ' AND (expires_at, token_hash) > (?, ?)'
+            expires_params.extend(expires_cursor)
+        expires_sql += ' ORDER BY expires_at, token_hash LIMIT ?'
+        expires_params.append(candidate_limit)
+        revoked_sql = (
+            'SELECT token_hash, expires_at, revoked_at FROM business_sessions '
+            'WHERE revoked_at IS NOT NULL AND revoked_at <= ?'
+        )
+        revoked_params: list[object] = [prefilter]
+        if revoked_cursor is not None:
+            revoked_sql += ' AND (revoked_at, token_hash) > (?, ?)'
+            revoked_params.extend(revoked_cursor)
+        revoked_sql += ' ORDER BY revoked_at, token_hash LIMIT ?'
+        revoked_params.append(candidate_limit)
         with self.repository._lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             try:
-                candidates = self.connection.execute(
-                    'SELECT token_hash, expires_at, revoked_at FROM business_sessions '
-                    'WHERE expires_at <= ? '
-                    'ORDER BY expires_at, token_hash LIMIT ?',
-                    (prefilter, candidate_limit),
-                ).fetchall()
-                revoked = self.connection.execute(
-                    'SELECT token_hash, expires_at, revoked_at FROM business_sessions '
-                    'WHERE revoked_at IS NOT NULL AND revoked_at <= ? '
-                    'ORDER BY revoked_at, token_hash LIMIT ?',
-                    (prefilter, candidate_limit),
-                ).fetchall()
+                expires_rows = self.connection.execute(expires_sql, expires_params).fetchall()
+                revoked_rows = self.connection.execute(revoked_sql, revoked_params).fetchall()
                 eligible: list[str] = []
                 skipped = 0
                 seen: set[str] = set()
-                for row in (*candidates, *revoked):
+                stopped = False
+                next_expires = expires_cursor
+                for row in expires_rows:
+                    next_expires = (str(row['expires_at']), str(row['token_hash']))
                     token_hash = str(row['token_hash'])
                     if token_hash in seen:
                         continue
                     seen.add(token_hash)
                     if _session_is_retirable(row, cutoff):
                         eligible.append(token_hash)
+                        if len(eligible) >= self.policy.batch_size:
+                            stopped = True
+                            break
                     else:
                         skipped += 1
-                eligible = eligible[: self.policy.batch_size]
+                next_revoked = revoked_cursor
+                if not stopped:
+                    for row in revoked_rows:
+                        next_revoked = (str(row['revoked_at']), str(row['token_hash']))
+                        token_hash = str(row['token_hash'])
+                        if token_hash in seen:
+                            continue
+                        seen.add(token_hash)
+                        if _session_is_retirable(row, cutoff):
+                            eligible.append(token_hash)
+                            if len(eligible) >= self.policy.batch_size:
+                                stopped = True
+                                break
+                        else:
+                            skipped += 1
                 if eligible and not dry_run:
                     placeholders = ', '.join('?' for _ in eligible)
                     self.connection.execute(
@@ -465,7 +535,12 @@ class BusinessRetention:
                     )
                 if not dry_run:
                     self.connection.commit()
-                return len(eligible), skipped, len(eligible) >= self.policy.batch_size
+                has_more = (
+                    stopped
+                    or len(expires_rows) >= candidate_limit
+                    or len(revoked_rows) >= candidate_limit
+                )
+                return len(eligible), skipped, has_more, next_expires, next_revoked
             except BaseException:
                 if not dry_run and self.connection.in_transaction:
                     self.connection.rollback()
@@ -480,25 +555,45 @@ class BusinessRetention:
         result = RetentionKindResult(
             kind='job_events', cutoff=_cutoff_text(cutoff), dry_run=dry_run
         )
+        cursor: tuple[str, int] | None = None
         for _ in range(self.policy.max_batches):
-            archived, cleared, skipped, full, archive_ids = self._job_event_batch(
-                cutoff, now=now, dry_run=dry_run
+            archived, cleared, skipped, has_more, archive_ids, cursor = self._job_event_batch(
+                cutoff, now=now, dry_run=dry_run, cursor=cursor
             )
             result.batches += 1
             result.archived += archived
             result.cleared += cleared
             result.skipped += skipped
             result.archive_ids.extend(archive_ids)
-            if not full:
+            if not has_more:
                 return result
         result.has_more = True
         return result
 
     def _job_event_batch(
-        self, cutoff: datetime, *, now: datetime, dry_run: bool
-    ) -> tuple[int, int, int, bool, list[str]]:
+        self,
+        cutoff: datetime,
+        *,
+        now: datetime,
+        dry_run: bool,
+        cursor: tuple[str, int] | None,
+    ) -> tuple[int, int, int, bool, list[str], tuple[str, int] | None]:
         prefilter = _prefilter_text(cutoff)
         terminal_placeholders = ', '.join('?' for _ in TERMINAL_JOB_STATUSES)
+        where = (
+            'e.occurred_at <= ? AND '
+            f'j.status IN ({terminal_placeholders}) AND '
+            'j.domain_reconciled = 1 AND '
+            'e.event_id < ('
+            '  SELECT MAX(latest.event_id) FROM business_job_events AS latest '
+            '  WHERE latest.job_id = e.job_id'
+            ')'
+        )
+        parameters: list[object] = [prefilter, *TERMINAL_JOB_STATUSES]
+        if cursor is not None:
+            where += ' AND (e.occurred_at, e.event_id) > (?, ?)'
+            parameters.extend(cursor)
+        parameters.append(self.policy.batch_size)
         with self.repository._lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
@@ -508,15 +603,12 @@ class BusinessRetention:
                     'e.progress, e.attempt, e.detail, e.occurred_at '
                     'FROM business_job_events AS e '
                     'JOIN business_jobs AS j ON j.job_id = e.job_id '
-                    f'WHERE e.occurred_at <= ? AND j.status IN ({terminal_placeholders}) '
-                    'AND j.domain_reconciled = 1 '
-                    'AND e.event_id < ('
-                    '  SELECT MAX(latest.event_id) FROM business_job_events AS latest '
-                    '  WHERE latest.job_id = e.job_id'
-                    ') '
+                    f'WHERE {where} '
                     'ORDER BY e.occurred_at, e.event_id LIMIT ?',
-                    (prefilter, *TERMINAL_JOB_STATUSES, self.policy.batch_size),
+                    parameters,
                 ).fetchall()
+                if rows:
+                    cursor = (str(rows[-1]['occurred_at']), int(rows[-1]['event_id']))
                 eligible = [
                     row
                     for row in rows
@@ -528,7 +620,10 @@ class BusinessRetention:
                 archive_ids: list[str] = []
                 if eligible and not dry_run:
                     publication = self._publish_archive(
-                        'job_events', cutoff, [dict(row) for row in eligible], now
+                        'job_events',
+                        cutoff,
+                        (dict(row) for row in eligible),
+                        now,
                     )
                     self._insert_archive_record(publication)
                     archive_ids.append(publication.archive_id)
@@ -558,6 +653,7 @@ class BusinessRetention:
                     skipped,
                     len(rows) >= self.policy.batch_size,
                     archive_ids,
+                    cursor,
                 )
             except BaseException:
                 if not dry_run and self.connection.in_transaction:
@@ -573,35 +669,49 @@ class BusinessRetention:
         result = RetentionKindResult(
             kind='export_manifests', cutoff=_cutoff_text(cutoff), dry_run=dry_run
         )
+        cursor: tuple[str, str] | None = None
         for _ in range(self.policy.max_batches):
-            archived, cleared, skipped, full, archive_ids = self._export_manifest_batch(
-                cutoff, now=now, dry_run=dry_run
+            archived, cleared, skipped, has_more, archive_ids, cursor = self._export_manifest_batch(
+                cutoff, now=now, dry_run=dry_run, cursor=cursor
             )
             result.batches += 1
             result.archived += archived
             result.cleared += cleared
             result.skipped += skipped
             result.archive_ids.extend(archive_ids)
-            if not full:
+            if not has_more:
                 return result
         result.has_more = True
         return result
 
     def _export_manifest_batch(
-        self, cutoff: datetime, *, now: datetime, dry_run: bool
-    ) -> tuple[int, int, int, bool, list[str]]:
+        self,
+        cutoff: datetime,
+        *,
+        now: datetime,
+        dry_run: bool,
+        cursor: tuple[str, str] | None,
+    ) -> tuple[int, int, int, bool, list[str], tuple[str, str] | None]:
         prefilter = _prefilter_text(cutoff)
+        where = 'archived_at IS NOT NULL AND archived_at <= ? AND LENGTH(content) = 0'
+        parameters: list[object] = [prefilter]
+        if cursor is not None:
+            where += ' AND (archived_at, export_id) > (?, ?)'
+            parameters.extend(cursor)
+        parameters.append(self.policy.batch_size)
         with self.repository._lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             try:
                 rows = self.connection.execute(
-                    'SELECT export_id, created_at, payload, content, archived_at '
+                    'SELECT export_id, created_at, payload, archived_at '
                     'FROM dataset_exports '
-                    'WHERE archived_at IS NOT NULL AND archived_at <= ? '
+                    f'WHERE {where} '
                     'ORDER BY archived_at, export_id LIMIT ?',
-                    (prefilter, self.policy.batch_size),
+                    parameters,
                 ).fetchall()
+                if rows:
+                    cursor = (str(rows[-1]['archived_at']), str(rows[-1]['export_id']))
                 eligible: list[tuple[sqlite3.Row, DatasetExportManifest]] = []
                 skipped = 0
                 for row in rows:
@@ -630,18 +740,18 @@ class BusinessRetention:
                 archived = 0
                 archive_ids: list[str] = []
                 if eligible and not dry_run:
-                    records = [
+                    records = (
                         {
                             'export_id': str(row['export_id']),
                             'created_at': row['created_at'],
                             'payload': row['payload'],
                             'archived_at': row['archived_at'],
-                            'content_base64': base64.b64encode(bytes(row['content'])).decode(
-                                'ascii'
-                            ),
+                            # Only already-purged rows are selected, so the
+                            # source BLOB is empty and never loaded here.
+                            'content_base64': '',
                         }
                         for row, _manifest in eligible
-                    ]
+                    )
                     publication = self._publish_archive('export_manifests', cutoff, records, now)
                     self._insert_archive_record(publication)
                     archive_ids.append(publication.archive_id)
@@ -680,6 +790,7 @@ class BusinessRetention:
                     skipped,
                     len(rows) >= self.policy.batch_size,
                     archive_ids,
+                    cursor,
                 )
             except BaseException:
                 if not dry_run and self.connection.in_transaction:
@@ -694,13 +805,16 @@ class BusinessRetention:
         self,
         kind: str,
         cutoff: datetime,
-        records: Sequence[dict[str, Any]],
+        records: Iterable[dict[str, Any]],
         now: datetime,
     ) -> ArchivePublication:
         archive_id = uuid4().hex
         created_at = now.isoformat()
         stamp = created_at.replace(':', '').replace('-', '').replace('+', 'Z').replace('.', '')
         data_path = self.archive_dir / f'{kind}-{stamp}-{archive_id}.jsonl'
+        manifest_path = _archive_manifest_path(data_path)
+        data_partial = data_path.with_name(f'{data_path.name}.partial')
+        manifest_partial = manifest_path.with_name(f'{manifest_path.name}.partial')
         header = {
             'format': RETENTION_ARCHIVE_FORMAT,
             'archive_id': archive_id,
@@ -708,69 +822,156 @@ class BusinessRetention:
             'cutoff': _cutoff_text(cutoff),
             'created_at': created_at,
         }
-        lines = [_json_bytes(header)]
-        lines.extend(_json_bytes({'record': record}) for record in records)
-        data = b'\n'.join(lines) + b'\n'
-        sha256 = hashlib.sha256(data).hexdigest()
-        manifest = {
-            **header,
-            'row_count': len(records),
-            'data_file': data_path.name,
-            'data_sha256': sha256,
-        }
         self.archive_dir.mkdir(parents=True, exist_ok=True)
-        _write_atomic(data_path, data)
-        _write_atomic(_archive_manifest_path(data_path), _json_bytes(manifest))
-        # Read the published bytes back before any caller clears source rows.
-        self._verify_archive_file(data_path, manifest)
+        try:
+            hasher = hashlib.sha256()
+            row_count = 0
+            total_bytes = 0
+            with self._open_exclusive(data_partial) as handle:
+                header_line = _json_bytes(header)
+                if len(header_line) > MAX_ARCHIVE_RECORD_BYTES:
+                    raise ValueError('retention archive header exceeds the size bound')
+                hasher.update(header_line)
+                hasher.update(b'\n')
+                handle.write(header_line)
+                handle.write(b'\n')
+                total_bytes = len(header_line) + 1
+                for record in records:
+                    line = _json_bytes({'record': record})
+                    if len(line) > MAX_ARCHIVE_RECORD_BYTES:
+                        raise ValueError('retention archive record exceeds the size bound')
+                    total_bytes += len(line) + 1
+                    if total_bytes > MAX_ARCHIVE_BYTES:
+                        raise ValueError('retention archive exceeds the size bound')
+                    row_count += 1
+                    if row_count > MAX_ARCHIVE_ROWS:
+                        raise ValueError('retention archive exceeds the row bound')
+                    hasher.update(line)
+                    hasher.update(b'\n')
+                    handle.write(line)
+                    handle.write(b'\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            manifest = {
+                **header,
+                'row_count': row_count,
+                'data_file': data_path.name,
+                'data_sha256': hasher.hexdigest(),
+            }
+            # The data file becomes visible before its sidecar; both renames are
+            # flushed to the directory before anything is considered durable.
+            os.replace(data_partial, data_path)
+            _write_atomic(manifest_path, _json_bytes(manifest))
+            # Bind the actual on-disk sidecar and data, not the in-memory copy.
+            stored_manifest = self._read_archive_manifest(data_path)
+            if stored_manifest != manifest:
+                raise ValueError(f'retention archive manifest read-back mismatch: {data_path}')
+            self._verify_archive_file(data_path, stored_manifest)
+        except BaseException:
+            for path in (data_partial, manifest_partial, data_path, manifest_path):
+                path.unlink(missing_ok=True)
+            raise
         return ArchivePublication(
             archive_id=archive_id,
             kind=kind,
             cutoff=_cutoff_text(cutoff),
             created_at=created_at,
             path=data_path,
-            sha256=sha256,
-            row_count=len(records),
+            sha256=manifest['data_sha256'],
+            row_count=row_count,
         )
 
-    def _verify_archive_file(
-        self, data_path: Path, manifest: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        data = data_path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != manifest['data_sha256']:
-            raise ValueError(f'retention archive checksum mismatch: {data_path}')
-        lines = [line for line in data.split(b'\n') if line]
-        if not lines:
-            raise ValueError(f'retention archive is empty: {data_path}')
-        header = json.loads(lines[0])
-        if header.get('format') != RETENTION_ARCHIVE_FORMAT:
-            raise ValueError(f'unsupported retention archive format: {data_path}')
-        if (
-            header.get('archive_id') != manifest['archive_id']
-            or header.get('kind') != manifest['kind']
-            or header.get('cutoff') != manifest['cutoff']
-        ):
-            raise ValueError(f'retention archive header mismatch: {data_path}')
-        records: list[dict[str, Any]] = []
-        for line in lines[1:]:
-            entry = json.loads(line)
-            record = entry.get('record') if isinstance(entry, dict) else None
-            if not isinstance(record, dict):
-                raise ValueError(f'malformed retention archive record: {data_path}')
-            records.append(record)
-        if len(records) != manifest['row_count']:
-            raise ValueError(f'retention archive row count mismatch: {data_path}')
-        return records
+    def _open_exclusive(self, path: Path) -> Any:
+        """Create a staging file exclusively with owner-only permissions."""
 
-    def _read_archive_row(self, row: sqlite3.Row) -> list[dict[str, Any]]:
-        data_path = Path(str(row['path']))
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        return os.fdopen(descriptor, 'wb')
+
+    def _read_archive_manifest(self, data_path: Path) -> dict[str, Any]:
         manifest_path = _archive_manifest_path(data_path)
         try:
-            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as error:
+            with open(manifest_path, 'rb') as handle:
+                raw = handle.read(MAX_ARCHIVE_MANIFEST_BYTES + 1)
+        except OSError as error:
             raise ValueError(f'retention archive manifest is unreadable: {data_path}') from error
+        if len(raw) > MAX_ARCHIVE_MANIFEST_BYTES:
+            raise ValueError(f'retention archive manifest exceeds the size bound: {data_path}')
+        try:
+            manifest = json.loads(raw)
+        except ValueError as error:
+            raise ValueError(f'retention archive manifest is malformed: {data_path}') from error
         if not isinstance(manifest, dict):
             raise ValueError(f'retention archive manifest is malformed: {data_path}')
+        return manifest
+
+    def _iter_archive_records(
+        self, data_path: Path, manifest: dict[str, Any]
+    ) -> Iterator[dict[str, Any]]:
+        """Stream one verified archive, bounding each line and total bytes."""
+
+        expected_rows = manifest.get('row_count')
+        if (
+            not isinstance(expected_rows, int)
+            or isinstance(expected_rows, bool)
+            or not 0 <= expected_rows <= MAX_ARCHIVE_ROWS
+        ):
+            raise ValueError(f'retention archive row count is out of bounds: {data_path}')
+        if manifest.get('data_file') != data_path.name:
+            raise ValueError(f'retention archive data file mismatch: {data_path}')
+        digest = hashlib.sha256()
+        total_bytes = 0
+        rows = 0
+        header_seen = False
+        with open(data_path, 'rb') as handle:
+            while True:
+                line = handle.readline(MAX_ARCHIVE_RECORD_BYTES + 2)
+                if not line:
+                    break
+                total_bytes += len(line)
+                if total_bytes > MAX_ARCHIVE_BYTES:
+                    raise ValueError(f'retention archive exceeds the size bound: {data_path}')
+                if len(line) > MAX_ARCHIVE_RECORD_BYTES + 1 or not line.endswith(b'\n'):
+                    raise ValueError(
+                        f'retention archive record exceeds the size bound: {data_path}'
+                    )
+                digest.update(line)
+                payload = line[:-1]
+                try:
+                    entry = json.loads(payload)
+                except ValueError as error:
+                    raise ValueError(f'malformed retention archive entry: {data_path}') from error
+                if not header_seen:
+                    if (
+                        not isinstance(entry, dict)
+                        or entry.get('format') != RETENTION_ARCHIVE_FORMAT
+                        or entry.get('archive_id') != manifest.get('archive_id')
+                        or entry.get('kind') != manifest.get('kind')
+                        or entry.get('cutoff') != manifest.get('cutoff')
+                        or entry.get('created_at') != manifest.get('created_at')
+                    ):
+                        raise ValueError(f'retention archive header mismatch: {data_path}')
+                    header_seen = True
+                    continue
+                record = entry.get('record') if isinstance(entry, dict) else None
+                if not isinstance(record, dict):
+                    raise ValueError(f'malformed retention archive record: {data_path}')
+                rows += 1
+                if rows > expected_rows:
+                    raise ValueError(f'retention archive row count mismatch: {data_path}')
+                yield record
+        if not header_seen:
+            raise ValueError(f'retention archive is empty: {data_path}')
+        if digest.hexdigest() != manifest.get('data_sha256'):
+            raise ValueError(f'retention archive checksum mismatch: {data_path}')
+        if rows != expected_rows:
+            raise ValueError(f'retention archive row count mismatch: {data_path}')
+
+    def _verify_archive_file(self, data_path: Path, manifest: dict[str, Any]) -> int:
+        return sum(1 for _ in self._iter_archive_records(data_path, manifest))
+
+    def _iter_archive_row(self, row: sqlite3.Row) -> Iterator[dict[str, Any]]:
+        data_path = Path(str(row['path']))
+        manifest = self._read_archive_manifest(data_path)
         if (
             manifest.get('archive_id') != row['archive_id']
             or manifest.get('kind') != row['kind']
@@ -778,7 +979,7 @@ class BusinessRetention:
             or manifest.get('row_count') != row['row_count']
         ):
             raise ValueError(f'retention archive manifest does not match its record: {data_path}')
-        return self._verify_archive_file(data_path, manifest)
+        yield from self._iter_archive_records(data_path, manifest)
 
     def _insert_archive_record(self, publication: ArchivePublication) -> None:
         self.connection.execute(
@@ -851,37 +1052,86 @@ class BusinessRetention:
         )
         result.restored += 1
 
-    def _restore_export_manifest(self, record: dict[str, Any], result: RestoreResult) -> None:
+    def _restore_export_manifest(
+        self, record: dict[str, Any], result: RestoreResult, *, archive_id: str
+    ) -> None:
         export_id = str(record['export_id'])
+        content = base64.b64decode(str(record.get('content_base64') or ''))
         existing = self.connection.execute(
             'SELECT * FROM dataset_exports WHERE export_id = ?', (export_id,)
         ).fetchone()
-        content = base64.b64decode(str(record.get('content_base64') or ''))
         if existing is not None:
-            if existing['payload'] != record['payload'] or bytes(existing['content']) != content:
+            if bytes(existing['content']) != content:
                 raise ValueError(f'export {export_id} exists with different content')
+            if existing['payload'] != record['payload']:
+                existing_manifest = DatasetExportManifest.model_validate_json(existing['payload'])
+                archived_manifest = DatasetExportManifest.model_validate_json(record['payload'])
+                # A previous restore may have merged newer revocation from the
+                # tombstone: the same request with revocation preserved is an
+                # idempotent repeat, not a conflict.
+                same_request = _export_request_sha256(
+                    existing_manifest
+                ) == _export_request_sha256(archived_manifest)
+                keeps_revocation = (
+                    archived_manifest.revoked_at is None
+                    or existing_manifest.revoked_at is not None
+                )
+                if not (
+                    same_request
+                    and keeps_revocation
+                    and existing['archived_at'] is not None
+                ):
+                    raise ValueError(f'export {export_id} exists with different content')
             result.skipped_existing += 1
             return
         manifest = DatasetExportManifest.model_validate_json(record['payload'])
+        archived_at = record.get('archived_at')
+        if archived_at is None:
+            # A restored manifest stays archived: history is readable but the
+            # export is never downloadable again.
+            raise ValueError(f'export {export_id} archive record is not archived')
         tombstone = self.connection.execute(
-            'SELECT request_sha256 FROM dataset_export_manifest_tombstones WHERE export_id = ?',
+            'SELECT * FROM dataset_export_manifest_tombstones WHERE export_id = ?',
             (export_id,),
         ).fetchone()
-        if tombstone is not None and tombstone['request_sha256'] != _export_request_sha256(
-            manifest
-        ):
-            raise ValueError(f'export {export_id} tombstone does not match the archive')
+        payload = record['payload']
+        if tombstone is not None:
+            if tombstone['request_sha256'] != _export_request_sha256(manifest):
+                raise ValueError(f'export {export_id} tombstone does not match the archive')
+            if tombstone['archive_id'] != archive_id:
+                raise ValueError(f'export {export_id} was purged by a newer retention archive')
+            tombstone_archived_at = parse_timestamp(tombstone['archived_at'])
+            record_archived_at = parse_timestamp(archived_at)
+            if tombstone_archived_at is not None and (
+                record_archived_at is None or tombstone_archived_at > record_archived_at
+            ):
+                archived_at = tombstone_archived_at.isoformat()
+            tombstone_revoked_at = parse_timestamp(tombstone['revoked_at'])
+            manifest_revoked_at = (
+                _as_utc(manifest.revoked_at) if manifest.revoked_at is not None else None
+            )
+            if tombstone_revoked_at is not None and (
+                manifest_revoked_at is None or tombstone_revoked_at > manifest_revoked_at
+            ):
+                manifest = manifest.model_copy(
+                    update={
+                        'revoked_at': tombstone_revoked_at,
+                        'revoked_by': tombstone['revoked_by'],
+                        'revocation_reason': tombstone['revocation_reason'],
+                    }
+                )
+                payload = manifest.model_dump_json()
         self.connection.execute(
             'INSERT INTO dataset_exports (export_id, created_at, payload, content, archived_at) '
             'VALUES (?, ?, ?, ?, ?)',
-            (
-                export_id,
-                record['created_at'],
-                record['payload'],
-                content,
-                record['archived_at'],
-            ),
+            (export_id, record['created_at'], payload, content, archived_at),
         )
+        if tombstone is not None:
+            self.connection.execute(
+                'DELETE FROM dataset_export_manifest_tombstones '
+                'WHERE archive_id = ? AND export_id = ?',
+                (archive_id, export_id),
+            )
         result.restored += 1
 
 
@@ -928,9 +1178,10 @@ def _build_parser() -> argparse.ArgumentParser:
             'job events and export manifests.'
         ),
     )
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--database', help='business SQLite database path')
-    common.add_argument('--archive-dir', help='directory for verified archive files')
+    location = argparse.ArgumentParser(add_help=False)
+    location.add_argument('--database', help='business SQLite database path')
+    location.add_argument('--archive-dir', help='directory for verified archive files')
+    common = argparse.ArgumentParser(add_help=False, parents=[location])
     common.add_argument('--now', help='fixed ISO-8601 run time (default: current time)')
     common.add_argument('--batch-size', type=int, help='rows per batch')
     common.add_argument('--max-batches', type=int, help='maximum batches per kind')
@@ -951,9 +1202,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help='copy a bounded audit prefix to a verified file without clearing it',
     )
     archive_audit.add_argument('--limit', type=int, default=DEFAULT_AUDIT_ARCHIVE_LIMIT)
-    read = subcommands.add_parser('read', help='print one verified archive')
+    archive_audit.add_argument(
+        '--after-event-id', type=int, default=None, help='continue after this audit event id'
+    )
+    read = subcommands.add_parser('read', parents=[location], help='print one verified archive')
     read.add_argument('--archive-id', required=True)
-    restore = subcommands.add_parser('restore', help='restore one verified archive')
+    restore = subcommands.add_parser(
+        'restore', parents=[location], help='restore one verified archive'
+    )
     restore.add_argument('--archive-id', required=True)
     return parser
 
@@ -983,7 +1239,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=getattr(args, 'batch_size', None) or policy.batch_size,
             max_batches=getattr(args, 'max_batches', None) or policy.max_batches,
         )
-    repository = BusinessRepository(database_path)
+    repository = None
+    if args.command in {'plan', 'read'}:
+        try:
+            repository = BusinessRepository(database_path, read_only=True)
+        except FileNotFoundError as error:
+            parser.error(str(error))
+    else:
+        repository = BusinessRepository(database_path)
+    assert repository is not None
     try:
         retention = BusinessRetention(repository, archive_dir=archive_dir, policy=policy)
         if args.command in {'plan', 'run'}:
@@ -997,6 +1261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = retention.archive_audit_events(
                 before=_parse_now(getattr(args, 'now', None)),
                 limit=int(getattr(args, 'limit', DEFAULT_AUDIT_ARCHIVE_LIMIT)),
+                after_event_id=getattr(args, 'after_event_id', None),
             )
             print(json.dumps(result.as_dict(), indent=2, sort_keys=True))
         elif args.command == 'read':

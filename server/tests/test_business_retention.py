@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 
+import graph_service.business.retention as retention_module
 from graph_service.business.exports import (
     DatasetExportManifest,
     DatasetExportRepository,
@@ -21,6 +23,7 @@ from graph_service.business.exports import (
 )
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.retention import (
     BusinessRetention,
@@ -913,8 +916,10 @@ def test_export_manifest_retention_skips_unparseable_legacy_payload(tmp_path) ->
         retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
         result = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
 
+        # Inconsistent archived rows keep their BLOB and are never selected:
+        # only already-purged artifacts enter the archive scan.
         assert result.archived == 0
-        assert result.skipped == 1
+        assert result.skipped == 0
         row = repository._connection.execute(
             'SELECT payload, content FROM dataset_exports WHERE export_id = ?',
             (legacy_id,),
@@ -927,5 +932,468 @@ def test_export_manifest_retention_skips_unparseable_legacy_payload(tmp_path) ->
             ).fetchone()[0]
             == 0
         )
+    finally:
+        repository.close()
+
+
+def test_export_manifest_retention_skips_purged_unparseable_payload(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'exports-legacy-purged.db'))
+    try:
+        legacy_id = str(uuid4())
+        repository._connection.execute(
+            'INSERT INTO dataset_exports (export_id, created_at, payload, content, archived_at) '
+            'VALUES (?, ?, ?, zeroblob(0), ?)',
+            (
+                legacy_id,
+                _iso(NOW - timedelta(days=800)),
+                '{"legacy": true}',
+                _iso(NOW - timedelta(days=700)),
+            ),
+        )
+        repository._connection.commit()
+
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        result = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
+
+        assert result.archived == 0
+        assert result.skipped == 1
+        assert (
+            repository._connection.execute(
+                'SELECT COUNT(*) FROM dataset_exports WHERE export_id = ?', (legacy_id,)
+            ).fetchone()[0]
+            == 1
+        )
+    finally:
+        repository.close()
+
+
+# ----------------------------------------------------------------------
+# Review follow-up: bounded progression, read-only plan, durability, CLI
+# ----------------------------------------------------------------------
+
+
+def test_plan_counts_each_row_once_instead_of_repeating_the_first_batch(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'plan.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        for _ in range(5):
+            _insert_session(connection, expires_at=_iso(CUTOFF_30D - timedelta(days=1)))
+        connection.commit()
+        policy = RetentionPolicy(batch_size=2, max_batches=3)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive', policy=policy)
+
+        planned = retention.run(now=NOW, kinds=('sessions',), dry_run=True).results['sessions']
+
+        assert planned.cleared == 5
+        assert planned.has_more is False
+        assert len(_session_hashes(connection)) == 5
+        assert repository._connection.in_transaction is False
+    finally:
+        repository.close()
+
+
+def test_retention_progresses_past_malformed_rows_at_the_head(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'starvation.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        for _ in range(8):
+            _insert_session(connection, expires_at='0000-00-00')
+        eligible = _insert_session(connection, expires_at=_iso(CUTOFF_30D - timedelta(days=1)))
+        connection.commit()
+        policy = RetentionPolicy(batch_size=1, max_batches=2)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive', policy=policy)
+
+        result = retention.run(now=NOW, kinds=('sessions',)).results['sessions']
+
+        assert result.cleared == 1
+        assert result.skipped == 8
+        assert eligible not in _session_hashes(connection)
+    finally:
+        repository.close()
+
+
+def test_future_now_cannot_clear_a_currently_usable_session(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'future-now.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        usable = _insert_session(connection, expires_at=_iso(utc_now() + timedelta(days=1)))
+        connection.commit()
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+
+        retention.run(now=utc_now() + timedelta(days=365), kinds=('sessions',))
+
+        assert usable in _session_hashes(connection)
+    finally:
+        repository.close()
+
+
+def test_parse_timestamp_guards_extreme_historical_values(tmp_path) -> None:
+    assert parse_timestamp('0001-01-01T00:00:00+14:00') is None
+    assert parse_timestamp('9999-12-31T23:59:59-12:00') is None
+
+    repository = BusinessRepository(str(tmp_path / 'extreme.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        extreme = _insert_session(connection, expires_at='0001-01-01T00:00:00+14:00')
+        connection.commit()
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+
+        result = retention.run(now=NOW, kinds=('sessions',)).results['sessions']
+
+        assert extreme in _session_hashes(connection)
+        assert result.skipped == 1
+    finally:
+        repository.close()
+
+
+def test_retention_cli_read_and_restore_share_location_flags(tmp_path, monkeypatch, capsys) -> None:
+    from types import SimpleNamespace
+
+    from graph_service.business import retention as retention_module
+
+    database_path = str(tmp_path / 'cli-read.db')
+    repository = BusinessRepository(database_path)
+    try:
+        exports = DatasetExportRepository(repository)
+        export = exports.create(
+            new_export_manifest(**_manifest_kwargs(sample_ids=['sample-cli'])).model_copy(
+                update={'expires_at': NOW - timedelta(seconds=1)}
+            ),
+            _manifest_kwargs()['content'],
+        )
+        exports.purge_expired(now=NOW)
+        _age_export(repository, export.export_id, archived_days=400)
+        result = (
+            BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+            .run(now=NOW, kinds=('export_manifests',))
+            .results['export_manifests']
+        )
+        archive_id = result.archive_ids[0]
+    finally:
+        repository.close()
+    monkeypatch.setattr(
+        'graph_service.config.get_settings',
+        lambda: SimpleNamespace(
+            business_database_path=database_path,
+            business_retention_archive_path=str(tmp_path / 'archive'),
+        ),
+    )
+
+    assert (
+        retention_module.main(['read', '--database', database_path, '--archive-id', archive_id])
+        == 0
+    )
+    records = json.loads(capsys.readouterr().out)
+    assert [record['export_id'] for record in records] == [str(export.export_id)]
+    assert (
+        retention_module.main(['restore', '--database', database_path, '--archive-id', archive_id])
+        == 0
+    )
+    restored = json.loads(capsys.readouterr().out)
+    assert restored['restored'] == 1
+    check = BusinessRepository(database_path)
+    try:
+        assert (
+            check._connection.execute(
+                'SELECT COUNT(*) FROM dataset_exports WHERE export_id = ?',
+                (str(export.export_id),),
+            ).fetchone()[0]
+            == 1
+        )
+    finally:
+        check.close()
+
+
+def test_retention_cli_plan_does_not_create_a_missing_database(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from graph_service.business import retention as retention_module
+
+    missing = tmp_path / 'missing' / 'business.db'
+    monkeypatch.setattr(
+        'graph_service.config.get_settings',
+        lambda: SimpleNamespace(
+            business_database_path=str(missing),
+            business_retention_archive_path=str(tmp_path / 'archive'),
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        retention_module.main(['plan', '--database', str(missing)])
+
+    assert exit_info.value.code == 2
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+
+def test_archive_files_are_owner_only(queue_database) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-mode', status='succeeded', reconciled=1, updated_at=old)
+    _insert_event(connection, job_id='job-mode', occurred_at=old)
+    _insert_event(connection, job_id='job-mode', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+
+    assert result.archived == 1
+    files = [path for path in archive_dir.iterdir() if path.is_file()]
+    assert files
+    for path in files:
+        assert os.stat(path).st_mode & 0o777 == 0o600
+
+
+def test_publication_fsync_failure_rolls_back(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-fsync', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-fsync', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-fsync', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+
+    def fail_fsync(_directory):
+        raise OSError('synthetic directory fsync failure')
+
+    monkeypatch.setattr(retention_module, '_fsync_directory', fail_fsync)
+    with pytest.raises(OSError, match='synthetic directory fsync failure'):
+        retention.run(now=NOW, kinds=('job_events',))
+
+    assert _event_ids(connection, 'job-fsync') == [event, latest]
+    assert repository._connection.in_transaction is False
+    assert not archive_dir.exists() or not list(archive_dir.glob('*'))
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM business_retention_archives'
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_sidecar_corruption_before_clear_rolls_back(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-sidecar', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-sidecar', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-sidecar', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+    real_write = retention_module._write_atomic
+
+    def corrupt_sidecar(path, data):
+        real_write(path, data)
+        if str(path).endswith('.manifest.json'):
+            path.write_bytes(b'{"archive_id":"tampered"}')
+
+    monkeypatch.setattr(retention_module, '_write_atomic', corrupt_sidecar)
+    with pytest.raises(ValueError, match='read-back mismatch'):
+        retention.run(now=NOW, kinds=('job_events',))
+
+    assert _event_ids(connection, 'job-sidecar') == [event, latest]
+    assert repository._connection.in_transaction is False
+    assert not list(archive_dir.glob('*'))
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM business_retention_archives'
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_data_corruption_before_clear_rolls_back(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-data', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-data', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-data', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+    real_write = retention_module._write_atomic
+
+    def corrupt_data(path, data):
+        real_write(path, data)
+        if str(path).endswith('.manifest.json'):
+            data_path = Path(str(path)[: -len('.manifest.json')])
+            original = data_path.read_bytes()
+            tampered = original.replace(b'"status":"succeeded"', b'"status":"succeedeD"', 1)
+            assert tampered != original
+            data_path.write_bytes(tampered)
+
+    monkeypatch.setattr(retention_module, '_write_atomic', corrupt_data)
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        retention.run(now=NOW, kinds=('job_events',))
+
+    assert _event_ids(connection, 'job-data') == [event, latest]
+    assert not list(archive_dir.glob('*'))
+
+
+def test_archive_record_and_row_bounds_roll_back(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-bounds', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-bounds', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-bounds', occurred_at=old + timedelta(minutes=1))
+    connection.execute(
+        'UPDATE business_job_events SET detail = ? WHERE event_id = ?',
+        ('x' * 2000, event),
+    )
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 512)
+    with pytest.raises(ValueError, match='record exceeds the size bound'):
+        retention.run(now=NOW, kinds=('job_events',))
+    assert _event_ids(connection, 'job-bounds') == [event, latest]
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 8 * 1024 * 1024)
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_ROWS', 0)
+    with pytest.raises(ValueError, match='row bound'):
+        retention.run(now=NOW, kinds=('job_events',))
+    assert _event_ids(connection, 'job-bounds') == [event, latest]
+    assert not list(archive_dir.glob('*'))
+
+
+def test_read_archive_rejects_an_archive_over_current_bounds(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-read', status='succeeded', reconciled=1, updated_at=old)
+    _insert_event(connection, job_id='job-read', occurred_at=old)
+    _insert_event(connection, job_id='job-read', occurred_at=old + timedelta(minutes=1))
+    _insert_event(connection, job_id='job-read', occurred_at=old + timedelta(minutes=2))
+    connection.commit()
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+    assert result.archived == 2
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_ROWS', 1)
+    with pytest.raises(ValueError, match='row count is out of bounds'):
+        retention.read_archive(result.archive_ids[0])
+
+
+def test_restore_rejects_archive_superseded_by_newer_tombstone(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'exports-stale.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        export = exports.create(
+            new_export_manifest(**_manifest_kwargs(sample_ids=['sample-stale'])).model_copy(
+                update={'expires_at': NOW - timedelta(seconds=1)}
+            ),
+            _manifest_kwargs()['content'],
+        )
+        exports.purge_expired(now=NOW)
+        _age_export(repository, export.export_id, archived_days=400)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        first = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
+        archive_a = first.archive_ids[0]
+        assert retention.restore(archive_a).restored == 1
+        second = retention.run(now=NOW + timedelta(days=1), kinds=('export_manifests',)).results[
+            'export_manifests'
+        ]
+        archive_b = second.archive_ids[0]
+        assert archive_b != archive_a
+
+        with pytest.raises(ValueError, match='newer retention archive'):
+            retention.restore(archive_a)
+
+        assert retention.restore(archive_b).restored == 1
+    finally:
+        repository.close()
+
+
+def test_restore_preserves_archived_status_and_newer_revocation(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'exports-revocation.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        export = exports.create(
+            new_export_manifest(**_manifest_kwargs(sample_ids=['sample-revive'])).model_copy(
+                update={'expires_at': NOW - timedelta(seconds=1)}
+            ),
+            _manifest_kwargs()['content'],
+        )
+        exports.purge_expired(now=NOW)
+        _age_export(repository, export.export_id, archived_days=400)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        result = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
+        archive_id = result.archive_ids[0]
+        repository._connection.execute(
+            'UPDATE dataset_export_manifest_tombstones '
+            'SET revoked_at = ?, revoked_by = ?, revocation_reason = ?, archived_at = ? '
+            'WHERE export_id = ?',
+            (
+                (NOW + timedelta(days=2)).isoformat(),
+                'admin',
+                'withdrawn',
+                (NOW + timedelta(days=2)).isoformat(),
+                str(export.export_id),
+            ),
+        )
+        repository._connection.commit()
+
+        restored = retention.restore(archive_id)
+
+        assert restored.restored == 1
+        row = _export_row(repository, export.export_id)
+        assert row['archived_at'] is not None
+        payload = DatasetExportManifest.model_validate_json(row['payload'])
+        assert payload.revoked_at is not None
+        assert payload.revoked_by == 'admin'
+        assert payload.revocation_reason == 'withdrawn'
+        assert exports.get(export.export_id) is None
+        again = retention.restore(archive_id)
+        assert again.restored == 0
+        assert again.skipped_existing == 1
+    finally:
+        repository.close()
+
+
+def test_audit_archive_progresses_beyond_the_first_prefix(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'audit-continuation.db'))
+    try:
+        for index in range(3):
+            repository.record_audit(
+                actor='synthetic',
+                action='synthetic_read',
+                object_ref=f'/api/v1/objects/{index}',
+                method='GET',
+                status_code=200,
+            )
+        event_ids = [row['event_id'] for row in _audit_rows(repository)]
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+
+        first = retention.archive_audit_events(limit=2)
+
+        assert first.archived == 2
+        assert first.has_more is True
+        assert first.next_after_event_id == event_ids[1]
+        second = retention.archive_audit_events(limit=2, after_event_id=first.next_after_event_id)
+        assert second.archived == 1
+        assert second.has_more is False
+        assert second.next_after_event_id == event_ids[2]
+        assert [record['event_id'] for record in retention.read_archive(second.archive_ids[0])] == [
+            event_ids[2]
+        ]
+        assert [row['event_id'] for row in _audit_rows(repository)] == event_ids
     finally:
         repository.close()

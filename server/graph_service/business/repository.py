@@ -89,12 +89,27 @@ class BusinessRepository:
         database_path: str = 'business.db',
         *,
         scenario_review_separation: bool = False,
+        read_only: bool = False,
     ) -> None:
         self.database_path = database_path
         self.scenario_review_separation = scenario_review_separation
+        self.read_only = read_only
+        self._lock = threading.RLock()
+        if read_only:
+            if database_path == ':memory:':
+                raise ValueError('read_only requires a file database')
+            resolved = Path(database_path).expanduser().resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f'business database not found: {database_path}')
+            # No parent creation and no migrations: a read-only command must
+            # never create or upgrade the database it inspects.
+            self._connection = sqlite3.connect(
+                f'{resolved.as_uri()}?mode=ro', uri=True, check_same_thread=False
+            )
+            self._connection.row_factory = sqlite3.Row
+            return
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
         self._connection = sqlite3.connect(database_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA foreign_keys = ON')

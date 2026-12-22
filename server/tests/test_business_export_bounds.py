@@ -33,6 +33,7 @@ from test_business_generation_api import (
 import graph_service.business.exports as exports_module
 import graph_service.business.generation_router as generation_router
 from graph_service.business.exports import (
+    DatasetExportManifest,
     DatasetExportQuotaExceededError,
     DatasetExportRepository,
     new_export_manifest,
@@ -754,3 +755,102 @@ async def test_formal_export_builds_manifest_without_retaining_documents(export_
             'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         }
     ]
+
+
+def _tombstone_export(repository, exports, *, sample_ids=('sample-tomb')):
+    """Archive one expired export through retention so its row becomes a tombstone."""
+
+    from pathlib import Path
+
+    from graph_service.business.retention import BusinessRetention
+
+    now = utc_now()
+    manifest, content = _manifest(actor='exporter-a', sample_ids=list(sample_ids))
+    expired = manifest.model_copy(update={'expires_at': now - timedelta(seconds=1)})
+    stored = exports.create(expired, content)
+    exports.purge_expired(now=now)
+    repository._connection.execute(
+        'UPDATE dataset_exports SET archived_at = ? WHERE export_id = ?',
+        ((now - timedelta(days=400)).isoformat(), str(stored.export_id)),
+    )
+    repository._connection.commit()
+    retention = BusinessRetention(
+        repository, archive_dir=Path(repository.database_path).parent / 'archive'
+    )
+    result = retention.run(now=now, kinds=('export_manifests',)).results['export_manifests']
+    assert result.archived == 1
+    assert exports.get(stored.export_id) is None
+    return manifest, content
+
+
+def test_tombstoned_replacement_is_quota_checked_before_insert(tmp_path, monkeypatch):
+    repository = BusinessRepository(str(tmp_path / 'exports-tombstone-quota.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        manifest, content = _tombstone_export(repository, exports)
+        monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+        active, active_content = _manifest(sample_ids=['sample-active'])
+        exports.create(active, active_content)
+
+        with pytest.raises(DatasetExportQuotaExceededError, match='active exports'):
+            exports.create(manifest, content)
+
+        assert repository._connection.in_transaction is False
+        assert exports.list()[0].sample_ids == ['sample-active']
+    finally:
+        repository.close()
+
+
+def test_archived_replay_is_quota_checked_before_insert(tmp_path, monkeypatch):
+    repository = BusinessRepository(str(tmp_path / 'exports-archived-quota.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        now = utc_now()
+        manifest, content = _manifest(actor='exporter-a', sample_ids=['sample-archived'])
+        exports.create(manifest.model_copy(update={'expires_at': now}), content)
+        exports.purge_expired(now=now + timedelta(seconds=1))
+        monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+        active, active_content = _manifest(actor='exporter-a', sample_ids=['sample-active'])
+        exports.create(active, active_content)
+
+        with pytest.raises(DatasetExportQuotaExceededError, match='active exports'):
+            exports.create(manifest, content)
+
+        assert repository._connection.in_transaction is False
+        active_rows = repository._connection.execute(
+            'SELECT payload FROM dataset_exports WHERE archived_at IS NULL'
+        ).fetchall()
+        assert [
+            DatasetExportManifest.model_validate_json(row['payload']).sample_ids
+            for row in active_rows
+        ] == [['sample-active']]
+    finally:
+        repository.close()
+
+
+def test_tombstoned_repeats_return_the_live_equivalent_without_charging(tmp_path, monkeypatch):
+    repository = BusinessRepository(str(tmp_path / 'exports-tombstone-repeat.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        manifest, content = _tombstone_export(repository, exports)
+        monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+
+        first = exports.create(manifest, content)
+        audits_after_first = repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events'
+        ).fetchone()[0]
+        second = exports.create(manifest, content)
+
+        assert second.export_id == first.export_id
+        assert (
+            repository._connection.execute(
+                'SELECT COUNT(*) FROM dataset_exports WHERE archived_at IS NULL'
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM audit_events').fetchone()[0]
+            == audits_after_first
+        )
+    finally:
+        repository.close()

@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     business_export_manifest_retention_days: int = Field(default=365, ge=1)
     business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
     business_retention_max_batches: int = Field(default=5, ge=1, le=100)
+    # 1.0 keeps the default full request audit; lower values may sample only
+    # the exact non-sensitive successful metadata reads in business_app.
+    business_audit_read_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
 
     @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
     @classmethod

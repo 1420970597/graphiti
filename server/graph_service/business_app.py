@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import random
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
@@ -45,6 +46,9 @@ EXPORT_CLEANUP_INTERVAL_SECONDS = 60 * 60
 BUSINESS_AUDIT_DEGRADED_HEADER = 'X-Business-Audit'
 BUSINESS_AUDIT_DEGRADED_VALUE = 'degraded'
 _SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
+# Exact allowlist of authenticated, successful, non-sensitive metadata reads
+# that an operator may opt into sampling. Nothing else is ever sampled.
+_SAMPLEABLE_READ_AUDIT_PATHS = frozenset({'/api/v1/documents/formats'})
 logger = logging.getLogger(__name__)
 
 
@@ -151,6 +155,33 @@ async def bounded_business_validation_error(
     return JSONResponse(status_code=422, content={'detail': jsonable_encoder(bounded)})
 
 
+def _skip_sampled_read_audit(request: Request, response: Response) -> bool:
+    """Decide whether an opt-in sampled metadata read skips the request audit.
+
+    Sampling is off by default (rate 1.0 keeps full audit). It is restricted to
+    an exact allowlist of successful safe-method reads whose response carries no
+    user, credential or document material; every write, failure, login and
+    transactional audit keeps its unconditional record. A settings failure
+    falls back to full audit.
+    """
+
+    if request.method not in _SAFE_HTTP_METHODS:
+        return False
+    if response.status_code >= 400:
+        return False
+    if request.url.path not in _SAMPLEABLE_READ_AUDIT_PATHS:
+        return False
+    try:
+        rate = float(get_settings().business_audit_read_sample_rate)
+    except Exception:
+        return False
+    if rate >= 1.0:
+        return False
+    if rate <= 0.0:
+        return True
+    return random.random() >= rate
+
+
 @app.middleware('http')
 async def audit_business_request(request: Request, call_next):
     """Audit authenticated business requests after their handler has responded.
@@ -162,10 +193,15 @@ async def audit_business_request(request: Request, call_next):
     with a generic 503 would invite clients to retry an operation that may
     already have committed, so non-safe methods keep the real response and
     expose the audit degradation through a fixed header instead.
+
+    High-frequency read-only metadata may be sampled only when an operator
+    opts in; writes, failures and every non-allowlisted read stay fully audited.
     """
     response = await call_next(request)
     principal = getattr(request.state, 'business_principal', None)
     if principal is not None and request.url.path.startswith('/api/v1/'):
+        if _skip_sampled_read_audit(request, response):
+            return response
         try:
             get_business_repository().record_audit(
                 actor=principal.subject,
