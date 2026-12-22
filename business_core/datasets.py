@@ -1120,7 +1120,7 @@ class SftShareGptExporter:
                 'conversations': [
                     {'from': 'system', 'value': sample.instruction}
                     for sample in [sample]
-                    if sample.instruction
+                    if sample.instruction.strip()
                 ]
                 + [{'from': 'human', 'value': _join_input(sample)}]
                 + [{'from': 'gpt', 'value': _render_output(sample, include_think)}],
