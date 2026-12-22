@@ -35,6 +35,7 @@ PURE_BUSINESS_MODULES = (
     'request_limits',
     'identity',
     'exports',
+    'export_limits',
     'generation',
     'graph_corrections',
     'graph_extraction_profiles',

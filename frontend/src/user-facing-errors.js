@@ -21,6 +21,8 @@ const EXPORT_SCOPE_WARNING_TEXT = '仅统计当前账号可访问范围内已批
 const EXPORT_CODE_VERSION_WARNING_TEXT =
   '生产环境尚未配置明确的代码版本（BUSINESS_CODE_VERSION 或 VCS_REF），正式导出会被拒绝；请联系管理员配置实际发布版本后重新预检。'
 const EXPORT_THINK_WARNING_TEXT = '当前输出设置会省略该样本的 think 字段。'
+const EXPORT_ESTIMATE_WARNING_TEXT =
+  '预计产物体积可能超过单次导出上限。ZIP/Parquet 等容器格式按单样本分别估算，可能高估共享容器；实际导出会重新测量真实产物并以其为准，如仍超限请减少样本或更换格式。'
 const EXPORT_UNKNOWN_WARNING_TEXT =
   '预检返回了未识别的提醒，请检查筛选条件或样本状态后重新运行预检；如仍无法判断，请联系管理员。'
 const EXPORT_FALLBACK_SAMPLE_ERROR_TEXT =
@@ -225,6 +227,9 @@ export function formatExportPreviewWarning(value, fallbackCode = '') {
   }
   if (lower.includes("configured output omits this sample's think field")) {
     return EXPORT_THINK_WARNING_TEXT
+  }
+  if (lower.includes('estimated artifact exceeds the export byte limit')) {
+    return EXPORT_ESTIMATE_WARNING_TEXT
   }
   return EXPORT_UNKNOWN_WARNING_TEXT
 }
