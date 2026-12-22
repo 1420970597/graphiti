@@ -3718,8 +3718,9 @@ function App() {
             <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
-            <div><dt>LLaMA-Factory SFT</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
-            <div><dt>LLaMA-Factory DPO</dt><dd>ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
+            <div><dt>LLaMA-Factory SFT</dt><dd>当前版本 llamafactory.sft.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
+            <div><dt>LLaMA-Factory DPO</dt><dd>当前版本 llamafactory.dpo.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
+            <div><dt>LLaMA-Factory 历史 v1</dt><dd>旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。</dd></div>
           </dl>
         </section>
         <section className="manual-section">
