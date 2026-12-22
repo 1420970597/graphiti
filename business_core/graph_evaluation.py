@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from business_core.documents import SourceLocator
 
 MetricLabel = TypeVar('MetricLabel', bound=Hashable)
+MAX_GRAPH_GOLD_SET_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,23 +443,22 @@ class GraphGoldSet(BaseModel):
             raise ValueError(
                 f'retrieval query references unknown relations: {sorted(unknown_relation_ids)}'
             )
+        entities_with_canonical = [
+            (entity, normalize_label(entity.name))
+            for example in self.examples
+            for entity in example.entities
+        ]
+        canonical_names = {canonical for _, canonical in entities_with_canonical}
         aliases: dict[str, str] = {}
-        for example in self.examples:
-            for entity in example.entities:
-                for alias in entity.aliases:
-                    key = normalize_label(alias)
-                    canonical = normalize_label(entity.name)
-                    if any(
-                        key == normalize_label(other.name)
-                        and canonical != normalize_label(other.name)
-                        for candidate in self.examples
-                        for other in candidate.entities
-                    ):
-                        raise ValueError(f'entity alias conflicts with a canonical name: {alias}')
-                    prior = aliases.get(key)
-                    if prior is not None and prior != canonical:
-                        raise ValueError(f'entity alias is ambiguous: {alias}')
-                    aliases[key] = canonical
+        for entity, canonical in entities_with_canonical:
+            for alias in entity.aliases:
+                key = normalize_label(alias)
+                if key in canonical_names and key != canonical:
+                    raise ValueError(f'entity alias conflicts with a canonical name: {alias}')
+                prior = aliases.get(key)
+                if prior is not None and prior != canonical:
+                    raise ValueError(f'entity alias is ambiguous: {alias}')
+                aliases[key] = canonical
         predicate_alias_keys = [normalize_label(alias) for alias, _ in self.predicate_aliases]
         if len(set(predicate_alias_keys)) != len(predicate_alias_keys):
             raise ValueError('predicate aliases must be unique')
@@ -536,7 +536,17 @@ def save_graph_gold_set(path: str | Path, gold_set: GraphGoldSet) -> str:
 
 
 def load_graph_gold_set(path: str | Path, *, require_reviewed: bool = False) -> GraphGoldSet:
-    gold_set = GraphGoldSet.model_validate_json(Path(path).read_text(encoding='utf-8'))
+    source = Path(path)
+    size_limit_message = (
+        f'gold set file exceeds the {MAX_GRAPH_GOLD_SET_BYTES // (1024 * 1024)} MiB size limit'
+    )
+    if source.stat().st_size > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(size_limit_message)
+    with source.open('rb') as file:
+        content = file.read(MAX_GRAPH_GOLD_SET_BYTES + 1)
+    if len(content) > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(size_limit_message)
+    gold_set = GraphGoldSet.model_validate_json(content.decode('utf-8'))
     if require_reviewed and gold_set.status != 'reviewed':
         raise ValueError('evaluation requires a manually reviewed gold set')
     return gold_set
@@ -565,7 +575,10 @@ def evaluate_graph_gold_set(
     """Evaluate predictions against reviewed labels pinned to a graph snapshot.
 
     Classification metrics are valid as precision/recall only when every selected
-    example is exhaustively annotated. Entity and relation metrics are scored per
+    example is exhaustively annotated and at least one selected example has entity or
+    relation annotations. When no selected example has classification annotations,
+    ``classification_metrics_are_valid`` is False and the serialized status is
+    ``not_evaluated_no_annotations``. Entity and relation metrics are scored per
     example and aggregated by counts, so repeated labels keep their multiplicity
     instead of collapsing into one global set member. Duplicate same-name gold
     entities keep distinct annotation identities: when a prediction supplies an
@@ -769,7 +782,10 @@ def evaluate_graph_gold_set(
             entity_source_locator_metrics
         ),
     )
-    classification_metrics_are_valid = all(
+    classification_annotations_present = any(
+        example.entities or example.relations for example in selected_examples
+    )
+    classification_metrics_are_valid = classification_annotations_present and all(
         example.annotation_completeness == 'exhaustive' for example in selected_examples
     )
     retrieval_relevance_is_complete = bool(queries) and all(
@@ -809,7 +825,9 @@ def graph_evaluation_report_to_dict(
         'classification_metrics_are_valid': report.classification_metrics_are_valid,
         'retrieval_relevance_is_complete': report.retrieval_relevance_is_complete,
         'classification_metric_status': (
-            'valid'
+            'not_evaluated_no_annotations'
+            if not (metrics.entities.gold or metrics.relations.gold)
+            else 'valid'
             if report.classification_metrics_are_valid
             else 'diagnostic_only_incomplete_labels'
         ),
