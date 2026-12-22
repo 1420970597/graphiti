@@ -1,0 +1,571 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from io import BytesIO
+from pathlib import Path
+from threading import Event, Lock
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
+import pytest_asyncio
+from business_core.documents import PageContent, sha256_bytes
+from fastapi import HTTPException, UploadFile
+from httpx import ASGITransport, AsyncClient
+
+from graph_service.business import documents_router as documents_router_module
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessRole,
+    get_business_principal,
+)
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.documents_router import (
+    get_document_store,
+    register_document,
+)
+from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+
+@pytest.fixture
+def document_store(tmp_path):
+    store = DocumentStore(str(tmp_path / 'business.db'), str(tmp_path / 'documents'))
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def repository(document_store):
+    value = BusinessRepository(document_store.database_path)
+    yield value
+    value.close()
+
+
+@pytest.fixture
+def job_queue(document_store):
+    queue = SQLiteJobQueue(document_store.database_path)
+    yield queue
+    queue.close()
+
+
+@pytest_asyncio.fixture
+async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+    app.dependency_overrides[get_document_store] = lambda: document_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    app.dependency_overrides[get_job_queue] = lambda: job_queue
+    app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='upload-test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
+        yield value
+    app.dependency_overrides.pop(get_document_store, None)
+    app.dependency_overrides.pop(get_business_repository, None)
+    app.dependency_overrides.pop(get_job_queue, None)
+    app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_business_principal, None)
+
+
+def _principal() -> BusinessPrincipal:
+    return BusinessPrincipal(subject='upload-test-admin', roles={BusinessRole.SYSTEM_ADMIN})
+
+
+def _storage_files(document_store: DocumentStore) -> list[Path]:
+    return sorted(document_store.storage_path.iterdir())
+
+
+def _job_count(job_queue: SQLiteJobQueue) -> int:
+    row = job_queue._connection.execute('SELECT COUNT(*) AS count FROM business_jobs').fetchone()
+    return int(row['count'])
+
+
+def _docx_bytes() -> bytes:
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Synthetic DOCX paragraph.</w:t></w:r></w:p>
+      </w:body>
+    </w:document>"""
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+    return buffer.getvalue()
+
+
+class _RecordingUploadFile(UploadFile):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.requested_sizes: list[int] = []
+
+    async def read(self, size: int = -1) -> bytes:
+        self.requested_sizes.append(size)
+        return await super().read(size)
+
+
+@pytest.mark.asyncio
+async def test_document_registration_streams_bounded_chunks_and_enforces_limit_without_declared_size(
+    document_store, monkeypatch
+):
+    content = b'abcdefghijklmnop'
+    assert len(content) == 16
+    monkeypatch.setattr(documents_router_module, 'MAX_DOCUMENT_BYTES', 16)
+    monkeypatch.setattr(documents_router_module, 'UPLOAD_STAGING_CHUNK_BYTES', 5)
+    upload = _RecordingUploadFile(file=BytesIO(content), filename='boundary.txt', size=None)
+    assert upload.size is None
+
+    summary = await register_document(
+        upload,
+        corpus_id='public-books',
+        group_id='public-books-graph',
+        repository=document_store,
+        principal=_principal(),
+        authorization_note='Synthetic rights note',
+        usage_note='Synthetic usage note',
+        title='Synthetic title',
+        author='Synthetic author',
+        source_url='https://example.invalid/source',
+    )
+
+    assert summary.file_name == 'boundary.txt'
+    assert summary.corpus_id == 'public-books'
+    assert summary.group_id == 'public-books-graph'
+    assert summary.title == 'Synthetic title'
+    assert summary.author == 'Synthetic author'
+    assert summary.source_url == 'https://example.invalid/source'
+    assert summary.authorization_note == 'Synthetic rights note'
+    assert summary.usage_note == 'Synthetic usage note'
+    assert summary.file_sha256 == sha256_bytes(content)
+    assert document_store.read_original(summary.document_id) == content
+    assert upload.requested_sizes
+    assert all(0 < size <= 5 for size in upload.requested_sizes)
+    assert len(upload.requested_sizes) >= 4
+    assert _storage_files(document_store) == [
+        document_store.storage_path / document_store.get(summary.document_id).storage_key
+    ]
+
+    oversized = _RecordingUploadFile(
+        file=BytesIO(content + b'x'), filename='boundary-over.txt', size=None
+    )
+    with pytest.raises(HTTPException) as caught:
+        await register_document(
+            oversized,
+            corpus_id='public-books',
+            group_id='public-books-graph',
+            repository=document_store,
+            principal=_principal(),
+        )
+
+    assert caught.value.status_code == 413
+    assert caught.value.detail == 'document exceeds the 512 MiB upload limit'
+    assert oversized.requested_sizes == [5, 5, 5, 2]
+    assert len(document_store.list()) == 1
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_document_registration_endpoint_enforces_tiny_limit_and_keeps_exact_bytes(
+    client, document_store, job_queue, monkeypatch
+):
+    monkeypatch.setattr(documents_router_module, 'MAX_DOCUMENT_BYTES', 12)
+    monkeypatch.setattr(documents_router_module, 'UPLOAD_STAGING_CHUNK_BYTES', 4)
+    exact = b'exact twelve'
+    assert len(exact) == 12
+    accepted = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('exact.txt', exact, 'text/plain')},
+    )
+    rejected = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('over.txt', exact + b'!', 'text/plain')},
+    )
+
+    assert accepted.status_code == 201, accepted.text
+    assert rejected.status_code == 413
+    assert rejected.json()['detail'] == 'document exceeds the 512 MiB upload limit'
+    document = document_store.get(accepted.json()['document_id'])
+    assert document is not None
+    assert document_store.read_original(document.document_id) == exact
+    assert document.file_sha256 == sha256_bytes(exact)
+    assert _storage_files(document_store) == [document_store.storage_path / document.storage_key]
+    assert len(document_store.list()) == 1
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cleans_staging_on_validation_and_parser_failures(
+    client, document_store, job_queue, monkeypatch
+):
+    header_mismatch = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('bad.pdf', b'not a pdf', 'application/pdf')},
+    )
+
+    class FailingParser:
+        def parse_file(self, _path, *, document_id):
+            raise ValueError('synthetic PDF parse failure')
+
+        def declared_page_count_file(self, _path):
+            raise AssertionError('page count must not run after parse failure')
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', FailingParser)
+    parse_failure = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('broken.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+    )
+
+    assert header_mismatch.status_code == 415
+    assert parse_failure.status_code == 422
+    assert 'PDF parsing failed' in parse_failure.json()['detail']
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cleans_published_file_on_duplicate(
+    client, document_store, job_queue
+):
+    content = b'Duplicate synthetic source text.'
+    first = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('first.txt', content, 'text/plain')},
+    )
+    second = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('second.txt', content, 'text/plain')},
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 409
+    first_id = first.json()['document_id']
+    assert first_id in second.json()['detail']
+    document = document_store.get(first_id)
+    assert document is not None
+    assert _storage_files(document_store) == [document_store.storage_path / document.storage_key]
+    assert document_store.read_original(first_id) == content
+    assert len(document_store.list()) == 1
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cleans_staging_on_cancellation(
+    client, document_store, job_queue, monkeypatch
+):
+    started = Event()
+    release = Event()
+
+    class BlockingParser:
+        def parse_file(self, _path, *, document_id):
+            started.set()
+            assert release.wait(timeout=5)
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='Synthetic cancelled page.',
+                )
+            ]
+
+        def declared_page_count_file(self, _path):
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
+    request_task = asyncio.create_task(
+        client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('cancelled.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        request_task.cancel()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request_task
+
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_parser_runs_off_event_loop(
+    client, document_store, monkeypatch
+):
+    started = Event()
+    release = Event()
+    content = b'%PDF-1.4 synthetic off-loop parser'
+
+    class BlockingParser:
+        def parse_file(self, _path, *, document_id):
+            started.set()
+            assert release.wait(timeout=5)
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='Synthetic file-backed page.',
+                )
+            ]
+
+        def declared_page_count_file(self, _path):
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
+    request_task = asyncio.create_task(
+        client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('offloop.pdf', content, 'application/pdf')},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        formats = await asyncio.wait_for(client.get('/api/v1/documents/formats'), timeout=1)
+        assert formats.status_code == 200
+    finally:
+        release.set()
+    response = await asyncio.wait_for(request_task, timeout=2)
+
+    assert response.status_code == 201, response.text
+    document = document_store.get(response.json()['document_id'])
+    assert document is not None
+    assert document_store.read_original(document.document_id) == content
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_document_registration_chunking_runs_off_event_loop(
+    client, document_store, monkeypatch
+):
+    original_chunk_source_blocks = documents_router_module.chunk_source_blocks
+    started = Event()
+    release = Event()
+
+    def blocking_chunk_source_blocks(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return original_chunk_source_blocks(*args, **kwargs)
+
+    monkeypatch.setattr(
+        documents_router_module, 'chunk_source_blocks', blocking_chunk_source_blocks
+    )
+    request_task = asyncio.create_task(
+        client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('offloop.txt', b'Synthetic off-loop chunking source.', 'text/plain')},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        formats = await asyncio.wait_for(client.get('/api/v1/documents/formats'), timeout=1)
+        assert formats.status_code == 200
+    finally:
+        release.set()
+    response = await asyncio.wait_for(request_task, timeout=2)
+
+    assert response.status_code == 201, response.text
+    assert len(response.json()['document_id']) == 36
+    assert len(document_store.list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_document_registration_concurrency_is_bounded_per_process(
+    document_store, monkeypatch
+):
+    active = 0
+    maximum_active = 0
+    state_lock = Lock()
+    started = Event()
+    release = Event()
+
+    class BlockingParser:
+        def parse_file(self, _path, *, document_id):
+            nonlocal active, maximum_active
+            with state_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+                started.set()
+            try:
+                assert release.wait(timeout=5)
+                return [
+                    PageContent(
+                        document_id=document_id,
+                        page_number=1,
+                        text='Synthetic concurrent page.',
+                    )
+                ]
+            finally:
+                with state_lock:
+                    active -= 1
+
+        def declared_page_count_file(self, _path):
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
+    monkeypatch.setattr(documents_router_module, 'MAX_CONCURRENT_DOCUMENT_REGISTRATIONS', 1)
+
+    first_upload = _RecordingUploadFile(
+        file=BytesIO(b'%PDF-1.4 first concurrent'), filename='first.pdf', size=None
+    )
+    second_upload = _RecordingUploadFile(
+        file=BytesIO(b'%PDF-1.4 second concurrent'), filename='second.pdf', size=None
+    )
+
+    async def upload(upload_file: UploadFile):
+        return await register_document(
+            upload_file,
+            corpus_id='public-books',
+            group_id='public-books-graph',
+            repository=document_store,
+            principal=_principal(),
+        )
+
+    first_task = asyncio.create_task(upload(first_upload))
+    second_task = asyncio.create_task(upload(second_upload))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert active == 1
+        assert maximum_active == 1
+        assert first_upload.requested_sizes
+        assert second_upload.requested_sizes == []
+    finally:
+        release.set()
+    first, second = await asyncio.wait_for(asyncio.gather(first_task, second_task), timeout=3)
+
+    assert first.file_name == 'first.pdf'
+    assert second.file_name == 'second.pdf'
+    assert second_upload.requested_sizes
+    assert maximum_active == 1
+    assert len(document_store.list()) == 2
+
+
+@pytest.mark.asyncio
+async def test_pdf_registration_uses_file_backed_parser_and_preserves_provenance(
+    client, document_store, monkeypatch
+):
+    content = b'%PDF-1.4 synthetic file-backed PDF bytes'
+    parsed_paths: list[Path] = []
+    page_count_paths: list[Path] = []
+
+    class FileBackedParser:
+        def parse(self, *_args, **_kwargs):
+            raise AssertionError('registration must use the file-backed parser path')
+
+        def declared_page_count(self, *_args, **_kwargs):
+            raise AssertionError('registration must use the file-backed page count path')
+
+        def parse_file(self, path, *, document_id):
+            parsed_paths.append(Path(path))
+            assert Path(path).read_bytes() == content
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='Synthetic file-backed page evidence.',
+                )
+            ]
+
+        def declared_page_count_file(self, path):
+            page_count_paths.append(Path(path))
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', FileBackedParser)
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'title': 'Synthetic PDF title',
+            'author': 'Synthetic PDF author',
+            'source_url': 'https://example.invalid/pdf',
+            'authorization_note': 'Synthetic rights',
+            'usage_note': 'Synthetic usage',
+            'chunk_min_characters': 0,
+            'chunk_max_characters': 256,
+            'chunk_overlap_characters': 16,
+        },
+        files={'file': ('provenance.pdf', content, 'application/pdf')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert parsed_paths == page_count_paths
+    assert len(parsed_paths) == 1
+    assert parsed_paths[0].parent == document_store.storage_path
+    assert not parsed_paths[0].exists()
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document_store.read_original(document.document_id) == content
+    assert summary['file_sha256'] == sha256_bytes(content)
+    assert summary['source_format'] == 'pdf'
+    assert summary['content_type'] == 'application/pdf'
+    assert summary['page_count'] == 1
+    assert summary['corpus_id'] == 'public-books'
+    assert summary['group_id'] == 'public-books-graph'
+    assert summary['title'] == 'Synthetic PDF title'
+    assert summary['author'] == 'Synthetic PDF author'
+    assert summary['source_url'] == 'https://example.invalid/pdf'
+    assert summary['authorization_note'] == 'Synthetic rights'
+    assert summary['usage_note'] == 'Synthetic usage'
+    assert summary['chunk_min_characters'] == 0
+    assert summary['chunk_max_characters'] == 256
+    assert summary['chunk_overlap_characters'] == 16
+    assert summary['chunk_count'] == 1
+    assert summary['integrity_report']['declared_page_count'] == 1
+    assert summary['integrity_report']['declared_page_count_verified'] is True
+    assert document.chunks[0].source_locators[0].page_start == 1
+    assert document.chunks[0].source_locators[0].page_end == 1
+    assert document.parser_version == 'pymupdf-structure-v3'
+    assert _storage_files(document_store) == [document_store.storage_path / document.storage_key]
+
+
+@pytest.mark.asyncio
+async def test_docx_registration_uses_file_backed_format_parser(client, document_store):
+    content = _docx_bytes()
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic rights',
+        },
+        files={
+            'file': (
+                'synthetic.docx',
+                content,
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert summary['source_format'] == 'docx'
+    assert summary['content_type'] == (
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    )
+    assert summary['file_sha256'] == sha256_bytes(content)
+    assert summary['source_block_count'] == 1
+    assert summary['chunk_count'] == 1
+    assert document.parser_version == 'docx-structure-v1'
+    assert document.source_blocks[0].text == 'Synthetic DOCX paragraph.'
+    assert document_store.read_original(document.document_id) == content

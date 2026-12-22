@@ -2,20 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, BinaryIO, Literal
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from business_core.document_formats import (
     DocumentParseError,
-    parse_text_document,
+    parse_text_document_file,
     supported_document_extensions,
 )
 from business_core.documents import (
@@ -112,8 +115,103 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
+DOCUMENT_UPLOAD_LIMIT_DETAIL = 'document exceeds the 512 MiB upload limit'
+UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
+MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
+
+# FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
+# than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
+# 600 MiB tmpfs). That upstream multipart spool is per request and outside this route's
+# per-process registration bound. This module bounds its own work with a small per-process
+# semaphore (one event loop per API process) and stages bounded chunks into the persistent
+# document storage directory before atomically publishing the exact staged file.
+_registration_semaphores: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = WeakKeyDictionary()
+
+
+@dataclass(frozen=True)
+class _StagedDocumentUpload:
+    path: Path
+    sha256: str
+    byte_count: int
+    header: bytes
+
+
+def _registration_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = MAX_CONCURRENT_DOCUMENT_REGISTRATIONS
+    entry = _registration_semaphores.get(loop)
+    if entry is None or entry[0] != limit:
+        semaphore = asyncio.Semaphore(limit)
+        _registration_semaphores[loop] = (limit, semaphore)
+        return semaphore
+    return entry[1]
+
+
+def _write_staging_chunk(stream: BinaryIO, chunk: bytes) -> None:
+    if stream.write(chunk) != len(chunk):
+        raise OSError('failed to write staged document upload')
+
+
+async def _stage_document_upload(
+    file: UploadFile,
+    storage_path: Path,
+    *,
+    max_bytes: int,
+) -> _StagedDocumentUpload:
+    storage_path.mkdir(parents=True, exist_ok=True)
+    fd, raw_path = tempfile.mkstemp(prefix='.document-upload-', suffix='.tmp', dir=storage_path)
+    staging_path = Path(raw_path)
+    try:
+        with os.fdopen(fd, 'wb') as staging_file:
+            digest = sha256()
+            byte_count = 0
+            header = b''
+            while True:
+                read_size = min(UPLOAD_STAGING_CHUNK_BYTES, max_bytes + 1 - byte_count)
+                chunk = await file.read(read_size)
+                if not chunk:
+                    break
+                byte_count += len(chunk)
+                if byte_count > max_bytes:
+                    raise HTTPException(status_code=413, detail=DOCUMENT_UPLOAD_LIMIT_DETAIL)
+                digest.update(chunk)
+                if len(header) < 5:
+                    header = (header + chunk)[:5]
+                await run_in_threadpool(_write_staging_chunk, staging_file, chunk)
+        if staging_path.stat().st_size != byte_count:
+            raise OSError('staged document upload size does not match received bytes')
+        return _StagedDocumentUpload(
+            path=staging_path,
+            sha256=digest.hexdigest(),
+            byte_count=byte_count,
+            header=header,
+        )
+    except BaseException:
+        staging_path.unlink(missing_ok=True)
+        raise
+
+
+def _parse_staged_pdf(
+    pdf_path: Path, *, document_id: str
+) -> tuple[list[PageContent], int, list[DocumentSourceBlock]]:
+    parser = PyMuPdfPageParser()
+    pages = parser.parse_file(pdf_path, document_id=document_id)
+    declared_page_count = parser.declared_page_count_file(pdf_path)
+    return pages, declared_page_count, source_blocks_from_pages(pages)
+
+
+def _publish_staged_upload(staged: _StagedDocumentUpload, storage_path: Path) -> None:
+    if staged.path.parent != storage_path.parent:
+        raise ValueError('staged upload and document storage must share a directory')
+    if storage_path.exists() or storage_path.is_symlink():
+        raise FileExistsError('document storage path already exists')
+    if staged.path.stat().st_size != staged.byte_count:
+        raise OSError('staged document upload size does not match received bytes')
+    os.replace(staged.path, storage_path)
 
 
 class DocumentSummary(BaseModel):
@@ -359,118 +457,139 @@ async def register_document(
             status_code=422,
             detail='chunk_min_characters plus chunk_overlap_characters must be smaller than chunk_max_characters',
         )
-    content = await file.read(MAX_DOCUMENT_BYTES + 1)
-    if len(content) > MAX_DOCUMENT_BYTES:
-        raise HTTPException(status_code=413, detail='document exceeds the 512 MiB upload limit')
+    declared_size = getattr(file, 'size', None)
+    if (
+        isinstance(declared_size, int)
+        and not isinstance(declared_size, bool)
+        and declared_size > MAX_DOCUMENT_BYTES
+    ):
+        raise HTTPException(status_code=413, detail=DOCUMENT_UPLOAD_LIMIT_DETAIL)
 
-    raw_file_name = (file.filename or 'document').replace('\\', '/')
-    file_name = Path(raw_file_name).name[:500]
-    extension = Path(file_name).suffix.lower()
-    supported_extensions = supported_document_extensions()
-    if extension not in supported_extensions:
-        supported_formats = ', '.join(sorted(item.lstrip('.') for item in supported_extensions))
-        raise HTTPException(
-            status_code=415,
-            detail=f'supported formats are {supported_formats}',
-        )
-
-    document_id = str(uuid4())
-    file_hash = sha256_bytes(content)
-    scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
-    pages: list[PageContent] = []
-    source_blocks: list[DocumentSourceBlock]
-    source_format: SourceFormat = 'pdf'
-    text_encoding: str | None = None
-    declared_page_count = 0
-    if extension == '.pdf':
-        if not content.startswith(b'%PDF-'):
-            raise HTTPException(
-                status_code=415, detail='file extension and PDF content do not match'
+    async with _registration_semaphore():
+        staged: _StagedDocumentUpload | None = None
+        published_path: Path | None = None
+        try:
+            staged = await _stage_document_upload(
+                file, repository.storage_path, max_bytes=MAX_DOCUMENT_BYTES
             )
-        parser_version = 'pymupdf-structure-v3'
-        try:
-            parser = PyMuPdfPageParser()
-            pages = await run_in_threadpool(parser.parse, content, document_id=document_id)
-            declared_page_count = await run_in_threadpool(parser.declared_page_count, content)
-        except RuntimeError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
-        except Exception as error:
-            raise HTTPException(status_code=422, detail=f'PDF parsing failed: {error}') from error
-        source_blocks = source_blocks_from_pages(pages)
-        content_type = 'application/pdf'
-    else:
-        try:
-            parsed_document = await run_in_threadpool(
-                parse_text_document,
-                file_name,
-                content,
+            raw_file_name = (file.filename or 'document').replace('\\', '/')
+            file_name = Path(raw_file_name).name[:500]
+            extension = Path(file_name).suffix.lower()
+            supported_extensions = supported_document_extensions()
+            if extension not in supported_extensions:
+                supported_formats = ', '.join(
+                    sorted(item.lstrip('.') for item in supported_extensions)
+                )
+                raise HTTPException(
+                    status_code=415,
+                    detail=f'supported formats are {supported_formats}',
+                )
+
+            document_id = str(uuid4())
+            file_hash = staged.sha256
+            scope = CorpusScope(corpus_id=corpus_id, group_id=group_id, display_name=corpus_id)
+            pages: list[PageContent] = []
+            source_blocks: list[DocumentSourceBlock]
+            source_format: SourceFormat = 'pdf'
+            text_encoding: str | None = None
+            declared_page_count = 0
+            if extension == '.pdf':
+                if not staged.header.startswith(b'%PDF-'):
+                    raise HTTPException(
+                        status_code=415, detail='file extension and PDF content do not match'
+                    )
+                parser_version = 'pymupdf-structure-v3'
+                try:
+                    pages, declared_page_count, source_blocks = await run_in_threadpool(
+                        _parse_staged_pdf,
+                        staged.path,
+                        document_id=document_id,
+                    )
+                except RuntimeError as error:
+                    raise HTTPException(status_code=503, detail=str(error)) from error
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=422, detail=f'PDF parsing failed: {error}'
+                    ) from error
+                content_type = 'application/pdf'
+            else:
+                try:
+                    parsed_document = await run_in_threadpool(
+                        parse_text_document_file,
+                        file_name,
+                        staged.path,
+                        document_id=document_id,
+                    )
+                except DocumentParseError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+                parser_version = parsed_document.parser_version
+                source_blocks = list(parsed_document.source_blocks)
+                content_type = parsed_document.content_type
+                text_encoding = parsed_document.text_encoding
+                source_format = parsed_document.source_format
+
+            chunks = await run_in_threadpool(
+                chunk_source_blocks,
+                source_blocks,
+                scope=scope,
+                parser_version=parser_version,
+                max_characters=chunk_max_characters,
+                overlap_characters=chunk_overlap_characters,
+                min_characters=chunk_min_characters,
+                chunking_strategy_version=resolved_strategy_version,
+            )
+            if not chunks and extension != '.pdf':
+                raise HTTPException(status_code=422, detail='document contains no extractable text')
+            storage_key = f'{document_id}{extension}'
+            storage_path = repository.storage_path / storage_key
+            _publish_staged_upload(staged, storage_path)
+            published_path = storage_path
+            manifest = DocumentManifest(
                 document_id=document_id,
+                file_name=file_name,
+                file_sha256=file_hash,
+                title=title,
+                author=author,
+                source_url=source_url,
+                authorization_note=authorization_note,
+                usage_note=usage_note,
+                source_format=source_format,
+                content_type=content_type,
+                text_encoding=text_encoding,
+                parser_version=parser_version,
+                chunking_strategy_version=resolved_strategy_version,
+                page_count=declared_page_count,
+                chunk_min_characters=chunk_min_characters,
+                chunk_max_characters=chunk_max_characters,
+                chunk_overlap_characters=chunk_overlap_characters,
+                status='parsed',
             )
-        except DocumentParseError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        parser_version = parsed_document.parser_version
-        source_blocks = list(parsed_document.source_blocks)
-        content_type = parsed_document.content_type
-        text_encoding = parsed_document.text_encoding
-        source_format = parsed_document.source_format
-
-    chunks = chunk_source_blocks(
-        source_blocks,
-        scope=scope,
-        parser_version=parser_version,
-        max_characters=chunk_max_characters,
-        overlap_characters=chunk_overlap_characters,
-        min_characters=chunk_min_characters,
-        chunking_strategy_version=resolved_strategy_version,
-    )
-    if not chunks and extension != '.pdf':
-        raise HTTPException(status_code=422, detail='document contains no extractable text')
-    storage_key = f'{document_id}{extension}'
-    storage_path = repository.storage_path / storage_key
-    await run_in_threadpool(storage_path.write_bytes, content)
-    manifest = DocumentManifest(
-        document_id=document_id,
-        file_name=file_name,
-        file_sha256=file_hash,
-        title=title,
-        author=author,
-        source_url=source_url,
-        authorization_note=authorization_note,
-        usage_note=usage_note,
-        source_format=source_format,
-        content_type=content_type,
-        text_encoding=text_encoding,
-        parser_version=parser_version,
-        chunking_strategy_version=resolved_strategy_version,
-        page_count=declared_page_count,
-        chunk_min_characters=chunk_min_characters,
-        chunk_max_characters=chunk_max_characters,
-        chunk_overlap_characters=chunk_overlap_characters,
-        status='parsed',
-    )
-    document = StoredDocument(
-        **manifest.model_dump(),
-        corpus_id=corpus_id,
-        group_id=group_id,
-        storage_key=storage_key,
-        pages=pages,
-        source_blocks=source_blocks,
-        chunks=chunks,
-        integrity_report=build_document_integrity_report(
-            declared_page_count,
-            pages,
-            declared_page_count_verified=extension == '.pdf',
-        ),
-    )
-    try:
-        saved, created = repository.save(document)
-    except Exception:
-        storage_path.unlink(missing_ok=True)
-        raise
-    if not created:
-        storage_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=409, detail=f'duplicate document: {saved.document_id}')
-    return _summary(saved)
+            document = StoredDocument(
+                **manifest.model_dump(),
+                corpus_id=corpus_id,
+                group_id=group_id,
+                storage_key=storage_key,
+                pages=pages,
+                source_blocks=source_blocks,
+                chunks=chunks,
+                integrity_report=build_document_integrity_report(
+                    declared_page_count,
+                    pages,
+                    declared_page_count_verified=extension == '.pdf',
+                ),
+            )
+            saved, created = repository.save(document)
+            if not created:
+                raise HTTPException(
+                    status_code=409, detail=f'duplicate document: {saved.document_id}'
+                )
+            published_path = None
+            return _summary(saved)
+        finally:
+            if staged is not None:
+                staged.path.unlink(missing_ok=True)
+            if published_path is not None:
+                published_path.unlink(missing_ok=True)
 
 
 @router.get('/documents/formats', response_model=dict[str, list[str]])

@@ -44,7 +44,13 @@ React/OpenUI frontend, a SQLite-backed job queue and worker, and Neo4j, deployed
 containers. Worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`); batch page enrichment
 defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct single-page enrichment
 (`POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`), document registration/parsing, teacher scoring,
-and dataset export preview/export run synchronously in API requests. Queued page-enrichment jobs submitted from the UI
+and dataset export preview/export run synchronously in API requests. Document registration bounds its own per-process
+staging, parsing, and chunking to two concurrent requests, stages bounded chunks into `BUSINESS_STORAGE_PATH` with
+incremental SHA-256, and atomically publishes the exact staged file; PDF, DOCX, and DOC use file-backed parsers, while
+TXT, HTML, Markdown, and byte-only custom adapters still materialize document bytes inside the bounded worker (up to the
+512 MiB upload limit). FastAPI/Starlette parses multipart uploads before the route runs and spools uploads over 1 MiB
+into the process temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound; no new
+operator-facing setting is required. Queued page-enrichment jobs submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
 

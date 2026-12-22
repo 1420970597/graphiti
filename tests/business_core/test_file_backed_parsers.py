@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pymupdf
+import pytest
+
+from business_core import document_formats
+from business_core.document_formats import (
+    DocumentParseError,
+    ParsedTextDocument,
+    parse_text_document,
+    parse_text_document_file,
+)
+from business_core.parsers import PyMuPdfPageParser
+
+
+def _synthetic_pdf() -> bytes:
+    document = pymupdf.open()
+    for page_number in (1, 2):
+        page = document.new_page()
+        page.insert_text((72, 72), f'Synthetic page {page_number}.')
+    content = document.tobytes()
+    document.close()
+    return content
+
+
+def _synthetic_docx() -> bytes:
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Opening synthetic paragraph.</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Closing synthetic paragraph.</w:t></w:r></w:p>
+      </w:body>
+    </w:document>"""
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+    return buffer.getvalue()
+
+
+def test_file_backed_pdf_parser_matches_byte_parser_and_provenance(tmp_path: Path) -> None:
+    content = _synthetic_pdf()
+    path = tmp_path / 'synthetic.pdf'
+    path.write_bytes(content)
+    parser = PyMuPdfPageParser()
+
+    pages = parser.parse_file(path, document_id='synthetic-doc')
+    declared_page_count = parser.declared_page_count_file(path)
+
+    assert pages == parser.parse(content, document_id='synthetic-doc')
+    assert declared_page_count == parser.declared_page_count(content) == 2
+    assert [page.document_id for page in pages] == ['synthetic-doc', 'synthetic-doc']
+    assert [page.page_number for page in pages] == [1, 2]
+    assert all('Synthetic page' in page.text for page in pages)
+
+
+def test_file_backed_pdf_parser_rejects_invalid_header(tmp_path: Path) -> None:
+    path = tmp_path / 'not-a.pdf'
+    path.write_bytes(b'not a pdf')
+
+    with pytest.raises(ValueError, match='PDF header'):
+        PyMuPdfPageParser().parse_file(path, document_id='synthetic-doc')
+    with pytest.raises(ValueError, match='PDF header'):
+        PyMuPdfPageParser().declared_page_count_file(path)
+
+
+def test_file_backed_pdf_parser_falls_back_to_pypdf_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_pdf()
+    path = tmp_path / 'synthetic.pdf'
+    path.write_bytes(content)
+    parser = PyMuPdfPageParser()
+
+    class FailingFitz:
+        def open(self, *_args, **_kwargs):
+            raise RuntimeError('forced PyMuPDF failure')
+
+    monkeypatch.setattr(parser, '_fitz', FailingFitz())
+
+    pages = parser.parse_file(path, document_id='synthetic-doc')
+    declared_page_count = parser.declared_page_count_file(path)
+
+    assert declared_page_count == 2
+    assert [page.page_number for page in pages] == [1, 2]
+    assert all('Synthetic page' in page.text for page in pages)
+
+
+def test_file_backed_docx_parser_matches_byte_parser_without_read_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_docx()
+    path = tmp_path / 'synthetic.docx'
+    path.write_bytes(content)
+    expected = parse_text_document('synthetic.docx', content, document_id='synthetic-doc')
+
+    def fail_read_bytes(self: Path) -> bytes:
+        raise AssertionError('DOCX file parser must not materialize the whole file as bytes')
+
+    monkeypatch.setattr(Path, 'read_bytes', fail_read_bytes)
+
+    parsed = parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
+
+    assert parsed == expected
+    assert [block.text for block in parsed.source_blocks] == [
+        'Opening synthetic paragraph.',
+        'Closing synthetic paragraph.',
+    ]
+    assert parsed.parser_version == 'docx-structure-v1'
+
+
+def test_file_backed_doc_parser_passes_staged_path_directly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'synthetic.doc'
+    path.write_bytes(bytes.fromhex('D0CF11E0A1B11AE1') + b'synthetic legacy document')
+    captured_paths: list[Path] = []
+
+    def fake_run_antiword(executable: str, source_path: Path) -> tuple[bytes, bytes, int]:
+        assert executable == '/usr/bin/antiword'
+        captured_paths.append(source_path)
+        return b'Legacy synthetic paragraph.\n\nSecond paragraph.\n', b'', 0
+
+    monkeypatch.setattr(document_formats.shutil, 'which', lambda _name: '/usr/bin/antiword')
+    monkeypatch.setattr(document_formats, '_run_antiword', fake_run_antiword)
+
+    parsed = parse_text_document_file('synthetic.doc', path, document_id='synthetic-doc')
+
+    assert captured_paths == [path]
+    assert parsed.source_format == 'doc'
+    assert parsed.text_encoding == 'utf-8'
+    assert [block.text for block in parsed.source_blocks] == [
+        'Legacy synthetic paragraph.',
+        'Second paragraph.',
+    ]
+    assert all(
+        block.locator.block_start == block.locator.block_end for block in parsed.source_blocks
+    )
+
+
+def test_file_backed_text_and_custom_adapters_preserve_byte_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text_path = tmp_path / 'synthetic.txt'
+    text_path.write_text('First paragraph.\n\nSecond paragraph.\n', encoding='utf-8')
+    assert parse_text_document_file(
+        'synthetic.txt', text_path, document_id='synthetic-doc'
+    ) == parse_text_document('synthetic.txt', text_path.read_bytes(), document_id='synthetic-doc')
+
+    custom_path = tmp_path / 'synthetic.custom'
+    custom_path.write_bytes(b'custom staged bytes')
+    seen: list[tuple[bytes, str]] = []
+
+    def parse_custom(content: bytes, document_id: str):
+        seen.append((content, document_id))
+        return ParsedTextDocument(
+            source_format='txt',
+            content_type='text/plain',
+            text_encoding='utf-8',
+            parser_version='custom-format-v1',
+        )
+
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {'.custom': parse_custom})
+
+    parsed = parse_text_document_file('synthetic.custom', custom_path, document_id='custom-doc')
+
+    assert seen == [(b'custom staged bytes', 'custom-doc')]
+    assert parsed.source_format == 'txt'
+
+
+def test_file_backed_parser_maps_invalid_custom_adapter_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_path = tmp_path / 'synthetic.custom'
+    custom_path.write_bytes(b'custom staged bytes')
+
+    def parse_custom(content: bytes, document_id: str):
+        del content, document_id
+        return ParsedTextDocument.model_validate(
+            {
+                'source_format': 'pdf',
+                'content_type': 'text/plain',
+                'parser_version': 'custom-format-v1',
+            }
+        )
+
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {'.custom': parse_custom})
+
+    with pytest.raises(DocumentParseError, match='invalid format or source locator'):
+        parse_text_document_file('synthetic.custom', custom_path, document_id='custom-doc')
