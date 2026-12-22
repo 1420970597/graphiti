@@ -23,7 +23,7 @@ env:
 jobs:
   backend-tests:
     name: Business backend tests
-    runs-on: depot-ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -69,7 +69,7 @@ jobs:
 
   frontend-tests:
     name: Business frontend tests and build
-    runs-on: depot-ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -91,7 +91,7 @@ jobs:
 
   compose-config:
     name: Business Compose config validation
-    runs-on: depot-ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
