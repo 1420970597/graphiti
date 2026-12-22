@@ -48,7 +48,11 @@ document list, roles with document write access can submit 写入图谱 for a pa
 `not_started` or `failed` only when no active `document_ingest` job exists for that document. Terminal failed or
 cancelled job history stays available under 处理记录, does not replace the current document status or block
 resubmission, and an active job takes precedence with its progress and cancel control (for writers) while hiding
-写入图谱.
+写入图谱. On the overview, 可入图文档 counts only eligible parsed documents without unresolved pages or an active
+ingestion, actionable ingest failures are counted separately as 入库失败文档, and recent-document status follows the
+same active-job/document precedence. Writers get a 重试写入图谱 entry on failed overview rows that reuses the
+existing confirmation, session, idempotency, and job-tracking flow; read-only roles see the failed state without a
+retry control.
 
 **Generation and zero samples.** Generation snapshots a published template, creates a server task, and reads
 authorized tasks. A generation job can end `succeeded` with a failed business result and no samples: show 处理失败
