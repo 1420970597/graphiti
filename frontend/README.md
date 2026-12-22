@@ -20,8 +20,12 @@ docker compose -f docker-compose.dev.yml --profile integration up --build -d \
   neo4j business-api business-worker web-dev
 ```
 
-The Vite server listens on `0.0.0.0:5173` (Docker host `http://<host-address>:5173`); `/api` proxies to
-`business-api`. Development Compose uses the `graphiti` project name, which must not be reused for a business
+The Vite server listens on `0.0.0.0:5173` (Docker host `http://<host-address>:5173`) for authorized hosts and
+networks; `/api` proxies to `business-api`, including login, bearer sessions, and all authenticated requests, so
+restrict 5173 to trusted networks with a host firewall instead of relying on the API's loopback `127.0.0.1:8010`
+port. The development `web-dev` container runs as root, installs from the lockfile with `npm ci` on startup, and keeps
+`node_modules` in the named `frontend_node_modules` volume so root-owned dependencies are not written into the host
+checkout. Development Compose uses the `graphiti` project name, which must not be reused for a business
 deployment. Log in with username and password; there is no static development token. Run isolated lockfile, lint,
 backend, and frontend checks with the [root container test script](../README.md#develop-and-test-in-containers). For
 frontend tests and build without overwriting bind-mounted `node_modules` or `dist`:

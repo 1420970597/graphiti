@@ -39,7 +39,9 @@ docker compose -f docker-compose.dev.yml --profile integration up --build -d \
   neo4j business-api business-worker web-dev
 ```
 
-Open `http://localhost:5173/` (or `http://<host-address>:5173/`); the development API binds `127.0.0.1:8010`. The
+Open `http://localhost:5173/` (or `http://<host-address>:5173/` for authorized hosts/networks). The Vite proxy also
+forwards login, bearer sessions, and all authenticated `/api` traffic, so restrict 5173 to trusted networks with a
+host firewall; the development API's direct port stays loopback-only at `127.0.0.1:8010`. The
 root `docker-compose.yml`, reference `server/` REST API, and `mcp_server/` are not part of this authenticated
 application's runtime or deployment topology.
 
@@ -411,10 +413,13 @@ image and recreates both services. Changing only runtime settings such as `BUSIN
 a rebuild, but recreate both services together so they load the same value.
 
 The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
-non-root with read-only root filesystems and declared writable storage/tmpfs; Neo4j is not included in the read-only
-root scope. Web, API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API
-publishes no host port, and Neo4j is only on the internal `graph` network. Put the web service behind a
-TLS-terminating proxy and restrict network access at the host firewall. Credential and deployment details are in
+non-root with read-only root filesystems and declared writable storage/tmpfs; the shared backend image gives API and
+worker the same fixed `10001:10001` identity, and production Compose bounds each service's pids and Docker log
+retention. Neo4j is not included in the read-only root scope. Existing `business_data` volumes, restored backups, and
+bind mounts must be checked and repaired offline when their owner differs; never add recursive chown to startup. Web,
+API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API publishes no host
+port, and Neo4j is only on the internal `graph` network. Put the web service behind a TLS-terminating proxy and
+restrict network access at the host firewall. Credential, volume-owner, and deployment details are in
 [spec/business_deployment.md](spec/business_deployment.md).
 
 ## Limits and validation status
