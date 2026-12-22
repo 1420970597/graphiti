@@ -4,6 +4,13 @@ const zhCnDateFormatter = new Intl.DateTimeFormat('zh-CN', {
   day: 'numeric',
 })
 
+const zhCnTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
 const zhCnDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
   month: 'long',
@@ -62,6 +69,12 @@ function formatTimestamp(value, formatter) {
 
 export function formatDisplayDate(value) {
   return formatTimestamp(value, zhCnDateFormatter)
+}
+
+export function formatDisplayTime(value) {
+  const date = parseDisplayDate(value)
+  if (!date) return ''
+  return zhCnTimeFormatter.format(date)
 }
 
 export function formatDisplayDateTime(value) {

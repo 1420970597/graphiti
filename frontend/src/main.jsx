@@ -27,7 +27,7 @@ import {
   usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
-import { formatDisplayDate, formatDisplayDateTime } from './date-format.js'
+import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
 import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
 import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
@@ -599,14 +599,6 @@ function StatusTag({ status, label }) {
   return <Tag size="sm" variant={variant} text={label ?? text} />
 }
 
-export function TopbarDate({ now = new Date() } = {}) {
-  return <span className="topbar-date">{formatDisplayDate(now)}</span>
-}
-
-export function ScenarioUpdatedTime({ value } = {}) {
-  return formatDisplayDateTime(value)
-}
-
 function describeJobEvent(event) {
   const detail = event.detail ?? {}
   const statusLabels = {
@@ -689,7 +681,10 @@ function JobEventDetails({ job }) {
     {!loading && !error && events.length === 0 && <div className="job-event-state">暂无记录</div>}
     {events.length > 0 && <ol className="job-event-list">
       {events.map((event) => <li key={event.event_id}>
-        <time dateTime={event.occurred_at}>{formatDisplayDateTime(event.occurred_at)}</time>
+        <time dateTime={event.occurred_at}>
+          <span>{formatDisplayDate(event.occurred_at)}</span>
+          <span>{formatDisplayTime(event.occurred_at)}</span>
+        </time>
         <span>{describeJobEvent(event)}</span>
       </li>)}
     </ol>}
@@ -3009,7 +3004,7 @@ function App() {
                 <TableCell><strong>{scenario.name}</strong><div className="secondary-text">{scenario.description || '未填写说明'}</div></TableCell>
                 <TableCell>v{scenario.version}</TableCell>
                 <TableCell>{configCount} 项</TableCell>
-                <TableCell><ScenarioUpdatedTime value={scenario.updated_at} /></TableCell>
+                <TableCell><time dateTime={scenario.updated_at}>{formatDisplayDateTime(scenario.updated_at)}</time></TableCell>
                 <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
                 <TableCell className="row-actions">
                   {canManageScenarios && scenario.status === 'draft' && <Button
@@ -3903,7 +3898,7 @@ function App() {
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><TopbarDate /></div></header>
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
             <WorkspacePageContent renderPage={renderCurrentPage} />

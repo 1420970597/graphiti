@@ -96,9 +96,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .job-event-details { border-top: 1px solid var(--line); padding-top: 4px; color: #586669; font-size: 11px; }
 .job-event-details summary { width: fit-content; cursor: pointer; }
 .job-event-list { display: grid; max-height: 180px; gap: 5px; overflow: auto; margin: 7px 0 0; padding: 0; list-style: none; }
-.job-event-list li { display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 6px; line-height: 1.35; }
-.job-event-list time { color: #778486; font-variant-numeric: tabular-nums; }
-.job-event-list li span { overflow-wrap: anywhere; }
+.job-event-list li { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px; align-items: start; line-height: 1.35; }
+.job-event-list time { display: grid; align-content: start; gap: 1px; color: #778486; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.job-event-list li > span { overflow-wrap: anywhere; }
 .job-event-state { margin-top: 6px; color: #778486; }
 .job-event-error { color: var(--red); overflow-wrap: anywhere; }
 .page-detail-cell { background: #f8faf9 !important; }
