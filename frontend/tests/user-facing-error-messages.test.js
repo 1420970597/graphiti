@@ -107,6 +107,21 @@ function sourceBetween(source, startMarker, endMarker) {
   return source.slice(start, end)
 }
 
+test('timeouts give operation-specific recovery without echoing the error text', () => {
+  const error = Object.assign(new Error(UNKNOWN_MARKER), { name: 'TimeoutError' })
+  for (const message of [
+    formatLoginFailure(error),
+    formatExportFailure(error, 'preview'),
+    formatExportFailure(error, 'export'),
+    formatIngestionSubmitFailure(error),
+  ]) {
+    assert.match(message, /超时/)
+    assert.equal(message.includes(UNKNOWN_MARKER), false)
+  }
+  assert.match(formatExportFailure(error, 'export'), /服务端可能.*导出历史/)
+  assert.match(formatIngestionSubmitFailure(error), /服务端可能.*处理记录/)
+})
+
 test('login credential and request failures return actionable Chinese without raw server text', async () => {
   const rawDetail = 'username or password is invalid'
   await withSyntheticTransport(

@@ -1649,6 +1649,40 @@ async def test_pdf_upload_keeps_rights_metadata_optional_and_rejects_duplicate_i
 
 
 @pytest.mark.asyncio
+async def test_same_source_registers_independently_across_graph_scopes(client, document_store):
+    pdf_content = _text_pdf()
+    first = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-a'},
+        files={'file': ('book.pdf', pdf_content, 'application/pdf')},
+    )
+    second = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-b'},
+        files={'file': ('book.pdf', pdf_content, 'application/pdf')},
+    )
+    duplicate = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-a'},
+        files={'file': ('renamed.pdf', pdf_content, 'application/pdf')},
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    first_id = first.json()['document_id']
+    second_id = second.json()['document_id']
+    assert first_id != second_id
+    assert second.json()['group_id'] == 'public-books-graph-b'
+    assert duplicate.status_code == 409, duplicate.text
+    detail = duplicate.json()['detail']
+    assert first_id in detail
+    assert second_id not in detail
+    assert sorted(path.name for path in document_store.storage_path.iterdir()) == sorted(
+        [f'{first_id}.pdf', f'{second_id}.pdf']
+    )
+
+
+@pytest.mark.asyncio
 async def test_document_operations_enforce_corpus_and_graph_assignments(client, document_store):
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='scoped-preparer',

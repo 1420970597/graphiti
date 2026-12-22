@@ -18,11 +18,21 @@
 
 ## 0.3 存储、文件/对象、队列与密钥
 
-**状态**：元数据、队列、审计哈希链与导出 BLOB 存于 SQLite `business.db`。原始文档存本地 `/data/documents` 持久卷，图谱存 Neo4j 5.26 Community 卷。队列为单写 SQLite 状态机（queued/running/retry_wait/succeeded/failed/cancelled），支持幂等键（≤200，按 `job_type` 与 payload 哈希绑定）、`resource_key` 活动互斥（生成按 `task_id`）、原子认领、租约续期与过期回收、陈旧围栏和取消，默认 `max_attempts=3`。worker 并发 1–16，默认 4；页级并发 1–4，默认 2。429/5xx 可重试，遵循 `Retry-After` 或线性退避，上限 60 秒。
+**状态**：元数据、队列、审计哈希链与导出 BLOB 存于 SQLite `business.db`。原始文档存本地 `/data/documents` 持久卷，图谱存 Neo4j 5.26 Community 卷。队列为单写 SQLite 状态机（queued/running/retry_wait/succeeded/failed/cancelled），支持幂等键（≤200，按 `job_type` 与 payload 哈希绑定）、`resource_key` 活动互斥（生成按 `task_id`，文档入图按文档，页增强按文档与规范化页码集合）、原子认领、租约续期与过期回收、陈旧围栏和取消，默认 `max_attempts=3`。worker 并发 1–16，默认 4；页级并发 1–4，默认 2。429/5xx 可重试，遵循 `Retry-After` 或线性退避，上限 60 秒。
 
 **启动与迁移**：各模块在 SQLite 本地事务中初始化或迁移 schema，例如 `BusinessRepository.initialize()` 和 `SQLiteJobQueue._initialize()` 使用 `BEGIN IMMEDIATE`。队列与身份存储启用 WAL、`busy_timeout` 和锁冲突重试。`test_business_concurrent_startup.py` 覆盖单节点 API 与 worker 并发冷启动及旧库迁移；这是单节点回归，不是多副本并发迁移或生产恢复/容灾演练。这些仍是模块内的局部事务和局部迁移：仓储、队列、身份、文档、来源策略各自建表或升级，尚无覆盖全部模块的统一迁移协调器、全局迁移锁或跨模块版本编排。Compose 启动顺序是编排措施，不是唯一保护，也不能据此认定多副本或任意并发迁移已安全。
 
 **入图固定与失败对账**：`document_ingest` 入队固定 `source_snapshot_sha256` 及嵌入/抽取配置；最终 `failed`（含最终租约过期）只对账仍由该任务占用的 `processing` 文档，标记 `failed`、保留来源并允许重提，不做自动重试。旧负载缺少该字段保持未固定兼容，显式空、非法摘要或来源变更使旧任务失败而非改写当前文档。
+
+**队列准入、活动资源与配额**：`document_ingest` 的活动资源身份为 `document-ingest:<document_id>`，`page_enrichment` 为 `page-enrichment:<document_id>:<规范化页码集合摘要>`（空集合表示“所有仍待增强页面”）。完全相同的幂等键或活动资源请求返回原任务，不新增事件；同一活动资源但选项、来源快照、嵌入/抽取配置或 provider 目标/模型不同时，在入队前返回固定脱敏 409，不写任务、不运行入队钩子。页增强请求先排序去重；前端按每批最多 500 页顺序提交的互不相交批次保持可用，与同文档活动任务页码相交（含空集合与显式页码相交、旧任务页码无法解析）时返回固定 409，互不相交批次继续入队。
+
+显式幂等键先在主键列查找，再查持久别名。活动资源重放携带新的显式键时，未绑定任务把它绑定为主键；已绑定任务在同一写事务内登记别名（每任务最多 8 个，已接受键永不驱逐）。任何返回过成功的键在任务终态后仍可重放；别名达到上限或键已属于其他请求时返回固定 409，不新增任务或事件，原客户端键的契约不变。页增强旧请求哈希按客户端页码顺序计算，升级后页码才排序去重；幂等键命中但完整哈希不同时，仅当文档、图谱/语料范围、provider 目标与模型规范化一致且页码集合相同，才用持久载荷中的历史页码顺序重算历史哈希并比对。匹配则重放，否则保持 409；新请求仍按排序后的哈希精确重放，历史载荷与哈希不被改写。
+
+升级迁移为旧的活动 `document_ingest`/`page_enrichment` 行补写资源身份：每个自然身份由最早的既有行保留，其他活动重复行获得确定性 `legacy-duplicate` 资源键，并在 `resource_identity` 另记其自然身份；不覆盖既有 `resource_key`，也不改写状态、租约、结果或错误，malformed 载荷保持原样。迁移在 `BEGIN IMMEDIATE` 内完成，按 rowid 分批读取，不一次加载无界历史。入队在同一个 SQLite 写事务中先按精确 `resource_key` 查活动任务，未命中时再按 `resource_identity` 精确解析仍存活的历史重复行，不使用前缀或 `LIKE` 通配：完整请求哈希一致才重放原任务，否则返回固定脱敏 409。因此规范行先转终态也不会允许同一身份的新任务，直到存活重复行也结束。`dataset_generation` 的 v1 迁移语义保持不变，#108 provider 旧哈希兼容和 #118 生成所有权/载荷身份也不变。文档任务的身份包含文档来源快照摘要、嵌入配置摘要与抽取配置版本/摘要，因此重试必须与首次入队一致，配置漂移按 409 处理。
+
+全局活动积压与每账号活动工作在同一入队写事务内、在精确幂等/活动资源重放查询之后、在入队钩子/插入/事件之前原子检查。默认全局上限 200，每账号上限 50（`BUSINESS_JOB_ACTIVE_LIMIT`、`BUSINESS_JOB_ACTOR_ACTIVE_LIMIT`，均为 ≥1）。默认值用于限制 SQLite 与内存增长：200 为最大 worker 并发 16 的 12.5 倍，允许突发但保持有界；50 允许单个用户提交 50 个 500 页批次（25,000 页），又不会独占默认积压的 1/4 以上。新任务以已认证的稳定账号标识（`BusinessPrincipal.subject`）记入独立 `actor_subject` 列并据此计配额；旧行或内部入队没有可信账号时为 NULL，只计入全局积压，不归属任何用户。worker 不在本 PR 重新授权任务身份（#107）。
+
+超限返回固定脱敏错误：全局积压 503 `job queue is at capacity; retry later`，账号配额 429 `active job limit reached for this account; retry later`，均不含其他用户、任务或范围信息。授权运维角色（`system_admin`、`data_admin`）可通过 `GET /api/v1/jobs/queue-depth` 查看聚合的 queued/running/retry_wait/active 数、调用者自己的活动数及配置上限；不提供按用户或范围拆分。该准入控制不改变历史任务的无界分页读回、同步文档登记/单页增强/评分/导出流程（#115），也不在入队响应 DTO 中增加字段（#135 另行处理 `updated_at`）。
 
 **密钥**：凭据由 Compose 环境变量注入。开发环境读取 `.llm_config`，部署使用未入库的密钥文件。配置字段对模型、嵌入、Neo4j 密码和引导密码使用 `exclude=True`/`repr=False`（引导密码为 `SecretStr`），设置序列化与导出 manifest 不包含这些凭据。现有任务载荷/快照回归覆盖生成、页面增强与入图任务，不写入凭据。worker 对透传异常和部分日志做凭据脱敏，现有回归覆盖这些序列化、任务载荷/快照、导出 manifest、部分 worker 日志/公开错误与页面增强错误，但不是对所有日志路径的全面保证。队列页增强与单轮生成任务在入队时绑定生效的非敏感 provider 配置：有效 base URL（仅接受含合法 1–65535 端口的绝对 HTTP/HTTPS 端点，拒绝 userinfo、query/fragment、反斜杠、内部空白与控制字符、畸形 DNS 标签/端口、带作用域 IPv6 及非法 IPv4/IPv6 字面量；保留显式 scheme、路径与端口，仅规范化 scheme、主机名（ASCII 小写与 IDNA 规范化）、首尾空格与末尾斜杠；未配置时解析为 `https://api.openai.com/v1`）、模型 ID 与 SHA-256 配置指纹，不记录密钥或其哈希。路由在入队前把非法当前 provider 配置映射为固定脱敏 503，保持鉴权/范围与有效或非法 `Idempotency-Key` 语义且不写队列。队列为页增强/生成任务另存等价于升级前原始有效载荷的内部请求身份，仅用于幂等键与活动资源重放校验，持久载荷仍保存规范化绑定与指纹，且不改变其他任务类型的请求哈希；请求字段、provider 目标或模型变化仍按冲突拒绝。worker 在构造任何模型或图客户端前校验队列载荷与当前设置：新载荷须记录字段、指纹及当前配置一致；无指纹的旧载荷仅在显式记录 `base_url` 键（`null` 解析为默认端点）、有效 `model_id` 且与当前设置规范化后完全一致时兼容，缺失、格式错误、非法当前/旧 provider 配置或其他不一致均视为不可验证。端点或模型漂移及不可验证状态使任务立即以固定、可操作、脱敏原因失败（要求重新入队，不做传输重试），不会把当前凭据发往旧或未知端点；同一有效目标与模型的密钥轮换仍允许并注入当前凭据，已核对端点用于实际调用。错误与日志不包含端点或凭据。回归见 [test_business_provider_config_binding.py](../server/tests/test_business_provider_config_binding.py)。
 
@@ -36,13 +46,13 @@
 
 ## 0.4 语料库映射、跨图谱授权与删除策略
 
-**状态**：登记文档显式绑定 `corpus_id` 与 `group_id`，同语料按 SHA-256 去重，唯一约束为 `(corpus_id, file_sha256)`。文档声明字段随 manifest、chunk、episode metadata、检索与导出保留。检索、生成与导出按语料和图谱范围授权过滤。场景快照固定 `graph_scope`，任务范围必须与快照一致。旧记录缺失声明保持空值，不回溯。
+**状态**：登记文档显式绑定 `corpus_id` 与 `group_id`，同一语料和图谱范围按 SHA-256 去重，唯一约束为 `(corpus_id, group_id, file_sha256)`；相同来源字节可在不同图谱范围独立登记，同一授权范围内的重复登记返回该范围内既有文档的 409 冲突。文档声明字段随 manifest、chunk、episode metadata、检索与导出保留。检索、生成与导出按语料和图谱范围授权过滤。场景快照固定 `graph_scope`，任务范围必须与快照一致。旧记录缺失声明保持空值，不回溯。
 
 **边界**：未实现显式图谱替代或退役，也未实现旧范围重解析与图谱删除。历史向量维度不兼容（记录过 384 与当前 4096）尚无迁移或重建策略。跨图谱联合查询未实现，只有管理员可按角色跨范围访问。数据保留与删除见 0.10。
 
 **待确认**：数据管理员与架构负责人确认语料与 `group_id` 映射规则、跨范围访问授权方式，以及图谱版次替换、删除和重嵌入策略。
 
-**核对**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、[documents.py](../business_core/documents.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[test_business_provenance.py](../server/tests/test_business_provenance.py)、[test_business_graph_ingestion.py](../server/tests/test_business_graph_ingestion.py)、[test_business_graph_correction_api.py](../server/tests/test_business_graph_correction_api.py)。
+**核对**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、[documents.py](../business_core/documents.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[test_business_provenance.py](../server/tests/test_business_provenance.py)、[test_business_graph_ingestion.py](../server/tests/test_business_graph_ingestion.py)、[test_business_graph_correction_api.py](../server/tests/test_business_graph_correction_api.py)、[test_business_document_scope_uniqueness.py](../server/tests/test_business_document_scope_uniqueness.py)。
 
 ## 0.5 文档声明、范围与视觉/评估边界
 

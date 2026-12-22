@@ -98,7 +98,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_business_principal, None)
 
 
-async def _upload_text(client: AsyncClient) -> str:
+async def _upload_text(client: AsyncClient, *, variant: str = '') -> str:
     response = await client.post(
         '/api/v1/documents',
         params={
@@ -109,7 +109,7 @@ async def _upload_text(client: AsyncClient) -> str:
             'chunk_max_characters': 256,
             'chunk_overlap_characters': 32,
         },
-        files={'file': ('source.txt', SOURCE_TEXT.encode(), 'text/plain')},
+        files={'file': ('source.txt', (SOURCE_TEXT + variant).encode(), 'text/plain')},
     )
     assert response.status_code == 201, response.text
     return response.json()['document_id']
@@ -309,6 +309,7 @@ async def test_concurrent_ingest_rollback_preserves_accepted_pin_and_job(
     client, document_store, job_queue
 ):
     document_id = await _upload_text(client)
+    failing_document_id = await _upload_text(client, variant=' concurrent rollback')
     created = _create_profile(document_store, 'Use explicit source statements.')
     assert created['profile_version'] == 1
     expected_hash = profile_sha256(_profile('Use explicit source statements.'))
@@ -333,7 +334,7 @@ async def test_concurrent_ingest_rollback_preserves_accepted_pin_and_job(
             _ingest_in_thread,
             document_store.database_path,
             str(document_store.storage_path),
-            document_id,
+            failing_document_id,
             idempotency_key='failing-key',
             barrier=barrier,
         )

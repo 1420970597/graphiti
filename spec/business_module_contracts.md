@@ -14,14 +14,14 @@
 - **图谱构建与检索**：[graph_router.py](../server/graph_service/business/graph_router.py)、`graph_ingestion.py`、`graph_resolution.py`、`graph_corrections.py`、`graph_extraction_profiles.py`、`graph_review.py`、`provenance.py`、`ingestion_diagnostics.py`、`retrieval.py`、`embedding.py` 经 [zep_graphiti.py](../server/graph_service/zep_graphiti.py) 适配 Graphiti/Neo4j，提供搜索、来源核对、抽取配置版本、入图恢复、失败诊断与重试分类、端点修订、关系复核、检索与嵌入。`provenance.py` 对 episode 元数据与持久化证据核对 `author`/`source_url`/`authorization_note`/`usage_note`：完全缺少声明键的旧 episode 保持历史兼容并取登记文档声明；一旦记录任一声明键，四个字段须与登记文档精确一致（缺失字段仅在登记值为空时接受），非法或冲突值拒绝且不回写元数据。旧持久化证据缺少声明字段时按空默认值比对，仅登记声明也为空时接受；校验不回溯、不回填。
 - **场景、生成与审核**：[router.py](../server/graph_service/business/router.py)、`repository.py`、`models.py`、`generation.py`、[generation_router.py](../server/graph_service/business/generation_router.py) 提供模板草稿/版本/审核/发布/停用/差异、显式实例化/不可变快照、数据集任务、生成/覆盖报告/教师评分/样本状态机。审核评分集中在上述生成模块和仓储。生成请求入队在队列写事务内校验任务状态与既有样本，复用队列完整 `request_hash`/内部请求身份，并按 `resource_key` 与任务筛选读取只读样本 ID：无样本仅接受 `queued` 任务；已有样本时只承认任务 ID、当前精确样本 ID 集合和完整请求哈希同时匹配且由同一事务持久化到 `business_jobs.result` 的生成结果作为所有权证据（旧 `original_result_unavailable` 结果，以及仅相同任务号、请求哈希、尝试次数、状态、创建时间或 payload 字段齐全的作业均不构成证据），任务须处于可恢复状态；不同请求返回固定 409，缺少完整身份或可信结果锚点的旧载荷/旧样本同样固定 409 不猜测相等；拒绝发生在入队前且不调用模型、不改已有样本。worker 在构造模型或图客户端前复查同一身份与结果锚点约束；场景/版本冲突或缺少可信证据返回固定可行动错误并在首次失败即终止，保留原任务状态、进度与现存样本，即时失败对账与重启后的终态对账保持一致，固定错误文案不因凭据脱敏替换而改变分类；已与样本同事务持久化的结果仍可在未完成队列作业时崩溃恢复，既有精确幂等重放保持兼容。
 - **导出与来源治理**：[exports.py](../server/graph_service/business/exports.py)、[source_policy.py](../server/graph_service/business/source_policy.py) 提供导出 manifest、归档 BLOB、到期/撤销清理和下载，`source_policy.py` 同时含 HTTP 路由和领域辅助。
-- **任务队列、审计与运维**：[jobs.py](../server/graph_service/business/jobs.py)、[jobs_router.py](../server/graph_service/business/jobs_router.py)、[business_app.py](../server/graph_service/business_app.py) 提供 SQLite 任务队列（幂等键、资源互斥、认领、租约续期/回收、进度、取消、重试、终态）、`/api/v1/jobs` 查询/取消、追加式哈希链 `audit_events` 及禁止更新/删除触发器。`business_app.py` 是组合根，负责启动初始化、来源策略表初始化、导出过期清理和认证请求审计中间件。
+- **任务队列、审计与运维**：[jobs.py](../server/graph_service/business/jobs.py)、[jobs_router.py](../server/graph_service/business/jobs_router.py)、[business_app.py](../server/graph_service/business_app.py) 提供 SQLite 任务队列（幂等键、资源互斥、活动资源重放/冲突、全局与每账号准入上限、认领、租约续期/回收、进度、取消、重试、终态）、`/api/v1/jobs` 查询/取消、聚合队列深度、追加式哈希链 `audit_events` 及禁止更新/删除触发器。`business_app.py` 是组合根，负责启动初始化、来源策略表初始化、导出过期清理和认证请求审计中间件。
 
 ## 2. 当前依赖、例外与表归属
 
 ### 2.1 依赖方向（当前）
 
 - `business_core` 以标准库、Pydantic 和自身模块为基础，并按需延迟导入 `pymupdf`/`pypdf` 解析 PDF、`pyarrow` 读写 Parquet；旧 DOC 经 `subprocess` 调用外部 `antiword`。它不导入 `server`、`graph_service`、`graphiti_core` 或 `fastapi`。`graphiti_core` 不反向引用 `business_core`、`graph_service` 或 `server`，业务侧经 `zep_graphiti` 和图谱模块调用它。AST 回归只限定 Python 导入方向，不覆盖上述可选库或外部 `antiword` 依赖。
-- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`identity`、`exports`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放而不改变其他任务类型哈希。
+- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`identity`、`exports`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放、以持久别名保持已接受键重放，并在页码集合与固定字段一致时为旧页码顺序比对历史哈希，而不改变其他任务类型哈希。
 - HTTP router/适配层（`auth_router`、`documents_router`、`generation_router`、`graph_router`、`jobs_router`、`router` 和混合的 `source_policy`）依赖认证、领域服务、仓储、配置和 Graphiti 适配器，由 `business_app.py` 装配。业务模块没有消息总线，队列事件表即持久事件流，任务进度经 `/api/v1` 查询，不依赖浏览器长连接。
 
 ### 2.2 当前例外与非隔离事实
@@ -63,11 +63,12 @@
 | 方法与路径 | 作用 | 认证与权限 |
 | --- | --- | --- |
 | `GET /api/v1/jobs` | 列出可见近期任务，支持重复 `status`、`job_type`(1–100 字符)、`limit`(1–1000，默认 100)。 | 任意已认证角色，按范围过滤。 |
+| `GET /api/v1/jobs/queue-depth` | 返回聚合队列深度（queued/running/retry_wait/active）、调用者自己的活动任务数和配置上限；不按用户或范围拆分。 | `data_admin`、`system_admin`，否则 403。 |
 | `GET /api/v1/jobs/{job_id}` | 查询单个任务公开状态。 | 任意已认证角色，不可见返回 404。 |
 | `GET /api/v1/jobs/{job_id}/events` | 查询持久事件，`limit`(1–1000，默认 100)取最近窗口，按 `event_id` 升序。 | 任意已认证角色，不可见返回 404。 |
 | `POST /api/v1/jobs/{job_id}/cancel` | 请求取消或立即取消 queued/retry_wait 任务。 | `data_admin`、`data_preparer`、`system_admin`，否则 403。 |
 
-- **认证**：四条路由要求 `Authorization: Bearer <token>` 会话。缺失或非 bearer 返回 401 `business login required`，无效、过期或撤销会话返回 401 `business session is invalid or expired`，均带 `WWW-Authenticate: Bearer`。
+- **认证**：五条路由要求 `Authorization: Bearer <token>` 会话。缺失或非 bearer 返回 401 `business login required`，无效、过期或撤销会话返回 401 `business session is invalid or expired`，均带 `WWW-Authenticate: Bearer`。
 - **取消授权顺序**：先检查角色，再查找任务或检查可见性。无权限角色对任何合法 UUID（包括不存在或隐藏任务）返回 403 `insufficient business role`。
 - **可见性**：`_require_access` 要求 `payload.graph_scope` 为字符串，否则所有角色（含管理员）返回 404。非 `data_admin`/`system_admin` 须匹配 `graph_scopes`，`all_scopes=true` 对其隐藏。语料范围取 `payload.corpus_ids`，缺省时若 `payload.corpus_id` 为字符串则取 `[corpus_id]`，必须是字符串列表且为调用者 `corpus_ids` 子集，否则 404。管理员可跨图谱/语料，但仍需字符串 `graph_scope`。
 - **隐藏与列表**：不存在、越权、越范围或缺少可判定范围的隐藏任务统一返回 404 `{"detail": "job not found"}`，不返回 payload、错误、结果或事件内容。列表跳过隐藏任务并继续扫描补足 `limit`，排序 `updated_at DESC, job_id DESC`。
@@ -76,7 +77,7 @@
 
 `JobResponse`（列表/详情/取消）字段为 `job_id`（UUID）、`job_type`、`task_id`、`document_id`、`status`、`progress`、`stage`、`error`、`result`、`cancellation_requested`（布尔）和 `page_numbers`。其中 `task_id`/`document_id` 可空且来自 payload，`stage`/`error` 可空，`result` 为可空对象，`page_numbers` 为可空整数数组且仅 payload 中为列表时返回。`status` 运行时取 `JobStatus` 字符串值，OpenAPI 生成为普通 `string`。`cancellation_requested` 在运行中非最终阶段收到取消请求时置 `true`；任务转为终态 `cancelled`（含 queued/retry_wait 立即取消和 worker 边界取消）后仍为 `true`，`succeeded` 完成时清零，`failed` 终态为 `false`，因此不能据此判断任务仍在运行。
 
-`JobResponse` 不返回内部字段 `payload`、`request_hash`、`attempt`、`max_attempts`、`domain_reconciled`、`idempotency_key`、`resource_key`、`lease_owner`、`lease_token`、`lease_expires_at`、`available_at`、`created_at`、`updated_at`。`result` 和公开错误 `error` 会返回，模型未设置 `additionalProperties: false`，由 `response_model` 只序列化声明字段。
+`JobResponse` 不返回内部字段 `payload`、`request_hash`、`attempt`、`max_attempts`、`domain_reconciled`、`idempotency_key`、`resource_key`、`actor_subject`、`lease_owner`、`lease_token`、`lease_expires_at`、`available_at`、`created_at`、`updated_at`。`result` 和公开错误 `error` 会返回，模型未设置 `additionalProperties: false`，由 `response_model` 只序列化声明字段。
 
 `JobEvent` 字段固定为 `event_id`、`job_id`、`event_type`、`status`（`JobStatus` 枚举）、`stage`（可空）、`progress`（0–100）、`attempt`（≥0）、`detail`（可空对象）和 `occurred_at`（日期时间）。模型设置 `extra='forbid'`，OpenAPI 为 `additionalProperties: false`。`detail` 是 worker 写入的阶段/进度诊断（如已完成分块、页或样本计数；入图失败/重试事件可带 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`、`document_id`、`chunk_id`、`page_start`、`page_end`），不是内部 payload 通道。文档 API 响应新增可选 `ingest_diagnostic`（固定脱敏模型：`code`、`stage`、`retryable`、`summary`、`guidance`、可空 `document_id`/`chunk_id`/`page_start`/`page_end`），持久化于文档 payload，旧记录默认 `null`。API 不返回任务队列行的 payload、租约和幂等字段。
 
@@ -85,6 +86,7 @@
 - **任务状态**：`JobStatus` 为 `queued`、`running`、`retry_wait`、`succeeded`、`failed`、`cancelled`，终态是 `succeeded`、`failed`、`cancelled`。`cancellation_requested` 的完整语义见 4.2，终态 `cancelled` 任务通常仍返回 `true`。
 - **持久事件类型**（队列实际产生）：`enqueued` 入队（幂等/资源重放返回已有任务且不新增事件），`claimed` 认领，`lease_reclaimed` 过期租约回收后重领，`progress` 持租约更新阶段/进度并带 `detail`，`retry_scheduled` 可重试失败转 `retry_wait`，`cancellation_requested` 运行中非最终阶段收到取消请求，`cancelled` 立即取消或 worker 边界/过期回收落实，`succeeded` 完成（进度 100、清错误），`failed` 不可重试/重试耗尽/最终租约过期，`legacy_duplicate_retired` 旧库迁移退役重复活动任务。
 - **阶段**：`stage` 是自由字符串或 `null`，无服务端封闭枚举。`update_progress` 要求非空且不超过 100 字符，进度 0–100 且不能倒退。当前实际写入 `document_ingest` 的 `ingesting`/`ingestion_chunk_failed`/`completed`，`page_enrichment` 的 `page_enrichment`/`completed`，`dataset_generation` 的 `retrieving_coverage_evidence`/`generating_questions`/`generating_answers`/`review`。
+- **活动资源与准入**：`resource_key` 在活动状态（queued/running/retry_wait）唯一；完全相同的幂等/活动资源请求重放原任务且不新增事件，同资源不同请求抛活动资源冲突。`document_ingest` 按文档、`page_enrichment` 按文档与规范化页码集合建立身份；页增强另在同一写事务内拒绝与同文档活动任务重叠的批次（空集合视为全部待增强页面）。旧库迁移的活动重复行以 `resource_identity` 精确参与解析，规范行终态后仍阻止同身份新任务。显式幂等键绑定为主键或有界持久别名（每任务最多 8 个），任何已接受键在终态后仍重放，超限抛固定冲突。页增强旧请求在页码集合与文档/范围/provider 目标/模型均匹配时，以持久载荷的历史页码顺序重算历史哈希；不匹配仍抛冲突，历史不被改写。全局活动积压与每账号活动工作在写事务内、重放查询之后、入队钩子/插入/事件之前检查；超限分别抛全局容量或账号配额错误。旧行 `actor_subject` 为空时只计入全局积压。决策与默认值见 [阶段 0 决策记录](business_decisions.md) 0.3。
 - **FR-12 差距**：`TaskStatus` 已定义 `parsing`、`ingesting`、`question_generation`、`think_generation`、`answer_generation`、`scoring`、`review`、`export`、`failed` 等值，但 job `stage` 目前只由 worker 写入上述子集。`parsing`/`scoring`/`export` 仍是同步请求内工作，不是可恢复队列阶段，`failed` 是 `JobStatus` 而非 stage。客户端需展示未知 stage，前端已有回退显示。
 - **最终阶段保护**：最终阶段当前为 `review` 和 `completed`。运行中任务处于这两个阶段时忽略取消请求，不新设置 `cancellation_requested`，不产生取消事件，允许完成。
 - **取消语义**：
@@ -126,13 +128,15 @@
   - **非安全方法**（`POST`、`PATCH`、`PUT`、`DELETE` 等可能已产生副作用）：保留 handler 的原始状态码、响应体和既有响应头（含 `WWW-Authenticate` 等），并追加固定响应头 `X-Business-Audit: degraded`。该头只表示请求级审计未能持久化，不表示操作成功或失败，客户端不得仅因该头重试已完成的写操作，应按原状态码与响应体处理；运维通过固定脱敏日志 `business request audit could not be persisted (method=..., status=...)` 观察，不记录路径、用户标识、请求数据或原始审计异常。handler 返回的失败状态同样保留（例如 409 不被替换为 503）。
   - 该请求级审计**不是**保护域事务的审计：登录/会话、用户与角色写入、导出、图谱修订/更正、来源策略等在各自事务内写审计并 fail closed（失败回滚并返回各自的固定错误，例如登录审计失败返回 503 `business audit record could not be persisted` 且不建立会话）。中间件不得用通用 503 覆盖这些已提交或已回滚的响应。
   - `X-Business-Audit: degraded` 是保留响应头，只在非安全方法且请求级审计失败时出现；正常审计响应不带该头。该契约不改变鉴权、授权、业务响应形状或既有安全响应头。
-- OpenAPI 在四条路由声明 401 响应和 `WWW-Authenticate` Bearer 响应头，仅取消路由声明 403，单项、事件和取消声明 404，列表不声明 404。401、403、404 共用 `ErrorResponse` 模型 `{"detail": str}`，声明只描述现有实际错误响应，不改变鉴权、返回字段或事件。
+- OpenAPI 在五条路由声明 401 响应和 `WWW-Authenticate` Bearer 响应头，取消与队列深度路由声明 403，单项、事件和取消声明 404，列表与队列深度不声明 404。401、403、404 共用 `ErrorResponse` 模型 `{"detail": str}`，声明只描述现有实际错误响应，不改变鉴权、返回字段或事件。
 - **版本演进**：接口使用 `/api/v1` 前缀。公开字段名、类型、可空性、状态枚举值、事件类型字符串和取消/终态语义构成当前 v1 契约，现有客户端（`frontend/src/api.js` 的 `jobsApi`）和回归测试依赖这些字段与形状。新增可选响应字段属于增量变更。删除或重命名字段、改变 `status`/`event_type`/`stage` 语义或改变终态/取消行为会破坏兼容，需要新 API 版本或同步更新模型、OpenAPI、契约测试和客户端。当前没有独立弃用流程或跨版本协商机制，`stage` 是自由字符串，客户端应按未知值回退处理。`result` 在 OpenAPI 中是普通对象，但 `dataset_generation` 的失败诊断字段、停止原因和覆盖结构已被前端与回归依赖，变更需同步客户端、OpenAPI/模型和测试。
 
 ## 5. 验证与仍缺边界
 
 - [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 OpenAPI v1 字段、约束、枚举集合和 401/403/404 `ErrorResponse` 声明。
 - [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口、筛选、迁移和并发初始化等基础行为。
+- [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合及拒绝时无钩子/事件副作用。
+- [test_business_document_queue_admission.py](../server/tests/test_business_document_queue_admission.py) 使用真实 ASGI 业务 API 与临时 SQLite 覆盖入图和页增强的相同请求重放、选项/provider 冲突、互不相交页批次、重叠守卫、旧带键页请求跨页码排序的授权重放与 provider/选项变化拒绝、409/429/503 固定脱敏映射及队列深度运维权限。
 - [test_business_ingest_cancellation.py](../server/tests/test_business_ingest_cancellation.py) 覆盖取消/失败对账的同 job 租约切换、重复取消、来源变更、后续 job、已完成/失败/越范围文档保护及旧负载缺快照兼容。
 - [test_business_worker.py](../server/tests/test_business_worker.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 覆盖生成作业 `succeeded`/业务结果 `failed` 的三个停止原因、取消优先于空结果诊断、覆盖与空白候选标签、无样本写入/不送审，以及 worker 取消与终态对账。
 - [test_business_provenance.py](../server/tests/test_business_provenance.py) 覆盖来源声明元数据/持久化证据校验及旧 episode 与旧证据的历史兼容。
