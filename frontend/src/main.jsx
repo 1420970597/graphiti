@@ -23,8 +23,8 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
 import {
-  authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, samplesApi,
-  scenariosApi, usersApi,
+  authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi,
+  registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
@@ -1396,6 +1396,21 @@ function AppContent({ sessionEpoch }) {
       retrySessionVerificationRef.current = () => {}
     }
   }, [])
+
+  // A mid-session 401 ends the same private workspace as an explicit logout,
+  // but keeps the login form open with a localized recovery message. The API
+  // layer only calls this for the session the failed request started under.
+  useEffect(() => registerSessionExpiryHandler(() => {
+    clearSessionBrowserData(undefined, sessionStorage)
+    resetPrivateWorkspaceState()
+    retrySessionVerificationRef.current = () => {}
+    setTokenPresent(false)
+    setAuthChecking(false)
+    setAuthVerificationError('')
+    setLoginOpen(true)
+    setLoginError('登录状态已失效，请重新登录')
+    setLoginSaving(false)
+  }), [])
 
   useEffect(() => {
     if (!tokenPresent || !identity) return undefined
