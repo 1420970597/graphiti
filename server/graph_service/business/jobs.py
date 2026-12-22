@@ -734,7 +734,9 @@ class SQLiteJobQueue:
                 existing = self._find_idempotent_job(connection, idempotency_key)
                 if existing:
                     if existing['request_hash'] != request_hash and not (
-                        self._matches_historical_request(existing, request_identity_payload)
+                        self._matches_historical_page_request(
+                            existing, job_type, request_identity_payload
+                        )
                     ):
                         raise IdempotencyConflictError(
                             'idempotency key is already bound to a different job request'
@@ -760,7 +762,9 @@ class SQLiteJobQueue:
                     ).fetchone()
                 if active is not None:
                     if active['request_hash'] != request_hash and not (
-                        self._matches_historical_request(active, request_identity_payload)
+                        self._matches_historical_page_request(
+                            active, job_type, request_identity_payload
+                        )
                     ):
                         raise ActiveResourceConflictError(self._job_from_row(active))
                     if idempotency_key is not None:
@@ -880,9 +884,10 @@ class SQLiteJobQueue:
         )
         return row
 
-    def _matches_historical_request(
-        self,
+    @staticmethod
+    def _matches_historical_page_request(
         existing: sqlite3.Row,
+        job_type: str,
         request_identity_payload: dict[str, Any] | None,
     ) -> bool:
         """Match an old accepted page-enrichment request after order normalization.
@@ -894,7 +899,7 @@ class SQLiteJobQueue:
         graph/corpus scope, provider endpoint and model) verifiably match. The
         stored hash and payload are never rewritten.
         """
-        if existing['job_type'] != PAGE_ENRICHMENT_JOB_TYPE:
+        if job_type != PAGE_ENRICHMENT_JOB_TYPE or existing['job_type'] != job_type:
             return False
         if request_identity_payload is None:
             # Without the caller's identity there is no way to verify that the
@@ -931,7 +936,7 @@ class SQLiteJobQueue:
         historical_identity = dict(request_identity_payload)
         historical_identity['page_numbers'] = stored_payload['page_numbers']
         historical_hash = hashlib.sha256(
-            f'{existing["job_type"]}\n{_canonical_json(historical_identity)}'.encode()
+            f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
         ).hexdigest()
         return historical_hash == existing['request_hash']
 

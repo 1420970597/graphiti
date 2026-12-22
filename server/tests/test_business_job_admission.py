@@ -768,6 +768,14 @@ def test_legacy_page_order_request_hash_replays_when_pinned_fields_match(tmp_pat
         )
         assert replay.job_id == legacy.job_id
 
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'other_job_type',
+                normalized_payload,
+                idempotency_key='legacy-key',
+                request_identity_payload=normalized_identity,
+            )
+
         with pytest.raises(ActiveResourceConflictError):
             # An unkeyed retry has no request identity to verify the historical
             # page order, so it keeps the fixed conflict instead of guessing.
