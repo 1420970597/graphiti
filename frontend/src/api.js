@@ -208,38 +208,54 @@ export const scenariosApi = {
     const parameters = new URLSearchParams()
     if (expectedVersion) parameters.set('expected_version', String(expectedVersion))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/scenarios/templates/${templateId}/versions${query}`, {
+    return request(`/scenarios/templates/${encodeURIComponent(templateId)}/versions${query}`, {
       method: 'POST',
       body: JSON.stringify(values),
     })
   },
   submitForReview(templateId, version) {
-    return request(`/scenarios/templates/${templateId}/versions/${version}/submit`, { method: 'POST' })
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/submit`,
+      { method: 'POST' },
+    )
   },
   review(templateId, version, decision) {
-    return request(`/scenarios/templates/${templateId}/versions/${version}/review`, {
-      method: 'POST',
-      body: JSON.stringify(decision),
-    })
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(decision),
+      },
+    )
   },
   diff(templateId, fromVersion, toVersion) {
     const parameters = new URLSearchParams({
       from_version: String(fromVersion),
       to_version: String(toVersion),
     })
-    return request(`/scenarios/templates/${templateId}/versions/diff?${parameters}`)
+    return request(`/scenarios/templates/${encodeURIComponent(templateId)}/versions/diff?${parameters}`)
   },
   publish(templateId, version) {
-    return request(`/scenarios/templates/${templateId}/versions/${version}/publish`, { method: 'POST' })
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/publish`,
+      { method: 'POST' },
+    )
   },
   deactivate(templateId, version) {
-    return request(`/scenarios/templates/${templateId}/versions/${version}/deactivate`, { method: 'POST' })
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/deactivate`,
+      { method: 'POST' },
+    )
   },
   getSnapshot(scenarioId, version) {
-    return request(`/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${version}`)
+    return request(
+      `/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${encodeURIComponent(version)}`,
+    )
   },
   getInstantiation(scenarioId, version) {
-    return request(`/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${version}/instantiation`)
+    return request(
+      `/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${encodeURIComponent(version)}/instantiation`,
+    )
   },
 }
 
@@ -444,7 +460,9 @@ export const documentsApi = {
     })
   },
   pageImage(documentId, pageNumber) {
-    return requestBlob(`/documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`)
+    return requestBlob(
+      `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/image`,
+    )
   },
   async upload(file, metadata) {
     const parameters = new URLSearchParams(metadata)
@@ -464,7 +482,10 @@ export const documentsApi = {
     return response.json()
   },
   enrichPage(documentId, pageNumber) {
-    return request(`/documents/${documentId}/pages/${pageNumber}/enrich`, { method: 'POST' })
+    return request(
+      `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/enrich`,
+      { method: 'POST' },
+    )
   },
   enrichPages(documentId, pageNumbers) {
     return request(`/documents/${encodeURIComponent(documentId)}/page-enrichment-jobs`, {
@@ -474,7 +495,7 @@ export const documentsApi = {
   },
   ingest(documentId, allowUnresolvedPages = false, idempotencyKey) {
     const query = allowUnresolvedPages ? '?allow_unresolved_pages=true' : ''
-    return request(`/documents/${documentId}/ingest${query}`, {
+    return request(`/documents/${encodeURIComponent(documentId)}/ingest${query}`, {
       method: 'POST',
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
     })
