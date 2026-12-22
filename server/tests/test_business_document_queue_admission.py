@@ -25,8 +25,10 @@ from graph_service.business.jobs import (
     ACTOR_QUOTA_EXCEEDED_ERROR,
     QUEUE_CAPACITY_EXCEEDED_ERROR,
     SQLiteJobQueue,
+    page_enrichment_resource_key,
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.provider_config import bind_provider_config
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -312,3 +314,50 @@ async def test_queue_depth_endpoint_is_operator_only_and_aggregate(harness) -> N
     harness.set_principal(REVIEWER)
     forbidden = await harness.client.get('/api/v1/jobs/queue-depth')
     assert forbidden.status_code == 403, forbidden.text
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_legacy_key_replays_across_page_order_normalization(
+    harness,
+) -> None:
+    document_id = await _upload_pdf(harness)
+    document = harness.document_store.get(document_id)
+    assert document is not None
+    settings = harness.state['settings']
+    request_fields = {
+        'document_id': document.document_id,
+        'graph_scope': document.group_id,
+        'corpus_id': document.corpus_id,
+        'page_numbers': [2, 1],
+    }
+    legacy = harness.queue.enqueue(
+        'page_enrichment',
+        {**request_fields, **bind_provider_config(settings).payload_fields()},
+        idempotency_key='legacy-page-key',
+        resource_key=page_enrichment_resource_key(document.document_id, [2, 1]),
+        request_identity_payload={
+            **request_fields,
+            'model_id': settings.model_name,
+            'base_url': settings.openai_base_url,
+        },
+    )
+    url = f'/api/v1/documents/{document_id}/page-enrichment-jobs'
+
+    replay = await harness.client.post(
+        url, json={'page_numbers': [1, 2]}, headers={'Idempotency-Key': 'legacy-page-key'}
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job_id'] == str(legacy.job_id)
+
+    harness.set_settings(_settings(model_name='other-vision-model'))
+    provider_conflict = await harness.client.post(
+        url, json={'page_numbers': [1, 2]}, headers={'Idempotency-Key': 'legacy-page-key'}
+    )
+    assert provider_conflict.status_code == 409, provider_conflict.text
+
+    harness.set_settings(_settings())
+    selection_conflict = await harness.client.post(
+        url, json={'page_numbers': [1, 3]}, headers={'Idempotency-Key': 'legacy-page-key'}
+    )
+    assert selection_conflict.status_code == 409, selection_conflict.text
+    assert len(harness.queue.list_jobs(job_type='page_enrichment')) == 1

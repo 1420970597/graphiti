@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -11,10 +12,12 @@ import pytest
 
 from graph_service.business.jobs import (
     ACTOR_QUOTA_EXCEEDED_ERROR,
+    MAX_IDEMPOTENCY_ALIASES_PER_JOB,
     QUEUE_CAPACITY_EXCEEDED_ERROR,
     ActiveResourceConflictError,
     ActiveResourceOverlapError,
     ActorQuotaExceededError,
+    IdempotencyConflictError,
     JobStatus,
     QueueCapacityExceededError,
     SQLiteJobQueue,
@@ -77,6 +80,18 @@ def _drop_v2_migration(connection: sqlite3.Connection) -> None:
     connection.execute(
         "DELETE FROM business_job_queue_migrations WHERE migration = 'resource_key_backfill_v2'"
     )
+
+
+def _drop_v3_migration(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        'DELETE FROM business_job_queue_migrations '
+        "WHERE migration = 'resource_identity_backfill_v3'"
+    )
+
+
+def _request_hash(job_type: str, identity: dict[str, Any]) -> str:
+    identity_json = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(f'{job_type}\n{identity_json}'.encode()).hexdigest()
 
 
 def _job_snapshot(queue: SQLiteJobQueue, job_id: str) -> tuple[object, ...]:
@@ -552,3 +567,246 @@ def test_migration_respects_existing_resource_keys_and_runs_once(tmp_path) -> No
         assert _job_snapshot(second_open, legacy_id) == snapshot
     finally:
         second_open.close()
+
+
+def test_legacy_duplicate_activity_survives_canonical_terminal_transition(tmp_path) -> None:
+    database_path = str(tmp_path / 'jobs.db')
+    setup = SQLiteJobQueue(database_path)
+    setup.close()
+    payload = {'document_id': 'doc-1', 'graph_scope': 'scope', 'corpus_id': 'corpus'}
+    canonical_id = '66666666-6666-6666-6666-666666666666'
+    duplicate_id = '77777777-7777-7777-7777-777777777777'
+    with sqlite3.connect(database_path) as connection:
+        _drop_v2_migration(connection)
+        _drop_v3_migration(connection)
+        _insert_legacy_job(
+            connection,
+            job_id=canonical_id,
+            job_type='document_ingest',
+            payload=payload,
+            request_hash='canonical-different-request',
+            status='queued',
+            created_at='2099-01-01T00:00:00.000000+00:00',
+        )
+        _insert_legacy_job(
+            connection,
+            job_id=duplicate_id,
+            job_type='document_ingest',
+            payload=payload,
+            request_hash=_request_hash('document_ingest', payload),
+            status='running',
+            created_at='2099-01-02T00:00:00.000000+00:00',
+            lease_owner='legacy-worker',
+            lease_token='legacy-token',
+            lease_expires_at='2099-01-03T00:00:00.000000+00:00',
+        )
+        connection.commit()
+
+    queue = SQLiteJobQueue(database_path)
+    try:
+        native_key = document_ingest_resource_key('doc-1')
+        assert queue.get(canonical_id).resource_key == native_key
+        duplicate = queue.get(duplicate_id)
+        assert duplicate.resource_key is not None
+        assert duplicate.resource_key != native_key
+        assert (
+            queue._connection.execute(
+                'SELECT resource_identity FROM business_jobs WHERE job_id = ?', (duplicate_id,)
+            ).fetchone()[0]
+            == native_key
+        )
+        duplicate_snapshot = _job_snapshot(queue, duplicate_id)
+
+        queue.request_cancel(canonical_id)
+        assert queue.get(canonical_id).status is JobStatus.CANCELLED
+
+        replay = queue.enqueue('document_ingest', payload, resource_key=native_key)
+        assert str(replay.job_id) == duplicate_id
+        assert _job_snapshot(queue, duplicate_id) == duplicate_snapshot
+
+        with pytest.raises(ActiveResourceConflictError) as caught:
+            queue.enqueue(
+                'document_ingest',
+                {**payload, 'allow_unresolved_pages': True},
+                resource_key=native_key,
+            )
+        assert str(caught.value.job_id) == duplicate_id
+        assert len(queue.list_jobs()) == 2
+
+        queue.fail(duplicate_id, 'legacy-token', 'legacy duplicate finished', retryable=False)
+        fresh = queue.enqueue('document_ingest', payload, resource_key=native_key)
+        assert str(fresh.job_id) != duplicate_id
+        assert len(queue.list_jobs()) == 3
+    finally:
+        queue.close()
+
+
+def test_explicit_keys_bind_to_active_job_and_replay_after_terminal(tmp_path) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        payload = {'document_id': 'doc-1', 'graph_scope': 'scope'}
+        resource_key = document_ingest_resource_key('doc-1')
+        first = queue.enqueue('document_ingest', payload, resource_key=resource_key)
+        assert first.idempotency_key is None
+
+        bound = queue.enqueue(
+            'document_ingest',
+            payload,
+            resource_key=resource_key,
+            idempotency_key='retry-key',
+        )
+        assert bound.job_id == first.job_id
+        assert queue.get(first.job_id).idempotency_key == 'retry-key'
+
+        aliased = queue.enqueue(
+            'document_ingest',
+            payload,
+            resource_key=resource_key,
+            idempotency_key='other-key',
+        )
+        assert aliased.job_id == first.job_id
+        assert len(queue.list_jobs()) == 1
+
+        queue.request_cancel(first.job_id)
+        assert queue.get(first.job_id).status is JobStatus.CANCELLED
+        for key in ('retry-key', 'other-key'):
+            replay = queue.enqueue(
+                'document_ingest',
+                payload,
+                resource_key=resource_key,
+                idempotency_key=key,
+            )
+            assert replay.job_id == first.job_id
+        assert len(queue.list_jobs()) == 1
+    finally:
+        queue.close()
+
+
+def test_extra_idempotency_aliases_are_bounded_and_never_evicted(tmp_path) -> None:
+    database_path = str(tmp_path / 'jobs.db')
+    queue = SQLiteJobQueue(database_path)
+    payload = {'document_id': 'doc-1', 'graph_scope': 'scope'}
+    resource_key = document_ingest_resource_key('doc-1')
+    try:
+        first = queue.enqueue(
+            'document_ingest', payload, resource_key=resource_key, idempotency_key='key-0'
+        )
+        bound_keys = ['key-0']
+        for index in range(1, MAX_IDEMPOTENCY_ALIASES_PER_JOB + 1):
+            key = f'key-{index}'
+            replay = queue.enqueue(
+                'document_ingest', payload, resource_key=resource_key, idempotency_key=key
+            )
+            assert replay.job_id == first.job_id
+            bound_keys.append(key)
+
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'document_ingest',
+                payload,
+                resource_key=resource_key,
+                idempotency_key='overflow-key',
+            )
+        with pytest.raises(IdempotencyConflictError):
+            # An alias is a global key binding, not a per-resource hint.
+            queue.enqueue('document_ingest', {'document_id': 'doc-2'}, idempotency_key='key-1')
+        assert len(queue.list_jobs()) == 1
+    finally:
+        queue.close()
+
+    reopened = SQLiteJobQueue(database_path)
+    try:
+        reopened.request_cancel(first.job_id)
+        for key in bound_keys:
+            assert (
+                reopened.enqueue(
+                    'document_ingest', payload, resource_key=resource_key, idempotency_key=key
+                ).job_id
+                == first.job_id
+            )
+        assert len(reopened.list_jobs()) == 1
+    finally:
+        reopened.close()
+
+
+def test_legacy_page_order_request_hash_replays_when_pinned_fields_match(tmp_path) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    payload = {
+        'document_id': 'doc-1',
+        'graph_scope': 'scope',
+        'corpus_id': 'corpus',
+        'page_numbers': [2, 1],
+        'base_url': 'https://provider.example/v1',
+        'model_id': 'model-1',
+        'provider_config_fingerprint': 'f' * 64,
+    }
+    legacy_identity = {
+        'document_id': 'doc-1',
+        'graph_scope': 'scope',
+        'corpus_id': 'corpus',
+        'page_numbers': [2, 1],
+        'model_id': 'model-1',
+        'base_url': 'https://provider.example/v1',
+    }
+    normalized_identity = {**legacy_identity, 'page_numbers': [1, 2]}
+    normalized_payload = {**payload, 'page_numbers': [1, 2]}
+    resource_key = page_enrichment_resource_key('doc-1', [1, 2])
+    try:
+        legacy = queue.enqueue(
+            'page_enrichment',
+            payload,
+            idempotency_key='legacy-key',
+            resource_key=resource_key,
+            request_identity_payload=legacy_identity,
+        )
+        replay = queue.enqueue(
+            'page_enrichment',
+            normalized_payload,
+            idempotency_key='legacy-key',
+            resource_key=resource_key,
+            request_identity_payload=normalized_identity,
+        )
+        assert replay.job_id == legacy.job_id
+
+        with pytest.raises(ActiveResourceConflictError):
+            # An unkeyed retry has no request identity to verify the historical
+            # page order, so it keeps the fixed conflict instead of guessing.
+            queue.enqueue('page_enrichment', normalized_payload, resource_key=resource_key)
+
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'page_enrichment',
+                {**normalized_payload, 'model_id': 'other-model'},
+                idempotency_key='legacy-key',
+                resource_key=resource_key,
+                request_identity_payload={**normalized_identity, 'model_id': 'other-model'},
+            )
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'page_enrichment',
+                normalized_payload,
+                idempotency_key='legacy-key',
+                resource_key=resource_key,
+                request_identity_payload={
+                    **normalized_identity,
+                    'base_url': 'https://other.example/v1',
+                },
+            )
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'page_enrichment',
+                {**normalized_payload, 'page_numbers': [1, 3]},
+                idempotency_key='legacy-key',
+                resource_key=page_enrichment_resource_key('doc-1', [1, 3]),
+                request_identity_payload={**normalized_identity, 'page_numbers': [1, 3]},
+            )
+        with pytest.raises(ActiveResourceConflictError):
+            queue.enqueue(
+                'page_enrichment',
+                {**normalized_payload, 'model_id': 'other-model'},
+                resource_key=resource_key,
+                request_identity_payload={**normalized_identity, 'model_id': 'other-model'},
+            )
+        assert len(queue.list_jobs()) == 1
+    finally:
+        queue.close()
