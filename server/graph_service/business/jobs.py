@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -377,6 +377,7 @@ class SQLiteJobQueue:
         resource_key: str | None = None,
         max_attempts: int = 3,
         now: datetime | None = None,
+        transaction_hook: Callable[[sqlite3.Connection], None] | None = None,
     ) -> Job:
         if not job_type or len(job_type) > 100:
             raise ValueError('job_type must contain 1 to 100 characters')
@@ -403,6 +404,9 @@ class SQLiteJobQueue:
         job_id = uuid4()
 
         with self._transaction() as connection:
+            # Hooks share the write transaction so their state rolls back with a failed enqueue.
+            if transaction_hook is not None:
+                transaction_hook(connection)
             timestamp = _iso(now or _utc_now())
             if idempotency_key is not None:
                 existing = connection.execute(

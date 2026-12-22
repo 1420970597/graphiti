@@ -774,64 +774,99 @@ class DocumentStore:
                 raise
 
     def claim_graph_extraction_profile(
-        self, *, group_id: str, version: int | None, profile_hash: str
+        self,
+        *,
+        group_id: str,
+        version: int | None,
+        profile_hash: str,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
-        """Pin the selected immutable profile before an ingestion job is accepted."""
+        """Pin the selected immutable profile before an ingestion job is accepted.
 
-        if version is None:
-            if profile_hash != DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH:
-                raise ValueError('default graph extraction profile snapshot is invalid')
-        else:
-            with self._lock:
-                stored = self._connection.execute(
-                    'SELECT profile_hash FROM business_graph_extraction_profiles '
-                    'WHERE group_id = ? AND version = ?',
-                    (group_id, version),
-                ).fetchone()
-            if stored is None or stored['profile_hash'] != profile_hash:
-                raise ValueError('graph extraction profile changed after this job was queued')
+        When ``connection`` is supplied the caller owns the surrounding write
+        transaction and connection synchronization. This lets a queue enqueue
+        insert the pin and the accepted job in one SQLite transaction.
+        """
+
+        if connection is not None:
+            self._claim_graph_extraction_profile_in_transaction(
+                connection,
+                group_id=group_id,
+                version=version,
+                profile_hash=profile_hash,
+            )
+            return
 
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
-                existing = self._connection.execute(
-                    'SELECT version, profile_hash '
-                    'FROM business_graph_extraction_profile_pins WHERE group_id = ?',
-                    (group_id,),
-                ).fetchone()
-                if existing:
-                    if existing['version'] != version or existing['profile_hash'] != profile_hash:
-                        raise ValueError(
-                            'graph scope is pinned to a different extraction profile; '
-                            'use a new graph scope or rebuild the existing graph'
-                        )
-                    self._connection.commit()
-                    return
-                latest = self._connection.execute(
-                    'SELECT MAX(version) AS latest_version '
-                    'FROM business_graph_extraction_profiles WHERE group_id = ?',
-                    (group_id,),
-                ).fetchone()
-                if latest['latest_version'] != version:
-                    raise ValueError('graph extraction profile changed after this job was queued')
-                if self._scope_has_ingestion(group_id) and version is not None:
-                    raise ValueError(
-                        'graph scope contains data without a recorded extraction profile; '
-                        'only the default extraction profile can continue this graph scope; '
-                        'use a new graph scope to apply a custom profile'
-                    )
-                self._connection.execute(
-                    'INSERT INTO business_graph_extraction_profile_pins '
-                    '(group_id, version, profile_hash, created_at) VALUES (?, ?, ?, ?)',
-                    (group_id, version, profile_hash, datetime.now(UTC).isoformat()),
+                self._claim_graph_extraction_profile_in_transaction(
+                    self._connection,
+                    group_id=group_id,
+                    version=version,
+                    profile_hash=profile_hash,
                 )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
                 raise
 
-    def _scope_has_ingestion(self, group_id: str) -> bool:
-        rows = self._connection.execute(
+    def _claim_graph_extraction_profile_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        group_id: str,
+        version: int | None,
+        profile_hash: str,
+    ) -> None:
+        if version is None:
+            if profile_hash != DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH:
+                raise ValueError('default graph extraction profile snapshot is invalid')
+        else:
+            stored = connection.execute(
+                'SELECT profile_hash FROM business_graph_extraction_profiles '
+                'WHERE group_id = ? AND version = ?',
+                (group_id, version),
+            ).fetchone()
+            if stored is None or stored['profile_hash'] != profile_hash:
+                raise ValueError('graph extraction profile changed after this job was queued')
+
+        existing = connection.execute(
+            'SELECT version, profile_hash '
+            'FROM business_graph_extraction_profile_pins WHERE group_id = ?',
+            (group_id,),
+        ).fetchone()
+        if existing:
+            if existing['version'] != version or existing['profile_hash'] != profile_hash:
+                raise ValueError(
+                    'graph scope is pinned to a different extraction profile; '
+                    'use a new graph scope or rebuild the existing graph'
+                )
+            return
+        latest = connection.execute(
+            'SELECT MAX(version) AS latest_version '
+            'FROM business_graph_extraction_profiles WHERE group_id = ?',
+            (group_id,),
+        ).fetchone()
+        if latest['latest_version'] != version:
+            raise ValueError('graph extraction profile changed after this job was queued')
+        if self._scope_has_ingestion(group_id, connection=connection) and version is not None:
+            raise ValueError(
+                'graph scope contains data without a recorded extraction profile; '
+                'only the default extraction profile can continue this graph scope; '
+                'use a new graph scope to apply a custom profile'
+            )
+        connection.execute(
+            'INSERT INTO business_graph_extraction_profile_pins '
+            '(group_id, version, profile_hash, created_at) VALUES (?, ?, ?, ?)',
+            (group_id, version, profile_hash, datetime.now(UTC).isoformat()),
+        )
+
+    def _scope_has_ingestion(
+        self, group_id: str, *, connection: sqlite3.Connection | None = None
+    ) -> bool:
+        target = connection if connection is not None else self._connection
+        rows = target.execute(
             'SELECT payload FROM business_documents WHERE group_id = ?', (group_id,)
         ).fetchall()
         return any(
