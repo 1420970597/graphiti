@@ -141,6 +141,284 @@ def test_text_parser_rejects_undecodable_or_binary_content() -> None:
         parse_text_document('source.txt', b'\x81\x30\x81', document_id='book')
     with pytest.raises(DocumentParseError, match='NUL'):
         parse_text_document('source.md', b'word\x00word', document_id='book')
+    with pytest.raises(DocumentParseError, match='Windows-1252'):
+        parse_text_document('source.html', b'<p>caf\x81</p>', document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'encoding'),
+    [
+        ('source.txt', 'utf-16-le'),
+        ('source.md', 'utf-16-be'),
+        ('source.html', 'utf-32-le'),
+        ('source.html', 'utf-32-be'),
+    ],
+)
+def test_text_decoding_supports_bom_encodings_and_utf32_before_utf16(
+    file_name: str,
+    encoding: str,
+) -> None:
+    text = 'Alpha notes.\n\nBeta notes.\n'
+    if file_name.endswith('.md'):
+        text = '## Alpha notes\n\nBeta supports Gamma.\n'
+    elif file_name.endswith('.html'):
+        text = '<h1>Alpha notes</h1><p>Beta supports Gamma.</p>'
+    bom = {
+        'utf-32-le': b'\xff\xfe\x00\x00',
+        'utf-32-be': b'\x00\x00\xfe\xff',
+        'utf-16-le': b'\xff\xfe',
+        'utf-16-be': b'\xfe\xff',
+    }[encoding]
+    parsed = parse_text_document(
+        file_name,
+        bom + text.encode(encoding),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == encoding
+    expected_blocks = (
+        ['Alpha notes', 'Beta supports Gamma.']
+        if file_name.endswith(('.md', '.html'))
+        else ['Alpha notes.', 'Beta notes.']
+    )
+    assert [block.text for block in parsed.source_blocks] == expected_blocks
+    first, second = parsed.source_blocks
+    if file_name.endswith('.txt'):
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len('Alpha notes.')
+        assert second.locator.char_start == len('Alpha notes.\n\n')
+    else:
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len(first.text)
+        assert second.locator.char_start == 0
+        assert second.locator.char_end == len(second.text)
+
+
+def test_text_parser_preserves_strict_bom_decoding_without_fallback() -> None:
+    with pytest.raises(DocumentParseError, match='utf-32-le'):
+        parse_text_document('source.txt', b'\xff\xfe\x00\x00bad', document_id='book')
+    with pytest.raises(DocumentParseError, match='utf-16-be'):
+        parse_text_document('source.md', b'\xfe\xffbad', document_id='book')
+
+
+@pytest.mark.parametrize('encoding', ['utf-16-le', 'utf-16-be'])
+@pytest.mark.parametrize(
+    ('file_name', 'text', 'expected_blocks'),
+    [
+        ('source.txt', 'Alpha notes.\n\nBeta notes.\n', ['Alpha notes.', 'Beta notes.']),
+        (
+            'source.md',
+            '## Alpha notes\n\nBeta supports Gamma.\n',
+            ['Alpha notes', 'Beta supports Gamma.'],
+        ),
+        (
+            'source.html',
+            '<h1>Alpha notes</h1><p>Beta supports Gamma.</p>',
+            ['Alpha notes', 'Beta supports Gamma.'],
+        ),
+    ],
+)
+def test_text_decoding_detects_high_confidence_bomless_utf16(
+    encoding: str,
+    file_name: str,
+    text: str,
+    expected_blocks: list[str],
+) -> None:
+    content = text.encode(encoding)
+    assert not content.startswith((b'\xff\xfe', b'\xfe\xff'))
+
+    parsed = parse_text_document(file_name, content, document_id='book')
+
+    assert parsed.text_encoding == encoding
+    assert [block.text for block in parsed.source_blocks] == expected_blocks
+    if file_name.endswith('.txt'):
+        first, second = parsed.source_blocks
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len('Alpha notes.')
+        assert second.locator.char_start == len('Alpha notes.\n\n')
+        assert second.locator.char_end == second.locator.char_start + len('Beta notes.')
+    else:
+        assert all(
+            block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+            for block in parsed.source_blocks
+        )
+
+
+def test_bomless_utf16_detection_is_conservative_for_ambiguous_input() -> None:
+    for payload in (
+        b'A\x00B',
+        b'A\x00B\x00\x00C',
+        b'\x00A\x00',
+        '公开'.encode('utf-16-le'),
+    ):
+        with pytest.raises(DocumentParseError, match='NUL'):
+            parse_text_document('source.txt', payload, document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'text', 'expected_block'),
+    [
+        ('source.txt', 'café — “quoted”.\n', 'café — “quoted”.'),
+        ('source.md', '## Résumé — “quoted”.\n', 'Résumé — “quoted”.'),
+        ('source.html', '<p>café — “quoted”.</p>', 'café — “quoted”.'),
+    ],
+)
+def test_text_fallback_decodes_strict_cp1252_after_utf8_and_gb18030(
+    file_name: str,
+    text: str,
+    expected_block: str,
+) -> None:
+    content = text.encode('cp1252')
+    with pytest.raises(UnicodeDecodeError):
+        content.decode('utf-8')
+    with pytest.raises(UnicodeDecodeError):
+        content.decode('gb18030')
+
+    parsed = parse_text_document(file_name, content, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == expected_block
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len(expected_block)
+
+
+def test_html_meta_charset_declaration_takes_precedence_over_fallback_order() -> None:
+    payload = b'<meta charset="windows-1252"><p>caf\xe9A</p>'
+
+    assert b'caf\xe9A'.decode('gb18030') == 'caf锳'
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'caféA'
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len('caféA')
+
+    undeclared = parse_text_document('source.html', b'<p>caf\xe9A</p>', document_id='book')
+    assert undeclared.text_encoding == 'gb18030'
+
+    declared_utf8_bytes = parse_text_document(
+        'source.html',
+        b'<meta charset="windows-1252"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+    assert declared_utf8_bytes.text_encoding == 'cp1252'
+    assert declared_utf8_bytes.source_blocks[0].text == 'cafÃ©'
+
+
+@pytest.mark.parametrize(
+    'meta',
+    [
+        b'<meta charset="iso-8859-1">',
+        b'<meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">',
+        b"<META CONTENT='text/html; charset=windows-1252' HTTP-EQUIV='Content-Type'>",
+    ],
+)
+def test_html_charset_aliases_use_allowlisted_windows_1252_codec(meta: bytes) -> None:
+    payload = meta + b'<p>\x80 \x93quoted\x94</p>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == '€ “quoted”'
+
+
+def test_html_charset_declaration_is_bounded_and_strict() -> None:
+    gb18030_text = '公开资料段落。'.encode('gb18030')
+    with pytest.raises(DocumentParseError, match='declared HTML charset utf-8'):
+        parse_text_document(
+            'source.html',
+            b'<meta charset="utf-8"><p>' + gb18030_text + b'</p>',
+            document_id='book',
+        )
+
+    padded = (
+        b'<html><head>'
+        + b' ' * 5000
+        + b'<meta charset="utf-8"></head><body><p>'
+        + gb18030_text
+        + b'</p></body></html>'
+    )
+    parsed = parse_text_document('source.html', padded, document_id='book')
+    assert parsed.text_encoding == 'gb18030'
+    assert parsed.source_blocks[0].text == '公开资料段落。'
+
+
+def test_html_charset_sniffing_ignores_disallowed_labels_comments_and_scripts() -> None:
+    disallowed = parse_text_document(
+        'source.html',
+        b'<meta charset="utf-7"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+    assert disallowed.text_encoding == 'utf-8'
+    assert disallowed.source_blocks[0].text == 'café'
+
+    commented = parse_text_document(
+        'source.html',
+        b'<!-- <meta charset="utf-8"> --><meta charset="windows-1252"><p>caf\xe9A</p>',
+        document_id='book',
+    )
+    assert commented.text_encoding == 'cp1252'
+    assert commented.source_blocks[0].text == 'caféA'
+
+    scripted = parse_text_document(
+        'source.html',
+        b'<script>var sample = "<meta charset=\\"utf-8\\">";</script>'
+        b'<meta charset="windows-1252"><p>caf\xe9A</p>',
+        document_id='book',
+    )
+    assert scripted.text_encoding == 'cp1252'
+    assert scripted.source_blocks[0].text == 'caféA'
+
+
+def test_html_charset_declarations_do_not_affect_txt_or_markdown() -> None:
+    declared = b'<meta charset="utf-8">\n\n' + '公开资料段落。'.encode('gb18030')
+    for file_name in ('source.txt', 'source.md'):
+        parsed = parse_text_document(file_name, declared, document_id='book')
+        assert parsed.text_encoding == 'gb18030'
+
+
+def test_bom_precedes_html_charset_declaration() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b'\xef\xbb\xbf<meta charset="windows-1252"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'utf-8-sig'
+    assert parsed.source_blocks[0].text == 'café'
+
+
+@pytest.mark.parametrize(
+    ('payload', 'message'),
+    [
+        (b'%PDF-1.7\n% synthetic benign fixture\n', 'PDF'),
+        (b'PK\x03\x04synthetic-zip-payload', 'ZIP'),
+        (b'PK\x05\x06' + b'\x00' * 18, 'ZIP'),
+        (bytes.fromhex('D0CF11E0A1B11AE1') + b'synthetic-ole', 'binary'),
+        (b'\x89PNG\r\n\x1a\nsynthetic-image', 'binary'),
+        (b'\xff\xd8\xffsynthetic-jpeg', 'binary'),
+        (b'\x1f\x8bsynthetic-gzip', 'binary'),
+        (b'\x7fELFsynthetic-binary', 'binary'),
+    ],
+)
+def test_text_parser_rejects_recognized_binary_content_mislabeled_as_text(
+    payload: bytes,
+    message: str,
+) -> None:
+    for file_name in ('source.txt', 'source.md', 'source.html'):
+        with pytest.raises(DocumentParseError, match=message):
+            parse_text_document(file_name, payload, document_id='book')
+
+
+def test_text_parser_rejects_nul_rich_inputs_including_bom_encoded_text() -> None:
+    for file_name, payload in (
+        ('source.html', b'<p>Alpha\x00Beta</p>'),
+        ('source.txt', b'A\x00B\x00\x00C'),
+        ('source.txt', b'\xff\xfe' + 'A\x00B'.encode('utf-16-le')),
+        ('source.md', b'\x00\x00\xfe\xff' + 'A\x00B'.encode('utf-32-be')),
+    ):
+        with pytest.raises(DocumentParseError, match='NUL'):
+            parse_text_document(file_name, payload, document_id='book')
 
 
 def test_markdown_preserves_headings_lists_tables_and_code_blocks() -> None:
