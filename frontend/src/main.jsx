@@ -68,9 +68,12 @@ import {
 } from './job-session-state.js'
 import {
   EMPTY_EXTRACTION_PROFILE,
+  copyExtractionProfileHash,
   isCurrentExtractionProfileRequest,
   normalizeExtractionProfileResponse,
   parseExtractionProfileDraft,
+  shortenExtractionProfileHash,
+  summarizeExtractionProfile,
 } from './graph-extraction-profile.js'
 import {
   CHUNK_STRATEGY_OPTIONS,
@@ -3549,35 +3552,20 @@ function App() {
             </section>
           </TabsContent>
           <TabsContent value="profile">
-            <section className="panel page-panel extraction-profile-panel">
-              <div className="panel-heading">
-                <div><h2>图谱抽取配置</h2></div>
-                <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={reloadExtractionProfile} disabled={extractionProfileState.loading || extractionProfileSaving}>刷新</Button>
-              </div>
-              <form className="form-grid" onSubmit={createExtractionProfile}>
-                <Field label="图谱范围"><Input value={graphScope} onChange={(event) => setGraphScope(event.target.value)} required maxLength={200} /></Field>
-                {extractionProfileMeta && <div className="extraction-profile-meta">
-                  <span>{extractionProfileMeta.version ? `当前版本 v${extractionProfileMeta.version}` : '尚无已保存版本'}</span>
-                  <span>{extractionProfileMeta.pinned ? '已固定到该图谱范围' : '未固定'}</span>
-                  {extractionProfileMeta.sha256 && <code>SHA-256 {extractionProfileMeta.sha256}</code>}
-                </div>}
-                {extractionProfileState.loading && <div className="loading-state">正在读取抽取配置…</div>}
-                {extractionProfileState.error && <Callout variant="danger" title="配置读取失败" description={extractionProfileState.error} />}
-                {extractionProfileError && <Callout variant="danger" title="配置未保存" description={extractionProfileError} />}
-                {graphProfileLocked && <Callout variant="warning" title="图谱范围已锁定" description="该范围已有固定抽取配置或已写入图谱数据，不能在此范围更换配置。请使用新的图谱范围创建配置。" />}
-                <Field label="配置结构版本"><Input type="number" value="1" readOnly /></Field>
-                <div className="form-two-col">
-                  <Field label="实体类型 JSON 数组"><TextArea value={extractionProfileDraft.entities} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, entities: event.target.value }))} rows={11} spellCheck="false" placeholder={'[{"name":"Person","description":"...","properties":[{"name":"canonical_id","type":"string","description":"..."}],"identity_properties":["canonical_id"]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
-                  <Field label="关系类型 JSON 数组"><TextArea value={extractionProfileDraft.edges} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, edges: event.target.value }))} rows={11} spellCheck="false" placeholder={'[{"name":"AFFILIATED_WITH","description":"...","properties":[{"name":"role","type":"string","description":"..."}]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
-                </div>
-                <Field label="端点关系映射 JSON 数组"><TextArea value={extractionProfileDraft.edgeTypeMap} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, edgeTypeMap: event.target.value }))} rows={7} spellCheck="false" placeholder={'[{"source_type":"Person","target_type":"Organization","edge_types":["AFFILIATED_WITH"]}]'} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
-                <Field label="抽取指令"><TextArea value={extractionProfileDraft.instructions} onChange={(event) => setExtractionProfileDraft((current) => ({ ...current, instructions: event.target.value }))} rows={4} maxLength={20000} readOnly={!canManageGraphProfile || graphProfileLocked} /></Field>
-                <div className="form-submit-row">
-                  <span>{graphProfileLocked ? '该范围中的配置已固定，不可修改。' : canManageGraphProfile ? '提交后生成不可变版本，已使用的版本不会被修改。' : '当前账号仅可查看抽取配置。'}</span>
-                  {canManageGraphProfile && !graphProfileLocked && <Button variant="primary" type="submit" disabled={extractionProfileSaving || extractionProfileState.loading}>{extractionProfileSaving ? '正在创建…' : '创建新版本'}</Button>}
-                </div>
-              </form>
-            </section>
+            <ExtractionProfilePanel
+              graphScope={graphScope}
+              onGraphScopeChange={setGraphScope}
+              extractionProfileDraft={extractionProfileDraft}
+              onExtractionProfileDraftChange={setExtractionProfileDraft}
+              extractionProfileMeta={extractionProfileMeta}
+              extractionProfileState={extractionProfileState}
+              extractionProfileSaving={extractionProfileSaving}
+              extractionProfileError={extractionProfileError}
+              canManageGraphProfile={canManageGraphProfile}
+              graphProfileLocked={graphProfileLocked}
+              onReload={reloadExtractionProfile}
+              onSubmit={createExtractionProfile}
+            />
           </TabsContent>
         </Tabs>
         {documentDetailOpen && <Modal
@@ -4177,6 +4165,139 @@ function App() {
       {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
     </div>
   )
+}
+
+export function ExtractionProfilePanel({
+  graphScope = '',
+  onGraphScopeChange,
+  extractionProfileDraft,
+  onExtractionProfileDraftChange,
+  extractionProfileMeta = null,
+  extractionProfileState = { loading: false, error: '' },
+  extractionProfileSaving = false,
+  extractionProfileError = '',
+  canManageGraphProfile = false,
+  graphProfileLocked = false,
+  onReload,
+  onSubmit,
+}) {
+  const draft = extractionProfileDraft ?? {
+    schemaVersion: '1',
+    entities: '',
+    edges: '',
+    edgeTypeMap: '',
+    instructions: EMPTY_EXTRACTION_PROFILE.custom_extraction_instructions,
+  }
+  const summary = summarizeExtractionProfile(extractionProfileMeta?.profile)
+  const profileLocked = Boolean(graphProfileLocked || extractionProfileMeta?.locked)
+  const fullHash = typeof extractionProfileMeta?.sha256 === 'string'
+    ? extractionProfileMeta.sha256.trim()
+    : ''
+  const shortHash = shortenExtractionProfileHash(fullHash)
+  const copyFeedbackId = useId()
+  const [copyFeedback, setCopyFeedback] = useState({ status: 'idle', message: '' })
+
+  useEffect(() => {
+    setCopyFeedback((current) => (
+      current.status === 'idle' && !current.message
+        ? current
+        : { status: 'idle', message: '' }
+    ))
+  }, [fullHash])
+
+  function updateDraft(field, value) {
+    onExtractionProfileDraftChange?.((current) => ({ ...current, [field]: value }))
+  }
+
+  async function handleCopyHash() {
+    if (!fullHash || copyFeedback.status === 'copying') return
+    setCopyFeedback({ status: 'copying', message: '正在复制完整 SHA-256 哈希…' })
+    try {
+      await copyExtractionProfileHash(fullHash)
+      setCopyFeedback({ status: 'success', message: '已复制完整 SHA-256 哈希。' })
+    } catch {
+      setCopyFeedback({
+        status: 'error',
+        message: '复制失败，请确认浏览器允许访问剪贴板后重试。',
+      })
+    }
+  }
+
+  const profileSummary = !extractionProfileMeta
+    ? ''
+    : !summary.hasProfile
+      ? '该图谱范围尚无已保存的自定义配置，首次写入图谱时使用默认抽取规则。'
+      : summary.isEmpty
+        ? '当前版本未配置实体类型、关系类型或抽取指令。'
+        : `当前已保存版本包含 ${summary.entityTypeCount} 个实体类型、${summary.edgeTypeCount} 个关系类型、${summary.edgeTypeMapCount} 条端点映射${summary.hasInstructions ? '，并设置了自定义抽取指令' : '，未设置自定义抽取指令'}。`
+
+  return <section className="panel page-panel extraction-profile-panel">
+    <div className="panel-heading">
+      <div><h2>图谱抽取配置</h2></div>
+      <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={onReload} disabled={extractionProfileState.loading || extractionProfileSaving}>刷新</Button>
+    </div>
+    <form className="form-grid" onSubmit={onSubmit}>
+      <Field label="图谱范围"><Input value={graphScope} onChange={(event) => onGraphScopeChange?.(event.target.value)} required maxLength={200} /></Field>
+      {extractionProfileMeta && <section className="extraction-profile-summary" aria-label="抽取配置摘要">
+        <div className="extraction-profile-summary-heading">
+          <h3>当前配置摘要</h3>
+          <span>仅影响当前图谱范围</span>
+        </div>
+        <p className="extraction-profile-summary-line">{profileSummary}</p>
+        <p>抽取配置决定该图谱范围写入图谱时如何抽取实体与关系：包括实体/关系类型、属性、端点映射和抽取指令。保存会创建新的不可变版本，不会改写已保存版本或已入图内容。</p>
+        <p className="extraction-profile-guidance">适合在首次写入图谱前调整；范围锁定或已有图谱数据后不可更换配置，请使用新的图谱范围。</p>
+      </section>}
+      {extractionProfileMeta && <div className="extraction-profile-meta">
+        <span>{extractionProfileMeta.version ? `当前版本 v${extractionProfileMeta.version}` : '尚无已保存版本'}</span>
+        <span>{extractionProfileMeta.pinned ? '已固定到该图谱范围' : '未固定'}</span>
+        <span>{profileLocked ? '已锁定，不可修改' : '未锁定'}</span>
+        {fullHash && <span className="extraction-profile-hash">
+          <span>SHA-256 <code>{shortHash}</code></span>
+          <Button
+            variant="secondary"
+            size="small"
+            type="button"
+            iconLeft={<ClipboardCheck size={14} />}
+            aria-label="复制完整 SHA-256 哈希"
+            title="复制完整 SHA-256 哈希"
+            aria-describedby={copyFeedback.message ? copyFeedbackId : undefined}
+            disabled={copyFeedback.status === 'copying'}
+            onClick={handleCopyHash}
+          >
+            {copyFeedback.status === 'copying' ? '正在复制…' : '复制完整哈希'}
+          </Button>
+        </span>}
+        {copyFeedback.message && <span
+          id={copyFeedbackId}
+          className={`extraction-profile-copy-feedback${copyFeedback.status === 'error' ? ' is-error' : ''}`}
+          role={copyFeedback.status === 'error' ? 'alert' : 'status'}
+        >
+          {copyFeedback.message}
+        </span>}
+      </div>}
+      {extractionProfileState.loading && <div className="loading-state">正在读取抽取配置…</div>}
+      {extractionProfileState.error && <Callout variant="danger" title="配置读取失败" description={extractionProfileState.error} />}
+      {extractionProfileError && <Callout variant="danger" title="配置未保存" description={extractionProfileError} />}
+      {profileLocked && <Callout variant="warning" title="图谱范围已锁定" description="该范围已有固定抽取配置或已写入图谱数据，不能在此范围更换配置。请使用新的图谱范围创建配置。" />}
+      <details className="advanced-fields extraction-profile-advanced">
+        <summary>高级 JSON 数组与抽取指令编辑</summary>
+        <div className="form-grid">
+          <p className="muted-copy">仅管理员可在未锁定的图谱范围内编辑；保存前继续按原规则校验 JSON 数组与配置结构版本。</p>
+          <Field label="配置结构版本"><Input type="number" value="1" readOnly /></Field>
+          <div className="form-two-col">
+            <Field label="实体类型 JSON 数组"><TextArea value={draft.entities} onChange={(event) => updateDraft('entities', event.target.value)} rows={11} spellCheck="false" placeholder={'[{"name":"Person","description":"...","properties":[{"name":"canonical_id","type":"string","description":"..."}],"identity_properties":["canonical_id"]}]'} readOnly={!canManageGraphProfile || profileLocked} /></Field>
+            <Field label="关系类型 JSON 数组"><TextArea value={draft.edges} onChange={(event) => updateDraft('edges', event.target.value)} rows={11} spellCheck="false" placeholder={'[{"name":"AFFILIATED_WITH","description":"...","properties":[{"name":"role","type":"string","description":"..."}]}]'} readOnly={!canManageGraphProfile || profileLocked} /></Field>
+          </div>
+          <Field label="端点关系映射 JSON 数组"><TextArea value={draft.edgeTypeMap} onChange={(event) => updateDraft('edgeTypeMap', event.target.value)} rows={7} spellCheck="false" placeholder={'[{"source_type":"Person","target_type":"Organization","edge_types":["AFFILIATED_WITH"]}]'} readOnly={!canManageGraphProfile || profileLocked} /></Field>
+          <Field label="抽取指令"><TextArea value={draft.instructions} onChange={(event) => updateDraft('instructions', event.target.value)} rows={4} maxLength={20000} readOnly={!canManageGraphProfile || profileLocked} /></Field>
+        </div>
+      </details>
+      <div className="form-submit-row">
+        <span>{profileLocked ? '该范围中的配置已固定，不可修改。' : canManageGraphProfile ? '提交后生成不可变版本，已使用的版本不会被修改。' : '当前账号仅可查看抽取配置。'}</span>
+        {canManageGraphProfile && !profileLocked && <Button variant="primary" type="submit" disabled={extractionProfileSaving || extractionProfileState.loading}>{extractionProfileSaving ? '正在创建…' : '创建新版本'}</Button>}
+      </div>
+    </form>
+  </section>
 }
 
 export function DocumentRegistrationScopeFields({

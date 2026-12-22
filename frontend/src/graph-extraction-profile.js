@@ -6,6 +6,52 @@ export const EMPTY_EXTRACTION_PROFILE = {
   custom_extraction_instructions: '',
 }
 
+export const EXTRACTION_PROFILE_HASH_PREVIEW_LENGTH = 12
+
+export function shortenExtractionProfileHash(
+  value,
+  length = EXTRACTION_PROFILE_HASH_PREVIEW_LENGTH,
+) {
+  const hash = typeof value === 'string' ? value.trim() : ''
+  if (!hash) return ''
+  const previewLength = Number.isInteger(length) && length > 0
+    ? length
+    : EXTRACTION_PROFILE_HASH_PREVIEW_LENGTH
+  return hash.length > previewLength ? `${hash.slice(0, previewLength)}…` : hash
+}
+
+export function summarizeExtractionProfile(profile) {
+  const safeProfile = profile && typeof profile === 'object' && !Array.isArray(profile)
+    ? profile
+    : null
+  const entities = Array.isArray(safeProfile?.entities) ? safeProfile.entities : []
+  const edges = Array.isArray(safeProfile?.edges) ? safeProfile.edges : []
+  const edgeTypeMap = Array.isArray(safeProfile?.edge_type_map) ? safeProfile.edge_type_map : []
+  const instructions = typeof safeProfile?.custom_extraction_instructions === 'string'
+    ? safeProfile.custom_extraction_instructions.trim()
+    : ''
+  return {
+    hasProfile: Boolean(safeProfile),
+    entityTypeCount: entities.length,
+    edgeTypeCount: edges.length,
+    edgeTypeMapCount: edgeTypeMap.length,
+    hasInstructions: Boolean(instructions),
+    isEmpty: !safeProfile || (entities.length === 0 && edges.length === 0 && !instructions),
+  }
+}
+
+export async function copyExtractionProfileHash(
+  hash,
+  clipboard = globalThis.navigator?.clipboard,
+) {
+  const fullHash = typeof hash === 'string' ? hash.trim() : ''
+  if (!fullHash) throw new Error('缺少可复制的 SHA-256 哈希。')
+  if (!clipboard || typeof clipboard.writeText !== 'function') {
+    throw new Error('当前环境不支持剪贴板写入。')
+  }
+  await clipboard.writeText(fullHash)
+}
+
 export function isCurrentExtractionProfileRequest(scope, currentScope, requestId, activeRequestId) {
   return scope.trim() === currentScope.trim() && requestId === activeRequestId
 }

@@ -79,6 +79,8 @@ view. First use, loading, failure, empty results, and repeat searches keep the f
 page so a query can be revised and resubmitted without switching tabs; scope changes and session resets still clear
 prior results, and stale responses are ignored.
 
+**Graph extraction profiles.** The 抽取配置 tab defaults to a concise summary of saved entity/relationship counts, custom instructions, current version, pinned/locked state, and when the scope's configuration should be changed; the advanced JSON-array and instruction editor stays collapsed. SHA-256 digests render shortened on screen, while the keyboard-accessible copy control copies the full hash and shows visible success or failure feedback. Administrators keep version-creation controls only on unlocked scopes, read-only and locked scopes remain non-editable, and profile draft/version/pinning behavior is unchanged.
+
 **Graph and mobile controls.** Selecting a relation shows a readable 14px wrapping row below the canvas
 (`source → relation → target`) and highlights its edge without moving the graph or page. The 关联视图缩放 buttons
 have Chinese accessible names and visible focus, zoom around the selected entity, relation midpoint, or viewport
