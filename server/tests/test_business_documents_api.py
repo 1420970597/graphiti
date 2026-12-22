@@ -108,7 +108,10 @@ async def test_document_format_list_reflects_registered_extensions(client, monke
     response = await client.get('/api/v1/documents/formats')
 
     assert response.status_code == 200, response.text
-    assert response.json() == {'extensions': ['.custom', '.pdf']}
+    assert response.json() == {
+        'extensions': ['.custom', '.pdf'],
+        'max_file_bytes': documents_router_module.MAX_DOCUMENT_BYTES,
+    }
 
 
 @pytest.mark.asyncio
