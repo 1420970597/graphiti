@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -83,6 +84,11 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.provider_config import validate_queued_provider_config
+from graph_service.business.public_errors import (
+    public_cancellation_error,
+    public_job_error,
+    public_job_error_message,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
@@ -100,6 +106,7 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
+_SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 CANCEL_DRAIN_SECONDS = 10.0
 
 
@@ -667,10 +674,13 @@ class BusinessJobWorker:
                 }:
                     self._reconcile_terminal_jobs()
         logger.warning(
-            'business job %s failed on attempt %s with %s',
+            'business job %s (%s) failed on attempt %s: error_type=%s status=%s retryable=%s',
             job.job_id,
+            job.job_type,
             job.attempt,
-            type(error).__name__,
+            _bounded_error_type_name(error),
+            _error_status_code(error),
+            _is_retryable(error),
         )
 
     @staticmethod
@@ -1055,10 +1065,10 @@ class BusinessJobWorker:
         if job.job_type == 'dataset_generation':
             self._sync_task_failure(job, job)
         elif job.job_type == 'document_ingest':
-            error = _redact_credentials(
-                job.error or 'Document ingestion failed',
-                _configured_model_credentials(self.settings),
-            )
+            # Project a historical stored error the same way the public Job API
+            # does; an unverified pre-fix message must not become a new public
+            # document error through reconciliation.
+            error = public_job_error(job.error) or 'Document ingestion failed'
             self.document_store.reconcile_failed_ingestion(str(job.job_id), error=error)
 
     def _record_cancellation(self, job: Job) -> None:
@@ -1071,12 +1081,12 @@ class BusinessJobWorker:
                 task_id,
                 job_id=job.job_id,
                 task_status=TaskStatus.CANCELLED,
-                error=job.error or 'Cancelled by user',
+                error=public_cancellation_error(job.error, 'Cancelled by user'),
             )
         elif job.job_type == 'document_ingest':
             self.document_store.reconcile_cancelled_ingestion(
                 str(job.job_id),
-                error=job.error or INGESTION_CANCELLED_ERROR,
+                error=public_cancellation_error(job.error, INGESTION_CANCELLED_ERROR),
             )
 
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
@@ -1097,14 +1107,9 @@ class BusinessJobWorker:
         elif failed.status is JobStatus.FAILED:
             task_status = TaskStatus.FAILED
             progress = None
-            error = (
-                _redact_credentials(
-                    failed.error,
-                    _configured_model_credentials(self.settings),
-                )
-                if failed.error is not None
-                else None
-            )
+            # The stored value may predate the public catalog; only publish text
+            # the same projection accepts.
+            error = public_job_error(failed.error)
         else:
             return
         task_id = generation_task_id(job)
@@ -1144,18 +1149,30 @@ def _is_retryable(error: Exception) -> bool:
     return not isinstance(error, KeyError | TypeError)
 
 
+def _bounded_error_type_name(error: BaseException) -> str:
+    name = type(error).__name__
+    return name if _SAFE_ERROR_TYPE_NAME.fullmatch(name) else 'UnknownError'
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    status_code = getattr(error, 'status_code', None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code
+    response = getattr(error, 'response', None)
+    response_status = getattr(response, 'status_code', None)
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        return response_status
+    return None
+
+
 def _public_error(error: Exception, credentials: Iterable[str] = ()) -> str:
-    diagnostic = getattr(error, 'ingestion_diagnostic', None)
-    if isinstance(diagnostic, IngestionDiagnostic):
-        message = diagnostic.public_message()
-    elif isinstance(error, HTTPException) and isinstance(error.detail, str):
-        message = error.detail
-    elif isinstance(error, ValueError):
-        message = str(error)
-    elif isinstance(error, httpx.HTTPStatusError):
-        message = f'external provider returned HTTP {error.response.status_code}'
-    else:
-        message = 'Task failed while calling the configured graph or model service'
+    """Return only a fixed public message for a failed job.
+
+    A structured ingestion diagnostic and exact trusted business messages are
+    preserved. Any other exception is classified by type and status; its own
+    text is never copied into the Job API error field.
+    """
+    message = public_job_error_message(error)
     if is_generation_request_conflict_error(message):
         return message
     return _redact_credentials(message, credentials)[:1000]

@@ -25,6 +25,7 @@ from graph_service.business.jobs import (
     generation_task_id,
 )
 from graph_service.business.models import TaskStatus
+from graph_service.business.public_errors import public_cancellation_error, public_job_error
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.config import get_settings
@@ -228,7 +229,7 @@ async def cancel_job(
                         task_id,
                         job_id=cancelled.job_id,
                         task_status=TaskStatus.CANCELLED,
-                        error=cancelled.error or 'Cancelled by user',
+                        error=public_cancellation_error(cancelled.error, 'Cancelled by user'),
                     )
             if cancelled.job_type == 'document_ingest':
                 document_store.reconcile_cancelled_ingestion(
@@ -291,7 +292,9 @@ def job_response(job: Job, **overrides: Any) -> JobResponse:
         'status': job.status.value,
         'progress': job.progress,
         'stage': job.stage,
-        'error': job.error,
+        # The stored value may predate the public catalog; project it on every
+        # read instead of rewriting job history.
+        'error': public_job_error(job.error),
         'result': job.result,
         'cancellation_requested': job.cancellation_requested,
         'page_numbers': page_numbers if isinstance(page_numbers, list) else None,

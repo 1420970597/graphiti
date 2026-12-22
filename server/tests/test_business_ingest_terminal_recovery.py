@@ -20,6 +20,7 @@ from graph_service.business.document_store import (
     StoredDocument,
 )
 from graph_service.business.jobs import Job, JobCancelledError, JobStatus, SQLiteJobQueue
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -217,7 +218,7 @@ def test_failed_owner_reconciliation_redacts_credentials_and_is_idempotent(tmp_p
         stored = store.get(original.document_id)
         assert stored is not None
         assert stored.ingest_status == 'failed'
-        assert stored.ingest_error == 'provider failed with [redacted]'
+        assert stored.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
         assert SECRET not in stored.ingest_error
         assert stored.ingest_job_id is None
         assert stored.ingest_lease_token is None
@@ -228,7 +229,7 @@ def test_failed_owner_reconciliation_redacts_credentials_and_is_idempotent(tmp_p
         stored_after_replay = store.get(original.document_id)
         assert stored_after_replay is not None
         assert stored_after_replay.ingest_status == 'failed'
-        assert stored_after_replay.ingest_error == 'provider failed with [redacted]'
+        assert stored_after_replay.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
 
 
 @pytest.mark.asyncio
