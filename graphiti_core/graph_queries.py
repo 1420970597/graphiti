@@ -107,16 +107,35 @@ def get_fulltext_indices(provider: GraphProvider) -> list[LiteralString]:
     ]
 
 
-def get_nodes_query(name: str, query: str, provider: GraphProvider) -> str:
+def _neo4j_fulltext_query(call: str, index_limit: str | None) -> str:
+    """Append the optional index-level limit to a Neo4j fulltext procedure call.
+
+    ``index_limit`` is a Cypher expression (normally a parameter name). When it
+    is None the call is unbounded, which keeps every hit available to the
+    Cypher-level scope/search filters and deterministic ordering.
+    """
+    if index_limit is None:
+        return f'CALL {call})'
+    return f'CALL {call}, {{limit: {index_limit}}})'
+
+
+def get_nodes_query(
+    name: str,
+    query: str,
+    provider: GraphProvider,
+    index_limit: str | None = None,
+) -> str:
     if provider == GraphProvider.FALKORDB:
         label = NEO4J_TO_FALKORDB_MAPPING[name]
         return f"CALL db.idx.fulltext.queryNodes('{label}', {query})"
     if provider == GraphProvider.RELATE:
         return f'CALL db.index.fulltext.queryNodes("{name}", {query})\n'
     if provider == GraphProvider.NEO4J:
-        # Apply group/search filters and the final LIMIT after ordering in Cypher.
-        # An index-level limit would truncate tied hits before filtering/sorting.
-        return f'CALL db.index.fulltext.queryNodes("{name}", {query})'
+        # Group scope is already part of the Lucene query, but search filters
+        # (labels, dates, edge types, endpoints) and the deterministic ordering
+        # are applied after YIELD. An index-level limit can therefore truncate
+        # valid hits, so it is only used when the caller explicitly opts in.
+        return _neo4j_fulltext_query(f'db.index.fulltext.queryNodes("{name}", {query}', index_limit)
 
     return f'CALL db.index.fulltext.queryNodes("{name}", {query}, {{limit: $limit}})'
 
@@ -129,15 +148,21 @@ def get_vector_cosine_func_query(vec1, vec2, provider: GraphProvider) -> str:
     return f'vector.similarity.cosine({vec1}, {vec2})'
 
 
-def get_relationships_query(name: str, provider: GraphProvider) -> str:
+def get_relationships_query(
+    name: str,
+    provider: GraphProvider,
+    index_limit: str | None = None,
+) -> str:
     if provider == GraphProvider.FALKORDB:
         label = NEO4J_TO_FALKORDB_MAPPING[name]
         return f"CALL db.idx.fulltext.queryRelationships('{label}', $query)"
     if provider == GraphProvider.RELATE:
         return f'CALL db.index.fulltext.queryRelationships("{name}", $query)\n'
     if provider == GraphProvider.NEO4J:
-        # Apply group/search filters and the final LIMIT after ordering in Cypher.
-        # An index-level limit would truncate tied hits before filtering/sorting.
-        return f'CALL db.index.fulltext.queryRelationships("{name}", $query)'
+        # See get_nodes_query: the index-level limit is opt-in because filters
+        # and deterministic ordering run after the index yields hits.
+        return _neo4j_fulltext_query(
+            f'db.index.fulltext.queryRelationships("{name}", $query', index_limit
+        )
 
     return f'CALL db.index.fulltext.queryRelationships("{name}", $query, {{limit: $limit}})'

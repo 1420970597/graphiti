@@ -11,14 +11,15 @@ import json
 import math
 import zlib
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, get_args
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 
 
 class DatasetValidationError(ValueError):
@@ -345,6 +346,8 @@ def _validate_completion_reward(
 SOURCE_LOCATOR_KINDS = frozenset(
     {'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'}
 )
+# The reader accepts exactly the evidence kinds declared by EvidenceRef.kind.
+EVIDENCE_REFERENCE_KINDS = frozenset(get_args(EvidenceRef.model_fields['kind'].annotation))
 GENERATION_STAGE_SETS = (
     frozenset({'question', 'answer'}),
     frozenset({'question', 'think', 'answer'}),
@@ -369,9 +372,29 @@ def _valid_nonblank_string_list(value: Any) -> bool:
     return isinstance(value, tuple | list) and all(_is_nonblank(item) for item in value)
 
 
+def _valid_source_locator_part_fields(locator: Any) -> bool:
+    """Validate optional DOCX part descriptors with the SourceLocator contract."""
+
+    part_path = _locator_value(locator, 'part_path')
+    part_role = _locator_value(locator, 'part_role')
+    if part_path is None and part_role is None:
+        return True
+    if isinstance(locator, Mapping):
+        payload: Any = dict(locator)
+    elif isinstance(locator, BaseModel):
+        payload = locator.model_dump()
+    else:
+        return False
+    try:
+        SourceLocator.model_validate(payload)
+    except ValueError:
+        return False
+    return True
+
+
 def _valid_structural_locator(locator: Any) -> bool:
     kind = _locator_value(locator, 'kind')
-    if kind not in SOURCE_LOCATOR_KINDS:
+    if not isinstance(kind, str) or kind not in SOURCE_LOCATOR_KINDS:
         return False
     for start_field, end_field, minimum in (
         ('block_start', 'block_end', 0),
@@ -400,6 +423,8 @@ def _valid_structural_locator(locator: Any) -> bool:
         return False
     enrichment_model_ids = _locator_value(locator, 'enrichment_model_ids')
     if enrichment_model_ids is not None and not _valid_nonblank_string_list(enrichment_model_ids):
+        return False
+    if not _valid_source_locator_part_fields(locator):
         return False
     return (
         _locator_value(locator, 'block_start') is not None
@@ -444,8 +469,13 @@ def _has_evidence_provenance(
 def _validate_evidence_reference_payload(reference: Any, *, context: str) -> None:
     if not isinstance(reference, Mapping):
         raise DatasetValidationError(f'{context}: evidence reference must be an object')
-    if not _is_nonblank(reference.get('kind')) or not _is_nonblank(reference.get('source_id')):
-        raise DatasetValidationError(f'{context}: evidence reference requires kind and source_id')
+    kind = reference.get('kind')
+    if not _is_nonblank(kind) or kind not in EVIDENCE_REFERENCE_KINDS:
+        raise DatasetValidationError(
+            f'{context}: evidence reference kind must be one of {sorted(EVIDENCE_REFERENCE_KINDS)}'
+        )
+    if not _is_nonblank(reference.get('source_id')):
+        raise DatasetValidationError(f'{context}: evidence reference requires source_id')
     locators: Any = reference.get('source_locators')
     if locators is None:
         locators = []
@@ -509,7 +539,14 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
         )
 
 
-def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+def _validate_evidence_refs(evidence_refs: Any, *, context: str) -> None:
+    if not isinstance(evidence_refs, list) or not evidence_refs:
+        raise DatasetValidationError(f'{context} requires at least one evidence reference')
+    for reference in evidence_refs:
+        _validate_evidence_reference_payload(reference, context=context)
+
+
+def _validate_provenance_fields(payload: Any, *, context: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: provenance must be an object')
     for field in (
@@ -522,7 +559,36 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
     ):
         if not _is_nonblank(payload.get(field)):
             raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
-    stages_json = payload.get('generation_stages_json')
+    return payload
+
+
+def _validate_generation_stages(stages: Any, *, context: str) -> None:
+    if not isinstance(stages, Mapping):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages must encode an object'
+        )
+    if not _valid_generation_stage_names(stages):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages must include question and answer'
+        )
+    for stage in stages.values():
+        if (
+            not isinstance(stage, Mapping)
+            or not _is_nonblank(stage.get('model_id'))
+            or not _is_nonblank(stage.get('prompt_version'))
+        ):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stages require model_id and prompt_version'
+            )
+        if 'parameters' in stage and not isinstance(stage.get('parameters'), Mapping):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stage parameters must be an object'
+            )
+
+
+def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    stages_json = provenance.get('generation_stages_json')
     if not isinstance(stages_json, str):
         raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
     try:
@@ -543,23 +609,33 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
         raise DatasetValidationError(
             f'{context}: provenance generation_stages_json is not valid JSON'
         ) from exc
-    if not isinstance(stages, dict):
-        raise DatasetValidationError(
-            f'{context}: provenance generation_stages_json must encode an object'
-        )
-    if not _valid_generation_stage_names(stages):
-        raise DatasetValidationError(
-            f'{context}: provenance generation_stages must include question and answer'
-        )
-    for stage in stages.values():
-        if (
-            not isinstance(stage, Mapping)
-            or not _is_nonblank(stage.get('model_id'))
-            or not _is_nonblank(stage.get('prompt_version'))
-        ):
-            raise DatasetValidationError(
-                f'{context}: provenance generation stages require model_id and prompt_version'
-            )
+    _validate_generation_stages(stages, context=context)
+
+
+def _validate_jsonl_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    if 'generation_stages' not in provenance:
+        raise DatasetValidationError(f'{context}: provenance generation_stages is required')
+    _validate_generation_stages(provenance.get('generation_stages'), context=context)
+
+
+def _validate_jsonl_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    context: str,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    _validate_export_status(
+        metadata.get('status'),
+        require_approved=require_approved,
+        context=context,
+    )
+    _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
+    if not isinstance(metadata.get('include_think'), bool):
+        raise DatasetValidationError(f'{context}: metadata.include_think must be a boolean')
+    _validate_evidence_refs(metadata.get('evidence_refs'), context=context)
+    _validate_jsonl_provenance_mapping(metadata.get('provenance'), context=context)
 
 
 def _validate_export_status(value: Any, *, require_approved: bool, context: str) -> DatasetStatus:
@@ -667,20 +743,22 @@ def read_alpaca_jsonl(
     for index, record in enumerate(records, start=1):
         if not required <= record.keys():
             raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'Alpaca record {index} contains unexpected fields')
         if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
+        if not record['instruction'].strip():
+            raise DatasetValidationError(f'Alpaca record {index} instruction must not be empty')
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
         metadata = _require_schema_metadata(
             record, schema_version=SftAlpacaExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'Alpaca record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'Alpaca record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -691,8 +769,13 @@ def read_sharegpt_jsonl(
     """Read and validate ShareGPT single-turn JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='ShareGPT')
+    required = {'conversations', 'metadata'}
     seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
+        if not required <= record.keys():
+            raise DatasetValidationError(f'ShareGPT record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'ShareGPT record {index} contains unexpected fields')
         conversations = record.get('conversations')
         if not isinstance(conversations, list) or len(conversations) not in (2, 3):
             raise DatasetValidationError(
@@ -713,13 +796,11 @@ def read_sharegpt_jsonl(
         metadata = _require_schema_metadata(
             record, schema_version=SftShareGptExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'ShareGPT record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'ShareGPT record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -734,6 +815,8 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         context = f'DPO record {index}'
         if not required <= record.keys():
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
+        if set(record) - required - {'system'}:
+            raise DatasetValidationError(f'DPO record {index} contains unexpected fields')
         text_fields = required - {'metadata'}
         if any(
             not isinstance(record[field], str) or not record[field].strip() for field in text_fields
@@ -741,15 +824,20 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
             raise DatasetValidationError(
                 f'DPO record {index} text fields must be non-empty strings'
             )
+        system = record.get('system')
+        if system is not None and not isinstance(system, str):
+            raise DatasetValidationError(f'{context} system must be a string or null')
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
             record, schema_version=DpoExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'), require_approved=require_approved, context=context
+        _validate_jsonl_metadata(
+            metadata,
+            context=context,
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
-        _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
         chosen_id, rejected_id = _validate_dpo_review_metadata(metadata, context=context)
         rubric_payload = metadata.get('rubric')
         if not isinstance(rubric_payload, Mapping):
@@ -840,11 +928,7 @@ def _validate_grpo_row(
             expected_weights=normalized_weights,
             context=f'{context} completion {completion_id}',
         )
-    evidence_refs = row.get('evidence_refs')
-    if not isinstance(evidence_refs, list) or not evidence_refs:
-        raise DatasetValidationError(f'{context} requires at least one evidence reference')
-    for reference in evidence_refs:
-        _validate_evidence_reference_payload(reference, context=context)
+    _validate_evidence_refs(row.get('evidence_refs'), context=context)
     _validate_provenance_mapping(row.get('provenance'), context=context)
 
 
@@ -1262,7 +1346,11 @@ class SftAlpacaExporter:
         records = _checked_samples(samples, require_approved=require_approved)
         return [
             {
-                'instruction': sample.instruction or '请依据给定证据和场景信息生成规范回答。',
+                'instruction': (
+                    sample.instruction
+                    if sample.instruction.strip()
+                    else '请依据给定证据和场景信息生成规范回答。'
+                ),
                 'input': _join_input(sample),
                 'output': _render_output(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
@@ -1858,6 +1946,32 @@ def _reconstruct_llamafactory_v2_records(
     return reconstructed
 
 
+@dataclass(frozen=True, slots=True)
+class _LlamaFactoryRecords:
+    """Raw and canonical records from one bounded LLaMA-Factory ZIP read.
+
+    ``raw`` keeps the exact JSONL/JSON objects stored in the package, while
+    ``canonical`` holds the semantic records after v2 metadata validation. Legacy
+    packages have no metadata column, so both views are the same records.
+    """
+
+    raw: list[dict[str, Any]]
+    canonical: list[dict[str, Any]]
+    legacy: bool
+
+
+def _parse_llamafactory_zip_records(
+    content: bytes, *, format_name: str, dpo: bool
+) -> _LlamaFactoryRecords:
+    """Parse a LLaMA-Factory ZIP once and validate v2 records exactly once."""
+
+    records, legacy = _read_llamafactory_zip_documents(content, format_name=format_name, dpo=dpo)
+    if legacy:
+        return _LlamaFactoryRecords(raw=records, canonical=records, legacy=True)
+    canonical = _reconstruct_llamafactory_v2_records(records, format_name=format_name, dpo=dpo)
+    return _LlamaFactoryRecords(raw=records, canonical=canonical, legacy=False)
+
+
 def _read_llamafactory_zip_member(
     archive: ZipFile,
     entry: ZipInfo,
@@ -2019,20 +2133,24 @@ def _validate_llamafactory_records(
     return reader(jsonl, require_approved=require_approved)
 
 
+def _validate_llamafactory_dpo_system(records: list[dict[str, Any]]) -> None:
+    for index, record in enumerate(records, start=1):
+        if 'system' not in record or (
+            record['system'] is not None and not isinstance(record['system'], str)
+        ):
+            raise DatasetValidationError(
+                f'LLaMA-Factory DPO record {index} system must be a string or null'
+            )
+
+
 def read_llamafactory_sft_zip(
     content: bytes, *, require_approved: bool = True
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory SFT ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory SFT', dpo=False
-    )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory SFT', dpo=False
-        )
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory SFT', dpo=False)
     return _validate_llamafactory_records(
-        records, reader=read_alpaca_jsonl, require_approved=require_approved
+        records.canonical, reader=read_alpaca_jsonl, require_approved=require_approved
     )
 
 
@@ -2041,24 +2159,70 @@ def read_llamafactory_dpo_zip(
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory DPO ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory DPO', dpo=True
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory DPO', dpo=True)
+    validated = _validate_llamafactory_records(
+        records.canonical, reader=read_dpo_jsonl, require_approved=require_approved
     )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory DPO', dpo=True
+    _validate_llamafactory_dpo_system(validated)
+    return validated
+
+
+LLAMAFACTORY_TRAINER_PROJECTION_FORMATS = frozenset({'llamafactory_sft', 'llamafactory_dpo'})
+
+
+def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> bytes:
+    """Return an opt-in trainer-only copy of a canonical LLaMA-Factory ZIP export.
+
+    The source must first pass the same reader used by ``validate_export_content``.
+    The result keeps ``dataset_info.json`` and every training field value, and removes
+    only the non-training ``metadata_json`` column. It is not a canonical export:
+    ``read_llamafactory_*_zip`` still requires ``metadata_json`` for provenance and
+    approval validation, so this projection is loader-ready only and must never
+    replace the authoritative archive.
+
+    Removing ``metadata_json`` does not redact training text. Content that also
+    appears in the training fields remains, and the metadata column may itself
+    repeat training content.
+
+    The input is parsed exactly once and the projection reuses the canonical
+    reader's validated records and approval/provenance gates; only v2 packages
+    with ``data.jsonl`` can be projected.
+    """
+
+    if format_name == 'llamafactory_sft':
+        dpo = False
+        reader_format = 'LLaMA-Factory SFT'
+        reader = read_alpaca_jsonl
+        dataset_info = _llamafactory_sft_dataset_info(LLAMAFACTORY_DATA_FILE)
+    elif format_name == 'llamafactory_dpo':
+        dpo = True
+        reader_format = 'LLaMA-Factory DPO'
+        reader = read_dpo_jsonl
+        dataset_info = _llamafactory_dpo_dataset_info(LLAMAFACTORY_DATA_FILE)
+    else:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+
+    records = _parse_llamafactory_zip_records(content, format_name=reader_format, dpo=dpo)
+    if records.legacy:
+        raise DatasetValidationError(
+            f'{reader_format} trainer-only projection requires the canonical '
+            f'{LLAMAFACTORY_DATA_FILE} package; legacy {LLAMAFACTORY_LEGACY_DATA_FILE} '
+            'packages are not projected'
         )
     validated = _validate_llamafactory_records(
-        records, reader=read_dpo_jsonl, require_approved=require_approved
+        records.canonical, reader=reader, require_approved=True
     )
-    for index, record in enumerate(validated, start=1):
-        if 'system' not in record or (
-            record['system'] is not None and not isinstance(record['system'], str)
-        ):
-            raise DatasetValidationError(
-                f'LLaMA-Factory DPO record {index} system must be a string or null'
-            )
-    return validated
+    if dpo:
+        _validate_llamafactory_dpo_system(validated)
+    projected = [
+        {key: value for key, value in record.items() if key != 'metadata_json'}
+        for record in records.raw
+    ]
+    return _llamafactory_zip_bytes(
+        _llamafactory_jsonl_bytes(projected),
+        dataset_info,
+        format_name=f'{reader_format} trainer-only projection',
+    )
 
 
 def _join_input(sample: DatasetSample) -> str:

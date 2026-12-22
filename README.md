@@ -97,6 +97,15 @@ queue and worker.
   after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
   reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
   exports remain readable.
+  To produce a separate trainer-only copy without the unmapped `metadata_json` column, run
+  `docker compose -f docker-compose.dev.yml run --rm app-dev uv run python scripts/project_llamafactory_trainer.py /workspace/export/canonical-sft.zip --format llamafactory_sft --output /workspace/export/trainer-only-sft.zip`
+  (or `--format llamafactory_dpo`). The output path must be new: the copy is staged in a sibling temporary
+  file and published atomically without replacing an existing file, hardlink, or symlink, and a failure
+  leaves no partial output. Unpack it and point LLaMA-Factory at the extracted directory, for example
+  `dataset_dir: /workspace/export/trainer-only-sft` with `dataset: graphiti_sft` (or `graphiti_dpo`) in the
+  training config; `dataset_info.json` keeps its column mapping. Removing `metadata_json` does not redact
+  training text, and the canonical ZIP stays authoritative because the project readers still require
+  `metadata_json`.
   Exports revalidate schema, approval, evidence, reviews,
   dependencies, and source policy; archive downloads check manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. When generation produces no supported samples, the
@@ -317,6 +326,9 @@ persistent defaults:
 - `BUSINESS_GRAPH_INGESTION_STATE_PATH` left empty derives `/data/business.db.graphiti-ingestion.sqlite3` next to
   `/data/business.db` on the persistent `business_data` volume; if set, it must be a persistent SQLite path separate
   from `/data/business.db`.
+- `BUSINESS_SCENARIO_REVIEW_SEPARATION` (default `false`) enables four-eyes scenario template review in
+  `business-api`: the account that submitted a version cannot approve or reject it. Other authorized reviewers keep
+  the existing state machine, and publish, deactivate, copy, and task snapshot behavior is unchanged.
 - `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
   (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
   the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
@@ -736,6 +748,16 @@ Please see the [server README](server/README.md) for more information.
 In addition to the Neo4j and OpenAi-compatible credentials, Graphiti also has a few optional environment variables.
 If you are using one of our supported models, such as Anthropic or Voyage models, the necessary environment variables
 must be set.
+
+### Neo4j fulltext candidate limit
+
+`GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` optionally caps how many hits Neo4j's
+fulltext index returns per search before Graphiti applies search filters,
+ordering and the final limit. It is unset by default, which keeps exact recall.
+Use it to bound hot-term queries on large graphs, accepting that filtered-out
+top hits can hide valid lower-ranked results. See
+[docs/neo4j-fulltext-candidate-limit.md](docs/neo4j-fulltext-candidate-limit.md)
+for semantics, the Neo4j 5.26 analysis and the synthetic benchmark.
 
 ### Database Configuration
 

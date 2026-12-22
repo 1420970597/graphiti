@@ -7,8 +7,8 @@
 | 项 | 现状（仓库可复核） | 边界 |
 |---|---|---|
 | OpenUI React UI | [package.json](../frontend/package.json) 锁定 `@openuidev/react-ui@0.20.6`；[main.jsx](../frontend/src/main.jsx) 及各业务组件直接引用 Button、IconButton、Input、TextArea、Label、FormControl、Select、Table、Tabs、Tag、Callout 与 `styles/index.css` | 业务页控件与外观以此为准；不要另起按钮/表格/标签样式体系 |
-| OpenUI Headless | `@openuidev/react-headless@0.20.6` 已在 [package.json](../frontend/package.json) 与 lockfile 锁定；`frontend/src` 无直接 import | 属于锁定依赖，不等于页面已直接接入其 API |
-| OpenUI Lang | `@openuidev/react-lang@1.3.0` 用于 [openui-runtime.jsx](../frontend/src/openui-runtime.jsx) 的受限组件库；OpenUI Lang Renderer 未挂载到业务页（见[前端说明](../frontend/README.md)） | 当前生成流程是固定 React 表单，不新增 Lang 渲染依赖 |
+| OpenUI Headless | `@openuidev/react-headless@0.20.6` 由 [lockfile](../frontend/package-lock.json) 作为 `@openuidev/react-ui` 的 peer 解析安装；[package.json](../frontend/package.json) 与 `frontend/src` 均无直接声明或 import | 属于锁定 peer 依赖，不等于页面已直接接入其 API |
+| OpenUI Lang | `@openuidev/react-lang@1.3.0` 作为 `@openuidev/react-ui` 的 peer 在 [package.json](../frontend/package.json) 与 lockfile 中固定；业务页未直接 import，OpenUI Lang Renderer 未挂载到业务页（见[前端说明](../frontend/README.md)） | 当前生成流程是固定 React 表单，不新增 Lang 渲染依赖 |
 | Radix Dialog | `@radix-ui/react-dialog@1.3.4` 由 [main.jsx](../frontend/src/main.jsx) 的 `Modal` 统一封装，提供标题/描述与焦点管理 | 新对话框复用 `Modal`，不绕开封装另建弹层 |
 | Cytoscape | `cytoscape@3.35.1` 在 [GraphNeighborhood.jsx](../frontend/src/GraphNeighborhood.jsx) 内按需加载，仅用于关系网络画布 | 画布是辅助视图；关系列表与详情为可读、可聚焦的主路径，不把画布当作唯一操作入口 |
 | 来源与分块组件 | [GraphEvidenceSource.jsx](../frontend/src/GraphEvidenceSource.jsx) 统一来源元数据/定位/摘录与按需完整分块；[graph-review-evidence.js](../frontend/src/graph-review-evidence.js) 集中校验证据与分块响应；[ChunkPreviewSummary.jsx](../frontend/src/ChunkPreviewSummary.jsx) 展示分块长度摘要与异常筛选 | `1ef441c` 来源元数据由双书/浏览器核验覆盖；`43ba907` 摘要与异常筛选已纳入 `a114c25` 隔离只读预览核验（第 5 节）；`4070750` 集中校验仍仅前端单测覆盖，浏览器未点击完整分块 lookup |

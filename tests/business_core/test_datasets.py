@@ -1,10 +1,16 @@
 import copy
+import importlib.util
 import json
+import os
+import stat
+import subprocess
+import sys
 import warnings
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
@@ -27,6 +33,7 @@ from business_core.datasets import (
     Rubric,
     SftAlpacaExporter,
     SftShareGptExporter,
+    project_llamafactory_trainer_zip,
     read_alpaca_jsonl,
     read_dpo_jsonl,
     read_grpo_parquet,
@@ -469,6 +476,481 @@ def test_jsonl_readers_report_physical_line_numbers(
 def test_jsonl_readers_reject_invalid_utf8_with_dataset_error() -> None:
     with pytest.raises(DatasetValidationError, match='UTF-8'):
         read_alpaca_jsonl(b'\xff')
+
+
+def _mutate_metadata(record: dict[str, Any], mutate: Callable[[dict[str, Any]], None]) -> None:
+    mutate(record['metadata'])
+
+
+def _replace_generation_stages(metadata: dict[str, Any], value: Any) -> None:
+    metadata['provenance']['generation_stages'] = value
+
+
+def _move_generation_stages_to_json(metadata: dict[str, Any]) -> None:
+    provenance = metadata['provenance']
+    provenance['generation_stages_json'] = json.dumps(provenance.pop('generation_stages'))
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'make_record', 'reader'),
+    [
+        ('alpaca', lambda: SftAlpacaExporter.to_records([_sample()])[0], read_alpaca_jsonl),
+        (
+            'sharegpt',
+            lambda: SftShareGptExporter.to_records([_sample()])[0],
+            read_sharegpt_jsonl,
+        ),
+        ('dpo', lambda: DpoExporter.to_records([_dpo_sample()])[0], read_dpo_jsonl),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+@pytest.mark.parametrize(
+    ('mutate', 'match'),
+    [
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': []})
+            ),
+            'at least one evidence reference',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': ['not-an-object']})
+            ),
+            'evidence reference must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: metadata.update(
+                    {'evidence_refs': [{'kind': 'document_chunk', 'source_id': 'source'}]}
+                ),
+            ),
+            'must identify a document page or scenario field',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'provenance': None})
+            ),
+            'provenance must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('graph_version')
+            ),
+            'provenance graph_version must not be blank',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('generation_stages')
+            ),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(record, _move_generation_stages_to_json),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    '{"question": {"model_id": "m", "prompt_version": "p"}}',
+                ),
+            ),
+            'generation_stages must encode an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata, {'question': {'model_id': 'm', 'prompt_version': 'p'}}
+                ),
+            ),
+            'generation_stages must include question and answer',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    {
+                        'question': {'model_id': '', 'prompt_version': 'p'},
+                        'answer': {'model_id': 'm', 'prompt_version': 'p'},
+                    },
+                ),
+            ),
+            'generation stages require model_id and prompt_version',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'include_think': 1})
+            ),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: _mutate_metadata(record, lambda metadata: metadata.pop('include_think')),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: record.update({'unexpected': True}),
+            'unexpected fields',
+        ),
+    ],
+    ids=[
+        'empty-evidence',
+        'untyped-evidence',
+        'evidence-without-provenance',
+        'null-provenance',
+        'missing-provenance-field',
+        'missing-generation-stages',
+        'string-generation-stages',
+        'non-object-generation-stages',
+        'incomplete-generation-stages',
+        'blank-stage-model',
+        'non-boolean-include-think',
+        'missing-include-think',
+        'unexpected-record-field',
+    ],
+)
+def test_jsonl_readers_and_export_validation_reject_unverified_metadata(
+    format_name: str,
+    make_record: Callable[[], dict[str, Any]],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    mutate: Callable[[dict[str, Any]], None],
+    match: str,
+) -> None:
+    record = make_record()
+    mutate(record)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+    with pytest.raises(DatasetValidationError, match=match):
+        validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize('instruction', ['', '   ', '\t\n'])
+def test_alpaca_export_replaces_blank_instruction_and_reader_requires_nonblank(
+    instruction: str,
+) -> None:
+    sample = _sample(instruction=instruction)
+    record = SftAlpacaExporter.to_records([sample])[0]
+    assert record['instruction'] == '请依据给定证据和场景信息生成规范回答。'
+
+    content = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_alpaca_jsonl(content)[0]['instruction'] == record['instruction']
+
+    tampered = json.loads(content)
+    tampered['instruction'] = '   '
+    with pytest.raises(DatasetValidationError, match='instruction must not be empty'):
+        read_alpaca_jsonl(_jsonl(tampered))
+
+
+def test_sharegpt_reader_preserves_optional_system_turn() -> None:
+    sample = _sample(instruction='')
+    record = SftShareGptExporter.to_records([sample])[0]
+    assert [message['from'] for message in record['conversations']] == ['human', 'gpt']
+
+    content = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_sharegpt_jsonl(content) == [record]
+    validate_export_content('sharegpt', content)
+
+
+def test_dpo_reader_preserves_absent_system_and_validates_present_value() -> None:
+    content = DpoExporter.to_jsonl([_dpo_sample()]).encode('utf-8')
+
+    without_system = json.loads(content)
+    without_system.pop('system')
+    assert 'system' not in read_dpo_jsonl(_jsonl(without_system))[0]
+    validate_export_content('dpo', _jsonl(without_system))
+
+    null_system = json.loads(content)
+    null_system['system'] = None
+    assert read_dpo_jsonl(_jsonl(null_system))[0]['system'] is None
+
+    string_system = json.loads(content)
+    string_system['system'] = '系统说明'
+    assert read_dpo_jsonl(_jsonl(string_system))[0]['system'] == '系统说明'
+
+    for invalid_system in (1, [], {}):
+        invalid = json.loads(content)
+        invalid['system'] = invalid_system
+        with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+            read_dpo_jsonl(_jsonl(invalid))
+
+
+def test_llamafactory_dpo_zip_still_requires_the_system_column() -> None:
+    records = DpoExporter.to_records([_dpo_sample()])
+    records[0].pop('system')
+
+    with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+        read_llamafactory_dpo_zip(_llamafactory_v1_zip(records, dpo=True))
+
+
+def test_llamafactory_zip_entry_points_reject_unverified_metadata() -> None:
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_info = json.loads(sft_payloads['dataset_info.json'])
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])
+    sft_metadata = json.loads(sft_raw[0]['metadata_json'])
+    sft_metadata['evidence_refs'] = []
+    sft_raw[0]['metadata_json'] = json.dumps(
+        sft_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_sft = _llamafactory_v2_zip(sft_raw, sft_info)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        read_llamafactory_sft_zip(tampered_sft)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        validate_export_content('llamafactory_sft', tampered_sft)
+
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_info = json.loads(dpo_payloads['dataset_info.json'])
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])
+    dpo_metadata = json.loads(dpo_raw[0]['metadata_json'])
+    dpo_metadata['provenance'] = None
+    dpo_raw[0]['metadata_json'] = json.dumps(
+        dpo_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_dpo = _llamafactory_v2_zip(dpo_raw, dpo_info)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        read_llamafactory_dpo_zip(tampered_dpo)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        validate_export_content('llamafactory_dpo', tampered_dpo)
+
+    legacy_records = SftAlpacaExporter.to_records([_sample()])
+    legacy_records[0]['metadata']['include_think'] = 'yes'
+    legacy_zip = _llamafactory_v1_zip(legacy_records, dpo=False)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        read_llamafactory_sft_zip(legacy_zip)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        validate_export_content('llamafactory_sft', legacy_zip)
+
+
+def _docx_part_evidence() -> EvidenceRef:
+    return EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:docx-parts',
+        document_id='book',
+        source_locators=(
+            SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=2,
+                char_start=0,
+                char_end=12,
+                part_path='word/header1.xml',
+                part_role='header',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=3,
+                block_end=4,
+                part_path='word/footnotes.xml',
+                part_role='footnote',
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'export', 'reader', 'make_sample'),
+    [
+        (
+            'alpaca',
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'sharegpt',
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'dpo',
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda: _dpo_sample(evidence=[_docx_part_evidence()]),
+        ),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_accept_canonical_docx_part_locators(
+    format_name: str,
+    export: Callable[[list[DatasetSample]], str],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    make_sample: Callable[[], DatasetSample],
+) -> None:
+    content = export([make_sample()]).encode('utf-8')
+
+    records = reader(content)
+    locators = records[0]['metadata']['evidence_refs'][0]['source_locators']
+    assert [(locator['part_path'], locator['part_role']) for locator in locators] == [
+        ('word/header1.xml', 'header'),
+        ('word/footnotes.xml', 'footnote'),
+    ]
+    validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'part_role': None},
+        {'part_path': None},
+        {'part_role': 'footer'},
+        {'part_path': 'word/header.xml'},
+        {'part_role': 'body'},
+        {'part_role': 1},
+        {'part_path': 'x' * 201},
+    ],
+    ids=[
+        'path-without-role',
+        'role-without-path',
+        'role-path-mismatch',
+        'non-canonical-path',
+        'unsupported-role',
+        'non-string-role',
+        'overlong-path',
+    ],
+)
+def test_jsonl_readers_reject_inconsistent_docx_part_locators(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'kind': ['paragraph']},
+        {'kind': {'paragraph': True}},
+        {'kind': 1},
+        {'kind': None},
+        {'block_start': '1', 'block_end': 2},
+        {'block_start': True, 'block_end': 2},
+        {'page_start': True, 'page_end': 2},
+        {'char_start': 1.0, 'char_end': 2},
+        {'section_path': 'Chapter 1'},
+        {'table_index': '1'},
+        {'row_index': -1},
+        {'enrichment_model_ids': [1]},
+    ],
+    ids=[
+        'list-kind',
+        'object-kind',
+        'integer-kind',
+        'null-kind',
+        'string-block-start',
+        'boolean-block-start',
+        'boolean-page-start',
+        'float-char-start',
+        'string-section-path',
+        'string-table-index',
+        'negative-row-index',
+        'non-string-enrichment-model',
+    ],
+)
+def test_jsonl_readers_reject_locator_field_type_errors_as_dataset_errors(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['document_chunk', 'graph_node', 'graph_edge', 'episode', 'scenario_field'],
+)
+def test_jsonl_reader_accepts_every_evidence_kind_declared_by_the_contract(kind: str) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    exported = read_alpaca_jsonl(_jsonl(record))
+    assert exported[0]['metadata']['evidence_refs'][0]['kind'] == kind
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['made_up', 'DOCUMENT_CHUNK', ['document_chunk'], {'document_chunk': True}, 1, None],
+)
+def test_jsonl_reader_rejects_undeclared_evidence_kinds(kind: Any) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    with pytest.raises(DatasetValidationError, match='evidence reference kind must be one of'):
+        read_alpaca_jsonl(_jsonl(record))
+
+
+@pytest.mark.parametrize(
+    'parameters',
+    ['not-an-object', [], None, 1, True],
+    ids=['string', 'list', 'null', 'integer', 'boolean'],
+)
+def test_jsonl_reader_rejects_non_object_generation_stage_parameters(
+    parameters: Any,
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    record['metadata']['provenance']['generation_stages']['question']['parameters'] = parameters
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        validate_export_content('alpaca', content)
+
+
+def test_grpo_reader_rejects_non_object_generation_stage_parameters() -> None:
+    pytest.importorskip('pyarrow')
+    row = GrpoExporter.to_rows([_grpo_sample()])[0]
+    stages = json.loads(row['provenance']['generation_stages_json'])
+    stages['question']['parameters'] = 'not-an-object'
+    row['provenance']['generation_stages_json'] = json.dumps(stages)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_grpo_parquet(_parquet_with_rows([row]))
+
+
+def test_jsonl_reader_preserves_empty_and_parameterless_generation_stages() -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    provenance = record['metadata']['provenance']
+
+    provenance['generation_stages'] = {}
+    assert read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages'] == {}
+
+    provenance['generation_stages'] = {
+        'question': {'model_id': 'question-model', 'prompt_version': 'question.v1'},
+        'answer': {'model_id': 'answer-model', 'prompt_version': 'answer.v1'},
+    }
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert set(stages) == {'question', 'answer'}
+
+
+def test_jsonl_reader_accepts_arbitrary_json_generation_stage_parameter_values() -> None:
+    parameters = {
+        'nested': {'items': [1, None, True, '文字'], 'empty': {}},
+        'flag': False,
+        'count': 0,
+    }
+    record = SftAlpacaExporter.to_records([_with_provenance_parameters(_sample(), parameters)])[0]
+
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert stages['question']['parameters'] == parameters
 
 
 @pytest.mark.parametrize(
@@ -2945,6 +3427,368 @@ def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessi
         assert set(record) - mapped_dpo_columns == {'metadata_json'}
         assert isinstance(record['metadata_json'], str)
         assert isinstance(json.loads(record['metadata_json']), dict)
+
+
+def test_llamafactory_sft_prompt_and_dpo_sharegpt_system_mapping_is_explicit() -> None:
+    """The same sample instruction is an SFT prompt but a ShareGPT/DPO system turn."""
+
+    instruction = '统一指令。'
+    sample = _sample(instruction=instruction)
+    dpo_sample = _dpo_sample(instruction=instruction)
+
+    sft_record = SftAlpacaExporter.to_records([sample])[0]
+    assert sft_record['instruction'] == instruction
+    assert 'system' not in sft_record
+    raw_sft = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sample]))['data.jsonl']
+    )[0]
+    assert raw_sft['instruction'] == instruction
+    assert 'system' not in raw_sft
+
+    sharegpt = SftShareGptExporter.to_records([sample])[0]
+    assert sharegpt['conversations'][0] == {'from': 'system', 'value': instruction}
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    assert dpo_record['system'] == instruction
+    raw_dpo = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]))['data.jsonl']
+    )[0]
+    assert raw_dpo['system'] == instruction
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'format_name', 'dpo', 'training_fields'),
+    [
+        (
+            LlamaFactorySftExporter,
+            read_llamafactory_sft_zip,
+            'llamafactory_sft',
+            False,
+            ('instruction', 'input', 'output'),
+        ),
+        (
+            LlamaFactoryDpoExporter,
+            read_llamafactory_dpo_zip,
+            'llamafactory_dpo',
+            True,
+            ('prompt', 'chosen', 'rejected', 'system'),
+        ),
+    ],
+)
+def test_llamafactory_trainer_projection_removes_only_metadata_json(
+    exporter: Any,
+    reader: Callable[..., list[dict[str, Any]]],
+    format_name: str,
+    dpo: bool,
+    training_fields: tuple[str, ...],
+) -> None:
+    sample = _dpo_sample() if dpo else _sample()
+    canonical = exporter.to_zip_bytes([sample])
+    source_payloads = _llamafactory_payloads(canonical)
+    source_records = _llamafactory_jsonl_records(source_payloads['data.jsonl'])
+
+    projected = project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    assert projected == project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    projected_payloads = _llamafactory_payloads(projected)
+    assert projected_payloads['dataset_info.json'] == source_payloads['dataset_info.json']
+    projected_records = _llamafactory_jsonl_records(projected_payloads['data.jsonl'])
+    assert len(projected_records) == len(source_records)
+    for source, result in zip(source_records, projected_records, strict=True):
+        assert set(source) == set(training_fields) | {'metadata_json'}
+        assert result == {field: source[field] for field in training_fields}
+        assert all(isinstance(result[field], str) for field in training_fields)
+
+    assert canonical != projected
+    assert reader(canonical)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        reader(projected)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        project_llamafactory_trainer_zip(projected, format_name=format_name)
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_is_arrow_readable_without_metadata_column(
+    exporter: Any, format_name: str
+) -> None:
+    pa_json = pytest.importorskip('pyarrow.json')
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    projected = project_llamafactory_trainer_zip(
+        exporter.to_zip_bytes([sample]), format_name=format_name
+    )
+    table = pa_json.read_json(BytesIO(_llamafactory_payloads(projected)['data.jsonl']))
+    assert table.num_rows == 1
+    assert 'metadata_json' not in table.column_names
+
+
+def test_llamafactory_trainer_projection_requires_canonical_validation() -> None:
+    payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['status'] = 'draft'
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+    tampered = _llamafactory_v2_zip(records, info)
+    with pytest.raises(DatasetValidationError, match='must have approved status'):
+        project_llamafactory_trainer_zip(tampered, format_name='llamafactory_sft')
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'dpo'),
+    [('llamafactory_sft', False), ('llamafactory_dpo', True)],
+)
+def test_llamafactory_trainer_projection_rejects_legacy_packages(
+    format_name: str, dpo: bool
+) -> None:
+    records = (
+        DpoExporter.to_records([_dpo_sample()])
+        if dpo
+        else SftAlpacaExporter.to_records([_sample()])
+    )
+    legacy = _llamafactory_v1_zip(records, dpo=dpo)
+    assert read_llamafactory_dpo_zip(legacy) if dpo else read_llamafactory_sft_zip(legacy)
+    with pytest.raises(
+        DatasetValidationError,
+        match=r'legacy data\.json packages are not projected',
+    ):
+        project_llamafactory_trainer_zip(legacy, format_name=format_name)
+
+
+def test_llamafactory_trainer_projection_rejects_unknown_format() -> None:
+    with pytest.raises(DatasetValidationError, match='unsupported dataset export format'):
+        project_llamafactory_trainer_zip(
+            LlamaFactorySftExporter.to_zip_bytes([_sample()]),
+            format_name='llamafactory_unknown',
+        )
+
+
+def test_llamafactory_trainer_projection_reuses_archive_budgets(monkeypatch) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package member data\.jsonl '
+            r'exceeds the allowed size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', len(canonical) - 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package exceeds the allowed input size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+
+
+def test_llamafactory_trainer_projection_cli_writes_copy_without_replacing_input(
+    tmp_path: Path,
+) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(canonical)
+    destination = tmp_path / 'trainer-only.zip'
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / 'scripts' / 'project_llamafactory_trainer.py'
+    env = {
+        **os.environ,
+        'PYTHONPATH': os.pathsep.join(filter(None, [str(repo_root), os.environ.get('PYTHONPATH')])),
+    }
+    command = [
+        sys.executable,
+        str(script),
+        str(source),
+        '--format',
+        'llamafactory_sft',
+        '--output',
+        str(destination),
+    ]
+    completed = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert destination.read_bytes() == project_llamafactory_trainer_zip(
+        canonical, format_name='llamafactory_sft'
+    )
+    assert source.read_bytes() == canonical
+
+    existing = destination.read_bytes()
+    repeated = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert repeated.returncode == 2
+    assert 'output already exists' in repeated.stderr
+    assert destination.read_bytes() == existing
+
+    fifo = tmp_path / 'fifo.zip'
+    os.mkfifo(fifo)
+    fifo_output = tmp_path / 'fifo-output.zip'
+    nonregular = subprocess.run(
+        [
+            command[0],
+            command[1],
+            str(fifo),
+            '--format',
+            'llamafactory_sft',
+            '--output',
+            str(fifo_output),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert nonregular.returncode == 1
+    assert 'input must be a regular file' in nonregular.stderr
+    assert not fifo_output.exists()
+
+    refused = subprocess.run(
+        [*command[:-1], str(source)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in refused.stderr
+    assert source.read_bytes() == canonical
+
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    linked_refused = subprocess.run(
+        [*command[:-1], str(hardlink)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert linked_refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in linked_refused.stderr
+    assert source.read_bytes() == canonical
+
+
+def _load_projection_script():
+    path = Path(__file__).resolve().parents[2] / 'scripts' / 'project_llamafactory_trainer.py'
+    spec = importlib.util.spec_from_file_location('graphiti_llamafactory_projection', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_reads_zip_and_metadata_once(
+    monkeypatch, exporter: Any, format_name: str
+) -> None:
+    counts = {'zip_reads': 0, 'metadata_decodes': 0}
+    original_read = datasets_module._read_llamafactory_zip_documents
+    original_metadata = datasets_module._parse_llamafactory_metadata_json
+
+    def counting_read(*args: Any, **kwargs: Any) -> Any:
+        counts['zip_reads'] += 1
+        return original_read(*args, **kwargs)
+
+    def counting_metadata(*args: Any, **kwargs: Any) -> Any:
+        counts['metadata_decodes'] += 1
+        return original_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_module, '_read_llamafactory_zip_documents', counting_read)
+    monkeypatch.setattr(datasets_module, '_parse_llamafactory_metadata_json', counting_metadata)
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    project_llamafactory_trainer_zip(exporter.to_zip_bytes([sample]), format_name=format_name)
+    assert counts == {'zip_reads': 1, 'metadata_decodes': 1}
+
+
+def test_llamafactory_trainer_read_is_bounded_on_one_handle(monkeypatch, tmp_path: Path) -> None:
+    script = _load_projection_script()
+    source = tmp_path / 'source.zip'
+    source.write_bytes(b'12345')
+    monkeypatch.setattr(script, 'LLAMAFACTORY_MAX_INPUT_BYTES', 4)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+    class _UnderreportedStatus:
+        st_mode = stat.S_IFREG | 0o600
+        st_size = 0
+
+    monkeypatch.setattr(script.os, 'fstat', lambda descriptor: _UnderreportedStatus())
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+
+def test_llamafactory_trainer_publish_never_replaces_existing_destination(
+    tmp_path: Path,
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+    destination.write_bytes(b'authoritative')
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(destination, b'projected')
+    assert destination.read_bytes() == b'authoritative'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    target = tmp_path / 'target.zip'
+    target.write_bytes(b'target')
+    symlink = tmp_path / 'symlink.zip'
+    symlink.symlink_to(target)
+    dangling = tmp_path / 'dangling.zip'
+    dangling.symlink_to(tmp_path / 'missing.zip')
+    for linked in (symlink, dangling):
+        with pytest.raises(FileExistsError):
+            script._publish_exclusive(linked, b'projected')
+    assert symlink.is_symlink() and target.read_bytes() == b'target'
+    assert dangling.is_symlink() and not dangling.exists()
+
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(b'canonical')
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(hardlink, b'projected')
+    assert source.read_bytes() == b'canonical'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+
+def test_llamafactory_trainer_publish_cleans_staging_after_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+
+    def failing_fsync(descriptor: int) -> None:
+        raise OSError('injected staging failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'fsync', failing_fsync)
+        with pytest.raises(OSError, match='injected staging failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    def failing_link(source: object, target: object) -> None:
+        raise OSError('injected publication failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'link', failing_link)
+        with pytest.raises(OSError, match='injected publication failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
 
 
 def _llamafactory_budget_fixture(kind: str, legacy: bool) -> tuple:
