@@ -1,5 +1,36 @@
 const API_ROOT = '/api/v1'
 
+function formatValidationDetail(detail) {
+  if (!Array.isArray(detail) || detail.length === 0) return ''
+  const messages = []
+  for (const item of detail) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return ''
+    if (!Array.isArray(item.loc) || item.loc.length === 0) return ''
+    const validLocation = item.loc.every((part) => (
+      (typeof part === 'string' && part.trim() !== '')
+      || (typeof part === 'number' && Number.isInteger(part))
+    ))
+    if (!validLocation) return ''
+    if (typeof item.msg !== 'string' || item.msg.trim() === '') return ''
+    messages.push(`${item.loc.join('.')}: ${item.msg.trim()}`)
+  }
+  return messages.join('; ')
+}
+
+function formatApiError(payload, fallback) {
+  const detail = payload?.detail
+  if (typeof detail === 'string' && detail.trim() !== '') return detail
+  return formatValidationDetail(detail) || fallback
+}
+
+async function readErrorMessage(response, fallback) {
+  try {
+    return formatApiError(await response.json(), fallback)
+  } catch {
+    return fallback
+  }
+}
+
 async function request(path, options = {}) {
   const token = sessionStorage.getItem('graphitiBusinessToken')
   const response = await fetch(`${API_ROOT}${path}`, {
@@ -12,13 +43,7 @@ async function request(path, options = {}) {
   })
 
   if (!response.ok) {
-    let message = `请求失败 (${response.status})`
-    try {
-      const error = await response.json()
-      message = typeof error.detail === 'string' ? error.detail : message
-    } catch {
-      // Keep the HTTP status message when the response isn't JSON.
-    }
+    const message = await readErrorMessage(response, `请求失败 (${response.status})`)
     const requestError = new Error(message)
     requestError.status = response.status
     throw requestError
@@ -33,13 +58,7 @@ async function requestBlob(path) {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   })
   if (!response.ok) {
-    let message = `下载失败 (${response.status})`
-    try {
-      const error = await response.json()
-      if (typeof error.detail === 'string') message = error.detail
-    } catch {
-      // Keep the HTTP status message when the response isn't JSON.
-    }
+    const message = await readErrorMessage(response, `下载失败 (${response.status})`)
     throw new Error(message)
   }
   const disposition = response.headers.get('Content-Disposition') ?? ''
@@ -189,14 +208,7 @@ export const datasetsApi = {
       body: JSON.stringify(values),
     })
     if (!response.ok) {
-      let message = `导出失败 (${response.status})`
-      try {
-        const error = await response.json()
-        if (typeof error.detail === 'string') message = error.detail
-      } catch {
-        // Keep the HTTP status message when the response isn't JSON.
-      }
-      throw new Error(message)
+      throw new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
     }
     const disposition = response.headers.get('Content-Disposition') ?? ''
     const extension = values.format === 'grpo'
@@ -324,8 +336,7 @@ export const documentsApi = {
       })(),
     })
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.detail ?? `上传失败 (${response.status})`)
+      throw new Error(await readErrorMessage(response, `上传失败 (${response.status})`))
     }
     return response.json()
   },
