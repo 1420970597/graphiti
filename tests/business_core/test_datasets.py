@@ -471,6 +471,239 @@ def test_jsonl_readers_reject_invalid_utf8_with_dataset_error() -> None:
         read_alpaca_jsonl(b'\xff')
 
 
+def _mutate_metadata(record: dict[str, Any], mutate: Callable[[dict[str, Any]], None]) -> None:
+    mutate(record['metadata'])
+
+
+def _replace_generation_stages(metadata: dict[str, Any], value: Any) -> None:
+    metadata['provenance']['generation_stages'] = value
+
+
+def _move_generation_stages_to_json(metadata: dict[str, Any]) -> None:
+    provenance = metadata['provenance']
+    provenance['generation_stages_json'] = json.dumps(provenance.pop('generation_stages'))
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'make_record', 'reader'),
+    [
+        ('alpaca', lambda: SftAlpacaExporter.to_records([_sample()])[0], read_alpaca_jsonl),
+        (
+            'sharegpt',
+            lambda: SftShareGptExporter.to_records([_sample()])[0],
+            read_sharegpt_jsonl,
+        ),
+        ('dpo', lambda: DpoExporter.to_records([_dpo_sample()])[0], read_dpo_jsonl),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+@pytest.mark.parametrize(
+    ('mutate', 'match'),
+    [
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': []})
+            ),
+            'at least one evidence reference',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': ['not-an-object']})
+            ),
+            'evidence reference must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: metadata.update(
+                    {'evidence_refs': [{'kind': 'document_chunk', 'source_id': 'source'}]}
+                ),
+            ),
+            'must identify a document page or scenario field',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'provenance': None})
+            ),
+            'provenance must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('graph_version')
+            ),
+            'provenance graph_version must not be blank',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('generation_stages')
+            ),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(record, _move_generation_stages_to_json),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    '{"question": {"model_id": "m", "prompt_version": "p"}}',
+                ),
+            ),
+            'generation_stages must encode an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata, {'question': {'model_id': 'm', 'prompt_version': 'p'}}
+                ),
+            ),
+            'generation_stages must include question and answer',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    {
+                        'question': {'model_id': '', 'prompt_version': 'p'},
+                        'answer': {'model_id': 'm', 'prompt_version': 'p'},
+                    },
+                ),
+            ),
+            'generation stages require model_id and prompt_version',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'include_think': 1})
+            ),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: _mutate_metadata(record, lambda metadata: metadata.pop('include_think')),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: record.update({'unexpected': True}),
+            'unexpected fields',
+        ),
+    ],
+    ids=[
+        'empty-evidence',
+        'untyped-evidence',
+        'evidence-without-provenance',
+        'null-provenance',
+        'missing-provenance-field',
+        'missing-generation-stages',
+        'string-generation-stages',
+        'non-object-generation-stages',
+        'incomplete-generation-stages',
+        'blank-stage-model',
+        'non-boolean-include-think',
+        'missing-include-think',
+        'unexpected-record-field',
+    ],
+)
+def test_jsonl_readers_and_export_validation_reject_unverified_metadata(
+    format_name: str,
+    make_record: Callable[[], dict[str, Any]],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    mutate: Callable[[dict[str, Any]], None],
+    match: str,
+) -> None:
+    record = make_record()
+    mutate(record)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+    with pytest.raises(DatasetValidationError, match=match):
+        validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize('instruction', ['', '   ', '\t\n'])
+def test_alpaca_export_replaces_blank_instruction_and_reader_requires_nonblank(
+    instruction: str,
+) -> None:
+    sample = _sample(instruction=instruction)
+    record = SftAlpacaExporter.to_records([sample])[0]
+    assert record['instruction'] == '请依据给定证据和场景信息生成规范回答。'
+
+    content = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_alpaca_jsonl(content)[0]['instruction'] == record['instruction']
+
+    tampered = json.loads(content)
+    tampered['instruction'] = '   '
+    with pytest.raises(DatasetValidationError, match='instruction must not be empty'):
+        read_alpaca_jsonl(_jsonl(tampered))
+
+
+def test_sharegpt_reader_preserves_optional_system_turn() -> None:
+    sample = _sample(instruction='')
+    record = SftShareGptExporter.to_records([sample])[0]
+    assert [message['from'] for message in record['conversations']] == ['human', 'gpt']
+
+    content = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_sharegpt_jsonl(content) == [record]
+    validate_export_content('sharegpt', content)
+
+
+def test_dpo_reader_requires_system_key_and_string_or_null_value() -> None:
+    content = DpoExporter.to_jsonl([_dpo_sample()]).encode('utf-8')
+
+    without_system = json.loads(content)
+    without_system.pop('system')
+    with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+        read_dpo_jsonl(_jsonl(without_system))
+
+    invalid_system = json.loads(content)
+    invalid_system['system'] = 1
+    with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+        read_dpo_jsonl(_jsonl(invalid_system))
+
+
+def test_llamafactory_zip_entry_points_reject_unverified_metadata() -> None:
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_info = json.loads(sft_payloads['dataset_info.json'])
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])
+    sft_metadata = json.loads(sft_raw[0]['metadata_json'])
+    sft_metadata['evidence_refs'] = []
+    sft_raw[0]['metadata_json'] = json.dumps(
+        sft_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_sft = _llamafactory_v2_zip(sft_raw, sft_info)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        read_llamafactory_sft_zip(tampered_sft)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        validate_export_content('llamafactory_sft', tampered_sft)
+
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_info = json.loads(dpo_payloads['dataset_info.json'])
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])
+    dpo_metadata = json.loads(dpo_raw[0]['metadata_json'])
+    dpo_metadata['provenance'] = None
+    dpo_raw[0]['metadata_json'] = json.dumps(
+        dpo_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_dpo = _llamafactory_v2_zip(dpo_raw, dpo_info)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        read_llamafactory_dpo_zip(tampered_dpo)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        validate_export_content('llamafactory_dpo', tampered_dpo)
+
+    legacy_records = SftAlpacaExporter.to_records([_sample()])
+    legacy_records[0]['metadata']['include_think'] = 'yes'
+    legacy_zip = _llamafactory_v1_zip(legacy_records, dpo=False)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        read_llamafactory_sft_zip(legacy_zip)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        validate_export_content('llamafactory_sft', legacy_zip)
+
+
 @pytest.mark.parametrize(
     'export',
     [
