@@ -1,6 +1,8 @@
 import copy
+import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import warnings
@@ -3614,6 +3616,38 @@ def test_llamafactory_trainer_projection_cli_writes_copy_without_replacing_input
     )
     assert source.read_bytes() == canonical
 
+    existing = destination.read_bytes()
+    repeated = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert repeated.returncode == 2
+    assert 'output already exists' in repeated.stderr
+    assert destination.read_bytes() == existing
+
+    fifo = tmp_path / 'fifo.zip'
+    os.mkfifo(fifo)
+    fifo_output = tmp_path / 'fifo-output.zip'
+    nonregular = subprocess.run(
+        [
+            command[0],
+            command[1],
+            str(fifo),
+            '--format',
+            'llamafactory_sft',
+            '--output',
+            str(fifo_output),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert nonregular.returncode == 1
+    assert 'input must be a regular file' in nonregular.stderr
+    assert not fifo_output.exists()
+
     refused = subprocess.run(
         [*command[:-1], str(source)],
         cwd=repo_root,
@@ -3639,6 +3673,122 @@ def test_llamafactory_trainer_projection_cli_writes_copy_without_replacing_input
     assert linked_refused.returncode == 2
     assert 'must not replace the canonical input artifact' in linked_refused.stderr
     assert source.read_bytes() == canonical
+
+
+def _load_projection_script():
+    path = Path(__file__).resolve().parents[2] / 'scripts' / 'project_llamafactory_trainer.py'
+    spec = importlib.util.spec_from_file_location('graphiti_llamafactory_projection', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_reads_zip_and_metadata_once(
+    monkeypatch, exporter: Any, format_name: str
+) -> None:
+    counts = {'zip_reads': 0, 'metadata_decodes': 0}
+    original_read = datasets_module._read_llamafactory_zip_documents
+    original_metadata = datasets_module._parse_llamafactory_metadata_json
+
+    def counting_read(*args: Any, **kwargs: Any) -> Any:
+        counts['zip_reads'] += 1
+        return original_read(*args, **kwargs)
+
+    def counting_metadata(*args: Any, **kwargs: Any) -> Any:
+        counts['metadata_decodes'] += 1
+        return original_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_module, '_read_llamafactory_zip_documents', counting_read)
+    monkeypatch.setattr(datasets_module, '_parse_llamafactory_metadata_json', counting_metadata)
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    project_llamafactory_trainer_zip(exporter.to_zip_bytes([sample]), format_name=format_name)
+    assert counts == {'zip_reads': 1, 'metadata_decodes': 1}
+
+
+def test_llamafactory_trainer_read_is_bounded_on_one_handle(monkeypatch, tmp_path: Path) -> None:
+    script = _load_projection_script()
+    source = tmp_path / 'source.zip'
+    source.write_bytes(b'12345')
+    monkeypatch.setattr(script, 'LLAMAFACTORY_MAX_INPUT_BYTES', 4)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+    class _UnderreportedStatus:
+        st_mode = stat.S_IFREG | 0o600
+        st_size = 0
+
+    monkeypatch.setattr(script.os, 'fstat', lambda descriptor: _UnderreportedStatus())
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+
+def test_llamafactory_trainer_publish_never_replaces_existing_destination(
+    tmp_path: Path,
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+    destination.write_bytes(b'authoritative')
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(destination, b'projected')
+    assert destination.read_bytes() == b'authoritative'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    target = tmp_path / 'target.zip'
+    target.write_bytes(b'target')
+    symlink = tmp_path / 'symlink.zip'
+    symlink.symlink_to(target)
+    dangling = tmp_path / 'dangling.zip'
+    dangling.symlink_to(tmp_path / 'missing.zip')
+    for linked in (symlink, dangling):
+        with pytest.raises(FileExistsError):
+            script._publish_exclusive(linked, b'projected')
+    assert symlink.is_symlink() and target.read_bytes() == b'target'
+    assert dangling.is_symlink() and not dangling.exists()
+
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(b'canonical')
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(hardlink, b'projected')
+    assert source.read_bytes() == b'canonical'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+
+def test_llamafactory_trainer_publish_cleans_staging_after_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+
+    def failing_fsync(descriptor: int) -> None:
+        raise OSError('injected staging failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'fsync', failing_fsync)
+        with pytest.raises(OSError, match='injected staging failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    def failing_link(source: object, target: object) -> None:
+        raise OSError('injected publication failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'link', failing_link)
+        with pytest.raises(OSError, match='injected publication failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
 
 
 def _llamafactory_budget_fixture(kind: str, legacy: bool) -> tuple:

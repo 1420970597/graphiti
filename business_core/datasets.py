@@ -11,6 +11,7 @@ import json
 import math
 import zlib
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
 from typing import Any, Literal, TypeGuard, get_args
@@ -1945,6 +1946,32 @@ def _reconstruct_llamafactory_v2_records(
     return reconstructed
 
 
+@dataclass(frozen=True, slots=True)
+class _LlamaFactoryRecords:
+    """Raw and canonical records from one bounded LLaMA-Factory ZIP read.
+
+    ``raw`` keeps the exact JSONL/JSON objects stored in the package, while
+    ``canonical`` holds the semantic records after v2 metadata validation. Legacy
+    packages have no metadata column, so both views are the same records.
+    """
+
+    raw: list[dict[str, Any]]
+    canonical: list[dict[str, Any]]
+    legacy: bool
+
+
+def _parse_llamafactory_zip_records(
+    content: bytes, *, format_name: str, dpo: bool
+) -> _LlamaFactoryRecords:
+    """Parse a LLaMA-Factory ZIP once and validate v2 records exactly once."""
+
+    records, legacy = _read_llamafactory_zip_documents(content, format_name=format_name, dpo=dpo)
+    if legacy:
+        return _LlamaFactoryRecords(raw=records, canonical=records, legacy=True)
+    canonical = _reconstruct_llamafactory_v2_records(records, format_name=format_name, dpo=dpo)
+    return _LlamaFactoryRecords(raw=records, canonical=canonical, legacy=False)
+
+
 def _read_llamafactory_zip_member(
     archive: ZipFile,
     entry: ZipInfo,
@@ -2106,20 +2133,24 @@ def _validate_llamafactory_records(
     return reader(jsonl, require_approved=require_approved)
 
 
+def _validate_llamafactory_dpo_system(records: list[dict[str, Any]]) -> None:
+    for index, record in enumerate(records, start=1):
+        if 'system' not in record or (
+            record['system'] is not None and not isinstance(record['system'], str)
+        ):
+            raise DatasetValidationError(
+                f'LLaMA-Factory DPO record {index} system must be a string or null'
+            )
+
+
 def read_llamafactory_sft_zip(
     content: bytes, *, require_approved: bool = True
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory SFT ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory SFT', dpo=False
-    )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory SFT', dpo=False
-        )
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory SFT', dpo=False)
     return _validate_llamafactory_records(
-        records, reader=read_alpaca_jsonl, require_approved=require_approved
+        records.canonical, reader=read_alpaca_jsonl, require_approved=require_approved
     )
 
 
@@ -2128,23 +2159,11 @@ def read_llamafactory_dpo_zip(
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory DPO ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory DPO', dpo=True
-    )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory DPO', dpo=True
-        )
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory DPO', dpo=True)
     validated = _validate_llamafactory_records(
-        records, reader=read_dpo_jsonl, require_approved=require_approved
+        records.canonical, reader=read_dpo_jsonl, require_approved=require_approved
     )
-    for index, record in enumerate(validated, start=1):
-        if 'system' not in record or (
-            record['system'] is not None and not isinstance(record['system'], str)
-        ):
-            raise DatasetValidationError(
-                f'LLaMA-Factory DPO record {index} system must be a string or null'
-            )
+    _validate_llamafactory_dpo_system(validated)
     return validated
 
 
@@ -2164,31 +2183,40 @@ def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> byt
     Removing ``metadata_json`` does not redact training text. Content that also
     appears in the training fields remains, and the metadata column may itself
     repeat training content.
+
+    The input is parsed exactly once and the projection reuses the canonical
+    reader's validated records and approval/provenance gates; only v2 packages
+    with ``data.jsonl`` can be projected.
     """
 
     if format_name == 'llamafactory_sft':
         dpo = False
         reader_format = 'LLaMA-Factory SFT'
+        reader = read_alpaca_jsonl
         dataset_info = _llamafactory_sft_dataset_info(LLAMAFACTORY_DATA_FILE)
     elif format_name == 'llamafactory_dpo':
         dpo = True
         reader_format = 'LLaMA-Factory DPO'
+        reader = read_dpo_jsonl
         dataset_info = _llamafactory_dpo_dataset_info(LLAMAFACTORY_DATA_FILE)
     else:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
 
-    validate_export_content(format_name, content)
-    records, legacy = _read_llamafactory_zip_documents(content, format_name=reader_format, dpo=dpo)
-    if legacy:
+    records = _parse_llamafactory_zip_records(content, format_name=reader_format, dpo=dpo)
+    if records.legacy:
         raise DatasetValidationError(
             f'{reader_format} trainer-only projection requires the canonical '
             f'{LLAMAFACTORY_DATA_FILE} package; legacy {LLAMAFACTORY_LEGACY_DATA_FILE} '
             'packages are not projected'
         )
-    _reconstruct_llamafactory_v2_records(records, format_name=reader_format, dpo=dpo)
+    validated = _validate_llamafactory_records(
+        records.canonical, reader=reader, require_approved=True
+    )
+    if dpo:
+        _validate_llamafactory_dpo_system(validated)
     projected = [
         {key: value for key, value in record.items() if key != 'metadata_json'}
-        for record in records
+        for record in records.raw
     ]
     return _llamafactory_zip_bytes(
         _llamafactory_jsonl_bytes(projected),
