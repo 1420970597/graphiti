@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
 from typing import Any, Literal, TypeGuard
-from zipfile import ZIP_DEFLATED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -1372,6 +1373,24 @@ LLAMAFACTORY_LEGACY_DATA_FILE = 'data.json'
 LLAMAFACTORY_DATASET_INFO_FILE = 'dataset_info.json'
 LLAMAFACTORY_SFT_DATASET_NAME = 'graphiti_sft'
 LLAMAFACTORY_DPO_DATASET_NAME = 'graphiti_dpo'
+# Resource bounds for both legacy and v2 LLaMA-Factory packages. dataset_info.json is
+# metadata-only and gets a smaller cap than training data. Only STORED and DEFLATED
+# members are accepted because bounded streaming is portable across supported Python
+# versions; project writers emit DEFLATED. Declared sizes and compression methods are
+# checked before member decompression, then size limits are enforced again while
+# streaming chunks through ZipExtFile so CRC-32 validation still runs. These bounds
+# apply to member reads after ZipFile parses the container metadata, which is itself
+# capped by the input bound. The input cap leaves headroom for ZIP overhead so valid
+# writer output within expanded caps stays readable. No compression-ratio cap is
+# applied: valid repetitive content remains readable.
+LLAMAFACTORY_MAX_INPUT_BYTES = 128 * 1024 * 1024
+LLAMAFACTORY_MAX_DATASET_INFO_BYTES = 1 * 1024 * 1024
+LLAMAFACTORY_MAX_DATA_BYTES = 64 * 1024 * 1024
+LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES = (
+    LLAMAFACTORY_MAX_DATA_BYTES + LLAMAFACTORY_MAX_DATASET_INFO_BYTES
+)
+LLAMAFACTORY_READ_CHUNK_BYTES = 64 * 1024
+LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS = frozenset({ZIP_STORED, ZIP_DEFLATED})
 
 
 def _llamafactory_sft_dataset_info(data_file: str) -> dict[str, Any]:
@@ -1421,14 +1440,28 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
     return result
 
 
-def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
+def _llamafactory_zip_bytes(
+    data: bytes, dataset_info: dict[str, Any], *, format_name: str = 'LLaMA-Factory'
+) -> bytes:
     """Build a deterministic LLaMA-Factory ZIP package containing JSON documents."""
 
+    info_bytes = json.dumps(dataset_info, ensure_ascii=False, sort_keys=True, indent=2).encode(
+        'utf-8'
+    )
+    if len(data) > LLAMAFACTORY_MAX_DATA_BYTES:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} exceeds the allowed size'
+        )
+    if len(info_bytes) > LLAMAFACTORY_MAX_DATASET_INFO_BYTES:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {LLAMAFACTORY_DATASET_INFO_FILE} '
+            'exceeds the allowed size'
+        )
+    if len(data) + len(info_bytes) > LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package expands beyond the allowed size')
     files = {
         LLAMAFACTORY_DATA_FILE: data,
-        LLAMAFACTORY_DATASET_INFO_FILE: json.dumps(
-            dataset_info, ensure_ascii=False, sort_keys=True, indent=2
-        ).encode('utf-8'),
+        LLAMAFACTORY_DATASET_INFO_FILE: info_bytes,
     }
     buffer = BytesIO()
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
@@ -1437,7 +1470,10 @@ def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
             entry_info.compress_type = ZIP_DEFLATED
             entry_info.external_attr = 0o644 << 16
             archive.writestr(entry_info, files[name])
-    return buffer.getvalue()
+    content = buffer.getvalue()
+    if len(content) > LLAMAFACTORY_MAX_INPUT_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package exceeds the allowed input size')
+    return content
 
 
 class LlamaFactorySftExporter:
@@ -1464,6 +1500,7 @@ class LlamaFactorySftExporter:
         return _llamafactory_zip_bytes(
             _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=False)),
             cls.dataset_info(),
+            format_name='LLaMA-Factory SFT',
         )
 
 
@@ -1491,6 +1528,7 @@ class LlamaFactoryDpoExporter:
         return _llamafactory_zip_bytes(
             _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=True)),
             cls.dataset_info(),
+            format_name='LLaMA-Factory DPO',
         )
 
 
@@ -1616,11 +1654,49 @@ def _reconstruct_llamafactory_v2_records(
     return reconstructed
 
 
+def _read_llamafactory_zip_member(
+    archive: ZipFile,
+    entry: ZipInfo,
+    *,
+    format_name: str,
+    max_bytes: int,
+) -> bytes:
+    if entry.file_size > max_bytes:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {entry.filename} exceeds the allowed size'
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(entry, 'r') as stream:
+        while True:
+            chunk = stream.read(LLAMAFACTORY_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {entry.filename} '
+                    'expands beyond the allowed size'
+                )
+            if total > entry.file_size:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {entry.filename} exceeds its declared size'
+                )
+            chunks.append(chunk)
+    if total != entry.file_size:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {entry.filename} is smaller than its declared size'
+        )
+    return b''.join(chunks)
+
+
 def _read_llamafactory_zip_documents(
     content: bytes, *, format_name: str, dpo: bool
 ) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(content, bytes) or not content:
         raise DatasetValidationError(f'{format_name} export must contain a ZIP package')
+    if len(content) > LLAMAFACTORY_MAX_INPUT_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package exceeds the allowed input size')
     expected_names_message = (
         f'{format_name} ZIP package must contain exactly '
         f'{LLAMAFACTORY_DATA_FILE} and {LLAMAFACTORY_DATASET_INFO_FILE} '
@@ -1628,7 +1704,8 @@ def _read_llamafactory_zip_documents(
     )
     try:
         with ZipFile(BytesIO(content)) as archive:
-            names = archive.namelist()
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
             if len(names) != 2 or LLAMAFACTORY_DATASET_INFO_FILE not in names:
                 raise DatasetValidationError(expected_names_message)
             data_names = [name for name in names if name != LLAMAFACTORY_DATASET_INFO_FILE]
@@ -1637,17 +1714,56 @@ def _read_llamafactory_zip_documents(
                 LLAMAFACTORY_LEGACY_DATA_FILE,
             ):
                 raise DatasetValidationError(expected_names_message)
-            for entry in archive.infolist():
+            for entry in entries:
                 if entry.is_dir() or entry.flag_bits & 0x1:
                     raise DatasetValidationError(
                         f'{format_name} ZIP package contains an unsupported entry'
                     )
+                if entry.compress_type not in LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS:
+                    raise DatasetValidationError(
+                        f'{format_name} ZIP package member {entry.filename} uses an unsupported '
+                        'compression method'
+                    )
             data_name = data_names[0]
-            info_bytes = archive.read(LLAMAFACTORY_DATASET_INFO_FILE)
-            data_bytes = archive.read(data_name)
+            entries_by_name = {entry.filename: entry for entry in entries}
+            info_entry = entries_by_name[LLAMAFACTORY_DATASET_INFO_FILE]
+            data_entry = entries_by_name[data_name]
+            if info_entry.file_size > LLAMAFACTORY_MAX_DATASET_INFO_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {LLAMAFACTORY_DATASET_INFO_FILE} '
+                    'exceeds the allowed size'
+                )
+            if data_entry.file_size > LLAMAFACTORY_MAX_DATA_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {data_name} exceeds the allowed size'
+                )
+            if sum(entry.file_size for entry in entries) > LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package expands beyond the allowed size'
+                )
+            info_bytes = _read_llamafactory_zip_member(
+                archive,
+                info_entry,
+                format_name=format_name,
+                max_bytes=LLAMAFACTORY_MAX_DATASET_INFO_BYTES,
+            )
+            data_bytes = _read_llamafactory_zip_member(
+                archive,
+                data_entry,
+                format_name=format_name,
+                max_bytes=LLAMAFACTORY_MAX_DATA_BYTES,
+            )
     except DatasetValidationError:
         raise
-    except (BadZipFile, LargeZipFile, NotImplementedError, OSError, RuntimeError) as exc:
+    except (
+        BadZipFile,
+        LargeZipFile,
+        NotImplementedError,
+        OSError,
+        RuntimeError,
+        EOFError,
+        zlib.error,
+    ) as exc:
         raise DatasetValidationError(f'{format_name} export is not a readable ZIP package') from exc
 
     dataset_info = _parse_llamafactory_json_document(
