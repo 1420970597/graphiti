@@ -1,6 +1,7 @@
 import copy
 import json
 import warnings
+import zipfile
 from collections.abc import Callable
 from io import BytesIO
 from typing import Any
@@ -8,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
+import business_core.datasets as datasets_module
 from business_core.datasets import (
     CandidateCompletion,
     DatasetSample,
@@ -2361,3 +2363,355 @@ def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessi
         assert set(record) - mapped_dpo_columns == {'metadata_json'}
         assert isinstance(record['metadata_json'], str)
         assert isinstance(json.loads(record['metadata_json']), dict)
+
+
+def _llamafactory_budget_fixture(kind: str, legacy: bool) -> tuple:
+    if kind == 'sft':
+        sample = _sample()
+        expected = SftAlpacaExporter.to_records([sample])
+        reader = read_llamafactory_sft_zip
+        format_name = 'LLaMA-Factory SFT'
+        data_name = 'data.json' if legacy else 'data.jsonl'
+        zip_bytes = (
+            _llamafactory_v1_zip(expected, dpo=False)
+            if legacy
+            else LlamaFactorySftExporter.to_zip_bytes([sample])
+        )
+    else:
+        sample = _dpo_sample()
+        expected = DpoExporter.to_records([sample])
+        reader = read_llamafactory_dpo_zip
+        format_name = 'LLaMA-Factory DPO'
+        data_name = 'data.json' if legacy else 'data.jsonl'
+        zip_bytes = (
+            _llamafactory_v1_zip(expected, dpo=True)
+            if legacy
+            else LlamaFactoryDpoExporter.to_zip_bytes([sample])
+        )
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        sizes = {entry.filename: entry.file_size for entry in archive.infolist()}
+    return (
+        reader,
+        format_name,
+        data_name,
+        zip_bytes,
+        expected,
+        sizes[data_name],
+        sizes['dataset_info.json'],
+    )
+
+
+def _set_llamafactory_budgets(
+    monkeypatch,
+    *,
+    input_bytes: int,
+    data_bytes: int,
+    info_bytes: int,
+    total_bytes: int,
+) -> None:
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', input_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATASET_INFO_BYTES', info_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES', total_bytes)
+
+
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_enforce_input_member_and_total_budget_edges(
+    monkeypatch, kind: str, legacy: bool
+) -> None:
+    reader, format_name, data_name, zip_bytes, expected, data_size, info_size = (
+        _llamafactory_budget_fixture(kind, legacy)
+    )
+    total_size = data_size + info_size
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes) - 1,
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package exceeds the allowed input size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size - 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package member dataset_info\.json exceeds the allowed size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size - 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package member {data_name} exceeds the allowed size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size - 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package expands beyond the allowed size$',
+    ):
+        reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_reject_oversize_before_reading_member_content(
+    monkeypatch,
+) -> None:
+    (
+        reader,
+        format_name,
+        data_name,
+        zip_bytes,
+        _,
+        data_size,
+        info_size,
+    ) = _llamafactory_budget_fixture('sft', False)
+    total_size = data_size + info_size
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError('ZIP member content was opened before size checks')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'ZipFile', fail_open)
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', len(zip_bytes) - 1)
+        with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+            reader(zip_bytes)
+
+    patch = monkeypatch
+    patch.setattr(ZipFile, 'open', fail_open)
+    for info_bytes, data_bytes, total_bytes, message in (
+        (
+            info_size - 1,
+            data_size + 1,
+            total_size + 1,
+            f'{format_name} ZIP package member dataset_info.json exceeds the allowed size',
+        ),
+        (
+            info_size + 1,
+            data_size - 1,
+            total_size + 1,
+            f'{format_name} ZIP package member {data_name} exceeds the allowed size',
+        ),
+        (
+            info_size + 1,
+            data_size + 1,
+            total_size - 1,
+            f'{format_name} ZIP package expands beyond the allowed size',
+        ),
+    ):
+        _set_llamafactory_budgets(
+            patch,
+            input_bytes=len(zip_bytes),
+            data_bytes=data_bytes,
+            info_bytes=info_bytes,
+            total_bytes=total_bytes,
+        )
+        with pytest.raises(DatasetValidationError, match=f'^{message}$'):
+            reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_stream_members_in_bounded_chunks(monkeypatch) -> None:
+    reader, _, _, zip_bytes, expected, data_size, _ = _llamafactory_budget_fixture('dpo', False)
+    chunk_size = 7
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_READ_CHUNK_BYTES', chunk_size)
+    read_sizes: list[int] = []
+    original_read = zipfile.ZipExtFile.read
+
+    def recording_read(self, n: int = -1) -> bytes:
+        read_sizes.append(n)
+        return original_read(self, n)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, 'read', recording_read)
+    assert reader(zip_bytes) == expected
+    assert read_sizes
+    assert all(0 < size <= chunk_size for size in read_sizes)
+    assert len(read_sizes) > data_size // chunk_size
+
+
+@pytest.mark.parametrize(
+    ('extra_budget', 'error_message'),
+    [
+        (10, 'member data.jsonl expands beyond the allowed size'),
+        (100, 'member data.jsonl exceeds its declared size'),
+    ],
+)
+def test_llamafactory_zip_readers_enforce_actual_member_read_limits(
+    monkeypatch, extra_budget: int, error_message: str
+) -> None:
+    reader, _, _, zip_bytes, _, data_size, info_size = _llamafactory_budget_fixture('sft', False)
+    original_open = ZipFile.open
+
+    class ExcessStream:
+        def __init__(self, stream: Any) -> None:
+            self.stream = stream
+            self.extra = b'x' * 11
+
+        def __enter__(self) -> 'ExcessStream':
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            self.stream.close()
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            data = self.stream.read(size)
+            if data or not self.extra:
+                return data
+            extra, self.extra = self.extra, b''
+            return extra
+
+    def open_for_budget_test(self: Any, name: Any, *args: Any, **kwargs: Any) -> Any:
+        stream = original_open(self, name, *args, **kwargs)
+        if getattr(name, 'filename', name) == 'data.jsonl':
+            return ExcessStream(stream)
+        return stream
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + extra_budget,
+        info_bytes=info_size + 1,
+        total_bytes=data_size + info_size + extra_budget,
+    )
+    monkeypatch.setattr(ZipFile, 'open', open_for_budget_test)
+    with pytest.raises(DatasetValidationError, match=error_message):
+        reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_preserve_crc_checks_and_safe_errors() -> None:
+    reader, _, _, zip_bytes, _, _, _ = _llamafactory_budget_fixture('sft', False)
+    corrupted = bytearray(zip_bytes)
+    end_record_offset = corrupted.rfind(b'PK\x05\x06')
+    assert end_record_offset >= 0
+    central_directory_offset = int.from_bytes(
+        corrupted[end_record_offset + 16 : end_record_offset + 20], 'little'
+    )
+    assert corrupted[central_directory_offset : central_directory_offset + 4] == b'PK\x01\x02'
+    corrupted[central_directory_offset + 16] ^= 0x01
+    with pytest.raises(
+        DatasetValidationError, match='^LLaMA-Factory SFT export is not a readable ZIP package$'
+    ):
+        reader(bytes(corrupted))
+
+    local_header_offset = corrupted.find(b'PK\x03\x04')
+    assert local_header_offset >= 0
+    name_length = int.from_bytes(
+        corrupted[local_header_offset + 26 : local_header_offset + 28], 'little'
+    )
+    extra_length = int.from_bytes(
+        corrupted[local_header_offset + 28 : local_header_offset + 30], 'little'
+    )
+    compressed_offset = local_header_offset + 30 + name_length + extra_length
+    corrupted_stream = bytearray(zip_bytes)
+    corrupted_stream[compressed_offset + 2] ^= 0x55
+    with pytest.raises(
+        DatasetValidationError, match='^LLaMA-Factory SFT export is not a readable ZIP package$'
+    ):
+        reader(bytes(corrupted_stream))
+
+
+def test_llamafactory_zip_writer_and_reader_accept_highly_repetitive_content() -> None:
+    sample = _sample(sample_id='sft-repetitive-content', answer='A' * 1_000_001)
+    expected = SftAlpacaExporter.to_records([sample])
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes([sample])
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        entry = archive.getinfo('data.jsonl')
+    assert entry.file_size > 1_000_000
+    assert entry.file_size > entry.compress_size * 200
+    assert read_llamafactory_sft_zip(zip_bytes) == expected
+    validate_export_content('llamafactory_sft', zip_bytes)
+
+
+def test_llamafactory_exporters_enforce_matching_archive_bounds(monkeypatch) -> None:
+    sample = _sample()
+    dpo_sample = _dpo_sample()
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory SFT ZIP package member data\\.jsonl exceeds the allowed size$',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATASET_INFO_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory DPO ZIP package member dataset_info\\.json exceeds the allowed size$',
+        ):
+            LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory SFT ZIP package expands beyond the allowed size$',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory DPO ZIP package exceeds the allowed input size$',
+        ):
+            LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
