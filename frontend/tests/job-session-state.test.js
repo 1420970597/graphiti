@@ -400,7 +400,7 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   }
 })
 
-test('unresolved-page ingest confirmation and queue toast describe extracted-text coverage', () => {
+test('unresolved-page ingest confirmation describes extracted-text coverage without a duplicate queue toast', () => {
   const start = mainSource.indexOf('async function ingestDocument')
   const end = mainSource.indexOf('async function refreshGenerationTasks', start)
   assert.ok(start > 0 && end > start)
@@ -421,7 +421,8 @@ test('unresolved-page ingest confirmation and queue toast describe extracted-tex
   )
   assert.ok(ingestIndex > cancelIndex, 'ingest request should follow confirmation handling')
   assert.match(block, /documentsApi\.ingest\(\s*document\.document_id,\s*allowUnresolved,/)
-  assert.match(
+  assert.match(block, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
+  assert.doesNotMatch(
     block,
     /setToast\(allowUnresolved \? '入图任务已排队，仅使用已提取的文本' : '文档图谱入库任务已排队'\)/,
   )
