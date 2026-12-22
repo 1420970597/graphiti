@@ -121,7 +121,11 @@
 ### 4.6 HTTP 错误、OpenAPI 与版本演进
 
 - 4.1 说明 401、403、404 的触发条件与固定 detail。非法 UUID、越界 `limit`、未知 `status`、空或超长 `job_type` 等参数校验返回 422 `HTTPValidationError`。jobs 路由不返回 409，创建接口的幂等/资源冲突由各自创建路由处理。
-- `business_app.py` 审计中间件在已认证 `/api/v1` 请求审计落库失败时返回 503 `business audit record could not be persisted`，属于应用级中间件语义，不在 jobs 路由 OpenAPI 响应声明内。
+- `business_app.py` 的请求审计中间件在已认证 `/api/v1` 请求的 handler 返回响应后写请求级审计（actor、method、path、status）。审计落库失败时按 HTTP 方法区分，属于应用级中间件语义，不在 jobs 路由 OpenAPI 响应声明内：
+  - **安全方法**（`GET`、`HEAD`、`OPTIONS`、`TRACE`）保持既有 fail-closed 契约：返回 503 `business audit record could not be persisted`，不返回 handler 响应。安全请求重试不会重复副作用，敏感读取也不应在无审计记录时返回；该行为由 `server/tests/test_business_response_headers.py` 固定。
+  - **非安全方法**（`POST`、`PATCH`、`PUT`、`DELETE` 等可能已产生副作用）：保留 handler 的原始状态码、响应体和既有响应头（含 `WWW-Authenticate` 等），并追加固定响应头 `X-Business-Audit: degraded`。该头只表示请求级审计未能持久化，不表示操作成功或失败，客户端不得仅因该头重试已完成的写操作，应按原状态码与响应体处理；运维通过固定脱敏日志 `business request audit could not be persisted (method=..., status=...)` 观察，不记录路径、用户标识、请求数据或原始审计异常。handler 返回的失败状态同样保留（例如 409 不被替换为 503）。
+  - 该请求级审计**不是**保护域事务的审计：登录/会话、用户与角色写入、导出、图谱修订/更正、来源策略等在各自事务内写审计并 fail closed（失败回滚并返回各自的固定错误，例如登录审计失败返回 503 `business audit record could not be persisted` 且不建立会话）。中间件不得用通用 503 覆盖这些已提交或已回滚的响应。
+  - `X-Business-Audit: degraded` 是保留响应头，只在非安全方法且请求级审计失败时出现；正常审计响应不带该头。该契约不改变鉴权、授权、业务响应形状或既有安全响应头。
 - OpenAPI 在四条路由声明 401 响应和 `WWW-Authenticate` Bearer 响应头，仅取消路由声明 403，单项、事件和取消声明 404，列表不声明 404。401、403、404 共用 `ErrorResponse` 模型 `{"detail": str}`，声明只描述现有实际错误响应，不改变鉴权、返回字段或事件。
 - **版本演进**：接口使用 `/api/v1` 前缀。公开字段名、类型、可空性、状态枚举值、事件类型字符串和取消/终态语义构成当前 v1 契约，现有客户端（`frontend/src/api.js` 的 `jobsApi`）和回归测试依赖这些字段与形状。新增可选响应字段属于增量变更。删除或重命名字段、改变 `status`/`event_type`/`stage` 语义或改变终态/取消行为会破坏兼容，需要新 API 版本或同步更新模型、OpenAPI、契约测试和客户端。当前没有独立弃用流程或跨版本协商机制，`stage` 是自由字符串，客户端应按未知值回退处理。`result` 在 OpenAPI 中是普通对象，但 `dataset_generation` 的失败诊断字段、停止原因和覆盖结构已被前端与回归依赖，变更需同步客户端、OpenAPI/模型和测试。
 
