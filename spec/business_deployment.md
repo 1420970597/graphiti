@@ -63,6 +63,22 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 
 Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENABLED=false` 和 `BUSINESS_TRUST_PROXY_HEADERS=true`；未由 `docker-compose.business.yml` 转发的设置（例如服务端会话 TTL）保持代码内置默认值。
 
+### 上传大小与临时存储
+
+文档登记各层的上限与默认行为：
+
+| 层 | 上限 | 默认行为 |
+| --- | --- | --- |
+| 前端预检 | `GET /api/v1/documents/formats` 的 `max_file_bytes`（512 MiB） | 选择或提交时只读 `file.size`；超限不读取文件内容，接口不可用时回退到同一常量 |
+| web 代理，文档登记路由 | 513 MiB 整请求 | 覆盖 512 MiB 文件及 multipart 边界、字段头和元数据；请求体流式转发，不写入 web tmpfs |
+| web 代理，其他路由 | 512 MiB 整请求 | 保持 nginx 默认请求缓冲 |
+| API 单文件 | 512 MiB | 超过时返回 413；路由按 1 MiB 分块暂存到 `BUSINESS_STORAGE_PATH` 并原子发布 |
+| API `/tmp` | 600 MiB tmpfs | Starlette 对超过 1 MiB 的文件部分按请求暂存；一个最大文件可容纳 |
+
+512 MiB 是代码上限。文档登记路径预留 1 MiB，用于正常 multipart 请求的元数据、边界和字段头。`DocumentRegistrationFields` 的文本字段上限合计 7,400 个字符，按每字符最多 4 个 UTF-8 字节计，字段值约占 29 KiB，另外还有少量数值和枚举字段。该路径使用 HTTP/1.1 向上游转发，使带 `Content-Length` 和分块传输的请求都可流式转发。
+
+资源权衡：`business-api` 保持 2 GiB 内存上限与 600 MiB `/tmp`。两个并发最大上传的 multipart 暂存会超过 600 MiB；每进程 2 个登记信号量在解析后才生效，不是聚合暂存上限。扩大 tmpfs 会占用同一内存预算并挤压 PDF 解析所需内存，因此保持现配额并明确该边界。`web` 容器保持 768 MiB 内存与 600 MiB `/tmp`，文档登记请求体不再占用其 tmpfs；其他路由仍按各自整请求上限缓冲。若部署在外层 TLS 代理之后，该代理的请求体上限也必须至少允许 513 MiB，并应同样流式转发，否则文档登记仍会在更外层被拒绝。
+
 新部署统一使用显式独立项目 `-p graphiti-business` 与上述仓库外受保护 env 文件。已有部署升级必须沿用其现有项目名和卷，不能盲目换名、重建或删卷，也不能与开发或参考栈共用项目名；旧部署若仍与开发或参考栈同名，应先备份并规划隔离迁移，不要直接切换项目名或删除数据卷。
 
 前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS 并限制访问来源；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
@@ -85,9 +101,9 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
 
 业务与开发镜像使用多架构 manifest digest 固定 `python:3.12-slim`、`node:22-alpine`、`nginxinc/nginx-unprivileged:1.27-alpine`、`neo4j:5.26-community` 和 `falkordb/falkordb:latest`，并保留原 tag 供辨认。更新时用 `docker buildx imagetools inspect` 确认 digest 同时包含 linux/amd64 和 linux/arm64，再同步替换各处引用。
 
-业务 CI 运行 `scripts/check_business_container_smoke.sh` 检查两种架构的 manifest，以及 Neo4j 健康检查所需的 `wget`、`jq`、`base64`、`mktemp`、`tr` 和 nginx 所需的 `wget`。脚本用合成凭据和匿名数据卷，在独立 Compose 项目的内部 `graph` 网络中启动 Neo4j，等待实际健康检查通过。该步骤只运行 Neo4j，运行器为 linux/amd64，无宿主机端口和部署环境文件，并需要支持 `!override` 的 Docker Compose 2.24.4+。
+业务 CI 运行 `scripts/check_business_container_smoke.sh` 检查两种架构的 manifest，以及 Neo4j 健康检查所需的 `wget`、`jq`、`base64`、`mktemp`、`tr` 和 nginx 所需的 `wget`。脚本用合成凭据和匿名数据卷，在独立 Compose 项目的内部 `graph` 网络中启动 Neo4j，等待实际健康检查通过。该步骤只运行 Neo4j，运行器为 linux/amd64，无宿主机端口和部署环境文件，并需要支持 `!override` 的 Docker Compose 2.24.4+。`scripts/check_business_upload_proxy_smoke.sh` 在固定 nginx 镜像中校验 `frontend/nginx.conf` 语法，并用缩小上限的同一配置和本地上游验证 multipart 余量、其他路由上限、413 拒绝与流式转发；只发送合成字节，不发布端口，也不需要外部网络。
 
-业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个来源地址最多 30 次、每个地址与账号组合最多 10 次、每个账号最多 30 次；限速记录持久化在 SQLite，成功登录会重置账号和账号/地址组合的失败计数。生产 Compose 仅信任前端容器转发的 `X-Real-IP`。如果外层还有 TLS 代理，应仅信任已配置的代理网段并由前端代理正确解析客户端地址，否则所有外层客户端会共用同一限速地址。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。文档登记与解析在 API 请求内同步执行，每个 API 进程固定最多同时处理 2 个登记/解析请求（不新增操作员配置项）：路由按有界分块暂存到 `BUSINESS_STORAGE_PATH` 下的隐藏临时文件，增量计算 SHA-256，在 512 MiB 上限内原子发布暂存文件，并在返回响应前将文档清单与分块同步写入 SQLite；PDF、DOCX、DOC 使用文件路径解析，解析与分块移入受限工作线程。TXT、HTML、Markdown 及仅支持字节接口的自定义适配器仍需在受限工作线程内将文件内容读入内存（受单文件上限约束）。FastAPI/Starlette 在进入路由前完成 multipart 解析，超过 1 MiB 的上传会由每个请求暂存到进程临时目录（生产 API 的 `/tmp` 为 600 MiB tmpfs），该 ASGI multipart 暂存阶段不受路由内 2 并发信号量约束。`web`、`business-api` 和 `business-worker` 使用非 root 镜像并设置 `read_only: true` 根文件系统；API 与 worker 可写的是 `/data` 持久卷，三者均可写各自的 `/tmp` tmpfs。Neo4j 服务未设置 `read_only: true`，不能被笼统包含在“只读根文件系统”范围内。生产环境镜像、Compose 配置与开发热重载配置分离。
+业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个来源地址最多 30 次、每个地址与账号组合最多 10 次、每个账号最多 30 次；限速记录持久化在 SQLite，成功登录会重置账号和账号/地址组合的失败计数。生产 Compose 仅信任前端容器转发的 `X-Real-IP`。如果外层还有 TLS 代理，应仅信任已配置的代理网段并由前端代理正确解析客户端地址，否则所有外层客户端会共用同一限速地址。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。文档登记与解析在 API 请求内同步执行，每个 API 进程固定最多同时处理 2 个登记/解析请求（不新增操作员配置项）：路由按有界分块暂存到 `BUSINESS_STORAGE_PATH` 下的隐藏临时文件，增量计算 SHA-256，在 512 MiB 上限内原子发布暂存文件，并在返回响应前将文档清单与分块同步写入 SQLite；PDF、DOCX、DOC 使用文件路径解析，解析与分块移入受限工作线程。TXT、HTML、Markdown 及仅支持字节接口的自定义适配器仍需在受限工作线程内将文件内容读入内存（受单文件上限约束）。FastAPI/Starlette 在进入路由前完成 multipart 解析，超过 1 MiB 的上传会由每个请求暂存到进程临时目录（生产 API 的 `/tmp` 为 600 MiB tmpfs），该 ASGI multipart 暂存阶段不受路由内 2 并发信号量约束。web 代理只在文档登记路由（`POST /api/v1/documents`）将整请求上限提高到 513 MiB（512 MiB 文件加上 multipart 边界、字段头与元数据余量），并以 `proxy_request_buffering off` 流式转发到 API，不再先写入 web 容器的 600 MiB `/tmp`；其他 API 路由保持 512 MiB 整请求上限。`web`、`business-api` 和 `business-worker` 使用非 root 镜像并设置 `read_only: true` 根文件系统；API 与 worker 可写的是 `/data` 持久卷，三者均可写各自的 `/tmp` tmpfs。Neo4j 服务未设置 `read_only: true`，不能被笼统包含在“只读根文件系统”范围内。生产环境镜像、Compose 配置与开发热重载配置分离。
 
 ## 尚未完成的运行与发布工作
 
