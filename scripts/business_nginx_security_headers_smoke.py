@@ -99,7 +99,11 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
             if not chunk:
                 break
             remaining -= len(chunk)
-        self._send(200, b'{"uploaded": true}', {'Content-Type': 'application/json'})
+        self._send(
+            200,
+            b'{"uploaded": true}',
+            {'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff'},
+        )
 
     def log_message(self, *args: object) -> None:
         pass
@@ -198,6 +202,16 @@ def check_full() -> None:
         ]
         check_security_headers(pairs, 'GET /api/v1/attachments/export-1')
         check_cache_control(pairs, 'private, no-store', 'GET /api/v1/attachments/export-1')
+
+        status, pairs, payload = request(
+            '/api/v1/documents',
+            method='POST',
+            headers={'Content-Type': 'application/octet-stream'},
+            body=b'synthetic document bytes',
+        )
+        assert status == 200, status
+        assert payload == b'{"uploaded": true}'
+        check_security_headers(pairs, 'POST /api/v1/documents')
     finally:
         upstream.shutdown()
         upstream.server_close()
