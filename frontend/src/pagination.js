@@ -8,8 +8,8 @@
 export const DEFAULT_PAGE_SIZE = 25
 export const EXPORT_HISTORY_PAGE_SIZE = 20
 
-export function pageRequestKey({ filter = '', taskId = '', offset = 0 } = {}) {
-  return JSON.stringify([filter, taskId, offset])
+export function pageRequestKey({ filter = '', taskId = '', search = '', offset = 0 } = {}) {
+  return JSON.stringify([filter, taskId, search, offset])
 }
 
 export function pageParameters({ limit, offset = 0 } = {}) {

@@ -36,31 +36,33 @@ function setupFetchFixture() {
 test('list APIs send explicit bounded page parameters', async () => {
   const fixture = setupFetchFixture()
   try {
-    await samplesApi.list({
-      taskId: 'task-1',
-      status: 'approved',
-      limit: 26,
-      offset: 25,
-    })
+    await samplesApi.list({ taskId: 'task-1', status: 'approved' })
     await samplesApi.page({
       taskId: 'task-1',
       status: 'approved',
+      search: 'needle',
       limit: 25,
       offset: 50,
     })
-    await samplesApi.counts({ taskId: 'task-1', status: 'approved' })
-    await documentsApi.list('corpus-a', { limit: 26, offset: 25 })
+    await samplesApi.counts({ taskId: 'task-1', status: 'approved', search: 'needle' })
+    await documentsApi.list('corpus-a', { search: 'needle', limit: 26, offset: 25 })
     await scenariosApi.list('synthetic', '', { limit: 25, offset: 50 })
     await datasetsApi.listExports({ limit: 21, offset: 20 })
     await datasetsApi.listExports()
     assert.deepEqual(fixture.calls, [
-      { url: '/api/v1/samples?task_id=task-1&status=approved&limit=26&offset=25', method: 'GET' },
+      { url: '/api/v1/samples?task_id=task-1&status=approved', method: 'GET' },
       {
-        url: '/api/v1/samples/page?limit=25&task_id=task-1&status=approved&offset=50',
+        url: '/api/v1/samples/page?limit=25&task_id=task-1&status=approved&search=needle&offset=50',
         method: 'GET',
       },
-      { url: '/api/v1/samples/counts?task_id=task-1&status=approved', method: 'GET' },
-      { url: '/api/v1/documents?corpus_id=corpus-a&limit=26&offset=25', method: 'GET' },
+      {
+        url: '/api/v1/samples/counts?task_id=task-1&status=approved&search=needle',
+        method: 'GET',
+      },
+      {
+        url: '/api/v1/documents?corpus_id=corpus-a&search=needle&limit=26&offset=25',
+        method: 'GET',
+      },
       { url: '/api/v1/scenarios/templates?search=synthetic&limit=25&offset=50', method: 'GET' },
       { url: '/api/v1/datasets/exports?limit=21&offset=20', method: 'GET' },
       { url: '/api/v1/datasets/exports?limit=100', method: 'GET' },

@@ -1283,6 +1283,7 @@ def _sample_list_access(
     business_repository: BusinessRepository,
     sample_status: DatasetStatus | None,
     task_id: str | None = None,
+    search: str | None = None,
 ) -> dict[str, Any] | None:
     """Return the shared list predicates for the caller, or None when nothing is visible."""
     if not _can_read_unapproved_samples(principal):
@@ -1299,6 +1300,7 @@ def _sample_list_access(
         'status': sample_status,
         'allowed_graph_scopes': allowed_graph_scopes,
         'allowed_corpus_ids': allowed_corpus_ids,
+        'search': search.strip() if search else None,
         'filter_document_sources': document_sources_share_sqlite(
             document_store, business_repository
         ),
@@ -1321,9 +1323,10 @@ async def list_samples(
     graphiti: ZepGraphitiDep,
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+    search: str | None = Query(default=None, max_length=500),
 ) -> list[DatasetSample]:
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id
+        principal, document_store, business_repository, sample_status, task_id, search
     )
     if filters is None:
         return []
@@ -1347,9 +1350,10 @@ async def count_samples(
     principal: BusinessPrincipalDep,
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+    search: str | None = Query(default=None, max_length=500),
 ) -> DatasetSampleCounts:
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id
+        principal, document_store, business_repository, sample_status, task_id, search
     )
     if filters is None:
         return DatasetSampleCounts(total=0)
@@ -1377,15 +1381,28 @@ async def list_sample_page(
     graphiti: ZepGraphitiDep,
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+    search: str | None = Query(default=None, max_length=500),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> DatasetSamplePage:
+    """Return one bounded page of authorized sample candidates.
+
+    ``total`` counts the SQL-authorized candidate set, which shares every
+    predicate with the page scan. Each returned item is still fully verified
+    against the live graph and stored evidence before it is returned, so a
+    candidate that fails that verification is simply not rendered.
+    """
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id
+        principal, document_store, business_repository, sample_status, task_id, search
     )
     if filters is None:
         return DatasetSamplePage(items=[], total=0, limit=limit, offset=offset)
-    total = sum(int(row['sample_count']) for row in repository.counts(**filters))
+    # Counts and the scan share the same SQL candidate predicates, so an offset
+    # always addresses the same ordered candidate set in both queries.
+    total = sum(
+        int(row['sample_count'])
+        for row in repository.counts(**filters, require_authorized_corrections=True)
+    )
     items: list[DatasetSample] = []
     scan_offset = offset
     scanned = 0
@@ -1395,6 +1412,7 @@ async def list_sample_page(
     while len(items) < limit and scan_offset < total and scanned < scan_budget:
         batch = repository.list(
             **filters,
+            require_authorized_corrections=True,
             limit=min(limit - len(items), scan_budget - scanned),
             offset=scan_offset,
         )

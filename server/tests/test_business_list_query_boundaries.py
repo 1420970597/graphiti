@@ -45,6 +45,7 @@ from graph_service.business.generation_router import (
 from graph_service.business.generation_router import (
     router as generation_router,
 )
+from graph_service.business.graph_corrections import save_correction
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.jobs_router import (
     _get_document_store,
@@ -53,6 +54,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
+from graph_service.business.models import ScenarioTemplateCreate, TemplateStatus
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import (
     get_business_repository,
@@ -1419,6 +1421,11 @@ async def test_sample_counts_apply_correction_document_and_legacy_visibility(
     synthetic_api.as_principal(_restricted_principal())
     restricted = await synthetic_api.client.get('/api/v1/samples/counts')
     assert restricted.status_code == 200, restricted.text
+    # Counts are the authorization-verifiable candidate set. Pinned samples
+    # whose pinned list does not match current correction dependencies are not
+    # candidates, while the legacy sample whose correction row recorded no
+    # document dependencies remains one: the page/detail read still verifies
+    # the live graph edge.
     assert restricted.json()['by_task'] == {'synthetic-task': 2}
     assert restricted.json()['total'] == 2
     assert hydrated == []
@@ -1433,5 +1440,644 @@ async def test_sample_counts_apply_correction_document_and_legacy_visibility(
     )
     admin = await synthetic_api.client.get('/api/v1/samples/counts')
     assert admin.status_code == 200, admin.text
-    assert admin.json()['total'] == 3
+    assert admin.json()['total'] == 2
     assert hydrated == []
+
+
+EDGE_PREFIX = 'synthetic-correction-edge-'
+
+
+def _set_created_at(
+    repository: BusinessRepository, table: str, key_column: str, ordered: dict[str, str]
+) -> None:
+    for key, created_at in ordered.items():
+        repository._connection.execute(
+            f'UPDATE {table} SET created_at = ? WHERE {key_column} = ?',
+            (created_at, key),
+        )
+    repository._connection.commit()
+
+
+def _set_updated_at(repository: BusinessRepository, ordered: dict[str, str]) -> None:
+    for template_id, updated_at in ordered.items():
+        repository._connection.execute(
+            'UPDATE scenario_templates SET updated_at = ? WHERE template_id = ?',
+            (updated_at, template_id),
+        )
+    repository._connection.commit()
+
+
+def _publish(repository: BusinessRepository, template) -> None:
+    repository.submit_template_for_review(
+        template.template_id, template.version, actor='synthetic-admin'
+    )
+    repository.review_template(
+        template.template_id,
+        template.version,
+        approved=True,
+        actor='synthetic-reviewer',
+    )
+    repository.set_template_status(
+        template.template_id,
+        template.version,
+        TemplateStatus.PUBLISHED,
+        actor='synthetic-admin',
+    )
+
+
+def _graph_edge_sample(
+    *,
+    sample_id: str,
+    document,
+    edge_uuid: str,
+    pinned: list[str] | None,
+    question: str = 'Synthetic correction question?',
+) -> DatasetSample:
+    sample = _sample(
+        sample_id=sample_id,
+        documents=[document],
+        graph_scope=GRAPH_A,
+        question=question,
+    )
+    metadata = dict(sample.metadata)
+    if pinned is not None:
+        metadata['correction_document_ids'] = pinned
+    return sample.model_copy(
+        update={
+            'metadata': metadata,
+            'evidence': [
+                *sample.evidence,
+                EvidenceRef(
+                    kind='graph_edge',
+                    source_id=edge_uuid,
+                    document_id=document.document_id,
+                    excerpt='Synthetic relation fact.',
+                ),
+            ],
+        }
+    )
+
+
+def _save_correction(
+    repository: BusinessRepository,
+    *,
+    edge_uuid: str,
+    expected_revision: int,
+    action: str,
+    document_ids: tuple[str, ...] = (),
+    merged_uuid: str = 'synthetic-merged',
+    source_node_uuid: str = 'synthetic-source',
+    target_node_uuid: str = 'synthetic-target',
+) -> None:
+    save_correction(
+        repository,
+        graph_scope=GRAPH_A,
+        edge_uuid=edge_uuid,
+        expected_revision=expected_revision,
+        raw_evidence_sha256='a' * 64,
+        source_node_uuid=source_node_uuid,
+        target_node_uuid=target_node_uuid,
+        action=action,
+        endpoint='source',
+        target_uuid=merged_uuid if action == 'merge' else None,
+        actor='synthetic-reviewer',
+        reason='Synthetic correction.',
+        merge_document_ids=document_ids if action == 'merge' else (),
+    )
+
+
+def _count_total(repository: BusinessRepository, **filters) -> int:
+    rows = DatasetSampleRepository(repository).counts(**filters)
+    return sum(int(row['sample_count']) for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_document_page_projects_only_requested_rows(
+    synthetic_api: SyntheticApi,
+) -> None:
+    store = synthetic_api.documents
+    document_ids = [f'paged-document-{index}' for index in range(3)]
+    for index, document_id in enumerate(document_ids):
+        _save_document(store, document_id=document_id, title=f'Paged title {index}')
+    # Newest first: paged-document-2, -1, -0.
+    _set_created_at(
+        synthetic_api.repository,
+        'business_documents',
+        'document_id',
+        {
+            document_id: f'2026-01-0{index + 1}T00:00:00+00:00'
+            for index, document_id in enumerate(document_ids)
+        },
+    )
+    poisoned = json.loads(
+        store._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?',
+            (document_ids[0],),
+        ).fetchone()['payload']
+    )
+    poisoned.pop('integrity_report', None)
+    # Projecting this row builds its summary from fallback pages and fails.
+    poisoned['pages'] = 'poisoned-pages'
+    store._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (json.dumps(poisoned), document_ids[0]),
+    )
+    store._connection.commit()
+
+    assert store.count_summaries() == 3
+    response = await synthetic_api.client.get('/api/v1/documents', params={'limit': 1})
+    assert response.status_code == 200, response.text
+    assert [item['document_id'] for item in response.json()] == [document_ids[2]]
+
+    second = await synthetic_api.client.get('/api/v1/documents', params={'limit': 1, 'offset': 1})
+    assert second.status_code == 200, second.text
+    assert [item['document_id'] for item in second.json()] == [document_ids[1]]
+
+
+@pytest.mark.asyncio
+async def test_document_search_and_corpus_scope_apply_before_pagination(
+    synthetic_api: SyntheticApi,
+) -> None:
+    store = synthetic_api.documents
+    matching = []
+    for index in range(3):
+        document = _save_document(
+            store,
+            document_id=f'needle-document-{index}',
+            title=f'Needle source {index}',
+        )
+        matching.append(document.document_id)
+    _save_document(
+        store,
+        document_id='other-document',
+        title='Unrelated source',
+    )
+    _save_document(
+        store,
+        document_id='private-needle',
+        corpus_id=CORPUS_B,
+        group_id='synthetic-graph-b',
+        title='Private needle source',
+    )
+    _set_created_at(
+        synthetic_api.repository,
+        'business_documents',
+        'document_id',
+        {
+            matching[0]: '2026-01-01T00:00:00+00:00',
+            matching[1]: '2026-01-03T00:00:00+00:00',
+            matching[2]: '2026-01-02T00:00:00+00:00',
+            'other-document': '2026-01-05T00:00:00+00:00',
+            'private-needle': '2026-01-06T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    first = await synthetic_api.client.get(
+        '/api/v1/documents', params={'search': 'needle', 'limit': 2}
+    )
+    assert first.status_code == 200, first.text
+    assert [item['document_id'] for item in first.json()] == [matching[1], matching[2]]
+    second = await synthetic_api.client.get(
+        '/api/v1/documents', params={'search': 'needle', 'limit': 2, 'offset': 2}
+    )
+    assert second.status_code == 200, second.text
+    assert [item['document_id'] for item in second.json()] == [matching[0]]
+
+    by_corpus = await synthetic_api.client.get(
+        '/api/v1/documents', params={'search': 'needle', 'corpus_id': CORPUS_A, 'limit': 10}
+    )
+    assert by_corpus.status_code == 200, by_corpus.text
+    assert {item['document_id'] for item in by_corpus.json()} == set(matching)
+
+    # The search text also matches the corpus and graph scope fields.
+    by_corpus_field = await synthetic_api.client.get(
+        '/api/v1/documents', params={'search': CORPUS_A}
+    )
+    assert by_corpus_field.status_code == 200, by_corpus_field.text
+    assert {item['document_id'] for item in by_corpus_field.json()} == {
+        *matching,
+        'other-document',
+    }
+
+
+@pytest.mark.asyncio
+async def test_template_list_filters_counts_and_pages_before_hydration(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    repository = synthetic_api.repository
+    templates = [
+        repository.create_template(ScenarioTemplateCreate(name=f'Synthetic template {index}'))
+        for index in range(3)
+    ]
+    for template in templates:
+        _publish(repository, template)
+    _set_updated_at(
+        repository,
+        {
+            str(templates[0].template_id): '2026-01-01T00:00:00+00:00',
+            str(templates[1].template_id): '2026-01-03T00:00:00+00:00',
+            str(templates[2].template_id): '2026-01-02T00:00:00+00:00',
+        },
+    )
+
+    hydrated: list[str] = []
+    original = BusinessRepository._template_from_row
+
+    def tracking(row):
+        hydrated.append(row['template_id'])
+        return original(row)
+
+    monkeypatch.setattr(BusinessRepository, '_template_from_row', staticmethod(tracking))
+
+    synthetic_api.as_principal(_restricted_principal())
+    response = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'limit': 1, 'offset': 1}
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['total'] == 3
+    assert [item['template_id'] for item in payload['items']] == [str(templates[2].template_id)]
+    assert hydrated == [str(templates[2].template_id)]
+
+    searched = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'template 0', 'limit': 1},
+    )
+    assert searched.status_code == 200, searched.text
+    assert searched.json()['total'] == 1
+    assert [item['template_id'] for item in searched.json()['items']] == [
+        str(templates[0].template_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_template_role_filter_and_tie_break_stay_in_sql(
+    synthetic_api: SyntheticApi,
+) -> None:
+    repository = synthetic_api.repository
+    published = repository.create_template(ScenarioTemplateCreate(name='Published template'))
+    _publish(repository, published)
+    in_review = repository.create_template(ScenarioTemplateCreate(name='Review template'))
+    repository.submit_template_for_review(
+        in_review.template_id, in_review.version, actor='synthetic-admin'
+    )
+    draft = repository.create_template(ScenarioTemplateCreate(name='Draft template'))
+    _set_updated_at(
+        repository,
+        {
+            str(published.template_id): '2026-01-02T00:00:00+00:00',
+            str(in_review.template_id): '2026-01-02T00:00:00+00:00',
+            str(draft.template_id): '2026-01-02T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    reviewer = await synthetic_api.client.get('/api/v1/scenarios/templates')
+    assert reviewer.status_code == 200, reviewer.text
+    assert reviewer.json()['total'] == 1
+    assert [item['template_id'] for item in reviewer.json()['items']] == [
+        str(in_review.template_id)
+    ]
+
+    synthetic_api.as_principal(_restricted_principal())
+    preparer = await synthetic_api.client.get('/api/v1/scenarios/templates')
+    assert preparer.status_code == 200, preparer.text
+    assert preparer.json()['total'] == 1
+    assert [item['template_id'] for item in preparer.json()['items']] == [
+        str(published.template_id)
+    ]
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    ordered = sorted(
+        [str(published.template_id), str(in_review.template_id), str(draft.template_id)],
+        reverse=True,
+    )
+    first = await synthetic_api.client.get('/api/v1/scenarios/templates', params={'limit': 1})
+    second = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'limit': 1, 'offset': 1}
+    )
+    third = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'limit': 1, 'offset': 2}
+    )
+    assert first.json()['total'] == second.json()['total'] == third.json()['total'] == 3
+    assert [
+        first.json()['items'][0]['template_id'],
+        second.json()['items'][0]['template_id'],
+        third.json()['items'][0]['template_id'],
+    ] == ordered
+
+
+@pytest.mark.asyncio
+async def test_sample_page_skips_excluded_candidates_before_a_visible_sample(
+    synthetic_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='scan-visible-document')
+    private_document = _save_document(
+        synthetic_api.documents,
+        document_id='scan-private-document',
+        corpus_id=CORPUS_B,
+    )
+    repository = synthetic_api.repository
+    samples = DatasetSampleRepository(repository)
+    excluded = []
+    for index in range(12):
+        excluded.append(
+            _graph_edge_sample(
+                sample_id=f'excluded-sample-{index:02d}',
+                document=visible_document,
+                edge_uuid=f'{EDGE_PREFIX}{index:02d}',
+                pinned=[private_document.document_id],
+            )
+        )
+    visible = _sample(
+        sample_id='zz-visible-sample',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+        question='Visible sample after excluded candidates?',
+    )
+    samples.create_many([*excluded, visible])
+    _set_created_at(
+        repository,
+        'dataset_samples',
+        'sample_id',
+        {
+            **{
+                sample.sample_id: f'2026-01-01T00:00:{index:02d}+00:00'
+                for index, sample in enumerate(excluded)
+            },
+            visible.sample_id: '2026-02-01T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    response = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 1})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [item['sample_id'] for item in payload['items']] == [visible.sample_id]
+    assert payload['total'] == 1
+    assert payload['next_offset'] is None
+
+
+def test_sample_counts_require_pinned_dependencies_to_match_current_corrections(
+    synthetic_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(
+        synthetic_api.documents, document_id='dependency-visible-document'
+    )
+    other_document = _save_document(
+        synthetic_api.documents, document_id='dependency-other-document'
+    )
+    edge_uuid = f'{EDGE_PREFIX}dependency'
+    repository = synthetic_api.repository
+    pinned = _graph_edge_sample(
+        sample_id='pinned-before-change',
+        document=visible_document,
+        edge_uuid=edge_uuid,
+        pinned=[visible_document.document_id],
+    )
+    legacy = _graph_edge_sample(
+        sample_id='legacy-after-restore',
+        document=visible_document,
+        edge_uuid=edge_uuid,
+        pinned=None,
+    )
+    DatasetSampleRepository(repository).create_many([pinned, legacy])
+    _save_correction(
+        repository,
+        edge_uuid=edge_uuid,
+        expected_revision=0,
+        action='merge',
+        document_ids=(visible_document.document_id,),
+    )
+    filters = {
+        'allowed_graph_scopes': {GRAPH_A},
+        'allowed_corpus_ids': {CORPUS_A},
+        'filter_document_sources': True,
+        'require_graph_scope': True,
+        'require_evidence': True,
+        'require_document_group_match': True,
+    }
+    assert _count_total(repository, **filters) == 1
+
+    # A new correction moves the current dependency to another document, so
+    # the pinned sample no longer matches, and the legacy sample has history.
+    _save_correction(
+        repository,
+        edge_uuid=edge_uuid,
+        expected_revision=1,
+        action='merge',
+        document_ids=(other_document.document_id,),
+        merged_uuid='synthetic-merged-again',
+    )
+    assert _count_total(repository, **filters) == 0
+
+    # Restoring the edge clears the current dependency: the legacy sample is
+    # authorized again, but the pinned sample still carries the stale list.
+    _save_correction(
+        repository,
+        edge_uuid=edge_uuid,
+        expected_revision=2,
+        action='restore',
+    )
+    assert _count_total(repository, **filters) == 1
+
+
+def test_sample_counts_exclude_private_correction_corpora(
+    synthetic_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='private-corpus-visible')
+    private_document = _save_document(
+        synthetic_api.documents,
+        document_id='private-corpus-dependency',
+        corpus_id=CORPUS_B,
+    )
+    edge_uuid = f'{EDGE_PREFIX}private'
+    repository = synthetic_api.repository
+    sample = _graph_edge_sample(
+        sample_id='private-corpus-sample',
+        document=visible_document,
+        edge_uuid=edge_uuid,
+        pinned=[private_document.document_id],
+    )
+    DatasetSampleRepository(repository).create_many([sample])
+    _save_correction(
+        repository,
+        edge_uuid=edge_uuid,
+        expected_revision=0,
+        action='merge',
+        document_ids=(private_document.document_id,),
+    )
+    assert (
+        _count_total(
+            repository,
+            allowed_graph_scopes={GRAPH_A},
+            allowed_corpus_ids={CORPUS_A},
+            filter_document_sources=True,
+            require_graph_scope=True,
+            require_evidence=True,
+            require_document_group_match=True,
+        )
+        == 0
+    )
+
+
+def test_sample_counts_fail_closed_without_a_shared_document_table(
+    tmp_path,
+) -> None:
+    repository = BusinessRepository(str(tmp_path / 'no-documents.db'))
+    edge_uuid = f'{EDGE_PREFIX}unprovable'
+    sample = DatasetSample(
+        sample_id='unprovable-document-sample',
+        task_id='synthetic-task',
+        scenario_id=SCENARIO_ID,
+        scenario_version='1',
+        question='Unprovable dependency question?',
+        answer='Synthetic grounded answer.',
+        evidence=[
+            EvidenceRef(
+                kind='graph_edge',
+                source_id=edge_uuid,
+                document_id='unprovable-document',
+                excerpt='Synthetic relation fact.',
+            )
+        ],
+        status=DatasetStatus.APPROVED,
+        provenance=GenerationProvenance(
+            graph_version='evidence-sha256:synthetic',
+            scenario_snapshot_id=f'{SCENARIO_ID}:1',
+            model_id='synthetic-model',
+            prompt_version='synthetic-prompt-v1',
+            generator_version='synthetic-generator-v1',
+            schema_version='dataset.sample.v1',
+        ),
+        metadata={
+            'graph_scope': GRAPH_A,
+            'correction_document_ids': ['unprovable-document'],
+        },
+    )
+    clean = _sample(
+        sample_id='clean-sample',
+        documents=[],
+        graph_scope=GRAPH_A,
+        question='Clean sample without dependencies?',
+    )
+    clean = clean.model_copy(
+        update={
+            'evidence': [
+                EvidenceRef(
+                    kind='scenario_field',
+                    source_id='snapshot:fields',
+                    field_path='forces',
+                    excerpt='synthetic',
+                )
+            ]
+        }
+    )
+    samples = DatasetSampleRepository(repository)
+    samples.create_many([sample, clean])
+    repository._connection.execute(
+        'INSERT INTO graph_relation_endpoint_corrections '
+        '(graph_scope, edge_uuid, revision, action, endpoint, '
+        'original_source_node_uuid, original_target_node_uuid, '
+        'source_node_uuid, target_node_uuid, raw_evidence_sha256, '
+        'actor, reason, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            GRAPH_A,
+            edge_uuid,
+            1,
+            'merge',
+            'source',
+            'synthetic-source',
+            'synthetic-target',
+            'synthetic-source',
+            'synthetic-merged',
+            'a' * 64,
+            'synthetic-reviewer',
+            'Synthetic merge.',
+            '2026-01-01T00:00:00+00:00',
+        ),
+    )
+    repository._connection.executemany(
+        'INSERT INTO graph_relation_endpoint_provenance '
+        '(graph_scope, edge_uuid, revision, side, document_ids_json, alias_uuid) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            (GRAPH_A, edge_uuid, 1, 'source', '["unprovable-document"]', None),
+            (GRAPH_A, edge_uuid, 1, 'target', '[]', None),
+        ),
+    )
+    repository._connection.commit()
+
+    assert (
+        _count_total(
+            repository,
+            allowed_graph_scopes={GRAPH_A},
+            allowed_corpus_ids={CORPUS_A},
+            filter_document_sources=True,
+            require_graph_scope=True,
+            require_evidence=True,
+            require_document_group_match=True,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_sample_search_matches_before_pagination(
+    synthetic_api: SyntheticApi,
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='search-document')
+    repository = synthetic_api.repository
+    samples = DatasetSampleRepository(repository)
+    matching = []
+    for index in range(3):
+        sample = _sample(
+            sample_id=f'match-sample-{index}',
+            documents=[document],
+            graph_scope=GRAPH_A,
+            question=f'Searchable question {index}?',
+        )
+        matching.append(sample)
+        samples.create_many([sample])
+    for index in range(4):
+        samples.create_many(
+            [
+                _sample(
+                    sample_id=f'other-sample-{index}',
+                    documents=[document],
+                    graph_scope=GRAPH_A,
+                    question=f'Unrelated question {index}?',
+                )
+            ]
+        )
+    _set_created_at(
+        repository,
+        'dataset_samples',
+        'sample_id',
+        {
+            matching[0].sample_id: '2026-01-01T00:00:00+00:00',
+            matching[1].sample_id: '2026-01-02T00:00:00+00:00',
+            matching[2].sample_id: '2026-01-03T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    response = await synthetic_api.client.get(
+        '/api/v1/samples/page',
+        params={'search': 'Searchable', 'limit': 1, 'offset': 1},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert [item['sample_id'] for item in payload['items']] == [matching[1].sample_id]
+    assert payload['total'] == 3
+
+    by_id = await synthetic_api.client.get(
+        '/api/v1/samples/page', params={'search': matching[2].sample_id, 'limit': 5}
+    )
+    assert by_id.status_code == 200, by_id.text
+    assert [item['sample_id'] for item in by_id.json()['items']] == [matching[2].sample_id]
+    assert by_id.json()['total'] == 1

@@ -151,7 +151,7 @@ import {
   normalizeDocumentMaxBytes,
   normalizeSupportedExtensions,
 } from './document-formats.js'
-import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
+import { preserveReviewSampleSelection } from './review-sample-selection.js'
 import { nextCandidateCompletionId } from './scoring-candidates.js'
 import {
   SCENARIO_NAME_MAX_LENGTH,
@@ -1140,10 +1140,15 @@ function AppContent({ sessionEpoch }) {
   const [scenarioReviewError, setScenarioReviewError] = useState('')
   const [scenarioReviewSaving, setScenarioReviewSaving] = useState(false)
   const [scenarioDiff, setScenarioDiff] = useState(null)
+  // Full authorized document list for the overview and export filters.
   const [documents, setDocuments] = useState([])
+  // The documents workspace reads one page at a time; it must not overwrite the
+  // full list that the overview metrics and export scope options depend on.
+  const [documentPageItems, setDocumentPageItems] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
   const [documentPage, setDocumentPage] = useState({ offset: 0, hasMore: false })
   const documentListRequest = useRef(createRequestState())
+  const documentAllRequest = useRef(createRequestState())
   const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', pendingReviewCount: null })
   const [documentSearch, setDocumentSearch] = useState('')
   const [documentCorpus, setDocumentCorpus] = useState('')
@@ -1239,7 +1244,10 @@ function AppContent({ sessionEpoch }) {
   }), [])
   const [sampleFilter, setSampleFilter] = useState('')
   const [sampleSearch, setSampleSearch] = useState('')
+  // Full sample list used by the export filters; the review queue pages into
+  // its own window so neither view can overwrite the other.
   const [samples, setSamples] = useState([])
+  const [reviewSamples, setReviewSamples] = useState([])
   const [sampleState, setSampleState] = useState({ loading: false, error: '' })
   const [samplePage, setSamplePage] = useState({ offset: 0, hasMore: false, total: null })
   const sampleListRequest = useRef(createRequestState())
@@ -1295,10 +1303,14 @@ function AppContent({ sessionEpoch }) {
   const generationInstantiationRequest = React.useRef(0)
   const selectedGenerationTemplate = publishedTemplates.find((item) => `${item.template_id}:${item.version}` === generationTemplateKey) ?? null
   const selectedGenerationTemplateKey = scenarioTemplateKey(selectedGenerationTemplate)
-  const graphScopeOptions = useMemo(
-    () => deriveGraphScopeOptions(documents, identity),
-    [documents, identity],
-  )
+  const graphScopeOptions = useMemo(() => {
+    const byId = new Map()
+    for (const document of [...documents, ...documentPageItems]) {
+      const documentId = document?.document_id
+      if (documentId && !byId.has(documentId)) byId.set(documentId, document)
+    }
+    return deriveGraphScopeOptions([...byId.values()], identity)
+  }, [documents, documentPageItems, identity])
 
   generationResultRef.current = generationResult
   jobSessionCallbacks.current = {
@@ -1600,15 +1612,24 @@ function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (page !== 'review' || !tokenPresent) return undefined
-    loadSamplePage({ append: false })
-    return () => { invalidateRequest(sampleListRequest.current) }
-  }, [page, sampleFilter, tokenPresent])
+    // A filter or search switch starts a new window; an old next offset must
+    // not be appended to the new query while its first page is in flight.
+    setSamplePage({ offset: 0, nextOffset: null, total: null })
+    const timer = window.setTimeout(() => {
+      loadSamplePage({ append: false })
+    }, sampleSearch.trim() ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      invalidateRequest(sampleListRequest.current)
+    }
+  }, [page, sampleFilter, sampleSearch, tokenPresent])
 
   async function loadSamplePage({ append = false, refreshCount = null } = {}) {
     const epoch = sessionEpoch.current
     const status = sampleFilter
+    const search = sampleSearch.trim()
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
-    const key = pageRequestKey({ filter: status, offset })
+    const key = pageRequestKey({ filter: status, search, offset })
     const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key })
     if (!request) return null
     const isCurrent = () => isCurrentRequest(
@@ -1620,13 +1641,14 @@ function AppContent({ sessionEpoch }) {
     try {
       const result = await samplesApi.page({
         status,
+        search,
         limit: refreshCount ?? DEFAULT_PAGE_SIZE,
         offset,
       })
       if (!isCurrent()) return null
       const items = normalizeSampleList(result?.items)
-      const merged = append ? [...samples, ...items] : items
-      setSamples(merged)
+      const merged = append ? [...reviewSamples, ...items] : items
+      setReviewSamples(merged)
       setSamplePage({
         offset,
         nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
@@ -1643,10 +1665,7 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
-  const visibleReviewSamples = useMemo(
-    () => filterReviewSamples(samples, sampleSearch),
-    [samples, sampleSearch],
-  )
+  const visibleReviewSamples = reviewSamples
 
   useEffect(() => {
     if (page !== 'review' || sampleState.loading) return
@@ -1723,24 +1742,24 @@ function AppContent({ sessionEpoch }) {
   }, [page, tokenPresent])
 
   useEffect(() => {
-    if (!['documents', 'overview', 'exports'].includes(page) || !tokenPresent) return undefined
-    if (page === 'documents') {
+    if (page !== 'documents' || !tokenPresent) return undefined
+    // A corpus or search switch restarts at the first page.
+    setDocumentPage({ offset: 0, hasMore: false })
+    const timer = window.setTimeout(() => {
       reloadDocuments(0)
-      return () => { invalidateRequest(documentListRequest.current) }
+    }, documentSearch.trim() ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      invalidateRequest(documentListRequest.current)
     }
+  }, [page, documentCorpus, documentSearch, tokenPresent])
+
+  useEffect(() => {
+    if ((page !== 'overview' && page !== 'exports') || !tokenPresent) return undefined
     // The overview summarizes every registered document and the export form
     // derives its scope options from them, so those pages keep the full list.
-    let active = true
-    setDocumentState({ loading: true, error: '' })
-    documentsApi.list(page === 'exports' ? '' : documentCorpus.trim()).then((result) => {
-      if (active) {
-        setDocuments(normalizeRecordList(result))
-        setDocumentState({ loading: false, error: '' })
-      }
-    }).catch((error) => {
-      if (active) setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
-    })
-    return () => { active = false }
+    reloadAllDocuments()
+    return () => { invalidateRequest(documentAllRequest.current) }
   }, [page, documentCorpus, tokenPresent])
 
   useEffect(() => {
@@ -1796,7 +1815,8 @@ function AppContent({ sessionEpoch }) {
 
   function reloadDocuments(offset = documentPage.offset) {
     const corpus = documentCorpus.trim()
-    const key = pageRequestKey({ filter: corpus, offset })
+    const search = documentSearch.trim()
+    const key = pageRequestKey({ filter: corpus, search, offset })
     const request = beginRequest(documentListRequest.current, {
       sessionEpoch: sessionEpoch.current,
       key,
@@ -1809,12 +1829,13 @@ function AppContent({ sessionEpoch }) {
     )
     setDocumentState({ loading: true, error: '' })
     documentsApi.list(corpus, {
+      search,
       limit: probePageSize(DEFAULT_PAGE_SIZE),
       offset,
     }).then((result) => {
       if (!isCurrent()) return
       const { items, hasMore } = splitProbedPage(normalizeRecordList(result), DEFAULT_PAGE_SIZE)
-      setDocuments(items)
+      setDocumentPageItems(items)
       setDocumentPage({ offset, hasMore })
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
@@ -1822,6 +1843,39 @@ function AppContent({ sessionEpoch }) {
         setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
       }
     })
+  }
+
+  function reloadAllDocuments() {
+    const corpus = pageRef.current === 'exports' ? '' : documentCorpus.trim()
+    const key = pageRequestKey({ filter: corpus, offset: 0 })
+    const request = beginRequest(documentAllRequest.current, {
+      sessionEpoch: sessionEpoch.current,
+      key,
+    })
+    if (!request) return
+    const isCurrent = () => isCurrentRequest(
+      documentAllRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
+    setDocumentState({ loading: true, error: '' })
+    documentsApi.list(corpus).then((result) => {
+      if (!isCurrent()) return
+      setDocuments(normalizeRecordList(result))
+      setDocumentState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (isCurrent()) {
+        setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
+      }
+    })
+  }
+
+  function refreshDocumentsForCurrentView() {
+    if (pageRef.current === 'documents') {
+      reloadDocuments()
+    } else if (pageRef.current === 'overview' || pageRef.current === 'exports') {
+      reloadAllDocuments()
+    }
   }
 
   function reloadUsers() {
@@ -1965,7 +2019,7 @@ function AppContent({ sessionEpoch }) {
       if (job.status === 'succeeded') notify('success', '文档内容已写入图谱')
       if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))
       if (job.status === 'cancelled') notify('info', '文档图谱入库已取消')
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
     }
 
@@ -1978,7 +2032,7 @@ function AppContent({ sessionEpoch }) {
       }
       if (job.status === 'failed') notify('danger', `页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
       if (job.status === 'cancelled') notify('info', '页面视觉识别任务已取消')
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
       refreshDocumentDetails(job.document_id)
     }
   }
@@ -2920,6 +2974,7 @@ function AppContent({ sessionEpoch }) {
       setDocumentCorpus(metadata.corpus_id)
       setDocumentCorpusInput(metadata.corpus_id)
       setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
+      setDocumentPageItems((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
     } catch (error) {
       if (!isCurrentUpload()) return
       if (!isAbortError(error)) setDocumentError(error.message)
@@ -2938,7 +2993,8 @@ function AppContent({ sessionEpoch }) {
     }
     const document = documentDetail?.document_id === documentId
       ? documentDetail
-      : documents.find((item) => item.document_id === documentId)
+      : (documentPageItems.find((item) => item.document_id === documentId)
+        ?? documents.find((item) => item.document_id === documentId))
     if (!document || document.ingest_status !== 'not_started') {
       throw new Error('图谱摄取开始后不可再更改页面识别内容。')
     }
@@ -2996,7 +3052,7 @@ function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       notify('danger', formatIngestionSubmitFailure(error))
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
         setIngestSubmittingIds((current) => {
@@ -3213,7 +3269,7 @@ function AppContent({ sessionEpoch }) {
       // endpoint's maximum, so a write does not silently jump back to page one.
       await loadSamplePage({
         append: false,
-        refreshCount: Math.min(Math.max(samples.length, DEFAULT_PAGE_SIZE), 200),
+        refreshCount: Math.min(Math.max(reviewSamples.length, DEFAULT_PAGE_SIZE), 200),
       })
       return
     }
@@ -3776,6 +3832,7 @@ function AppContent({ sessionEpoch }) {
     setScenarioReviewSaving(false)
     setScenarioDiff(null)
     setDocuments([])
+    setDocumentPageItems([])
     setDocumentState({ loading: false, error: '' })
     setDocumentPage({ offset: 0, hasMore: false })
     setDocumentSearch('')
@@ -3838,6 +3895,7 @@ function AppContent({ sessionEpoch }) {
     setSampleFilter('')
     setSampleSearch('')
     setSamples([])
+    setReviewSamples([])
     setSampleState({ loading: false, error: '' })
     setSamplePage({ offset: 0, hasMore: false, total: null })
     setSelectedSampleId('')
@@ -3888,16 +3946,10 @@ function AppContent({ sessionEpoch }) {
     setLoginSaving(false)
   }
 
-  const visibleDocuments = useMemo(() => filterScopedDocuments(
-    documents,
-    identity,
-    documentCorpus,
-  ).filter((item) => {
-    const query = documentSearch.trim().toLocaleLowerCase()
-    if (!query) return true
-    return [item.title, item.file_name, item.corpus_id, item.group_id]
-      .some((value) => String(value ?? '').toLocaleLowerCase().includes(query))
-  }), [documents, documentSearch, documentCorpus, identity])
+  const visibleDocuments = useMemo(
+    () => filterScopedDocuments(documentPageItems, identity, documentCorpus),
+    [documentPageItems, documentCorpus, identity],
+  )
   const selectedGraphRelation = graphResults?.relations.find(
     (relation) => relation.uuid === selectedGraphRelationId,
   ) ?? graphResults?.relations[0]
@@ -4173,14 +4225,14 @@ function AppContent({ sessionEpoch }) {
         <PageHeader eyebrow="资料与知识" title="文档与图谱" action={capabilities.documentWrites && <Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
         <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
           <TabsList variant="title">
-            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
+            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documentPageItems.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
             <TabsTrigger value="profile" text="抽取配置" />
           </TabsList>
           <TabsContent value="documents">
             <section className="panel page-panel">
               <div className="toolbar">
-                <div className="search-control"><Search size={16} /><Input aria-label="搜索当前页文档" placeholder="在当前页按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
+                <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
                 <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
                 <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={() => reloadDocuments()} />
               </div>
@@ -4200,7 +4252,7 @@ function AppContent({ sessionEpoch }) {
                 {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
               </DataTable>
               <div className="table-footer">
-                <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documents.length })} · 当前页显示 {visibleDocuments.length} 份</span>
+                <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documentPageItems.length })} · 当前页显示 {visibleDocuments.length} 份</span>
                 <div className="page-navigation">
                   <Button variant="secondary" size="small" disabled={documentPage.offset === 0 || documentState.loading} onClick={() => reloadDocuments(previousPageOffset({ offset: documentPage.offset, pageSize: DEFAULT_PAGE_SIZE }))}>上一页</Button>
                   <Button variant="secondary" size="small" disabled={!documentPage.hasMore || documentState.loading} onClick={() => reloadDocuments(documentPage.offset + DEFAULT_PAGE_SIZE)}>下一页</Button>
@@ -4640,7 +4692,7 @@ function AppContent({ sessionEpoch }) {
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
       <div className="review-workspace">
       <section className="panel page-panel review-queue">
-        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索已加载样本" placeholder="搜索已加载的问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${samples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条 · 当前页匹配 ${visibleReviewSamples.length}`}</span></div>
+        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
@@ -4655,7 +4707,7 @@ function AppContent({ sessionEpoch }) {
           {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
         </div>
         <div className="table-footer">
-          <span>{pageRangeLabel({ offset: 0, itemCount: samples.length, total: samplePage.total })}</span>
+          <span>{pageRangeLabel({ offset: 0, itemCount: reviewSamples.length, total: samplePage.total })}</span>
           {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading}>{sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
         </div>
       </section>

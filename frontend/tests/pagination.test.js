@@ -31,6 +31,7 @@ test('request keys separate filters, tasks, and offsets so late pages cannot set
   assert.notEqual(first, pageRequestKey({ filter: 'needs_review', offset: 25 }))
   assert.notEqual(first, pageRequestKey({ filter: 'approved', offset: 0 }))
   assert.notEqual(first, pageRequestKey({ taskId: 'task-a', offset: 0 }))
+  assert.notEqual(first, pageRequestKey({ filter: 'needs_review', search: 'needle', offset: 0 }))
   assert.equal(first, pageRequestKey({ filter: 'needs_review', offset: 0 }))
 })
 

@@ -930,6 +930,7 @@ class DatasetSampleRepository:
         graph_scopes: set[str] | None = None,
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
         filter_document_sources: bool = False,
         require_graph_scope: bool = False,
         require_evidence: bool = False,
@@ -997,68 +998,91 @@ class DatasetSampleRepository:
                 '(SELECT value FROM json_each(?))) ELSE 0 END = 1'
             )
             json_values.append(json.dumps(sorted(coverage_units)))
-        if filter_document_sources:
-            table_exists = self.connection.execute(
+        if search:
+            # Match the workspace search fields over the full authorized set so
+            # pagination is not limited to whatever page happens to be loaded.
+            searchable = (
+                "CASE WHEN json_type(payload, '$.question') = 'text' "
+                "THEN json_extract(payload, '$.question') END",
+                'sample_id',
+                "CASE WHEN json_type(payload, '$.task_id') = 'text' "
+                "THEN json_extract(payload, '$.task_id') END",
+                "CASE WHEN json_type(payload, '$.scenario_id') = 'text' "
+                "THEN json_extract(payload, '$.scenario_id') END",
+            )
+            json_conditions.append(
+                '('
+                + ' OR '.join(
+                    f"instr(lower(COALESCE({expression}, '')), lower(?)) > 0"
+                    for expression in searchable
+                )
+                + ')'
+            )
+            json_values.extend([search] * len(searchable))
+        documents_table_exists = (
+            self.connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
             ).fetchone()
-            if table_exists is not None:
-                scenario_condition = (
-                    "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
-                    "json_type(evidence_item.value, '$.kind') = 'text' "
-                    "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
-                    'THEN 1 ELSE 0 END ELSE 0 END = 1'
+            is not None
+        )
+        if filter_document_sources and documents_table_exists:
+            scenario_condition = (
+                "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
+                "json_type(evidence_item.value, '$.kind') = 'text' "
+                "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
+                'THEN 1 ELSE 0 END ELSE 0 END = 1'
+            )
+            evidence_document_id = (
+                "CASE WHEN evidence_item.type = 'object' "
+                "THEN json_extract(evidence_item.value, '$.document_id') END"
+            )
+            evidence_document_id_is_text = (
+                "CASE WHEN evidence_item.type = 'object' "
+                "THEN json_type(evidence_item.value, '$.document_id') = 'text' "
+                'ELSE 0 END = 1'
+            )
+            sample_graph_scope = (
+                'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
+                "json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
+                "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') "
+                'END END'
+            )
+            source_payload = 'source_document.payload'
+            document_exists = (
+                'EXISTS (SELECT 1 FROM business_documents AS source_document WHERE '
+                + _valid_document_payload_sql(source_payload)
+                + f' AND {evidence_document_id_is_text}'
+                + f' AND source_document.document_id = {evidence_document_id}'
+            )
+            document_values: list[Any] = []
+            if require_document_group_match:
+                document_exists += (
+                    ' AND '
+                    + _document_payload_text_sql(source_payload, 'group_id')
+                    + ' = '
+                    + sample_graph_scope
                 )
-                evidence_document_id = (
-                    "CASE WHEN evidence_item.type = 'object' "
-                    "THEN json_extract(evidence_item.value, '$.document_id') END"
+            if allowed_corpus_ids is not None:
+                document_exists += (
+                    ' AND '
+                    + _document_payload_text_sql(source_payload, 'corpus_id')
+                    + ' IN (SELECT value FROM json_each(?))'
                 )
-                evidence_document_id_is_text = (
-                    "CASE WHEN evidence_item.type = 'object' "
-                    "THEN json_type(evidence_item.value, '$.document_id') = 'text' "
-                    'ELSE 0 END = 1'
-                )
-                sample_graph_scope = (
-                    'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
-                    "json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
-                    "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') "
-                    'END END'
-                )
-                source_payload = 'source_document.payload'
-                document_exists = (
-                    'EXISTS (SELECT 1 FROM business_documents AS source_document WHERE '
-                    + _valid_document_payload_sql(source_payload)
-                    + f' AND {evidence_document_id_is_text}'
-                    + f' AND source_document.document_id = {evidence_document_id}'
-                )
-                document_values: list[Any] = []
-                if require_document_group_match:
-                    document_exists += (
-                        ' AND '
-                        + _document_payload_text_sql(source_payload, 'group_id')
-                        + ' = '
-                        + sample_graph_scope
-                    )
-                if allowed_corpus_ids is not None:
-                    document_exists += (
-                        ' AND '
-                        + _document_payload_text_sql(source_payload, 'corpus_id')
-                        + ' IN (SELECT value FROM json_each(?))'
-                    )
-                    document_values.append(json.dumps(sorted(allowed_corpus_ids)))
-                document_exists += ')'
-                json_conditions.append(
-                    'CASE WHEN json_valid(sample_record.payload) THEN '
-                    "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
-                    "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
-                    'THEN CASE WHEN NOT EXISTS ('
-                    "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
-                    'AS evidence_item WHERE NOT ('
-                    + scenario_condition
-                    + ' OR '
-                    + document_exists
-                    + ')) THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
-                )
-                json_values.extend(document_values)
+                document_values.append(json.dumps(sorted(allowed_corpus_ids)))
+            document_exists += ')'
+            json_conditions.append(
+                'CASE WHEN json_valid(sample_record.payload) THEN '
+                "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
+                "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
+                'THEN CASE WHEN NOT EXISTS ('
+                "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
+                'AS evidence_item WHERE NOT ('
+                + scenario_condition
+                + ' OR '
+                + document_exists
+                + ')) THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
+            )
+            json_values.extend(document_values)
         if json_conditions:
             clauses.append(
                 'CASE WHEN json_valid(payload) THEN CASE WHEN '
@@ -1068,22 +1092,29 @@ class DatasetSampleRepository:
             values.extend(json_values)
         if require_authorized_corrections:
             condition, correction_values = self._authorized_corrections_condition(
-                allowed_corpus_ids
+                allowed_corpus_ids,
+                documents_available=filter_document_sources and documents_table_exists,
             )
             clauses.append(condition)
             values.extend(correction_values)
         return (f' WHERE {" AND ".join(clauses)}' if clauses else ''), values
 
     def _authorized_corrections_condition(
-        self, allowed_corpus_ids: set[str] | None
+        self,
+        allowed_corpus_ids: set[str] | None,
+        *,
+        documents_available: bool,
     ) -> tuple[str, list[Any]]:
-        """Match only samples whose correction documents stay in the caller's scope.
+        """Match only samples whose correction dependencies are provably authorized.
 
-        A sample with pinned correction document ids is visible only when each pinned
-        document exists in its graph scope, has completed ingestion, and (for a
-        restricted caller) belongs to an allowed corpus. Legacy samples without the
-        pinned list are visible only while their graph-edge evidence has no endpoint
-        correction, because an unpinned correction dependency is rejected at runtime.
+        The predicate mirrors ``sample_correction_dependency_errors`` and the
+        per-sample scope check: the pinned list must equal the document ids of the
+        current (latest revision) endpoint corrections for the sample's graph edges,
+        and every dependency document must exist in the sample graph scope, have
+        completed ingestion, and (for a restricted caller) belong to an allowed
+        corpus. Legacy samples without a pinned list are eligible only while the
+        current corrections carry no document dependencies. When the shared
+        document table is unavailable, any dependency is unprovable and excluded.
         """
         sample_graph_scope = (
             'CASE WHEN json_valid(sample_record.payload) THEN '
@@ -1091,57 +1122,157 @@ class DatasetSampleRepository:
             "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') END END"
         )
         values: list[Any] = []
-        documents_available = (
-            self.connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
-            ).fetchone()
-            is not None
+        edge_filter = (
+            "edge_item.type = 'object' AND json_extract(edge_item.value, '$.kind') = 'graph_edge'"
+        )
+        latest_correction_join = (
+            'JOIN graph_relation_endpoint_corrections AS correction '
+            "ON correction.edge_uuid = CASE WHEN edge_item.type = 'object' "
+            "THEN json_extract(edge_item.value, '$.source_id') END "
+            f'AND correction.graph_scope = {sample_graph_scope} '
+            'AND correction.revision = ('
+            'SELECT MAX(latest_correction.revision) '
+            'FROM graph_relation_endpoint_corrections AS latest_correction '
+            'WHERE latest_correction.graph_scope = correction.graph_scope '
+            'AND latest_correction.edge_uuid = correction.edge_uuid)'
+        )
+        provenance_join = (
+            'JOIN graph_relation_endpoint_provenance AS provenance '
+            'ON provenance.graph_scope = correction.graph_scope '
+            'AND provenance.edge_uuid = correction.edge_uuid '
+            'AND provenance.revision = correction.revision'
+        )
+        guarded_provenance_ids = (
+            'CASE WHEN json_valid(provenance.document_ids_json) '
+            "AND json_type(provenance.document_ids_json) = 'array' "
+            "THEN provenance.document_ids_json ELSE '[]' END"
+        )
+        # Distinct document ids of the latest correction revision on each of the
+        # sample's graph edges, exactly as get_corrections resolves them.
+        current_documents = (
+            'SELECT DISTINCT dependency.value AS value, dependency.type AS type '
+            "FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'{latest_correction_join} {provenance_join} '
+            f'JOIN json_each({guarded_provenance_ids}) AS dependency '
+            f'WHERE {edge_filter}'
+        )
+        malformed_current = (
+            'EXISTS ('
+            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'{latest_correction_join} {provenance_join} '
+            f'WHERE {edge_filter} AND ('
+            'NOT json_valid(provenance.document_ids_json) '
+            "OR json_type(provenance.document_ids_json) != 'array' "
+            'OR (SELECT COUNT(*) FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision) NOT IN (0, 2) '
+            'OR (SELECT COUNT(DISTINCT side.side) '
+            'FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision) != ('
+            'SELECT COUNT(*) FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision)'
+            '))'
+        )
+        duplicate_current = (
+            'EXISTS ('
+            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'{latest_correction_join} {provenance_join} '
+            f'JOIN json_each({guarded_provenance_ids}) AS provenance_item '
+            f'WHERE {edge_filter} '
+            'GROUP BY provenance.edge_uuid, provenance.revision, provenance.side, '
+            'provenance_item.value HAVING COUNT(*) > 1)'
+        )
+        document_authorized = (
+            'EXISTS (SELECT 1 FROM business_documents AS dependency_document '
+            'WHERE dependency_document.document_id = {document_id}'
+            + ' AND '
+            + _valid_document_payload_sql('dependency_document.payload')
+            + ' AND '
+            + _document_payload_text_sql('dependency_document.payload', 'group_id')
+            + f' = {sample_graph_scope}'
+            + ' AND '
+            + _document_payload_text_sql('dependency_document.payload', 'ingest_status')
+            + " = 'completed'"
         )
         if documents_available:
-            pinned_document = (
-                'EXISTS (SELECT 1 FROM business_documents AS dependency_document '
-                'WHERE dependency_document.document_id = pinned.value'
-                + ' AND '
-                + _valid_document_payload_sql('dependency_document.payload')
-                + ' AND '
-                + _document_payload_text_sql('dependency_document.payload', 'group_id')
-                + f' = {sample_graph_scope}'
-                + ' AND '
-                + _document_payload_text_sql('dependency_document.payload', 'ingest_status')
-                + " = 'completed'"
-            )
+            authorized_current = document_authorized.format(document_id='current_document.value')
+            authorized_pinned = document_authorized.format(document_id='pinned.value')
             if allowed_corpus_ids is not None:
-                pinned_document += (
+                corpus_clause = (
                     ' AND '
                     + _document_payload_text_sql('dependency_document.payload', 'corpus_id')
                     + ' IN (SELECT value FROM json_each(?))'
                 )
-                values.append(json.dumps(sorted(allowed_corpus_ids)))
-            pinned_document += ')'
-            pinned_authorized = (
-                'NOT EXISTS (SELECT 1 FROM json_each('
-                "sample_record.payload, '$.metadata.correction_document_ids') AS pinned "
-                f"WHERE pinned.type != 'text' OR NOT ({pinned_document}))"
-            )
+                authorized_current += corpus_clause
+                authorized_pinned += corpus_clause
+                corpus_values = json.dumps(sorted(allowed_corpus_ids))
+                values.extend((corpus_values, corpus_values))
+            authorized_current += ')'
+            authorized_pinned += ')'
         else:
-            # Without the shared document table the count cannot verify pinned
-            # dependencies; the paged read still applies the full per-sample check.
-            pinned_authorized = '1'
-        unpinned_correction = (
-            "EXISTS (SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
-            'AS edge_item JOIN graph_relation_endpoint_corrections AS correction '
-            "ON correction.edge_uuid = CASE WHEN edge_item.type = 'object' "
-            "THEN json_extract(edge_item.value, '$.source_id') END "
-            f'AND correction.graph_scope = {sample_graph_scope} '
-            "WHERE CASE WHEN edge_item.type = 'object' "
-            "THEN json_extract(edge_item.value, '$.kind') END = 'graph_edge')"
+            # Without the shared document table no dependency can be proven safe.
+            authorized_current = '0'
+            authorized_pinned = '0'
+        pinned_array = (
+            'CASE WHEN json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') = 'array' THEN "
+            'json_extract(sample_record.payload, '
+            "'$.metadata.correction_document_ids') ELSE '[]' END"
+        )
+        pinned_documents = f'SELECT pinned.value FROM json_each({pinned_array}) AS pinned'
+        current_unauthorized = (
+            'EXISTS (SELECT 1 FROM '
+            f'({current_documents}) AS current_document '
+            "WHERE current_document.type != 'text' "
+            "OR current_document.value = '' "
+            'OR current_document.value != trim(current_document.value) '
+            "OR instr(current_document.value, ' ') > 0 "
+            f'OR NOT ({authorized_current}))'
+        )
+        pinned_invalid = (
+            'EXISTS (SELECT 1 FROM json_each('
+            f'{pinned_array}) AS pinned_item '
+            "WHERE pinned_item.type != 'text' OR pinned_item.value = '' "
+            'OR pinned_item.value != trim(pinned_item.value) '
+            "OR instr(pinned_item.value, ' ') > 0)"
+            ' OR (SELECT COUNT(*) FROM json_each('
+            f'{pinned_array}) AS pinned_item) != (SELECT COUNT(DISTINCT pinned_item.value) '
+            f'FROM json_each({pinned_array}) AS pinned_item)'
+            ' OR (json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') IS NOT NULL "
+            'AND json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') != 'array')"
+        )
+        pinned_unauthorized = (
+            f'EXISTS (SELECT 1 FROM ({pinned_documents}) AS pinned WHERE NOT ({authorized_pinned}))'
+        )
+        pinned_missing_current = (
+            'EXISTS (SELECT 1 FROM '
+            f'({pinned_documents}) AS pinned WHERE pinned.value NOT IN '
+            f'(SELECT current_document.value FROM ({current_documents}) AS current_document))'
+        )
+        current_missing_pinned = (
+            'EXISTS (SELECT 1 FROM '
+            f'({current_documents}) AS current_document WHERE current_document.value NOT IN '
+            f'(SELECT pinned.value FROM ({pinned_documents}) AS pinned))'
         )
         condition = (
-            'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
-            "json_type(sample_record.payload, '$.metadata.correction_document_ids') "
-            'IS NULL '
-            f'THEN CASE WHEN {unpinned_correction} THEN 0 ELSE 1 END '
-            f'ELSE CASE WHEN {pinned_authorized} THEN 1 ELSE 0 END END '
+            'CASE WHEN json_valid(sample_record.payload) THEN '
+            "CASE WHEN json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' THEN "
+            'CASE WHEN json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') IS NULL THEN "
+            f'CASE WHEN EXISTS ({current_documents}) OR {malformed_current} '
+            'THEN 0 ELSE 1 END '
+            f'ELSE CASE WHEN NOT ({pinned_invalid}) AND NOT ({pinned_unauthorized}) '
+            f'AND NOT ({pinned_missing_current}) AND NOT ({current_missing_pinned}) '
+            f'AND NOT ({current_unauthorized}) AND NOT ({malformed_current}) '
+            f'AND NOT ({duplicate_current}) THEN 1 ELSE 0 END '
+            'END ELSE 0 END '
             'ELSE 0 END = 1'
         )
         return condition, values
@@ -1158,10 +1289,12 @@ class DatasetSampleRepository:
         graph_scopes: set[str] | None = None,
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
         filter_document_sources: bool = False,
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
+        require_authorized_corrections: bool = False,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[DatasetSample]:
@@ -1179,10 +1312,12 @@ class DatasetSampleRepository:
             graph_scopes=graph_scopes,
             allowed_graph_scopes=allowed_graph_scopes,
             allowed_corpus_ids=allowed_corpus_ids,
+            search=search,
             filter_document_sources=filter_document_sources,
             require_graph_scope=require_graph_scope,
             require_evidence=require_evidence,
             require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
         )
         query = (
             'SELECT payload FROM dataset_samples AS sample_record'
@@ -1204,10 +1339,12 @@ class DatasetSampleRepository:
         status: DatasetStatus | None = None,
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
         filter_document_sources: bool = False,
         require_graph_scope: bool = True,
         require_evidence: bool = True,
         require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
     ) -> list[Any]:
         """Aggregate visible sample counts by status and task without hydrating payloads."""
         where, values = self._filter_sql(
@@ -1215,11 +1352,12 @@ class DatasetSampleRepository:
             status=status,
             allowed_graph_scopes=allowed_graph_scopes,
             allowed_corpus_ids=allowed_corpus_ids,
+            search=search,
             filter_document_sources=filter_document_sources,
             require_graph_scope=require_graph_scope,
             require_evidence=require_evidence,
             require_document_group_match=require_document_group_match,
-            require_authorized_corrections=True,
+            require_authorized_corrections=require_authorized_corrections,
         )
         return self.connection.execute(
             'SELECT status, task_id, COUNT(*) AS sample_count '

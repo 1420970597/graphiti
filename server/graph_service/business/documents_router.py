@@ -852,6 +852,7 @@ async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     corpus_id: str | None = Query(default=None, max_length=200),
+    search: str | None = Query(default=None, max_length=200),
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
@@ -869,21 +870,11 @@ async def list_documents(
         corpus_id,
         corpus_ids=corpus_ids,
         group_ids=group_ids,
+        search=search.strip() if search else None,
+        limit=limit,
+        offset=offset,
     )
-    documents = [DocumentSummary.model_validate(summary) for summary in summaries]
-    if not principal.can_access_all_scopes:
-        allowed_corpora = set(principal.corpus_ids or set())
-        allowed_graph_scopes = set(principal.graph_scopes or set())
-        documents = [
-            document
-            for document in documents
-            if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
-        ]
-    if offset:
-        documents = documents[offset:]
-    if limit is not None:
-        documents = documents[:limit]
-    return documents
+    return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
 @router.get('/documents/{document_id}', response_model=DocumentResponse)

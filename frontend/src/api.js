@@ -489,26 +489,26 @@ export const jobsApi = {
 }
 
 export const samplesApi = {
-  list({ taskId = '', status = '', limit = null, offset = 0 } = {}) {
+  list({ taskId = '', status = '' } = {}) {
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
-    if (limit !== null) parameters.set('limit', String(limit))
-    if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/samples${query}`)
   },
-  page({ taskId = '', status = '', limit = 50, offset = 0 } = {}) {
+  page({ taskId = '', status = '', search = '', limit = 50, offset = 0 } = {}) {
     const parameters = new URLSearchParams({ limit: String(limit) })
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
+    if (search) parameters.set('search', search)
     if (offset) parameters.set('offset', String(offset))
     return request(`/samples/page?${parameters}`)
   },
-  counts({ taskId = '', status = '' } = {}) {
+  counts({ taskId = '', status = '', search = '' } = {}) {
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
+    if (search) parameters.set('search', search)
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/samples/counts${query}`)
   },
@@ -651,9 +651,10 @@ export const documentsApi = {
   formats() {
     return request('/documents/formats')
   },
-  list(corpusId = '', { limit = null, offset = 0 } = {}) {
+  list(corpusId = '', { search = '', limit = null, offset = 0 } = {}) {
     const parameters = new URLSearchParams()
     if (corpusId) parameters.set('corpus_id', corpusId)
+    if (search) parameters.set('search', search)
     if (limit !== null) parameters.set('limit', String(limit))
     if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''

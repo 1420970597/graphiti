@@ -141,29 +141,24 @@ async def list_templates(
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> ScenarioTemplateList:
+    allowed_statuses: set[TemplateStatus] | None = None
     if not principal.can_access_all_scopes:
         if BusinessRole.DATA_PREPARER in principal.roles:
             _require_scenario_catalog_access(principal, graph_scope)
-        allowed_statuses: set[TemplateStatus] = set()
+        allowed_statuses = set()
         if BusinessRole.DATA_PREPARER in principal.roles:
             allowed_statuses.add(TemplateStatus.PUBLISHED)
         if BusinessRole.REVIEWER in principal.roles:
             allowed_statuses.add(TemplateStatus.IN_REVIEW)
         if template_status is not None and template_status not in allowed_statuses:
             return ScenarioTemplateList(items=[], total=0)
-        items = [
-            item
-            for item in repository.list_templates(None, search)
-            if item.status in allowed_statuses
-            and (template_status is None or item.status is template_status)
-        ]
-    else:
-        items = repository.list_templates(template_status, search)
-    total = len(items)
-    if offset:
-        items = items[offset:]
-    if limit is not None:
-        items = items[:limit]
+    items, total = repository.list_templates_page(
+        template_status,
+        search.strip() if search else None,
+        allowed_statuses=allowed_statuses,
+        limit=limit,
+        offset=offset,
+    )
     return ScenarioTemplateList(items=items, total=total)
 
 

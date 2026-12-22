@@ -295,8 +295,11 @@ test('background terminal completions and actionable permission or failure toast
   assert.ok(terminalBody.includes("if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))"))
   assert.doesNotMatch(terminalBody, /notify\([^)]*图谱入库失败：\$\{job\.error/)
   assert.match(terminalBody, /refreshGenerationTasks\(\)/)
-  assert.match(terminalBody, /reloadDocuments\(\)/)
+  assert.match(terminalBody, /refreshDocumentsForCurrentView\(\)/)
   assert.match(terminalBody, /refreshDocumentDetails\(job\.document_id\)/)
+  const refreshDocumentsBody = sourceBetween('function refreshDocumentsForCurrentView()', 'function reloadUsers()')
+  assert.match(refreshDocumentsBody, /pageRef\.current === 'documents'[\s\S]*reloadDocuments\(\)/)
+  assert.match(refreshDocumentsBody, /pageRef\.current === 'overview' \|\| pageRef\.current === 'exports'[\s\S]*reloadAllDocuments\(\)/)
 
   const cancelBody = sourceBetween('async function cancelJob(job)', 'async function refreshDocumentDetails(')
   assert.ok(cancelBody.includes("notify('danger', '当前账号无取消任务权限。')"))

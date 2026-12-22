@@ -54,5 +54,5 @@ test('large workspace lists expose bounded page controls and explicit truncation
   assert.match(mainSource, /加载更多样本/)
   assert.match(mainSource, /上一页/)
   assert.match(mainSource, /下一页/)
-  assert.match(mainSource, /已加载 \$\{samples\.length\}/)
+  assert.match(mainSource, /已加载 \$\{reviewSamples\.length\}/)
 })
