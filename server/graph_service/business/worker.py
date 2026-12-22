@@ -543,7 +543,10 @@ class BusinessJobWorker:
                 raise IngestionWorkError(
                     make_ingestion_diagnostic(code, document_id=requested_document_id)
                 ) from error
-        graphiti = _create_graphiti_client(self.settings)
+        graphiti = _create_graphiti_client(
+            self.settings,
+            disable_malformed_json_retries=True,
+        )
         clients = getattr(graphiti, 'clients', None)
         if clients is not None:
             clients.require_entity_context = True

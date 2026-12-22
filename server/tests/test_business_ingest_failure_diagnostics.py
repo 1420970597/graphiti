@@ -153,11 +153,27 @@ class _SyntheticGraph:
         self.close_calls += 1
 
 
-def _settings() -> SimpleNamespace:
+def _settings(tmp_path: Path | None = None) -> SimpleNamespace:
+    root = tmp_path if tmp_path is not None else Path('/unused')
     return SimpleNamespace(
         openai_api_key=PROVIDER_SECRET,
         openai_base_url='https://synthetic.invalid/v1',
         model_name='synthetic-model',
+        embedding_model_id='synthetic-embedding',
+        embedding_api_key=PROVIDER_SECRET,
+        embedding_base_url='https://embedding.invalid/v1',
+        graphiti_embedding_model='synthetic-local-embedding',
+        graphiti_embedding_cache_path=str(root / 'models'),
+        db_backend='neo4j',
+        business_database_path=str(root / 'business.db'),
+        business_graph_ingestion_state_path=None,
+        business_graph_ingestion_window=1,
+        neo4j_uri='bolt://neo4j.invalid:7687',
+        neo4j_user='neo4j',
+        neo4j_password=PROVIDER_SECRET,
+        falkordb_host=None,
+        falkordb_port=None,
+        falkordb_database=None,
         business_worker_concurrency=1,
     )
 
@@ -219,9 +235,9 @@ def _create_production_runtime() -> Any:
 
 
 class _RuntimeBackedGraph(_SyntheticGraph):
-    def __init__(self, runtime: Any) -> None:
+    def __init__(self, *, llm_runtime: Any, **_kwargs: Any) -> None:
         super().__init__()
-        self.runtime = runtime
+        self.runtime = llm_runtime
 
     async def add_episode(self, *, uuid: str, **_kwargs: Any) -> Any:
         episode = await self.episode_store.get_by_uuid(uuid, '')
@@ -234,6 +250,23 @@ class _RuntimeBackedGraph(_SyntheticGraph):
             model='synthetic-model',
         )
         return SimpleNamespace(episode=episode, nodes=[], edges=[])
+
+
+def _install_production_graphiti_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[_RuntimeBackedGraph]:
+    created: list[_RuntimeBackedGraph] = []
+
+    def create_graph(**kwargs: Any) -> _RuntimeBackedGraph:
+        graph = _RuntimeBackedGraph(**kwargs)
+        created.append(graph)
+        return graph
+
+    monkeypatch.setattr(zep_graphiti, 'OpenAICompatibleEmbedder', lambda **_kwargs: object())
+    monkeypatch.setattr(zep_graphiti, 'OpenAIRerankerClient', lambda **_kwargs: object())
+    monkeypatch.setattr(zep_graphiti, 'Neo4jDriver', lambda **_kwargs: object())
+    monkeypatch.setattr(zep_graphiti, 'ZepGraphiti', create_graph)
+    return created
 
 
 def _document(document_id: str = 'document-1') -> StoredDocument:
@@ -316,7 +349,9 @@ async def test_deterministic_invalid_model_structure_fails_once_with_sanitized_d
             ),
         ]
     )
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     current_time = [START]
 
     def advance_now() -> datetime:
@@ -442,7 +477,9 @@ async def test_transient_provider_failure_keeps_bounded_retry_and_succeeds(
         response=httpx.Response(503, request=request),
     )
     graph = _SyntheticGraph(failures=[transient])
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
     original_fail = queue.fail
 
@@ -517,7 +554,9 @@ async def test_transient_rate_limit_preserves_bounded_retry_after(
         response=httpx.Response(429, headers={'Retry-After': '12'}, request=request),
     )
     graph = _SyntheticGraph(failures=[rate_limited])
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
     worker = BusinessJobWorker(
         queue=queue,
@@ -561,7 +600,9 @@ async def test_provenance_conflict_is_deterministic_and_not_echoed(
         f'{USER_TEXT_MARKER} episode content or provenance changed {URL_MARKER} {PROVIDER_SECRET}'
     )
     graph = _SyntheticGraph(failures=[conflict])
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
     worker = BusinessJobWorker(
         queue=queue,
@@ -687,6 +728,44 @@ def test_preflight_diagnostic_catalog_is_available_without_raw_details() -> None
     assert 'snapshot' in diagnostic.public_message()
 
 
+@pytest.mark.asyncio
+async def test_default_service_graphiti_client_keeps_malformed_json_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    malformed = f'not-json {RAW_MODEL_MARKER} {URL_MARKER} {PROVIDER_SECRET}'
+    requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            200,
+            headers={'Content-Type': 'application/json'},
+            json=_chat_completion_payload(malformed),
+        ),
+    )
+    created_graphs = _install_production_graphiti_dependencies(monkeypatch)
+    graph = cast(
+        _RuntimeBackedGraph,
+        zep_graphiti._create_graphiti_client(cast(Any, _settings(tmp_path))),
+    )
+    try:
+        assert isinstance(graph, _RuntimeBackedGraph)
+        assert created_graphs == [graph]
+        assert graph.runtime.client.retry_malformed_json is True
+        with pytest.raises(json.JSONDecodeError):
+            await graph.runtime.client.generate_response(
+                [
+                    Message(role='system', content='Extract synthetic entities and facts.'),
+                    Message(role='user', content='Synthetic document text.'),
+                ],
+                response_model=CombinedExtraction,
+                model='synthetic-model',
+            )
+        assert len(requests) == 4
+    finally:
+        await graph.close()
+        await _close_runtime(graph.runtime)
+
+
 def test_retry_after_headers_requires_wrapped_429_and_validates_bounds() -> None:
     request = httpx.Request('POST', URL_MARKER)
     wrapped = RateLimitError()
@@ -792,21 +871,19 @@ async def test_production_wrapper_429_propagates_bounded_delay_without_persistin
             },
         ),
     )
-    runtime = _create_production_runtime()
-    graph = _RuntimeBackedGraph(runtime)
+    created_graphs = _install_production_graphiti_dependencies(monkeypatch)
     database = str(tmp_path / 'business.db')
     store = DocumentStore(database, str(tmp_path / 'documents'))
     queue = SQLiteJobQueue(database)
     repository = BusinessRepository(database)
     document = _document('document-rate-limit-production')
     store.save(document)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
     monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=repository,
         document_store=store,
-        settings=_settings(),
+        settings=_settings(tmp_path),
         worker_id='production-rate-limit-worker',
     )
     job = queue.enqueue(
@@ -821,6 +898,9 @@ async def test_production_wrapper_429_propagates_bounded_delay_without_persistin
         assert retrying.status is JobStatus.RETRY_WAIT
         assert retrying.attempt == 1
         assert len(requests) == 4
+        assert len(created_graphs) == 1
+        assert created_graphs[0].runtime.client.retry_malformed_json is False
+        assert created_graphs[0].close_calls == 1
         assert retrying.available_at.timestamp() - START.timestamp() == 60
         assert retrying.error is not None
         assert f'[{INGEST_MODEL_RATE_LIMITED}]' in retrying.error
@@ -854,7 +934,8 @@ async def test_production_wrapper_429_propagates_bounded_delay_without_persistin
         store.close()
         repository.close()
         queue.close()
-        await _close_runtime(runtime)
+        for graph in created_graphs:
+            await _close_runtime(graph.runtime)
 
 
 @pytest.mark.asyncio
@@ -871,21 +952,19 @@ async def test_production_factory_malformed_json_sends_one_request_and_sanitizes
             json=_chat_completion_payload(malformed),
         ),
     )
-    runtime = _create_production_runtime()
-    graph = _RuntimeBackedGraph(runtime)
+    created_graphs = _install_production_graphiti_dependencies(monkeypatch)
     database = str(tmp_path / 'business.db')
     store = DocumentStore(database, str(tmp_path / 'documents'))
     queue = SQLiteJobQueue(database)
     repository = BusinessRepository(database)
     document = _document('document-malformed-json')
     store.save(document)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
     monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=repository,
         document_store=store,
-        settings=_settings(),
+        settings=_settings(tmp_path),
         worker_id='production-malformed-json-worker',
     )
     job = queue.enqueue(
@@ -901,6 +980,9 @@ async def test_production_factory_malformed_json_sends_one_request_and_sanitizes
         assert failed.attempt == 1
         assert failed.max_attempts == 3
         assert len(requests) == 1
+        assert len(created_graphs) == 1
+        assert created_graphs[0].runtime.client.retry_malformed_json is False
+        assert created_graphs[0].close_calls == 1
         assert failed.error is not None
         assert f'[{INGEST_MODEL_RESPONSE_NOT_JSON}]' in failed.error
         assert 'stage=validation' in failed.error
@@ -935,12 +1017,13 @@ async def test_production_factory_malformed_json_sends_one_request_and_sanitizes
         store.close()
         repository.close()
         queue.close()
-        await _close_runtime(runtime)
+        for graph in created_graphs:
+            await _close_runtime(graph.runtime)
 
 
 @pytest.mark.asyncio
 async def test_production_client_keeps_bounded_retry_for_empty_and_transient_responses(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _disable_retry_waits(monkeypatch)
     messages = [
@@ -955,17 +1038,27 @@ async def test_production_client_keeps_bounded_retry_for_empty_and_transient_res
             json=_chat_completion_payload(''),
         ),
     )
-    empty_runtime = _create_production_runtime()
+    created_graphs = _install_production_graphiti_dependencies(monkeypatch)
+    empty_graph = cast(
+        _RuntimeBackedGraph,
+        zep_graphiti._create_graphiti_client(
+            cast(Any, _settings(tmp_path)),
+            disable_malformed_json_retries=True,
+        ),
+    )
     try:
+        assert isinstance(empty_graph, _RuntimeBackedGraph)
+        assert empty_graph.runtime.client.retry_malformed_json is False
         with pytest.raises(EmptyResponseError):
-            await empty_runtime.client.generate_response(
+            await empty_graph.runtime.client.generate_response(
                 list(messages),
                 response_model=CombinedExtraction,
                 model='synthetic-model',
             )
         assert len(empty_requests) == 4
     finally:
-        await _close_runtime(empty_runtime)
+        await empty_graph.close()
+        await _close_runtime(empty_graph.runtime)
 
     transient_requests = _install_synthetic_sdk(
         monkeypatch,
@@ -975,14 +1068,24 @@ async def test_production_client_keeps_bounded_retry_for_empty_and_transient_res
             json={'error': {'message': 'temporarily unavailable', 'type': 'server_error'}},
         ),
     )
-    transient_runtime = _create_production_runtime()
+    transient_graph = cast(
+        _RuntimeBackedGraph,
+        zep_graphiti._create_graphiti_client(
+            cast(Any, _settings(tmp_path)),
+            disable_malformed_json_retries=True,
+        ),
+    )
     try:
+        assert isinstance(transient_graph, _RuntimeBackedGraph)
+        assert transient_graph.runtime.client.retry_malformed_json is False
         with pytest.raises(openai.InternalServerError):
-            await transient_runtime.client.generate_response(
+            await transient_graph.runtime.client.generate_response(
                 list(messages),
                 response_model=CombinedExtraction,
                 model='synthetic-model',
             )
         assert len(transient_requests) == 4
+        assert len(created_graphs) == 2
     finally:
-        await _close_runtime(transient_runtime)
+        await transient_graph.close()
+        await _close_runtime(transient_graph.runtime)

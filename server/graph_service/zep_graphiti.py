@@ -71,7 +71,11 @@ class ZepGraphiti(Graphiti):
             raise HTTPException(status_code=404, detail=e.message) from e
 
 
-def _create_llm_runtime(settings: ZepEnvDep) -> LLMRuntime:
+def _create_llm_runtime(
+    settings: ZepEnvDep,
+    *,
+    disable_malformed_json_retries: bool = False,
+) -> LLMRuntime:
     """Create an OpenAI-compatible chat-completions runtime from service settings."""
     llm_client = OpenAIGenericClient(
         config=LLMConfig(
@@ -81,14 +85,20 @@ def _create_llm_runtime(settings: ZepEnvDep) -> LLMRuntime:
         ),
         structured_output_mode='json_object',
     )
-    # Ingestion reports malformed model JSON as a deterministic failure. Keep one
-    # model request per queue attempt instead of retrying malformed output inside the
-    # client; transient and empty responses still use the client's bounded retry.
-    llm_client.retry_malformed_json = False
+    if disable_malformed_json_retries:
+        # Document ingestion reports malformed model JSON as a deterministic failure.
+        # Keep one model request per queue attempt instead of retrying malformed output
+        # inside the client; transient and empty responses still use the client's
+        # bounded retry.
+        llm_client.retry_malformed_json = False
     return LLMRuntime(model=LLMTransport(llm_client).model(settings.model_name or DEFAULT_MODEL))
 
 
-def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
+def _create_graphiti_client(
+    settings: ZepEnvDep,
+    *,
+    disable_malformed_json_retries: bool = False,
+) -> ZepGraphiti:
     """Create a ZepGraphiti client based on the configured database backend."""
     if settings.embedding_model_id:
         if not settings.embedding_api_key or not settings.embedding_base_url:
@@ -125,7 +135,10 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
                     model=settings.model_name,
                 )
             ),
-            llm_runtime=_create_llm_runtime(settings),
+            llm_runtime=_create_llm_runtime(
+                settings,
+                disable_malformed_json_retries=disable_malformed_json_retries,
+            ),
             concurrent_ingestion=ConcurrentIngestionConfig(
                 window=settings.business_graph_ingestion_window,
                 state_store=SQLiteIngestionStateStore(ingestion_state_path),
@@ -153,7 +166,10 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
                     model=settings.model_name,
                 )
             ),
-            llm_runtime=_create_llm_runtime(settings),
+            llm_runtime=_create_llm_runtime(
+                settings,
+                disable_malformed_json_retries=disable_malformed_json_retries,
+            ),
             concurrent_ingestion=ConcurrentIngestionConfig(
                 window=settings.business_graph_ingestion_window,
                 state_store=SQLiteIngestionStateStore(ingestion_state_path),

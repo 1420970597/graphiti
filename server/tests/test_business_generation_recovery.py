@@ -407,7 +407,7 @@ async def test_worker_recovers_original_generation_result_after_interruption(tmp
     try:
         _expire_lease(reopened_queue, claimed.job_id)
         monkeypatch.setattr(
-            worker_module, '_create_graphiti_client', lambda _settings: _ClosingGraph()
+            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
         )
         worker = BusinessJobWorker(
             queue=reopened_queue,
@@ -460,7 +460,7 @@ async def test_worker_reports_unavailable_coverage_for_legacy_samples_without_re
     try:
         _expire_lease(reopened_queue, claimed.job_id)
         monkeypatch.setattr(
-            worker_module, '_create_graphiti_client', lambda _settings: _ClosingGraph()
+            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
         )
         worker = BusinessJobWorker(
             queue=reopened_queue,
@@ -539,7 +539,9 @@ async def test_worker_rejects_invalid_or_mismatched_stored_generation_result(
         )
         queue._connection.commit()
     _expire_lease(queue, claimed.job_id)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: _ClosingGraph())
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
+    )
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=repository,
@@ -576,7 +578,9 @@ async def test_worker_recovery_validates_task_matches_job_request(tmp_path, monk
         queue._connection.commit()
     repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
     DatasetSampleRepository(repository).create_many([_sample(task, snapshot, 'sample-a')])
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: _ClosingGraph())
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
+    )
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=repository,

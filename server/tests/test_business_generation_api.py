@@ -2839,7 +2839,10 @@ async def test_no_evidence_generation_job_exposes_failed_diagnostic_without_samp
     assert response.status_code == 202, response.text
 
     graphiti = FakeGraphiti(with_evidence=False)
-    monkeypatch.setattr('graph_service.business.worker._create_graphiti_client', lambda _: graphiti)
+    monkeypatch.setattr(
+        'graph_service.business.worker._create_graphiti_client',
+        lambda _settings, **_kwargs: graphiti,
+    )
     worker = BusinessJobWorker(
         queue=api_app.state.job_queue,
         business_repository=repository,

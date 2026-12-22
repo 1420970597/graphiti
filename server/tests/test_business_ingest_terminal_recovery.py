@@ -242,7 +242,9 @@ async def test_reconcile_preserves_actual_graph_failure_reason(tmp_path, monkeyp
             max_attempts=1,
         )
         graph = SimpleNamespace(clients=None, close=AsyncMock())
-        monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+        monkeypatch.setattr(
+            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+        )
 
         async def fail_after_claim(document_id, repository, *args, **kwargs):
             claimed = repository.claim_ingestion(
@@ -600,7 +602,7 @@ async def test_snapshot_rejection_does_not_modify_document_or_bypass_reconciliat
         )
         graph_calls = {'created': 0}
 
-        def create_graph(_settings):
+        def create_graph(_settings, **_kwargs):
             graph_calls['created'] += 1
             return SimpleNamespace(clients=None, close=AsyncMock())
 

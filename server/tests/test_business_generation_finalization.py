@@ -35,7 +35,7 @@ def document_store(tmp_path):
 
 
 def _forbid_external_services(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_graphiti(_settings: Any) -> Any:
+    def fail_graphiti(_settings: Any, **_kwargs: Any) -> Any:
         raise AssertionError('generation recovery must not create a graph client')
 
     def fail_generator(**_kwargs: Any) -> Any:
