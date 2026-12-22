@@ -92,7 +92,7 @@
 
 **生成与审核**：生成任务固定场景快照版本且图范围一致。默认覆盖目标为 `scenario-relevant graph evidence`，覆盖单元当前仅 `graph_edge` 加场景字段证据，`coverage_scope=configured_goal_retrieval_results`，`coverage_exhaustive=false`；无全图覆盖矩阵、按缺口迭代或问题编辑锁定。样本状态为 draft/needs_review/approved/rejected。`reviewer`/`data_admin`/`system_admin` 可审核，rejected 与 approved preference 需填写理由，DPO 由审核者人工选择。教师评分由 `data_admin`/`data_preparer`/`system_admin` 触发，要求 2–20 个唯一候选，rubric 含维度、归一权重和 0–1 分数；approved/rejected 不可重评分。无独立奖励模型路由、评分校准或人工复核比例规定，教师评分不替代人工审核。
 
-**场景字段证据**：按排序键深度优先迭代遍历，字段路径按 `~0`/`~1` 转义并以 `scenario-field:{scenario_id}:{snapshot_version}:{path_sha256}` 标识。超过 64 层或下一字段路径超过 500 字符时停止下钻，在仍合法的精确路径上为剩余子树生成一条引用；excerpt 上限 2,000 字符并带 `…[truncated]` 标记，普通短值保持原 JSON 序列化。生成、预览和导出共用同一函数。
+**场景字段证据**：`snapshot-fields.v2` 是当前生成标记：按排序键深度优先迭代遍历，字段路径按 `~0`/`~1` 转义并以 `scenario-field:{scenario_id}:{snapshot_version}:{path_sha256}` 标识；根值使用 JSON Pointer URI fragment `#`，空键子字段则是 `/`，两者不混淆。超过 64 层或下一字段路径超过 500 字符时停止下钻，在仍合法的精确路径上为剩余子树生成一条引用；excerpt 上限 2,000 字符并带 `…[truncated]` 标记，普通短值保持原 JSON 序列化。历史 `snapshot-fields.v1` 与无标记样本仍按原契约校验：完整、无界 excerpt、根路径 `/`；v1 要求引用全集，无标记样本保留历史子集兼容，未知标记版本明确拒绝。旧路径超限等不可验证情形返回校验错误而不是泄漏异常。生成、样本读取/审核、预览和导出共用同一套按版本分派的实现。
 
 **待确认**：业务与审核负责人确认覆盖单元分类、停止条件与预算、rubric 维度/权重/合格阈值、think/答案模板及人工审核门槛，并明确教师评分不替代人工审核。
 

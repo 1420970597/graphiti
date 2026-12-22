@@ -37,6 +37,7 @@ from graph_service.business.generation import (
     SCENARIO_FIELD_EXCERPT_LIMIT,
     SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
     SCENARIO_FIELD_MAX_DEPTH,
+    SCENARIO_ROOT_FIELD_PATH,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
@@ -47,9 +48,13 @@ from graph_service.business.generation import (
     _parse_score,
     _QuestionDeduplicator,
     _unique_questions,
+    iter_legacy_scenario_field_values,
     scenario_field_evidence,
+    scenario_field_excerpt_matches,
+    scenario_field_source_id,
 )
 from graph_service.business.generation_router import (
+    _scenario_field_errors,
     get_dataset_sample_repository,
     router,
 )
@@ -274,12 +279,17 @@ def publish_template_for_test(repository: BusinessRepository, template) -> None:
 
 
 def create_snapshot_and_task(
-    repository: BusinessRepository, *, graph_scope: str = 'books-graph'
+    repository: BusinessRepository,
+    *,
+    graph_scope: str = 'books-graph',
+    initial_situation: dict[str, Any] | None = None,
 ) -> tuple[ScenarioSnapshot, Any]:
     template = repository.create_template(
         ScenarioTemplateCreate(
             name='Scenario sample',
-            initial_situation={'area': 'training-area'},
+            initial_situation=(
+                {'area': 'training-area'} if initial_situation is None else initial_situation
+            ),
             forces=[{'unit': 'training-unit'}],
         )
     )
@@ -418,6 +428,52 @@ def test_scenario_field_evidence_keeps_exact_path_when_a_child_path_is_too_long(
     assert len(references) == 1
     assert references[0].field_path == '/root'
     assert long_key in references[0].excerpt
+
+
+def test_scenario_field_evidence_root_and_empty_key_paths_are_distinct() -> None:
+    empty_key_snapshot = scenario_snapshot({'': 'empty-key-child'})
+    empty_key = scenario_field_evidence(empty_key_snapshot)[0]
+
+    assert empty_key.field_path == '/'
+    assert empty_key.source_id == scenario_field_source_id(empty_key_snapshot, '/')
+    assert empty_key.source_id != scenario_field_source_id(
+        empty_key_snapshot, SCENARIO_ROOT_FIELD_PATH
+    )
+
+    root_snapshot = scenario_snapshot({})
+    root = scenario_field_evidence(root_snapshot)[0]
+
+    assert SCENARIO_ROOT_FIELD_PATH == '#'
+    assert root.field_path == '#'
+    assert root.excerpt == '{}'
+    assert root.source_id == scenario_field_source_id(root_snapshot, '#')
+
+
+def test_legacy_scenario_field_values_keep_v1_paths_and_exact_excerpts() -> None:
+    huge = '态' * 2_500
+    snapshot = scenario_snapshot({'situation': huge, '': 'empty-key-child'})
+    expected = dict(iter_legacy_scenario_field_values(snapshot.data))
+
+    assert set(expected) == {'/', '/situation'}
+    exact = json.dumps(huge, ensure_ascii=False, sort_keys=True)
+    assert len(exact) == 2_502
+    assert scenario_field_excerpt_matches(expected['/situation'], exact)
+    truncated = (
+        exact[: SCENARIO_FIELD_EXCERPT_LIMIT - len(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)]
+        + SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK
+    )
+    assert not scenario_field_excerpt_matches(expected['/situation'], truncated)
+
+
+def test_scenario_field_binding_uses_the_root_identifier_for_v2_only() -> None:
+    snapshot = scenario_snapshot({})
+    current = approved_sample('task-1', snapshot=snapshot)
+    historical = historical_scenario_sample('task-1', snapshot=snapshot)
+
+    assert _scenario_field_errors(current, snapshot) == []
+    assert _scenario_field_errors(historical, snapshot) == []
+    assert [ref.field_path for ref in current.evidence if ref.kind == 'scenario_field'] == ['#']
+    assert [ref.field_path for ref in historical.evidence if ref.kind == 'scenario_field'] == ['/']
 
 
 def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads(
@@ -988,7 +1044,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert 'excerpt' not in serialized_stage_sources
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
-    assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v1'
+    assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v2'
     assert {ref.field_path for ref in sample.evidence if ref.kind == 'scenario_field'} == {
         ref.field_path for ref in scenario_field_evidence(snapshot)
     }
@@ -3493,6 +3549,152 @@ async def test_sample_access_rejects_forged_scenario_field_reference(client, app
     assert response.json()['detail'] == 'sample scenario field provenance is invalid'
 
 
+def _deep_scenario_data(depth: int) -> dict[str, Any]:
+    value: Any = 'deep-leaf'
+    for _ in range(depth):
+        value = {'n': value}
+    return {'root': value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'scenario_data',
+    [
+        {'situation': '态' * 2_500},
+        _deep_scenario_data(SCENARIO_FIELD_MAX_DEPTH + 6),
+    ],
+    ids=['historical-long-excerpt', 'historical-deep-leaf'],
+)
+async def test_sample_read_accepts_historical_v1_scenario_evidence(
+    client, app_state, scenario_data
+):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(repository, initial_situation=scenario_data)
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sample_read_accepts_v2_bounded_scenario_evidence(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'situation': '态' * 20_000}
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+    scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
+    assert scenario_references == scenario_field_evidence(snapshot)
+    assert all(
+        len(reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT for reference in scenario_references
+    )
+
+
+@pytest.mark.asyncio
+async def test_sample_read_keeps_unmarked_legacy_scenario_subset(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'area': 'training-area', 'extra': 1}
+    )
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot, marker=None)
+    scenario_index = next(
+        index
+        for index, reference in enumerate(sample.evidence)
+        if reference.kind == 'scenario_field'
+    )
+    evidence = [
+        reference for index, reference in enumerate(sample.evidence) if index != scenario_index
+    ]
+    samples.create_many([sample.model_copy(update={'evidence': evidence})])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+
+
+def _tampered_historical_sample(sample: DatasetSample, tamper: str) -> DatasetSample:
+    scenario_index = next(
+        index
+        for index, reference in enumerate(sample.evidence)
+        if reference.kind == 'scenario_field'
+    )
+    evidence = list(sample.evidence)
+    metadata = dict(sample.metadata)
+    if tamper == 'tampered-excerpt':
+        evidence[scenario_index] = evidence[scenario_index].model_copy(
+            update={'excerpt': '"forged"'}
+        )
+    elif tamper == 'missing-reference':
+        del evidence[scenario_index]
+    elif tamper == 'duplicate-reference':
+        evidence.append(evidence[scenario_index])
+    elif tamper == 'unknown-version':
+        metadata['scenario_evidence_version'] = 'snapshot-fields.v99'
+    else:  # pragma: no cover - the parametrization is exhaustive
+        raise AssertionError(tamper)
+    return sample.model_copy(update={'evidence': evidence, 'metadata': metadata})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('tamper', 'detail'),
+    [
+        ('tampered-excerpt', 'sample scenario field provenance is invalid'),
+        ('missing-reference', 'sample scenario field provenance is incomplete'),
+        ('duplicate-reference', 'sample scenario field provenance is incomplete'),
+        ('unknown-version', 'sample scenario evidence version is unknown or unsupported'),
+    ],
+)
+async def test_sample_read_rejects_tampered_or_unknown_scenario_evidence(
+    client, app_state, tamper, detail
+):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(repository)
+    sample = _tampered_historical_sample(
+        historical_scenario_sample(str(task.task_id), snapshot=snapshot), tamper
+    )
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == detail
+
+
+@pytest.mark.asyncio
+async def test_sample_read_reports_unverifiable_legacy_scenario_path(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'root': {'k' * 600: 'value'}}
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    metadata = dict(sample.metadata)
+    metadata['scenario_evidence_version'] = 'snapshot-fields.v1'
+    evidence = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ] + [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id=scenario_field_source_id(snapshot, '/root'),
+            field_path='/root',
+            excerpt='{}',
+        )
+    ]
+    samples.create_many([sample.model_copy(update={'evidence': evidence, 'metadata': metadata})])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == 'sample scenario field provenance could not be verified'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('field', 'value'),
@@ -3875,7 +4077,7 @@ def approved_sample(
     )
     metadata: dict[str, Any] = {
         'graph_scope': snapshot.graph_scope,
-        'scenario_evidence_version': 'snapshot-fields.v1',
+        'scenario_evidence_version': 'snapshot-fields.v2',
     }
     if with_grpo or with_dpo:
         metadata['teacher_scoring'] = {
@@ -3941,6 +4143,40 @@ def approved_sample(
             generation_stages=generation_stages,
         ),
         metadata=metadata,
+    )
+
+
+def historical_scenario_sample(
+    task_id: str,
+    *,
+    snapshot: ScenarioSnapshot,
+    marker: str | None = 'snapshot-fields.v1',
+) -> DatasetSample:
+    """Build a sample whose scenario evidence follows the original v1 contract."""
+
+    sample = approved_sample(task_id, snapshot=snapshot)
+    legacy_references = [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id=scenario_field_source_id(snapshot, field_path),
+            field_path=field_path,
+            excerpt=json.dumps(value, ensure_ascii=False, sort_keys=True),
+        )
+        for field_path, value in iter_legacy_scenario_field_values(snapshot.data)
+    ]
+    metadata = dict(sample.metadata)
+    if marker is None:
+        metadata.pop('scenario_evidence_version', None)
+    else:
+        metadata['scenario_evidence_version'] = marker
+    return sample.model_copy(
+        update={
+            'evidence': [
+                reference for reference in sample.evidence if reference.kind != 'scenario_field'
+            ]
+            + legacy_references,
+            'metadata': metadata,
+        }
     )
 
 

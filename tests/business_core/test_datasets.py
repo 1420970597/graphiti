@@ -1005,6 +1005,31 @@ def test_jsonl_reader_accepts_every_evidence_kind_declared_by_the_contract(kind:
     assert exported[0]['metadata']['evidence_refs'][0]['kind'] == kind
 
 
+def test_jsonl_reader_roundtrips_root_and_empty_key_scenario_paths() -> None:
+    evidence = [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id='scenario-field:root',
+            field_path='#',
+            excerpt='{}',
+        ),
+        EvidenceRef(
+            kind='scenario_field',
+            source_id='scenario-field:empty-key',
+            field_path='/',
+            excerpt='"empty-key-child"',
+        ),
+    ]
+    record = SftAlpacaExporter.to_records([_sample(evidence=evidence)])[0]
+
+    exported = read_alpaca_jsonl(_jsonl(record))
+
+    assert [reference['field_path'] for reference in exported[0]['metadata']['evidence_refs']] == [
+        '#',
+        '/',
+    ]
+
+
 @pytest.mark.parametrize(
     'kind',
     ['made_up', 'DOCUMENT_CHUNK', ['document_chunk'], {'document_chunk': True}, 1, None],

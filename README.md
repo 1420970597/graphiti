@@ -90,9 +90,11 @@ registration completed on the server.
   documented custom-dataset column mappings; each JSONL record keeps the documented export metadata allowlist in a
   `metadata_json` string column that is not a training field and is absent after official preprocessing. Stored
   samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think
-  export also drops the free-form think template snapshot. Scenario-field evidence excerpts are bounded to 2,000
-  characters with a truncation mark, and deep or over-long scenario paths collapse to one reference at the deepest
-  exact path. Project readers still
+  export also drops the free-form think template snapshot. New scenario-field evidence is written as
+  `snapshot-fields.v2` with excerpts bounded to 2,000 characters and a truncation mark, the root value
+  identified by `#` (an empty-key child stays `/`), and deep or over-long scenario paths collapsed to one
+  reference at the deepest exact path. Historical `snapshot-fields.v1` and unmarked samples keep their
+  original exact, unbounded references and remain readable and exportable. Project readers still
   accept legacy `data.json` packages. In an isolated offline container with synthetic fixtures, LLaMA-Factory 0.9.5
   officially read and tokenized all four v2 cases (SFT/DPO with think on/off) through `get_dataset_list`,
   `_get_merged_dataset`, and `get_dataset`; v1 `data.json` with heterogeneous same-key metadata failed official

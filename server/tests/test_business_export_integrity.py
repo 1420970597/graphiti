@@ -13,6 +13,7 @@ from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
     RewardScore,
+    read_alpaca_jsonl,
     read_sharegpt_jsonl,
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef
@@ -22,7 +23,9 @@ from test_business_generation_api import (
     FILE_HASH,
     FakeDocumentStore,
     FakeGraphiti,
+    _tampered_historical_sample,
     approved_sample,
+    historical_scenario_sample,
     publish_template_for_test,
     save_supported_reviews_for_sample,
 )
@@ -1191,6 +1194,112 @@ async def test_large_scenario_field_export_uses_bounded_evidence(export_state):
         reference['excerpt'].endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
         for reference in scenario_references
     )
+    assert record['metadata']['scenario_evidence_version'] == 'snapshot-fields.v2'
+
+
+def _scenario_snapshot_and_task(export_state, initial_situation):
+    template = export_state.repository.create_template(
+        ScenarioTemplateCreate(
+            name='Scenario evidence export',
+            initial_situation=initial_situation,
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(export_state.repository, template)
+    snapshot = export_state.repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = export_state.repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    return snapshot, task
+
+
+@pytest.mark.asyncio
+async def test_historical_v1_scenario_evidence_still_previews_and_exports(export_state):
+    snapshot, task = _scenario_snapshot_and_task(export_state, {'situation': '态' * 2_500})
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='alpaca', task_id=str(task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = json.loads(bytes(response.body))
+    scenario_references = [
+        reference
+        for reference in record['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert any(
+        len(reference['excerpt']) > SCENARIO_FIELD_EXCERPT_LIMIT
+        for reference in scenario_references
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('tamper', 'expected_error'),
+    [
+        ('tampered-excerpt', 'sample scenario field provenance is invalid'),
+        ('missing-reference', 'sample scenario field provenance is incomplete'),
+        ('duplicate-reference', 'sample scenario field provenance is incomplete'),
+        ('unknown-version', 'sample scenario evidence version is unknown or unsupported'),
+    ],
+)
+async def test_export_rejects_tampered_or_unknown_scenario_evidence(
+    export_state, tamper, expected_error
+):
+    sample = _tampered_historical_sample(
+        historical_scenario_sample(str(export_state.task.task_id), snapshot=export_state.snapshot),
+        tamper,
+    )
+
+    await assert_new_stage_sample_rejected(export_state, sample, expected_error)
+
+
+@pytest.mark.asyncio
+async def test_empty_key_scenario_identity_survives_export_roundtrip(export_state):
+    snapshot, task = _scenario_snapshot_and_task(export_state, {'': 'empty-key-child'})
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    scenario_references = [
+        (reference.field_path, reference.source_id, reference.excerpt)
+        for reference in sample.evidence
+        if reference.kind == 'scenario_field'
+    ]
+    empty_key_paths = [
+        reference for reference in scenario_references if reference[0] == '/initial_situation/'
+    ]
+    assert len(empty_key_paths) == 1
+    assert '#' not in {field_path for field_path, _, _ in scenario_references}
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    response = await formal_export(
+        export_state, ExportRequest(format='alpaca', task_id=str(task.task_id))
+    )
+
+    assert response.status_code == 200
+    records = read_alpaca_jsonl(bytes(response.body))
+    exported = [
+        (reference['field_path'], reference['source_id'], reference['excerpt'])
+        for reference in records[0]['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert exported == scenario_references
 
 
 @pytest.mark.asyncio
@@ -1214,7 +1323,7 @@ async def test_new_stage_source_sample_with_teacher_scoring_uses_full_evidence(e
         ('only_version', 'marker is incomplete'),
         ('only_sources', 'marker is incomplete'),
         ('unknown_version', 'stage_sources_version is unknown or unsupported'),
-        ('missing_scenario_marker', 'snapshot-fields.v1 scenario evidence'),
+        ('missing_scenario_marker', 'supported scenario evidence'),
     ],
 )
 async def test_new_stage_marker_requires_complete_known_version(
