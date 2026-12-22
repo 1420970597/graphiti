@@ -5,7 +5,7 @@ import zipfile
 from collections.abc import Callable
 from io import BytesIO
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
 
@@ -163,11 +163,20 @@ def _llamafactory_payloads(
         return {name: archive.read(name) for name in archive.namelist()}
 
 
-def _llamafactory_zip(payloads: dict[str, bytes]) -> bytes:
+def _llamafactory_zip(
+    payloads: dict[str, bytes],
+    *,
+    compression: int = ZIP_DEFLATED,
+    member_compression: dict[str, int] | None = None,
+) -> bytes:
     buffer = BytesIO()
-    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+    with ZipFile(buffer, 'w', compression) as archive:
         for name, content in payloads.items():
-            archive.writestr(name, content)
+            archive.writestr(
+                name,
+                content,
+                compress_type=(member_compression or {}).get(name, compression),
+            )
     return buffer.getvalue()
 
 
@@ -2413,6 +2422,51 @@ def _set_llamafactory_budgets(
     monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_bytes)
     monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATASET_INFO_BYTES', info_bytes)
     monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES', total_bytes)
+
+
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_accept_stored_members(kind: str, legacy: bool) -> None:
+    reader, _, data_name, zip_bytes, expected, _, _ = _llamafactory_budget_fixture(kind, legacy)
+    names = (data_name, 'dataset_info.json')
+    stored_zip = _llamafactory_zip(
+        _llamafactory_payloads(zip_bytes, names=names), compression=ZIP_STORED
+    )
+    with ZipFile(BytesIO(stored_zip)) as archive:
+        assert {entry.compress_type for entry in archive.infolist()} == {ZIP_STORED}
+    assert reader(stored_zip) == expected
+
+
+@pytest.mark.parametrize('compression', [ZIP_BZIP2, ZIP_LZMA])
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_reject_unsupported_compression_before_opening_member(
+    monkeypatch, kind: str, legacy: bool, compression: int
+) -> None:
+    reader, format_name, data_name, zip_bytes, _, _, _ = _llamafactory_budget_fixture(kind, legacy)
+    names = (data_name, 'dataset_info.json')
+    payloads = _llamafactory_payloads(zip_bytes, names=names)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError('ZIP member content was opened before compression checks')
+
+    for unsupported_name in names:
+        alternate_zip = _llamafactory_zip(
+            payloads,
+            member_compression={unsupported_name: compression},
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(ZipFile, 'open', fail_open)
+            with pytest.raises(DatasetValidationError) as error:
+                reader(alternate_zip)
+        assert str(error.value) == (
+            f'{format_name} ZIP package member {unsupported_name} uses an unsupported '
+            'compression method'
+        )
 
 
 @pytest.mark.parametrize(

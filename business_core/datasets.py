@@ -8,14 +8,13 @@ version in every result so a downstream training job can reproduce its input.
 from __future__ import annotations
 
 import json
-import lzma
 import math
 import zlib
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
 from typing import Any, Literal, TypeGuard
-from zipfile import ZIP_DEFLATED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -1375,11 +1374,15 @@ LLAMAFACTORY_DATASET_INFO_FILE = 'dataset_info.json'
 LLAMAFACTORY_SFT_DATASET_NAME = 'graphiti_sft'
 LLAMAFACTORY_DPO_DATASET_NAME = 'graphiti_dpo'
 # Resource bounds for both legacy and v2 LLaMA-Factory packages. dataset_info.json is
-# metadata-only and gets a smaller cap than training data. Declared sizes are checked
-# before member decompression, then enforced again while streaming chunks through
-# ZipExtFile so CRC-32 validation still runs. The input cap leaves headroom for ZIP
-# overhead so valid writer output within expanded caps stays readable. No
-# compression-ratio cap is applied: valid repetitive content remains readable.
+# metadata-only and gets a smaller cap than training data. Only STORED and DEFLATED
+# members are accepted because bounded streaming is portable across supported Python
+# versions; project writers emit DEFLATED. Declared sizes and compression methods are
+# checked before member decompression, then size limits are enforced again while
+# streaming chunks through ZipExtFile so CRC-32 validation still runs. These bounds
+# apply to member reads after ZipFile parses the container metadata, which is itself
+# capped by the input bound. The input cap leaves headroom for ZIP overhead so valid
+# writer output within expanded caps stays readable. No compression-ratio cap is
+# applied: valid repetitive content remains readable.
 LLAMAFACTORY_MAX_INPUT_BYTES = 128 * 1024 * 1024
 LLAMAFACTORY_MAX_DATASET_INFO_BYTES = 1 * 1024 * 1024
 LLAMAFACTORY_MAX_DATA_BYTES = 64 * 1024 * 1024
@@ -1387,6 +1390,7 @@ LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES = (
     LLAMAFACTORY_MAX_DATA_BYTES + LLAMAFACTORY_MAX_DATASET_INFO_BYTES
 )
 LLAMAFACTORY_READ_CHUNK_BYTES = 64 * 1024
+LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS = frozenset({ZIP_STORED, ZIP_DEFLATED})
 
 
 def _llamafactory_sft_dataset_info(data_file: str) -> dict[str, Any]:
@@ -1715,6 +1719,11 @@ def _read_llamafactory_zip_documents(
                     raise DatasetValidationError(
                         f'{format_name} ZIP package contains an unsupported entry'
                     )
+                if entry.compress_type not in LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS:
+                    raise DatasetValidationError(
+                        f'{format_name} ZIP package member {entry.filename} uses an unsupported '
+                        'compression method'
+                    )
             data_name = data_names[0]
             entries_by_name = {entry.filename: entry for entry in entries}
             info_entry = entries_by_name[LLAMAFACTORY_DATASET_INFO_FILE]
@@ -1753,7 +1762,6 @@ def _read_llamafactory_zip_documents(
         OSError,
         RuntimeError,
         EOFError,
-        lzma.LZMAError,
         zlib.error,
     ) as exc:
         raise DatasetValidationError(f'{format_name} export is not a readable ZIP package') from exc
