@@ -142,12 +142,26 @@ from graph_service.business.jobs_router import (
     job_response,
     validate_idempotency_key_header,
 )
+from graph_service.business.model_admission import (
+    DEFAULT_MODEL_CALL_ACTOR_CONCURRENCY,
+    DEFAULT_MODEL_CALL_ACTOR_WINDOW_LIMIT,
+    DEFAULT_MODEL_CALL_ACTOR_WINDOW_SECONDS,
+    DEFAULT_MODEL_CALL_CONCURRENCY,
+    MODEL_CALL_STALE_DETAIL,
+    ModelCallAdmission,
+    ModelCallAdmissionError,
+    ModelCallReplay,
+    admission_rejection,
+    content_digest,
+    model_request_hash,
+)
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
     bind_provider_config,
 )
+from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
 
@@ -509,6 +523,45 @@ def get_document_store() -> DocumentStore:
 
 
 DocumentStoreDep = Annotated[DocumentStore, Depends(get_document_store)]
+
+
+def get_model_call_admission(
+    business_repository: BusinessRepositoryDep,
+    settings: ZepEnvDep,
+) -> ModelCallAdmission:
+    """Build the shared synchronous model-call ledger for the current database.
+
+    The ledger is stateless apart from the repository connection and table, so
+    one instance per request is enough and tests that override the business
+    repository automatically isolate it.
+    """
+
+    return ModelCallAdmission(
+        business_repository,
+        global_limit=getattr(
+            settings,
+            'business_model_call_concurrency',
+            DEFAULT_MODEL_CALL_CONCURRENCY,
+        ),
+        actor_limit=getattr(
+            settings,
+            'business_model_call_actor_concurrency',
+            DEFAULT_MODEL_CALL_ACTOR_CONCURRENCY,
+        ),
+        actor_window_limit=getattr(
+            settings,
+            'business_model_call_actor_window_limit',
+            DEFAULT_MODEL_CALL_ACTOR_WINDOW_LIMIT,
+        ),
+        actor_window_seconds=getattr(
+            settings,
+            'business_model_call_actor_window_seconds',
+            DEFAULT_MODEL_CALL_ACTOR_WINDOW_SECONDS,
+        ),
+    )
+
+
+ModelCallAdmissionDep = Annotated[ModelCallAdmission, Depends(get_model_call_admission)]
 
 
 class _StoredPdfMissingError(ValueError):
@@ -1090,6 +1143,8 @@ async def enrich_document_page(
     page_number: int,
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    admission: ModelCallAdmissionDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
 ) -> PageContent:
     document = repository.get(document_id)
     if document is None:
@@ -1108,28 +1163,72 @@ async def enrich_document_page(
         )
     if page_number < 1 or page_number > document.page_count:
         raise HTTPException(status_code=404, detail='PDF page not found')
+    validate_idempotency_key_header(idempotency_key)
 
     settings = get_settings()
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for page enrichment')
-    pdf_bytes = await _read_verified_pdf(repository, document)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+    request_hash = model_request_hash(
+        'document_page_enrichment',
+        {
+            'document_id': document.document_id,
+            'file_sha256': document.file_sha256,
+            'parser_version': document.parser_version,
+            'page_number': page_number,
+            'model_id': provider_config.model_id,
+            'provider_fingerprint': provider_config.fingerprint,
+        },
+    )
+    try:
+        ticket = admission.admit(
+            actor_subject=principal.subject,
+            operation='document_page_enrichment',
+            request_hash=request_hash,
+            resource_ref=f'document:{document.document_id}:page:{page_number}',
+            idempotency_key=idempotency_key,
+        )
+    except ModelCallAdmissionError as error:
+        status_code, detail, headers = admission_rejection(error)
+        raise HTTPException(status_code=status_code, detail=detail, headers=headers) from error
+
+    if isinstance(ticket, ModelCallReplay):
+        replay_document = repository.get(document_id)
+        if replay_document is None or page_number > replay_document.page_count:
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        replay_page = replay_document.pages[page_number - 1]
+        if content_digest(replay_page.model_dump(mode='json')) != ticket.outcome:
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        return replay_page
+
+    try:
+        pdf_bytes = await _read_verified_pdf(repository, document)
+    except BaseException:
+        with suppress(Exception):
+            admission.fail(ticket)
+        raise
 
     try:
         parser = PyMuPdfPageParser()
         extracted_text, page_png, has_embedded_images = await run_in_threadpool(
             parser.render_page, pdf_bytes, page_number
         )
-        result = await run_in_threadpool(
-            OpenAICompatiblePageEnricher(
-                api_key=settings.openai_api_key,
-                base_url=settings.openai_base_url,
-                model_id=settings.model_name,
-            ).enrich,
-            document_id=document_id,
-            page_number=page_number,
-            extracted_text=extracted_text,
-            page_png=page_png,
-            has_embedded_images=has_embedded_images or not extracted_text.strip(),
+        result = await _await_owned_work(
+            run_in_threadpool(
+                OpenAICompatiblePageEnricher(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url,
+                    model_id=settings.model_name,
+                ).enrich,
+                document_id=document_id,
+                page_number=page_number,
+                extracted_text=extracted_text,
+                page_png=page_png,
+                has_embedded_images=has_embedded_images or not extracted_text.strip(),
+            )
         )
     except Exception as error:
         previous_page = document.pages[page_number - 1]
@@ -1149,10 +1248,16 @@ async def enrich_document_page(
                 expected_page=previous_page,
                 page=failed_page,
             )
+        with suppress(Exception):
+            admission.fail(ticket)
         raise HTTPException(
             status_code=502,
             detail=f'page enrichment failed for page {page_number}; retry is available',
         ) from error
+    except BaseException:
+        with suppress(Exception):
+            admission.fail(ticket)
+        raise
 
     try:
         updated, persisted = repository.update_page(
@@ -1161,8 +1266,25 @@ async def enrich_document_page(
             page=result,
         )
     except RuntimeError as error:
+        with suppress(Exception):
+            admission.fail(ticket)
         raise HTTPException(status_code=409, detail='page changed; retry enrichment') from error
-    return result if persisted else updated.pages[page_number - 1]
+    except BaseException:
+        with suppress(Exception):
+            admission.fail(ticket)
+        raise
+
+    stored_page = updated.pages[page_number - 1]
+    try:
+        admission.complete(
+            ticket,
+            outcome=content_digest(stored_page.model_dump(mode='json')),
+        )
+    except Exception:
+        # The page write is the durable result; a lost receipt only means the
+        # next request cannot replay it and must run the bounded work again.
+        logger.warning('page enrichment idempotency receipt could not be persisted')
+    return result if persisted else stored_page
 
 
 @router.post(

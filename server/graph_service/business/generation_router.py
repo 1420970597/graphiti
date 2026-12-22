@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
@@ -38,7 +39,7 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.documents_router import DocumentStoreDep, ModelCallAdmissionDep
 from graph_service.business.exports import (
     DatasetExportManifest,
     DatasetExportRepository,
@@ -97,6 +98,14 @@ from graph_service.business.jobs_router import (
     JobResponse,
     job_response,
     validate_idempotency_key_header,
+)
+from graph_service.business.model_admission import (
+    MODEL_CALL_STALE_DETAIL,
+    ModelCallAdmissionError,
+    ModelCallReplay,
+    admission_rejection,
+    content_digest,
+    model_request_hash,
 )
 from graph_service.business.models import ScenarioSnapshot, utc_now
 from graph_service.business.provenance import (
@@ -1334,6 +1343,8 @@ async def score_sample(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
+    admission: ModelCallAdmissionDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
 ) -> DatasetSample:
     versioned_sample = repository.get_with_updated_at(sample_id)
     if versioned_sample is None:
@@ -1343,6 +1354,42 @@ async def score_sample(
     await _verify_graph_edges(sample, graphiti, business_repository)
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+    request_hash = model_request_hash(
+        'teacher_scoring',
+        {
+            'sample_id': sample.sample_id,
+            'sample_question': sample.question,
+            'sample_scenario_context': sample.scenario_context,
+            'sample_evidence': [reference.model_dump(mode='json') for reference in sample.evidence],
+            'request': request.model_dump(mode='json'),
+            'prompt_version': 'teacher-score.v1',
+            'model_id': provider_config.model_id,
+            'provider_fingerprint': provider_config.fingerprint,
+        },
+    )
+    try:
+        ticket = admission.admit(
+            actor_subject=principal.subject,
+            operation='teacher_scoring',
+            request_hash=request_hash,
+            resource_ref=f'sample:{sample.sample_id}',
+            idempotency_key=idempotency_key,
+        )
+    except ModelCallAdmissionError as error:
+        status_code, detail, headers = admission_rejection(error)
+        raise HTTPException(status_code=status_code, detail=detail, headers=headers) from error
+
+    if isinstance(ticket, ModelCallReplay):
+        current = repository.get_with_updated_at(sample_id)
+        if current is None or content_digest(current[0].model_dump(mode='json')) != ticket.outcome:
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        return current[0]
+
     try:
         updated = await score_candidates(
             sample=sample,
@@ -1390,6 +1437,13 @@ async def score_sample(
                 expected_updated_at=sample_updated_at,
                 commit=False,
             )
+            # The replay receipt commits with the scored sample and its audit
+            # event, so a partial write can never replay a stale score.
+            admission.complete(
+                ticket,
+                outcome=content_digest(persisted.model_dump(mode='json')),
+                connection=database,
+            )
             business_repository.record_audit(
                 actor=principal.subject,
                 action='dataset_sample_scored',
@@ -1420,6 +1474,11 @@ async def score_sample(
         raise HTTPException(
             status_code=502, detail='teacher reward model scoring failed'
         ) from error
+    finally:
+        # No-op after a committed completion; releases the key after any
+        # failure, cancellation or rolled-back partial write.
+        with suppress(Exception):
+            admission.fail(ticket)
 
 
 @router.patch(
