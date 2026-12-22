@@ -859,6 +859,13 @@ def chunk_source_blocks(
     for document_id, document_blocks in documents.items():
         if not document_blocks:
             continue
+        # PDF heading blocks retain pdf_page locator kinds, so heading provenance
+        # comes from either the locator kind or the source block type.
+        heading_block_starts = frozenset(
+            block.locator.block_start
+            for block in document_blocks
+            if block.block_type == 'heading' and block.locator.block_start is not None
+        )
         heading_context_by_block: dict[int, tuple[SourceLocator, ...]] = {}
         active_headings: list[tuple[tuple[str, ...], SourceLocator]] = []
         for block in document_blocks:
@@ -890,12 +897,23 @@ def chunk_source_blocks(
             prefix = _section_prefix(section[:1])
             return prefix if len(prefix) + 1 < max_characters else ''
 
+        def leading_heading_omitted(
+            parts: list[tuple[str, SourceLocator]],
+            section: tuple[str, ...],
+            heading_starts: frozenset[int] = heading_block_starts,
+        ) -> bool:
+            if not parts or not section:
+                return False
+            text, locator = parts[0]
+            is_heading = locator.kind == 'heading' or locator.block_start in heading_starts
+            return is_heading and text == section[-1]
+
         def body(parts: list[tuple[str, SourceLocator]]) -> str:
             if not parts:
                 return ''
             section = _common_section_path([locator for _, locator in parts])
             body_parts = [text for text, _ in parts]
-            if section and body_parts[0] == section[-1]:
+            if leading_heading_omitted(parts, section):
                 body_parts = body_parts[1:]
             return '\n'.join(body_parts)
 
@@ -1135,7 +1153,7 @@ def chunk_source_blocks(
             selected: list[SourceLocator] = []
             eligible = parts
             section = _common_section_path([locator for _, locator in parts])
-            if section and eligible and eligible[0][0] == section[-1]:
+            if leading_heading_omitted(parts, section):
                 eligible = eligible[1:]
             for index in range(len(eligible) - 1, -1, -1):
                 text, locator = eligible[index]
