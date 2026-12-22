@@ -151,6 +151,7 @@ from graph_service.business.model_admission import (
     ModelCallAdmission,
     ModelCallAdmissionError,
     ModelCallReplay,
+    ModelCallTicket,
     admission_rejection,
     content_digest,
     model_request_hash,
@@ -247,6 +248,120 @@ async def _await_owned_work(work: Coroutine[Any, Any, _WorkResult]) -> _WorkResu
                     break
             with suppress(Exception, asyncio.CancelledError):
                 worker.result()
+        raise
+
+
+def _stores_share_database(repository: DocumentStore, admission: ModelCallAdmission) -> bool:
+    """Whether the document write and the admission receipt share one SQLite file."""
+
+    if repository.database_path == ':memory:' or admission.database_path == ':memory:':
+        return False
+    return os.path.realpath(repository.database_path) == os.path.realpath(admission.database_path)
+
+
+def _persist_enriched_page(
+    *,
+    repository: DocumentStore,
+    admission: ModelCallAdmission,
+    ticket: ModelCallTicket,
+    document: StoredDocument,
+    page_number: int,
+    result: PageContent,
+) -> tuple[StoredDocument, bool, PageContent]:
+    """Persist an enriched page and its replay receipt behind one ownership fence.
+
+    When the document store and the admission ledger share the business SQLite
+    database (the production layout), the optimistic page update, the lease
+    check and the keyed receipt commit in one write transaction, so a stale
+    owner can never commit a page or a receipt after a newer owner took over.
+    A non-shared store keeps the page compare-and-swap and rejects a lost
+    receipt, but cannot make both writes atomic across two databases.
+    """
+
+    expected_page = document.pages[page_number - 1]
+    if not _stores_share_database(repository, admission):
+        updated, persisted = repository.update_page(
+            document_id=document.document_id,
+            expected_page=expected_page,
+            page=result,
+        )
+        stored_page = updated.pages[page_number - 1]
+        if not admission.complete(
+            ticket, outcome=content_digest(stored_page.model_dump(mode='json'))
+        ):
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        return updated, persisted, stored_page
+
+    connection = repository._connection
+    try:
+        updated, persisted = repository.update_page(
+            document_id=document.document_id,
+            expected_page=expected_page,
+            page=result,
+            commit=False,
+        )
+        stored_page = updated.pages[page_number - 1]
+        completed = admission.complete(
+            ticket,
+            outcome=content_digest(stored_page.model_dump(mode='json')),
+            connection=connection,
+        )
+        if not completed:
+            connection.rollback()
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        connection.commit()
+        return updated, persisted, stored_page
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+
+
+def _record_enrichment_failure(
+    *,
+    repository: DocumentStore,
+    admission: ModelCallAdmission,
+    ticket: ModelCallTicket,
+    document: StoredDocument,
+    page_number: int,
+    failed_page: PageContent,
+) -> None:
+    """Mark the page failed only while the ticket still owns its lease.
+
+    The failure marker and the release share the admission transaction when the
+    stores share the database, so a stale owner cannot overwrite a newer page
+    state or a newer owner's receipt.
+    """
+
+    expected_page = document.pages[page_number - 1]
+    if not _stores_share_database(repository, admission):
+        if not admission.renew(ticket):
+            return
+        with suppress(RuntimeError, ValueError):
+            repository.update_page(
+                document_id=document.document_id,
+                expected_page=expected_page,
+                page=failed_page,
+            )
+        with suppress(Exception):
+            admission.fail(ticket)
+        return
+
+    connection = repository._connection
+    try:
+        repository.update_page(
+            document_id=document.document_id,
+            expected_page=expected_page,
+            page=failed_page,
+            commit=False,
+        )
+        if not admission.fail(ticket, connection=connection):
+            connection.rollback()
+            return
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
         raise
 
 
@@ -1205,86 +1320,74 @@ async def enrich_document_page(
         return replay_page
 
     try:
-        pdf_bytes = await _read_verified_pdf(repository, document)
+        async with admission.hold_lease(ticket):
+            pdf_bytes = await _read_verified_pdf(repository, document)
+            try:
+                parser = PyMuPdfPageParser()
+                extracted_text, page_png, has_embedded_images = await _await_owned_work(
+                    run_in_threadpool(parser.render_page, pdf_bytes, page_number)
+                )
+                result = await _await_owned_work(
+                    run_in_threadpool(
+                        OpenAICompatiblePageEnricher(
+                            api_key=settings.openai_api_key,
+                            base_url=settings.openai_base_url,
+                            model_id=settings.model_name,
+                        ).enrich,
+                        document_id=document_id,
+                        page_number=page_number,
+                        extracted_text=extracted_text,
+                        page_png=page_png,
+                        has_embedded_images=has_embedded_images or not extracted_text.strip(),
+                    )
+                )
+            except Exception as error:
+                previous_page = document.pages[page_number - 1]
+                failed_page = previous_page.model_copy(
+                    update={
+                        'ocr_status': (
+                            'failed' if not previous_page.text else previous_page.ocr_status
+                        ),
+                        'image_status': (
+                            'failed'
+                            if previous_page.image_status == 'unresolved'
+                            else previous_page.image_status
+                        ),
+                    }
+                )
+                with suppress(Exception):
+                    _record_enrichment_failure(
+                        repository=repository,
+                        admission=admission,
+                        ticket=ticket,
+                        document=document,
+                        page_number=page_number,
+                        failed_page=failed_page,
+                    )
+                raise HTTPException(
+                    status_code=502,
+                    detail=f'page enrichment failed for page {page_number}; retry is available',
+                ) from error
+            try:
+                updated, persisted, stored_page = _persist_enriched_page(
+                    repository=repository,
+                    admission=admission,
+                    ticket=ticket,
+                    document=document,
+                    page_number=page_number,
+                    result=result,
+                )
+            except RuntimeError as error:
+                raise HTTPException(
+                    status_code=409, detail='page changed; retry enrichment'
+                ) from error
+            return result if persisted else stored_page
     except BaseException:
+        # The owned worker was joined before this point; release the ticket so a
+        # cancellation or a failed settlement never leaks the slot.
         with suppress(Exception):
             admission.fail(ticket)
         raise
-
-    try:
-        parser = PyMuPdfPageParser()
-        extracted_text, page_png, has_embedded_images = await run_in_threadpool(
-            parser.render_page, pdf_bytes, page_number
-        )
-        result = await _await_owned_work(
-            run_in_threadpool(
-                OpenAICompatiblePageEnricher(
-                    api_key=settings.openai_api_key,
-                    base_url=settings.openai_base_url,
-                    model_id=settings.model_name,
-                ).enrich,
-                document_id=document_id,
-                page_number=page_number,
-                extracted_text=extracted_text,
-                page_png=page_png,
-                has_embedded_images=has_embedded_images or not extracted_text.strip(),
-            )
-        )
-    except Exception as error:
-        previous_page = document.pages[page_number - 1]
-        failed_page = previous_page.model_copy(
-            update={
-                'ocr_status': 'failed' if not previous_page.text else previous_page.ocr_status,
-                'image_status': (
-                    'failed'
-                    if previous_page.image_status == 'unresolved'
-                    else previous_page.image_status
-                ),
-            }
-        )
-        with suppress(RuntimeError, ValueError):
-            repository.update_page(
-                document_id=document_id,
-                expected_page=previous_page,
-                page=failed_page,
-            )
-        with suppress(Exception):
-            admission.fail(ticket)
-        raise HTTPException(
-            status_code=502,
-            detail=f'page enrichment failed for page {page_number}; retry is available',
-        ) from error
-    except BaseException:
-        with suppress(Exception):
-            admission.fail(ticket)
-        raise
-
-    try:
-        updated, persisted = repository.update_page(
-            document_id=document_id,
-            expected_page=document.pages[page_number - 1],
-            page=result,
-        )
-    except RuntimeError as error:
-        with suppress(Exception):
-            admission.fail(ticket)
-        raise HTTPException(status_code=409, detail='page changed; retry enrichment') from error
-    except BaseException:
-        with suppress(Exception):
-            admission.fail(ticket)
-        raise
-
-    stored_page = updated.pages[page_number - 1]
-    try:
-        admission.complete(
-            ticket,
-            outcome=content_digest(stored_page.model_dump(mode='json')),
-        )
-    except Exception:
-        # The page write is the durable result; a lost receipt only means the
-        # next request cannot replay it and must run the bounded work again.
-        logger.warning('page enrichment idempotency receipt could not be persisted')
-    return result if persisted else stored_page
 
 
 @router.post(

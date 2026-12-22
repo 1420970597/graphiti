@@ -261,12 +261,20 @@ class BusinessRepository:
                         ON business_model_call_admissions(actor_subject, status)
                     """,
                     """
-                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_actor_window
-                        ON business_model_call_admissions(actor_subject, created_at)
-                    """,
-                    """
                     CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated
                         ON business_model_call_admissions(updated_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_model_call_attempts (
+                        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        admission_id TEXT NOT NULL,
+                        actor_subject TEXT NOT NULL,
+                        started_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_attempts_actor_window
+                        ON business_model_call_attempts(actor_subject, started_at)
                     """,
                     """
                     CREATE TABLE IF NOT EXISTS audit_events (

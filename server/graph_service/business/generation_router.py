@@ -1391,81 +1391,84 @@ async def score_sample(
         return current[0]
 
     try:
-        updated = await score_candidates(
-            sample=sample,
-            request=request,
-            llm_call=OpenAICompatibleGenerator(
-                api_key=settings.openai_api_key,
-                base_url=settings.openai_base_url,
-                model_id=settings.model_name,
-            ),
-            reward_model_version=settings.model_name,
-        )
-        evidence_payload = json.dumps(
-            [reference.model_dump(mode='json') for reference in sample.evidence],
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(',', ':'),
-        )
-        evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
-        scoring_recorded_at = utc_now().isoformat()
-        updated.metadata = {
-            **updated.metadata,
-            'teacher_scoring': {
-                'actor': principal.subject,
-                'model_id': settings.model_name,
-                'prompt_version': 'teacher-score.v1',
-                'rubric_version': request.rubric.version,
-                'evidence_sha256': evidence_sha256,
-                'scored_at': scoring_recorded_at,
-            },
-        }
-        database = business_repository._connection
-        database.execute('BEGIN IMMEDIATE')
-        try:
-            correction_errors = _correction_endpoint_errors(
-                updated,
-                business_repository,
-                document_store=document_store,
-                principal=principal,
+        async with admission.hold_lease(ticket):
+            updated = await score_candidates(
+                sample=sample,
+                request=request,
+                llm_call=OpenAICompatibleGenerator(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url,
+                    model_id=settings.model_name,
+                ),
+                reward_model_version=settings.model_name,
             )
-            if correction_errors:
-                raise DatasetSampleConflictError('; '.join(correction_errors))
-            persisted = repository.update_review(
-                updated,
-                expected_status=sample.status,
-                expected_updated_at=sample_updated_at,
-                commit=False,
+            evidence_payload = json.dumps(
+                [reference.model_dump(mode='json') for reference in sample.evidence],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
             )
-            # The replay receipt commits with the scored sample and its audit
-            # event, so a partial write can never replay a stale score.
-            admission.complete(
-                ticket,
-                outcome=content_digest(persisted.model_dump(mode='json')),
-                connection=database,
-            )
-            business_repository.record_audit(
-                actor=principal.subject,
-                action='dataset_sample_scored',
-                object_ref=sample.sample_id,
-                method='POST',
-                status_code=200,
-                commit=False,
-                details={
+            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+            scoring_recorded_at = utc_now().isoformat()
+            updated.metadata = {
+                **updated.metadata,
+                'teacher_scoring': {
+                    'actor': principal.subject,
                     'model_id': settings.model_name,
                     'prompt_version': 'teacher-score.v1',
                     'rubric_version': request.rubric.version,
-                    'completion_ids': [
-                        candidate.completion_id for candidate in updated.completions
-                    ],
                     'evidence_sha256': evidence_sha256,
+                    'scored_at': scoring_recorded_at,
                 },
-            )
-            database.commit()
-        except BaseException:
-            database.rollback()
-            raise
-        return persisted
+            }
+            database = business_repository._connection
+            database.execute('BEGIN IMMEDIATE')
+            try:
+                correction_errors = _correction_endpoint_errors(
+                    updated,
+                    business_repository,
+                    document_store=document_store,
+                    principal=principal,
+                )
+                if correction_errors:
+                    raise DatasetSampleConflictError('; '.join(correction_errors))
+                persisted = repository.update_review(
+                    updated,
+                    expected_status=sample.status,
+                    expected_updated_at=sample_updated_at,
+                    commit=False,
+                )
+                # The replay receipt commits with the scored sample and its audit
+                # event, and the lease check is part of that same write: a stale
+                # owner can never persist a score or a receipt for a newer lease.
+                if not admission.complete(
+                    ticket,
+                    outcome=content_digest(persisted.model_dump(mode='json')),
+                    connection=database,
+                ):
+                    raise DatasetSampleConflictError(MODEL_CALL_STALE_DETAIL)
+                business_repository.record_audit(
+                    actor=principal.subject,
+                    action='dataset_sample_scored',
+                    object_ref=sample.sample_id,
+                    method='POST',
+                    status_code=200,
+                    commit=False,
+                    details={
+                        'model_id': settings.model_name,
+                        'prompt_version': 'teacher-score.v1',
+                        'rubric_version': request.rubric.version,
+                        'completion_ids': [
+                            candidate.completion_id for candidate in updated.completions
+                        ],
+                        'evidence_sha256': evidence_sha256,
+                    },
+                )
+                database.commit()
+            except BaseException:
+                database.rollback()
+                raise
+            return persisted
     except DatasetSampleConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

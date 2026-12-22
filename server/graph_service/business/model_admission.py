@@ -11,12 +11,17 @@ Rules:
 
 - At most ``global_limit`` calls run at once across the deployment and at most
   ``actor_limit`` for one authenticated subject. An actor also has a rolling
-  window call budget. Every rejection is a fixed, sanitized message with a
-  bounded ``Retry-After``; nothing waits for a slot.
-- A running reservation holds a fixed lease. A crashed process leaves a running
-  row that the next admission marks expired, so a restart never blocks forever
-  and never replays unfinished work. A call that outlives its lease may briefly
-  exceed the bound until it returns.
+  window call budget: every actual attempt is charged, including a failed
+  attempt that is retried with the same idempotency key, while a successful
+  replay and an in-progress conflict are not. Every rejection is a fixed,
+  sanitized message with a bounded ``Retry-After``; nothing waits for a slot.
+- A running reservation holds a lease that the owning request renews while its
+  local model work is still in flight, up to a bounded lifetime. A crashed
+  process stops renewing, so the next admission marks its row expired: a
+  restart never blocks forever and never replays unfinished work. A call that
+  outlives the bounded lifetime may briefly exceed the bound until it returns,
+  and its late settlement is rejected because the lease is checked again in
+  the same write transaction that persists the result and receipt.
 - An optional idempotency key binds one actor, operation, resource and
   canonical request hash. A completed request replays its recorded outcome; the
   caller re-reads the persisted resource and verifies the outcome before
@@ -26,7 +31,14 @@ Rules:
 - A failed or cancelled call releases its reservation for a retry with the same
   key. A completion that lost its lease is not recorded, so a stale response can
   never become a replay. Terminal rows are retained for a bounded receipt
-  window and trimmed in bounded batches.
+  window and trimmed in bounded batches; the cap never silently drops a live
+  window entry or replay receipt, it rejects new work with a bounded busy
+  response instead.
+
+Unavoidable limits: a killed process or a local thread that never returns
+cannot be cancelled from inside the request. It stops renewing, so its row
+expires after the lease and any late write is fenced; the stuck worker itself
+keeps its slot only until the bounded renewal lifetime ends.
 
 Only hashed request identities and the actor subject are stored: no request
 payload, provider endpoint, credential or model output is persisted here.
@@ -34,10 +46,12 @@ payload, provider endpoint, credential or model output is persisted here.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -48,6 +62,8 @@ from graph_service.business.repository import BusinessRepository
 MODEL_CALL_REQUEST_VERSION = 1
 MODEL_CALL_RETRY_AFTER_SECONDS = 5
 MODEL_CALL_LEASE_SECONDS = 600
+MODEL_CALL_MAX_LIFETIME_SECONDS = 60 * 60
+MODEL_CALL_RENEW_INTERVAL_DIVISOR = 3
 MODEL_CALL_RECEIPT_SECONDS = 24 * 60 * 60
 MODEL_CALL_MAX_ROWS = 10_000
 MODEL_CALL_TRIM_BATCH = 100
@@ -177,6 +193,7 @@ class ModelCallAdmission:
         actor_window_limit: int = DEFAULT_MODEL_CALL_ACTOR_WINDOW_LIMIT,
         actor_window_seconds: int = DEFAULT_MODEL_CALL_ACTOR_WINDOW_SECONDS,
         lease_seconds: int = MODEL_CALL_LEASE_SECONDS,
+        max_lifetime_seconds: int = MODEL_CALL_MAX_LIFETIME_SECONDS,
         receipt_seconds: int = MODEL_CALL_RECEIPT_SECONDS,
         max_rows: int = MODEL_CALL_MAX_ROWS,
     ) -> None:
@@ -186,6 +203,7 @@ class ModelCallAdmission:
             ('actor_window_limit', actor_window_limit),
             ('actor_window_seconds', actor_window_seconds),
             ('lease_seconds', lease_seconds),
+            ('max_lifetime_seconds', max_lifetime_seconds),
             ('receipt_seconds', receipt_seconds),
             ('max_rows', max_rows),
         ):
@@ -193,13 +211,17 @@ class ModelCallAdmission:
                 raise ValueError(f'{name} must be a positive integer')
         if receipt_seconds < actor_window_seconds:
             raise ValueError('receipt_seconds must not be shorter than actor_window_seconds')
+        if max_lifetime_seconds < lease_seconds:
+            raise ValueError('max_lifetime_seconds must not be shorter than lease_seconds')
         self._connection = business_repository._connection
         self._lock = business_repository._lock
+        self.database_path = business_repository.database_path
         self.global_limit = global_limit
         self.actor_limit = actor_limit
         self.actor_window_limit = actor_window_limit
         self.actor_window_seconds = actor_window_seconds
         self.lease_seconds = lease_seconds
+        self.max_lifetime_seconds = max_lifetime_seconds
         self.receipt_seconds = receipt_seconds
         self.max_rows = max_rows
 
@@ -233,7 +255,7 @@ class ModelCallAdmission:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
-                self._expire_and_trim(current, now_text)
+                ledger_rows = self._expire_and_trim(current, now_text)
                 existing = None
                 if idempotency_key is not None:
                     existing = self._connection.execute(
@@ -259,7 +281,7 @@ class ModelCallAdmission:
                         if existing['status'] == _RUNNING:
                             raise ModelCallConflictError(MODEL_CALL_IN_PROGRESS_DETAIL)
 
-                self._check_limits(actor_subject, current, now_text)
+                self._check_limits(actor_subject, current)
                 lease_token = str(uuid4())
                 if existing is not None:
                     admission_id = existing['admission_id']
@@ -270,6 +292,12 @@ class ModelCallAdmission:
                         (_RUNNING, lease_token, now_text, expires_text, admission_id),
                     )
                 else:
+                    if ledger_rows >= self.max_rows:
+                        raise ModelCallBusyError(
+                            MODEL_CALL_CAPACITY_DETAIL,
+                            scope='global',
+                            retry_after_seconds=self._ledger_retry_after(current),
+                        )
                     admission_id = str(uuid4())
                     self._connection.execute(
                         'INSERT INTO business_model_call_admissions '
@@ -291,6 +319,11 @@ class ModelCallAdmission:
                             expires_text,
                         ),
                     )
+                self._connection.execute(
+                    'INSERT INTO business_model_call_attempts '
+                    '(admission_id, actor_subject, started_at) VALUES (?, ?, ?)',
+                    (admission_id, actor_subject, now_text),
+                )
                 self._connection.commit()
                 return ModelCallTicket(
                     admission_id=admission_id,
@@ -381,7 +414,75 @@ class ModelCallAdmission:
                 self._connection.rollback()
                 raise
 
-    def _check_limits(self, actor_subject: str, current: datetime, now_text: str) -> None:
+    def renew(self, ticket: ModelCallTicket, *, now: datetime | None = None) -> bool:
+        """Extend a running lease; returns False once the ticket lost ownership.
+
+        Renewal keeps a long local call inside the concurrency bound, but it is
+        not a promise that the work finishes: a crashed process cannot renew,
+        and the bounded lifetime in ``hold_lease`` stops a leaked call from
+        renewing forever. Late settlement is rejected by ``complete``/``fail``
+        because they check the lease token in the same write.
+        """
+
+        current = _utc(now)
+        now_text = current.isoformat()
+        expires_text = (current + timedelta(seconds=self.lease_seconds)).isoformat()
+        statement = (
+            'UPDATE business_model_call_admissions '
+            'SET updated_at = ?, expires_at = ? '
+            'WHERE admission_id = ? AND lease_token = ? AND status = ? AND expires_at > ?'
+        )
+        values = (
+            now_text,
+            expires_text,
+            ticket.admission_id,
+            ticket.lease_token,
+            _RUNNING,
+            now_text,
+        )
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                changed = self._connection.execute(statement, values).rowcount == 1
+                self._connection.commit()
+                return changed
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    @asynccontextmanager
+    async def hold_lease(self, ticket: ModelCallTicket) -> AsyncIterator[None]:
+        """Renew ``ticket`` while the guarded local work is still in flight.
+
+        Renewal stops when the block exits, when ownership is lost, or at
+        ``max_lifetime_seconds``. The caller still settles the ticket itself
+        (``complete`` or ``fail``): this only prevents a live local call from
+        being expired by another admission. A cancellation is drained by the
+        caller's owned-work helper before the ticket is released, so an
+        unjoined worker is never counted as released.
+        """
+
+        interval = max(self.lease_seconds / MODEL_CALL_RENEW_INTERVAL_DIVISOR, 0.01)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.max_lifetime_seconds
+
+        async def renew_until_settled() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                if loop.time() >= deadline:
+                    return
+                if not self.renew(ticket):
+                    return
+
+        task = asyncio.create_task(renew_until_settled())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    def _check_limits(self, actor_subject: str, current: datetime) -> None:
         running = self._connection.execute(
             'SELECT COUNT(*) FROM business_model_call_admissions WHERE status = ?',
             (_RUNNING,),
@@ -397,33 +498,40 @@ class ModelCallAdmission:
             raise ModelCallBusyError(MODEL_CALL_ACTOR_LIMIT_DETAIL, scope='actor')
         window_start = (current - timedelta(seconds=self.actor_window_seconds)).isoformat()
         window = self._connection.execute(
-            'SELECT COUNT(*), MIN(created_at) FROM business_model_call_admissions '
-            'WHERE actor_subject = ? AND created_at >= ?',
+            'SELECT COUNT(*), MIN(started_at) FROM business_model_call_attempts '
+            'WHERE actor_subject = ? AND started_at >= ?',
             (actor_subject, window_start),
         ).fetchone()
         if window[0] >= self.actor_window_limit:
-            retry_after = self.actor_window_seconds
-            oldest = window[1]
-            if isinstance(oldest, str):
-                try:
-                    released_at = datetime.fromisoformat(oldest) + timedelta(
-                        seconds=self.actor_window_seconds
-                    )
-                    retry_after = int((released_at - current).total_seconds()) + 1
-                except ValueError:
-                    pass
-            retry_after = min(max(retry_after, 1), self.actor_window_seconds)
             raise ModelCallBusyError(
                 MODEL_CALL_ACTOR_RATE_DETAIL,
                 scope='actor',
-                retry_after_seconds=retry_after,
+                retry_after_seconds=self._bounded_retry_after(
+                    window[1], self.actor_window_seconds, current
+                ),
             )
 
-    def _expire_and_trim(self, current: datetime, now_text: str) -> None:
+    def _expire_and_trim(self, current: datetime, now_text: str) -> int:
+        """Expire dead leases and trim only bookkeeping that no longer counts.
+
+        A running row is expired only when its lease was not renewed, which
+        covers a crashed or restarted process. The rolling-window attempt rows
+        and the terminal receipts are deleted strictly after their live
+        window, in bounded batches. The returned ledger size lets admission
+        reject new rows instead of deleting a receipt that is still replayable.
+        """
+
         self._connection.execute(
             'UPDATE business_model_call_admissions SET status = ?, updated_at = ? '
             'WHERE status = ? AND expires_at <= ?',
             (_EXPIRED, now_text, _RUNNING, now_text),
+        )
+        window_start = (current - timedelta(seconds=self.actor_window_seconds)).isoformat()
+        self._connection.execute(
+            'DELETE FROM business_model_call_attempts WHERE attempt_id IN ('
+            'SELECT attempt_id FROM business_model_call_attempts '
+            'WHERE started_at < ? ORDER BY started_at LIMIT ?)',
+            (window_start, MODEL_CALL_TRIM_BATCH),
         )
         cutoff_text = (current - timedelta(seconds=self.receipt_seconds)).isoformat()
         self._connection.execute(
@@ -432,17 +540,41 @@ class ModelCallAdmission:
             'WHERE status != ? AND updated_at < ? ORDER BY updated_at LIMIT ?)',
             (_RUNNING, cutoff_text, MODEL_CALL_TRIM_BATCH),
         )
-        total = self._connection.execute(
+        return self._connection.execute(
             'SELECT COUNT(*) FROM business_model_call_admissions'
         ).fetchone()[0]
-        excess = total - self.max_rows
-        if excess > 0:
-            self._connection.execute(
-                'DELETE FROM business_model_call_admissions WHERE admission_id IN ('
-                'SELECT admission_id FROM business_model_call_admissions '
-                'WHERE status != ? ORDER BY updated_at LIMIT ?)',
-                (_RUNNING, excess),
-            )
+
+    def _ledger_retry_after(self, current: datetime) -> int:
+        running_expiry, terminal_updated = self._connection.execute(
+            'SELECT MIN(CASE WHEN status = ? THEN expires_at END), '
+            'MIN(CASE WHEN status != ? THEN updated_at END) '
+            'FROM business_model_call_admissions',
+            (_RUNNING, _RUNNING),
+        ).fetchone()
+        candidates: list[datetime] = []
+        if isinstance(running_expiry, str):
+            with suppress(ValueError):
+                candidates.append(datetime.fromisoformat(running_expiry))
+        if isinstance(terminal_updated, str):
+            with suppress(ValueError):
+                candidates.append(
+                    datetime.fromisoformat(terminal_updated)
+                    + timedelta(seconds=self.receipt_seconds)
+                )
+        if not candidates:
+            return MODEL_CALL_RETRY_AFTER_SECONDS
+        retry_after = int((min(candidates) - current).total_seconds()) + 1
+        return min(max(retry_after, 1), self.receipt_seconds)
+
+    def _bounded_retry_after(self, oldest: object, window_seconds: int, current: datetime) -> int:
+        retry_after = window_seconds
+        if isinstance(oldest, str):
+            try:
+                released_at = datetime.fromisoformat(oldest) + timedelta(seconds=window_seconds)
+                retry_after = int((released_at - current).total_seconds()) + 1
+            except ValueError:
+                pass
+        return min(max(retry_after, 1), window_seconds)
 
 
 def _utc(value: datetime | None) -> datetime:

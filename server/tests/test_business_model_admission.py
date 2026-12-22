@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from graph_service.business.model_admission import (
     MODEL_CALL_ACTOR_LIMIT_DETAIL,
+    MODEL_CALL_ACTOR_RATE_DETAIL,
     MODEL_CALL_CAPACITY_DETAIL,
     MODEL_CALL_CONFLICT_DETAIL,
     MODEL_CALL_IN_PROGRESS_DETAIL,
@@ -169,6 +171,154 @@ def test_failed_request_can_retry_with_same_key(repository):
     retried = _admit(admission, key='key-1')
     assert isinstance(retried, ModelCallTicket)
     assert retried.admission_id == first.admission_id
+
+
+def test_failed_retry_attempts_charge_the_actor_window(repository):
+    admission = _admission(repository, global_limit=4, actor_limit=4, actor_window_limit=2)
+    first = _admit(admission, key='key-1', now=NOW)
+    assert isinstance(first, ModelCallTicket)
+    assert admission.fail(first)
+    retried = _admit(admission, key='key-1', now=NOW + timedelta(seconds=1))
+    assert isinstance(retried, ModelCallTicket)
+    assert retried.admission_id == first.admission_id
+    assert admission.fail(retried)
+
+    # Two actual attempts were made even though they shared one receipt row.
+    with pytest.raises(ModelCallBusyError) as rejected:
+        _admit(admission, key='key-1', now=NOW + timedelta(seconds=2))
+    assert rejected.value.scope == 'actor'
+    assert str(rejected.value) == MODEL_CALL_ACTOR_RATE_DETAIL
+    assert 1 <= rejected.value.retry_after_seconds <= 60
+
+    assert isinstance(
+        _admit(admission, key='key-1', now=NOW + timedelta(seconds=62)), ModelCallTicket
+    )
+
+
+def test_replay_and_running_conflict_do_not_charge_the_window(repository):
+    admission = _admission(repository, global_limit=4, actor_limit=4, actor_window_limit=2)
+    completed = _admit(admission, key='key-1', now=NOW)
+    assert isinstance(completed, ModelCallTicket)
+    assert admission.complete(completed, outcome='outcome-1', now=NOW)
+    assert _admit(admission, key='key-1', now=NOW) == ModelCallReplay('key-1', 'outcome-1')
+
+    running = _admit(admission, key='key-2', now=NOW)
+    assert isinstance(running, ModelCallTicket)
+    with pytest.raises(ModelCallConflictError):
+        _admit(admission, key='key-2', now=NOW)
+
+    # Only the completed call and the running one were charged.
+    with pytest.raises(ModelCallBusyError):
+        _admit(admission, key='key-3', now=NOW)
+    admission.fail(running)
+
+
+def test_ledger_saturation_preserves_live_receipts_and_rejects_new_work(repository):
+    admission = _admission(
+        repository,
+        global_limit=4,
+        actor_limit=4,
+        actor_window_limit=100,
+        receipt_seconds=3600,
+        max_rows=2,
+    )
+    first = _admit(admission, key='key-1', now=NOW)
+    assert isinstance(first, ModelCallTicket)
+    assert admission.complete(first, outcome='outcome-1', now=NOW)
+    second = _admit(admission, key='key-2', now=NOW)
+    assert isinstance(second, ModelCallTicket)
+    assert admission.complete(second, outcome='outcome-2', now=NOW)
+
+    with pytest.raises(ModelCallBusyError) as rejected:
+        _admit(admission, actor='bob', now=NOW)
+    assert rejected.value.scope == 'global'
+    assert 1 <= rejected.value.retry_after_seconds <= 3600
+
+    # Neither live receipt was silently dropped to make room.
+    assert _admit(admission, key='key-1', now=NOW) == ModelCallReplay('key-1', 'outcome-1')
+    assert _admit(admission, key='key-2', now=NOW) == ModelCallReplay('key-2', 'outcome-2')
+    total = repository._connection.execute(
+        'SELECT COUNT(*) FROM business_model_call_admissions'
+    ).fetchone()[0]
+    assert total == 2
+
+    # Once the receipts age out, the bounded ledger accepts work again.
+    later = NOW + timedelta(seconds=3601)
+    assert isinstance(_admit(admission, actor='bob', now=later), ModelCallTicket)
+
+
+def test_renewed_lease_is_not_reclaimed_by_another_instance(repository):
+    admission = _admission(repository, lease_seconds=60)
+    ticket = _admit(admission, key='key-1', now=NOW)
+    assert isinstance(ticket, ModelCallTicket)
+    assert admission.renew(ticket, now=NOW + timedelta(seconds=30))
+
+    restarted = _admission(repository, lease_seconds=60)
+    with pytest.raises(ModelCallConflictError) as rejected:
+        _admit(restarted, key='key-1', now=NOW + timedelta(seconds=80))
+    assert str(rejected.value) == MODEL_CALL_IN_PROGRESS_DETAIL
+
+    # An expired lease cannot be renewed back into ownership...
+    assert not admission.renew(ticket, now=NOW + timedelta(seconds=200))
+    # ...so a restart reclaims the row with a new lease.
+    fresh = _admit(restarted, key='key-1', now=NOW + timedelta(seconds=201))
+    assert isinstance(fresh, ModelCallTicket)
+    assert fresh.admission_id == ticket.admission_id
+    assert fresh.lease_token != ticket.lease_token
+
+
+def test_completed_receipt_replays_after_restart(repository):
+    first = _admission(repository)
+    ticket = _admit(first, key='key-1', now=NOW)
+    assert isinstance(ticket, ModelCallTicket)
+    assert first.complete(ticket, outcome='outcome-1', now=NOW)
+
+    restarted = _admission(repository)
+    assert _admit(restarted, key='key-1', now=NOW + timedelta(seconds=1)) == ModelCallReplay(
+        'key-1', 'outcome-1'
+    )
+
+
+def test_stale_settlement_preserves_the_newer_outcome(repository):
+    admission = _admission(repository, lease_seconds=10)
+    stale = _admit(admission, key='key-1', now=NOW)
+    assert isinstance(stale, ModelCallTicket)
+    newer = _admit(admission, key='key-1', now=NOW + timedelta(seconds=20))
+    assert isinstance(newer, ModelCallTicket)
+    assert newer.lease_token != stale.lease_token
+
+    assert not admission.complete(stale, outcome='stale', now=NOW + timedelta(seconds=21))
+    assert not admission.fail(stale, now=NOW + timedelta(seconds=21))
+    assert admission.complete(newer, outcome='newer', now=NOW + timedelta(seconds=22))
+    assert _admit(admission, key='key-1', now=NOW + timedelta(seconds=23)) == ModelCallReplay(
+        'key-1', 'newer'
+    )
+
+
+@pytest.mark.asyncio
+async def test_hold_lease_renews_while_local_work_is_in_flight(repository):
+    admission = _admission(repository, lease_seconds=1)
+    ticket = _admit(admission, now=datetime.now(UTC))
+    assert isinstance(ticket, ModelCallTicket)
+    renewals = 0
+    original_renew = admission.renew
+
+    def counting_renew(value, *, now=None):
+        nonlocal renewals
+        renewals += 1
+        return original_renew(value, now=now)
+
+    admission.renew = counting_renew  # type: ignore[method-assign]
+    async with admission.hold_lease(ticket):
+        await asyncio.sleep(1.2)
+
+    assert renewals >= 2
+    row = repository._connection.execute(
+        'SELECT expires_at FROM business_model_call_admissions WHERE admission_id = ?',
+        (ticket.admission_id,),
+    ).fetchone()
+    assert datetime.fromisoformat(row['expires_at']) > datetime.now(UTC) - timedelta(seconds=1)
+    assert admission.fail(ticket)
 
 
 def test_expired_running_row_is_reclaimed_after_restart(repository):

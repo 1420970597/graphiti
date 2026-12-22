@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -476,12 +477,17 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         read_pdf=lambda _document_id: b'pdf',
         update_page=lambda **_kwargs: None,
     )
+    @asynccontextmanager
+    async def hold_lease(_ticket):
+        yield
+
     admission = SimpleNamespace(
         admit=lambda **_kwargs: SimpleNamespace(
             admission_id='admission-1', lease_token='lease-1', idempotency_key=None
         ),
         fail=lambda _ticket: True,
         complete=lambda _ticket, **_kwargs: True,
+        hold_lease=hold_lease,
     )
 
     class Parser:
