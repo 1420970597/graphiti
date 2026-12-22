@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -8,6 +9,7 @@ import pymupdf
 import pytest
 
 from business_core import document_formats
+from business_core import parsers as parsers_module
 from business_core.document_formats import (
     DocumentParseError,
     ParsedTextDocument,
@@ -192,3 +194,205 @@ def test_file_backed_parser_maps_invalid_custom_adapter_result(
 
     with pytest.raises(DocumentParseError, match='invalid format or source locator'):
         parse_text_document_file('synthetic.custom', custom_path, document_id='custom-doc')
+
+
+def test_file_backed_pypdf_fallbacks_use_bounded_live_file_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_pdf()
+    path = tmp_path / 'synthetic.pdf'
+    path.write_bytes(content)
+    parser = PyMuPdfPageParser()
+
+    class FailingFitz:
+        def open(self, *_args, **_kwargs):
+            raise RuntimeError('forced PyMuPDF failure')
+
+    monkeypatch.setattr(parser, '_fitz', FailingFitz())
+
+    import pypdf
+
+    real_reader = pypdf.PdfReader
+    reader_streams: list[object] = []
+
+    class GuardedPdfReader(real_reader):
+        def __init__(self, stream=None, *args, **kwargs):
+            if isinstance(stream, (str, Path)):
+                raise AssertionError('pypdf must receive a live binary file handle, not a path')
+            if 'b' not in getattr(stream, 'mode', ''):
+                raise AssertionError('pypdf file handle must be opened in binary mode')
+            reader_streams.append(stream)
+            super().__init__(stream, *args, **kwargs)
+
+    class BoundedReadFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, size=-1):
+            if size is None or size < 0:
+                raise AssertionError('pypdf must not issue an unbounded whole-file read')
+            return self._handle.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self._handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    real_path_open = Path.open
+    opened_paths: list[Path] = []
+
+    def bounded_path_open(self: Path, *args, **kwargs):
+        handle = real_path_open(self, *args, **kwargs)
+        if self == path:
+            opened_paths.append(self)
+            return BoundedReadFile(handle)
+        return handle
+
+    monkeypatch.setattr(Path, 'open', bounded_path_open)
+    monkeypatch.setattr(pypdf, 'PdfReader', GuardedPdfReader)
+
+    pages = parser.parse_file(path, document_id='synthetic-doc')
+    declared_page_count = parser.declared_page_count_file(path)
+
+    assert declared_page_count == 2
+    assert [page.page_number for page in pages] == [1, 2]
+    assert all('Synthetic page' in page.text for page in pages)
+    assert len(reader_streams) == 2
+    assert all(isinstance(stream, BoundedReadFile) for stream in reader_streams)
+    assert all(stream.closed for stream in reader_streams)
+    assert opened_paths.count(path) >= 2
+
+
+class _TrackingRLock:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._condition = threading.Condition()
+        self.total_entries = 0
+        self.waiting = threading.Event()
+
+    def __enter__(self) -> _TrackingRLock:
+        if not self._lock.acquire(blocking=False):
+            with self._condition:
+                self.waiting.set()
+            self._lock.acquire()
+        with self._condition:
+            self.total_entries += 1
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._lock.release()
+
+
+class _BlockingOpenFitz:
+    def __init__(
+        self,
+        real_fitz: object,
+        started: threading.Event,
+        release: threading.Event,
+        state_lock: threading.Lock,
+    ) -> None:
+        self._real_fitz = real_fitz
+        self._started = started
+        self._release = release
+        self._state_lock = state_lock
+        self.max_active = 0
+        self._active = 0
+
+    def open(self, *args, **kwargs):
+        with self._state_lock:
+            self._active += 1
+            self.max_active = max(self.max_active, self._active)
+            should_wait = not self._started.is_set()
+            if should_wait:
+                self._started.set()
+        try:
+            if should_wait:
+                assert self._release.wait(timeout=5)
+            return self._real_fitz.open(*args, **kwargs)  # type: ignore[attr-defined]
+        finally:
+            with self._state_lock:
+                self._active -= 1
+
+    def __getattr__(self, name: str):
+        return getattr(self._real_fitz, name)
+
+
+def test_pymupdf_parser_methods_share_process_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_pdf()
+    path = tmp_path / 'synthetic.pdf'
+    path.write_bytes(content)
+    parser = PyMuPdfPageParser()
+    tracking_lock = _TrackingRLock()
+    monkeypatch.setattr(parsers_module, '_PYMUPDF_LOCK', tracking_lock)
+
+    calls = (
+        lambda: parser.parse(content, document_id='lock-doc'),
+        lambda: parser.parse_file(path, document_id='lock-doc'),
+        lambda: parser.declared_page_count(content),
+        lambda: parser.declared_page_count_file(path),
+        lambda: parser.render_page(content, 1),
+    )
+    for call in calls:
+        before = tracking_lock.total_entries
+        call()
+        assert tracking_lock.total_entries == before + 1
+
+
+def test_pymupdf_native_calls_are_serialized_across_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_pdf()
+    path = tmp_path / 'synthetic.pdf'
+    path.write_bytes(content)
+    parser = PyMuPdfPageParser()
+    tracking_lock = _TrackingRLock()
+    monkeypatch.setattr(parsers_module, '_PYMUPDF_LOCK', tracking_lock)
+    started = threading.Event()
+    release = threading.Event()
+    state_lock = threading.Lock()
+    proxy = _BlockingOpenFitz(parser._fitz, started, release, state_lock)
+    monkeypatch.setattr(parser, '_fitz', proxy)
+
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def run_file_parse() -> None:
+        try:
+            results['file'] = parser.parse_file(path, document_id='lock-doc')
+        except BaseException as error:
+            errors.append(error)
+
+    def run_render() -> None:
+        try:
+            results['render'] = parser.render_page(content, 1)
+        except BaseException as error:
+            errors.append(error)
+
+    first = threading.Thread(target=run_file_parse, daemon=True)
+    second = threading.Thread(target=run_render, daemon=True)
+    first.start()
+    try:
+        assert started.wait(timeout=2)
+        second.start()
+        assert tracking_lock.waiting.wait(timeout=2)
+        assert 'render' not in results
+        with state_lock:
+            assert proxy.max_active == 1
+    finally:
+        release.set()
+    first.join(timeout=2)
+    if second.ident is not None:
+        second.join(timeout=2)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert set(results) == {'file', 'render'}
+    with state_lock:
+        assert proxy.max_active == 1

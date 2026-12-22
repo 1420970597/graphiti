@@ -6,13 +6,13 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Literal
+from typing import Annotated, Any, BinaryIO, Literal, TypeVar
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -120,6 +120,7 @@ UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
+_WorkResult = TypeVar('_WorkResult')
 
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
 # than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
@@ -156,6 +157,28 @@ def _write_staging_chunk(stream: BinaryIO, chunk: bytes) -> None:
         raise OSError('failed to write staged document upload')
 
 
+async def _await_owned_work(work: Coroutine[Any, Any, _WorkResult]) -> _WorkResult:
+    """Keep owning thread-pool work until completion even if the request is cancelled.
+
+    A direct asyncio task cancellation can finish an awaited Starlette/AnyIO
+    run_in_threadpool call while its worker thread is still running. Waiting for the
+    owned worker before re-raising cancellation prevents releasing registration capacity or
+    deleting/closing a staging file while that worker is still using it.
+    """
+    worker = asyncio.create_task(work)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        with suppress(Exception, asyncio.CancelledError):
+            worker.result()
+        raise
+
+
 async def _stage_document_upload(
     file: UploadFile,
     storage_path: Path,
@@ -172,7 +195,7 @@ async def _stage_document_upload(
             header = b''
             while True:
                 read_size = min(UPLOAD_STAGING_CHUNK_BYTES, max_bytes + 1 - byte_count)
-                chunk = await file.read(read_size)
+                chunk = await _await_owned_work(file.read(read_size))
                 if not chunk:
                     break
                 byte_count += len(chunk)
@@ -181,7 +204,9 @@ async def _stage_document_upload(
                 digest.update(chunk)
                 if len(header) < 5:
                     header = (header + chunk)[:5]
-                await run_in_threadpool(_write_staging_chunk, staging_file, chunk)
+                await _await_owned_work(
+                    run_in_threadpool(_write_staging_chunk, staging_file, chunk)
+                )
         if staging_path.stat().st_size != byte_count:
             raise OSError('staged document upload size does not match received bytes')
         return _StagedDocumentUpload(
@@ -202,6 +227,13 @@ def _parse_staged_pdf(
     pages = parser.parse_file(pdf_path, document_id=document_id)
     declared_page_count = parser.declared_page_count_file(pdf_path)
     return pages, declared_page_count, source_blocks_from_pages(pages)
+
+
+def _private_staged_error_detail(detail: str, staged_path: Path) -> str:
+    for private_value in (str(staged_path), staged_path.name):
+        if private_value:
+            detail = detail.replace(private_value, 'staged upload')
+    return detail
 
 
 def _publish_staged_upload(staged: _StagedDocumentUpload, storage_path: Path) -> None:
@@ -500,43 +532,58 @@ async def register_document(
                     )
                 parser_version = 'pymupdf-structure-v3'
                 try:
-                    pages, declared_page_count, source_blocks = await run_in_threadpool(
-                        _parse_staged_pdf,
-                        staged.path,
-                        document_id=document_id,
+                    pages, declared_page_count, source_blocks = await _await_owned_work(
+                        run_in_threadpool(
+                            _parse_staged_pdf,
+                            staged.path,
+                            document_id=document_id,
+                        )
                     )
                 except RuntimeError as error:
-                    raise HTTPException(status_code=503, detail=str(error)) from error
+                    raise HTTPException(
+                        status_code=503,
+                        detail=_private_staged_error_detail(str(error), staged.path),
+                    ) from error
                 except Exception as error:
                     raise HTTPException(
-                        status_code=422, detail=f'PDF parsing failed: {error}'
+                        status_code=422,
+                        detail=_private_staged_error_detail(
+                            f'PDF parsing failed: {error}', staged.path
+                        ),
                     ) from error
                 content_type = 'application/pdf'
             else:
                 try:
-                    parsed_document = await run_in_threadpool(
-                        parse_text_document_file,
-                        file_name,
-                        staged.path,
-                        document_id=document_id,
+                    parsed_document = await _await_owned_work(
+                        run_in_threadpool(
+                            parse_text_document_file,
+                            file_name,
+                            staged.path,
+                            document_id=document_id,
+                        )
                     )
                 except DocumentParseError as error:
-                    raise HTTPException(status_code=422, detail=str(error)) from error
+                    raise HTTPException(
+                        status_code=422,
+                        detail=_private_staged_error_detail(str(error), staged.path),
+                    ) from error
                 parser_version = parsed_document.parser_version
                 source_blocks = list(parsed_document.source_blocks)
                 content_type = parsed_document.content_type
                 text_encoding = parsed_document.text_encoding
                 source_format = parsed_document.source_format
 
-            chunks = await run_in_threadpool(
-                chunk_source_blocks,
-                source_blocks,
-                scope=scope,
-                parser_version=parser_version,
-                max_characters=chunk_max_characters,
-                overlap_characters=chunk_overlap_characters,
-                min_characters=chunk_min_characters,
-                chunking_strategy_version=resolved_strategy_version,
+            chunks = await _await_owned_work(
+                run_in_threadpool(
+                    chunk_source_blocks,
+                    source_blocks,
+                    scope=scope,
+                    parser_version=parser_version,
+                    max_characters=chunk_max_characters,
+                    overlap_characters=chunk_overlap_characters,
+                    min_characters=chunk_min_characters,
+                    chunking_strategy_version=resolved_strategy_version,
+                )
             )
             if not chunks and extension != '.pdf':
                 raise HTTPException(status_code=422, detail='document contains no extractable text')

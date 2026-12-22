@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 import pytest_asyncio
+from business_core.document_formats import DocumentParseError
 from business_core.documents import PageContent, sha256_bytes
 from fastapi import HTTPException, UploadFile
 from httpx import ASGITransport, AsyncClient
@@ -264,18 +265,22 @@ async def test_document_registration_cleans_staging_on_cancellation(
 ):
     started = Event()
     release = Event()
+    parser_finished = Event()
 
     class BlockingParser:
         def parse_file(self, _path, *, document_id):
             started.set()
-            assert release.wait(timeout=5)
-            return [
-                PageContent(
-                    document_id=document_id,
-                    page_number=1,
-                    text='Synthetic cancelled page.',
-                )
-            ]
+            try:
+                assert release.wait(timeout=5)
+                return [
+                    PageContent(
+                        document_id=document_id,
+                        page_number=1,
+                        text='Synthetic cancelled page.',
+                    )
+                ]
+            finally:
+                parser_finished.set()
 
         def declared_page_count_file(self, _path):
             return 1
@@ -290,12 +295,254 @@ async def test_document_registration_cleans_staging_on_cancellation(
     )
     try:
         assert await asyncio.to_thread(started.wait, 2)
+        staging_paths = list(document_store.storage_path.glob('.document-upload-*'))
+        assert len(staging_paths) == 1
         request_task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not request_task.done()
+        assert not parser_finished.is_set()
+        assert staging_paths[0].exists()
     finally:
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await request_task
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(request_task, timeout=2)
 
+    assert parser_finished.is_set()
+    assert _storage_files(document_store) == []
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cancellation_holds_capacity_until_parser_finishes(
+    document_store, monkeypatch
+):
+    active = 0
+    maximum_active = 0
+    state_lock = Lock()
+    started = Event()
+    release = Event()
+    parser_finished = Event()
+
+    class BlockingParser:
+        def parse_file(self, _path, *, document_id):
+            nonlocal active, maximum_active
+            with state_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                if not started.is_set():
+                    started.set()
+                    assert release.wait(timeout=5)
+                return [
+                    PageContent(
+                        document_id=document_id,
+                        page_number=1,
+                        text='Synthetic parsed page.',
+                    )
+                ]
+            finally:
+                with state_lock:
+                    active -= 1
+                parser_finished.set()
+
+        def declared_page_count_file(self, _path):
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
+    monkeypatch.setattr(documents_router_module, 'MAX_CONCURRENT_DOCUMENT_REGISTRATIONS', 1)
+    first_content = b'%PDF-1.4 first cancelled registration'
+    second_content = b'%PDF-1.4 second completed registration'
+    first_upload = _RecordingUploadFile(
+        file=BytesIO(first_content), filename='first.pdf', size=None
+    )
+    second_upload = _RecordingUploadFile(
+        file=BytesIO(second_content), filename='second.pdf', size=None
+    )
+
+    async def upload(upload_file: UploadFile):
+        return await register_document(
+            upload_file,
+            corpus_id='public-books',
+            group_id='public-books-graph',
+            repository=document_store,
+            principal=_principal(),
+        )
+
+    first_task = asyncio.create_task(upload(first_upload))
+    second_task = asyncio.create_task(upload(second_upload))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert second_upload.requested_sizes == []
+        first_task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not first_task.done()
+        assert not parser_finished.is_set()
+        assert len(list(document_store.storage_path.glob('.document-upload-*'))) == 1
+        assert second_upload.requested_sizes == []
+        with state_lock:
+            assert active == 1
+            assert maximum_active == 1
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first_task, timeout=2)
+    second = await asyncio.wait_for(second_task, timeout=2)
+
+    assert parser_finished.is_set()
+    assert second.file_name == 'second.pdf'
+    assert second_upload.requested_sizes
+    assert maximum_active == 1
+    assert document_store.read_original(second.document_id) == second_content
+    assert len(document_store.list()) == 1
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cancellation_waits_for_blocked_write_before_cleanup(
+    document_store, monkeypatch
+):
+    write_started = Event()
+    release_write = Event()
+    write_finished = Event()
+    original_write = documents_router_module._write_staging_chunk
+
+    def blocking_write(stream, chunk):
+        write_started.set()
+        try:
+            assert release_write.wait(timeout=5)
+            original_write(stream, chunk)
+        finally:
+            write_finished.set()
+
+    monkeypatch.setattr(documents_router_module, '_write_staging_chunk', blocking_write)
+    monkeypatch.setattr(documents_router_module, 'MAX_CONCURRENT_DOCUMENT_REGISTRATIONS', 1)
+    first_content = b'Synthetic blocked write content.'
+    second_content = b'Synthetic second registration content.'
+    first_upload = _RecordingUploadFile(
+        file=BytesIO(first_content), filename='blocked-write.txt', size=None
+    )
+    second_upload = _RecordingUploadFile(
+        file=BytesIO(second_content), filename='second.txt', size=None
+    )
+
+    async def upload(upload_file: UploadFile):
+        return await register_document(
+            upload_file,
+            corpus_id='public-books',
+            group_id='public-books-graph',
+            repository=document_store,
+            principal=_principal(),
+        )
+
+    first_task = asyncio.create_task(upload(first_upload))
+    second_task = asyncio.create_task(upload(second_upload))
+    try:
+        assert await asyncio.to_thread(write_started.wait, 2)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        staging_paths = list(document_store.storage_path.glob('.document-upload-*'))
+        assert len(staging_paths) == 1
+        assert second_upload.requested_sizes == []
+        first_task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not first_task.done()
+        assert not write_finished.is_set()
+        assert staging_paths[0].exists()
+        assert second_upload.requested_sizes == []
+    finally:
+        release_write.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first_task, timeout=2)
+    second = await asyncio.wait_for(second_task, timeout=2)
+
+    assert write_finished.is_set()
+    assert second.file_name == 'second.txt'
+    assert second_upload.requested_sizes
+    assert document_store.read_original(second.document_id) == second_content
+    assert len(document_store.list()) == 1
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_document_registration_hides_staged_path_in_parser_errors(
+    client, document_store, job_queue, monkeypatch
+):
+    leaked_paths: list[Path] = []
+
+    class PathLeakingValueErrorParser:
+        def parse_file(self, path, *, document_id):
+            del document_id
+            leaked_paths.append(Path(path))
+            raise ValueError(f'cannot read {path}')
+
+        def declared_page_count_file(self, _path):
+            raise AssertionError('page count must not run after parse failure')
+
+    class PathLeakingRuntimeErrorParser:
+        def parse_file(self, path, *, document_id):
+            del document_id
+            leaked_paths.append(Path(path))
+            raise RuntimeError(f'fallback failed for {path}')
+
+        def declared_page_count_file(self, _path):
+            raise AssertionError('page count must not run after parse failure')
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', PathLeakingValueErrorParser)
+    value_failure = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('value.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+    )
+    assert value_failure.status_code == 422
+    value_detail = value_failure.json()['detail']
+    value_path = leaked_paths[-1]
+    assert value_detail.startswith('PDF parsing failed:')
+    assert 'cannot read staged upload' in value_detail
+    assert str(value_path) not in value_detail
+    assert value_path.name not in value_detail
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', PathLeakingRuntimeErrorParser)
+    runtime_failure = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('runtime.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+    )
+    assert runtime_failure.status_code == 503
+    runtime_detail = runtime_failure.json()['detail']
+    runtime_path = leaked_paths[-1]
+    assert runtime_detail == 'fallback failed for staged upload'
+    assert str(runtime_path) not in runtime_detail
+    assert runtime_path.name not in runtime_detail
+
+    text_leaked_paths: list[Path] = []
+
+    def parse_text_with_path(file_name, path, *, document_id):
+        del file_name, document_id
+        text_leaked_paths.append(Path(path))
+        raise DocumentParseError(f'cannot parse text {path}')
+
+    monkeypatch.setattr(documents_router_module, 'parse_text_document_file', parse_text_with_path)
+    text_failure = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('text-leak.txt', b'Synthetic text body.', 'text/plain')},
+    )
+    assert text_failure.status_code == 422
+    text_detail = text_failure.json()['detail']
+    text_path = text_leaked_paths[-1]
+    assert text_detail == 'cannot parse text staged upload'
+    assert str(text_path) not in text_detail
+    assert text_path.name not in text_detail
+    assert not value_path.exists()
+    assert not runtime_path.exists()
+    assert not text_path.exists()
     assert _storage_files(document_store) == []
     assert document_store.list() == []
     assert _job_count(job_queue) == 0
