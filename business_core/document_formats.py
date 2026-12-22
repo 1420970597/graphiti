@@ -34,6 +34,46 @@ _DOC_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _DOC_TIMEOUT_SECONDS = 30
 _W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 _NS = {'w': _W_NS}
+_BINARY_CONTENT_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b'%PDF-', 'PDF content cannot be parsed as a text document'),
+    (b'PK\x03\x04', 'ZIP archive content cannot be parsed as a text document'),
+    (b'PK\x01\x02', 'ZIP archive content cannot be parsed as a text document'),
+    (b'PK\x05\x06', 'ZIP archive content cannot be parsed as a text document'),
+    (b'PK\x07\x08', 'ZIP archive content cannot be parsed as a text document'),
+    (_DOC_OLE_MAGIC, 'binary container content cannot be parsed as a text document'),
+    (b'\x89PNG\r\n\x1a\n', 'binary content cannot be parsed as a text document'),
+    (b'\xff\xd8\xff', 'binary content cannot be parsed as a text document'),
+    (b'\x1f\x8b', 'binary content cannot be parsed as a text document'),
+    (b'\x7fELF', 'binary content cannot be parsed as a text document'),
+)
+_GIF_BINARY_SIGNATURES = (b'GIF87a', b'GIF89a')
+_TEXT_BOM_PREFIXES: tuple[tuple[bytes, str, int], ...] = (
+    (b'\xff\xfe\x00\x00', 'utf-32-le', 4),
+    (b'\x00\x00\xfe\xff', 'utf-32-be', 4),
+    (b'\xff\xfe', 'utf-16-le', 2),
+    (b'\xfe\xff', 'utf-16-be', 2),
+    (b'\xef\xbb\xbf', 'utf-8-sig', 3),
+)
+_HTML_CHARSET_SNIFF_BYTES = 4096
+_HTML_CHARSET_ALLOWLIST: dict[str, str] = {
+    'utf-8': 'utf-8',
+    'utf8': 'utf-8',
+    'windows-1252': 'cp1252',
+    'cp1252': 'cp1252',
+    'iso-8859-1': 'cp1252',
+    'iso8859-1': 'cp1252',
+    'iso_8859-1': 'cp1252',
+    'latin1': 'cp1252',
+    'latin-1': 'cp1252',
+    'l1': 'cp1252',
+    'gb18030': 'gb18030',
+    'gbk': 'gb18030',
+    'gb2312': 'gb18030',
+}
+_HTML_CONTENT_CHARSET_RE = re.compile(
+    r"""charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;"']+))""",
+    re.IGNORECASE,
+)
 
 
 class _HeadingOutline:
@@ -140,7 +180,13 @@ def parse_text_document(
     *,
     document_id: str,
 ) -> ParsedTextDocument:
-    """Parse a supported non-PDF file into ordered blocks and source locators."""
+    """Parse a supported non-PDF file into ordered blocks and source locators.
+
+    TXT, Markdown and HTML text decoding follows the explicit precedence
+    documented in ``_decode_text``: strict BOMs, conservative ASCII-dominant
+    BOM-less UTF-16, bounded allowlisted HTML charset declarations, then strict
+    UTF-8, GB18030 and CP1252. It does not claim universal encoding detection.
+    """
 
     extension = Path(file_name).suffix.lower()
     adapter = DOCUMENT_FORMAT_ADAPTERS.get(extension)
@@ -525,27 +571,234 @@ class _StructuredHtmlParser(HTMLParser):
         return self.blocks
 
 
-def _decode_text(content: bytes) -> tuple[str, str]:
-    if not content:
-        raise DocumentParseError('text document is empty')
-    if content.startswith(b'\xef\xbb\xbf'):
-        encoding = 'utf-8-sig'
-    elif content.startswith(b'\xff\xfe'):
+def _reject_binary_content(content: bytes) -> None:
+    for prefix, message in _BINARY_CONTENT_SIGNATURES:
+        if content.startswith(prefix):
+            raise DocumentParseError(message)
+    if _looks_like_gif_binary(content):
+        raise DocumentParseError('binary content cannot be parsed as a text document')
+
+
+def _is_plain_text_byte(byte: int) -> bool:
+    return 0x20 <= byte <= 0x7E or byte in {0x09, 0x0A, 0x0C, 0x0D}
+
+
+def _looks_like_gif_binary(content: bytes) -> bool:
+    """Distinguish plausible GIF headers from plain text starting with the signature.
+
+    A real GIF header continues with a binary logical screen descriptor (width,
+    height, packed fields, background, aspect ratio). Ordinary prose such as
+    ``GIF89a is ...`` continues with printable ASCII text instead.
+    """
+
+    if not content.startswith(_GIF_BINARY_SIGNATURES):
+        return False
+    descriptor = content[6:13]
+    return any(not _is_plain_text_byte(byte) for byte in descriptor)
+
+
+def _plausible_decoded_text(text: str) -> bool:
+    if not text.strip():
+        return False
+    return not any(
+        (ord(char) < 0x20 and char not in {'\t', '\n', '\r', '\f'}) or 0x7F <= ord(char) <= 0x9F
+        for char in text
+    )
+
+
+def _detect_bomless_utf16(content: bytes) -> tuple[str, str] | None:
+    """Return strictly decoded text for high-confidence BOM-less UTF-16 input.
+
+    Only even-length input with at least two code units whose high bytes are
+    predominantly NUL in one parity is considered. This deliberately recognizes
+    ASCII-dominant UTF-16 text rather than claiming general encoding detection;
+    non-ASCII BOM-less UTF-16 and short or mixed NUL patterns remain ambiguous.
+    """
+
+    if len(content) < 4 or len(content) % 2 != 0 or b'\x00' not in content:
+        return None
+    units = len(content) // 2
+    even_zero_ratio = content[0::2].count(0) / units
+    odd_zero_ratio = content[1::2].count(0) / units
+    if odd_zero_ratio >= 0.75 and even_zero_ratio <= 0.25:
         encoding = 'utf-16-le'
-    elif content.startswith(b'\xfe\xff'):
+    elif even_zero_ratio >= 0.75 and odd_zero_ratio <= 0.25:
         encoding = 'utf-16-be'
     else:
-        encoding = 'utf-8'
+        return None
     try:
         text = content.decode(encoding, errors='strict')
     except UnicodeDecodeError:
-        if encoding != 'utf-8':
-            raise DocumentParseError(f'text cannot be decoded as {encoding}') from None
+        raise DocumentParseError(f'text cannot be decoded as {encoding}') from None
+    if not _plausible_decoded_text(text):
+        return None
+    return text, encoding
+
+
+def _resolve_html_charset(label: str) -> str | None:
+    normalized = label.strip().strip('"\'').rstrip('/').strip().lower()
+    return _HTML_CHARSET_ALLOWLIST.get(normalized)
+
+
+class _HtmlCharsetSniffer(HTMLParser):
+    """Find the first allowlisted meta charset declaration in bounded HTML text.
+
+    Standard ``HTMLParser`` tokenization keeps quoted attribute values and
+    raw-text contents from being mistaken for tags. Raw-text and RCDATA elements
+    are switched into CDATA mode explicitly for compatibility across Python
+    versions, and template contents are ignored as inert.
+    """
+
+    _RAW_TEXT_TAGS = frozenset(
+        {
+            'script',
+            'style',
+            'title',
+            'textarea',
+            'xmp',
+            'iframe',
+            'noembed',
+            'noframes',
+            'noscript',
+            'plaintext',
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.encoding: str | None = None
+        self._template_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.encoding is not None:
+            return
+        if tag in self._RAW_TEXT_TAGS:
+            self.set_cdata_mode(tag)
+            return
+        if tag == 'template':
+            self._template_depth += 1
+            return
+        if tag != 'meta' or self._template_depth:
+            return
+        attributes: dict[str, str] = {}
+        for name, value in attrs:
+            if value is not None:
+                attributes.setdefault(name, value)
+        label: str | None = None
+        if 'charset' in attributes:
+            label = attributes['charset']
+        elif (
+            attributes.get('http-equiv', '').strip().lower() == 'content-type'
+            and 'content' in attributes
+        ):
+            content_match = _HTML_CONTENT_CHARSET_RE.search(attributes['content'])
+            if content_match is not None:
+                label = next(
+                    (group for group in content_match.groups() if group is not None),
+                    None,
+                )
+        if label is None:
+            return
+        encoding = _resolve_html_charset(label)
+        if encoding is not None:
+            self.encoding = encoding
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == 'template' and self._template_depth:
+            self._template_depth -= 1
+
+
+def _detect_html_charset(content: bytes) -> str | None:
+    """Map an early HTML charset declaration within 4096 bytes to an allowlisted codec."""
+
+    prefix = content[:_HTML_CHARSET_SNIFF_BYTES]
+    sniffer = _HtmlCharsetSniffer()
+    sniffer.feed(prefix.decode('latin-1'))
+    return sniffer.encoding
+
+
+def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[str, str]:
+    """Decode TXT, Markdown, or HTML bytes and return ``(text, actual_codec)``.
+
+    This uses an explicit precedence rather than universal encoding detection:
+
+    1. Empty input and recognized binary/container signatures (PDF, ZIP, OLE,
+       PNG, JPEG, plausible GIF headers, GZIP, ELF) are rejected when
+       mislabeled as text.
+    2. A leading UTF-32, UTF-16, or UTF-8 BOM is honored strictly in that order
+       because the UTF-32 LE BOM starts with the UTF-16 LE BOM. BOM decoding
+       never falls back to another codec and strips only the leading BOM.
+    3. BOM-less input is checked conservatively for ASCII-dominant UTF-16 via
+       alternating NUL bytes and even length. Other UTF-16 without a BOM, such
+       as non-ASCII-only text, is ambiguous and is not guessed.
+    4. HTML only: a bounded prefix is inspected for an early ``meta`` charset or
+       ``http-equiv="content-type"`` declaration, and its label is mapped
+       through an explicit allowlist to an actual text codec. HTML
+       ``iso-8859-1``/``latin1`` labels use the Windows-1252 superset and are
+       recorded as ``cp1252``. A recognized declaration takes precedence and is
+       strict; unknown labels, declarations beyond the bound, and meta-looking
+       text inside comments, raw-text elements, inert templates, or quoted
+       attribute values are ignored.
+    5. Otherwise strict UTF-8 is tried first, then strict GB18030 to preserve
+       existing results, then strict CP1252. No replacement decoding is used.
+
+    Decoded text containing NUL is rejected even for recognized BOM or
+    heuristic inputs. Ambiguous encodings remain unsupported instead of being
+    claimed as universally auto-detected.
+    """
+
+    if not content:
+        raise DocumentParseError('text document is empty')
+    _reject_binary_content(content)
+
+    text: str | None = None
+    encoding: str | None = None
+    for bom, codec, bom_length in _TEXT_BOM_PREFIXES:
+        if not content.startswith(bom):
+            continue
+        decode_codec = 'utf-8' if codec == 'utf-8-sig' else codec
         try:
-            text = content.decode('gb18030', errors='strict')
-            encoding = 'gb18030'
+            text = content[bom_length:].decode(decode_codec, errors='strict')
         except UnicodeDecodeError:
-            raise DocumentParseError('text is not valid UTF-8 or GB18030') from None
+            raise DocumentParseError(f'text cannot be decoded as {codec}') from None
+        encoding = codec
+        break
+
+    if encoding is None:
+        bomless = _detect_bomless_utf16(content)
+        if bomless is not None:
+            text, encoding = bomless
+
+    if encoding is None and allow_html_charset:
+        declared_encoding = _detect_html_charset(content)
+        if declared_encoding is not None:
+            try:
+                text = content.decode(declared_encoding, errors='strict')
+            except UnicodeDecodeError:
+                raise DocumentParseError(
+                    f'text cannot be decoded as declared HTML charset {declared_encoding}'
+                ) from None
+            encoding = declared_encoding
+
+    if encoding is None:
+        try:
+            text = content.decode('utf-8', errors='strict')
+            encoding = 'utf-8'
+        except UnicodeDecodeError:
+            try:
+                text = content.decode('gb18030', errors='strict')
+                encoding = 'gb18030'
+            except UnicodeDecodeError:
+                try:
+                    text = content.decode('cp1252', errors='strict')
+                    encoding = 'cp1252'
+                except UnicodeDecodeError:
+                    raise DocumentParseError(
+                        'text is not valid UTF-8 or GB18030; '
+                        'strict Windows-1252 decoding also failed'
+                    ) from None
+
+    assert text is not None and encoding is not None
     if '\x00' in text:
         raise DocumentParseError('text contains NUL characters and may be a binary file')
     return text, encoding
@@ -1167,7 +1420,7 @@ def _parse_doc_file_adapter(path: Path, document_id: str) -> ParsedTextDocument:
 
 
 def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
-    text, encoding = _decode_text(content)
+    text, encoding = _decode_text(content, allow_html_charset=True)
     parser = _StructuredHtmlParser(document_id=document_id)
     parser.feed(text)
     parser.close()
