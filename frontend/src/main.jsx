@@ -114,6 +114,10 @@ import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioIn
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
+  focusWorkspacePage,
+  navigateWorkspaceRoute,
+} from './workspace-history.js'
+import {
   buildScenarioInstanceRequest,
   createScenarioInstanceFormState,
   diffScenarioInstance,
@@ -761,7 +765,7 @@ function PageHeader({ eyebrow, title, description, action }) {
     <div className="page-heading">
       <div>
         <div className="eyebrow">{eyebrow}</div>
-        <h1>{title}</h1>
+        <h1 data-workspace-page-title tabIndex={-1}>{title}</h1>
         {description && <p>{description}</p>}
       </div>
       {action && <div className="page-actions">{action}</div>}
@@ -866,6 +870,9 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
 
 function App() {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
+  const pageRef = useRef(page)
+  const pendingPageFocus = useRef(false)
+  pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
   const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
   const [identity, setIdentity] = useState(null)
@@ -1070,7 +1077,7 @@ function App() {
   useEffect(() => {
     if (authView !== 'login' || !loginOpen) return
     loginUsernameInput.current?.focus()
-  }, [authView, loginOpen])
+  }, [authView, loginOpen, loginSaving, loginError])
 
   useEffect(() => {
     clearLegacyJobStorage()
@@ -1164,14 +1171,33 @@ function App() {
     if (authView !== 'workspace') return undefined
     const handleHash = () => {
       const route = window.location.hash.slice(1)
-      if (isWorkspaceRoute(route)) setPage(route)
+      if (!isWorkspaceRoute(route) || route === pageRef.current) return
+      pageRef.current = route
+      pendingPageFocus.current = true
+      setPage(route)
     }
     window.addEventListener('hashchange', handleHash)
+    window.addEventListener('popstate', handleHash)
     const initialRoute = workspaceRouteFromHash(window.location.hash)
+    pageRef.current = initialRoute
+    pendingPageFocus.current = true
     setPage(initialRoute)
     window.history.replaceState(null, '', `#${initialRoute}`)
-    return () => window.removeEventListener('hashchange', handleHash)
+    return () => {
+      window.removeEventListener('hashchange', handleHash)
+      window.removeEventListener('popstate', handleHash)
+    }
   }, [authView])
+
+  useEffect(() => {
+    if (authView !== 'workspace') {
+      pendingPageFocus.current = false
+      return
+    }
+    if (!pendingPageFocus.current) return
+    pendingPageFocus.current = false
+    focusWorkspacePage()
+  }, [authView, page])
 
   useEffect(() => {
     if (page !== 'scenarios' || !tokenPresent) return undefined
@@ -1387,8 +1413,16 @@ function App() {
   }, [toast])
 
   function navigate(route) {
+    const navigated = navigateWorkspaceRoute({
+      history: window.history,
+      currentRoute: pageRef.current,
+      nextRoute: route,
+      isRouteValid: isWorkspaceRoute,
+    })
+    if (!navigated) return
+    pageRef.current = route
+    pendingPageFocus.current = true
     setPage(route)
-    window.history.replaceState(null, '', `#${route}`)
   }
 
   function reloadDocuments() {
@@ -4136,7 +4170,7 @@ function App() {
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
-      <main className="main-area">
+      <main className="main-area" tabIndex={-1}>
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
