@@ -121,7 +121,13 @@ import {
   syncScenarioInstanceFormState,
   updateScenarioInstanceFormDraft,
 } from './scenario-instance-state.js'
-import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
+import {
+  canIngestDocument,
+  countPendingReviewSamples,
+  documentDisplayStatus,
+  isActionableIngestFailure,
+  summarizeOverviewWork,
+} from './overview-work-queue.js'
 import {
   buildGenerationTaskRequest,
   describeGenerationCandidateQuestionCount,
@@ -780,11 +786,11 @@ export function DocumentListRow({
   ))
   const activeIngestJob = documentJobs.find(isActiveJob)
   const terminalIngestJob = documentJobs.find((job) => !isActiveJob(job))
-  const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
+  const status = documentDisplayStatus(document, jobs)
   const title = String(document.title ?? '').trim()
   const fileName = String(document.file_name ?? '')
   const showFileName = Boolean(title) && title !== fileName
-  const canIngest = canWrite && document.parse_status === 'parsed' && ['not_started', 'failed'].includes(document.ingest_status) && !activeIngestJob
+  const canIngest = canWrite && canIngestDocument(document, jobs)
   return <TableRow>
     <TableCell><div className="document-name"><FileText size={16} /><div><strong>{title || fileName}</strong><div className="secondary-text">{showFileName ? `${fileName} · ` : ''}SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
     <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
@@ -796,6 +802,33 @@ export function DocumentListRow({
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
     </TableCell>
   </TableRow>
+}
+
+export function OverviewRecentDocuments({
+  documents = [],
+  jobs = [],
+  canWrite = false,
+  submittingIds,
+  loading = false,
+  onRetry,
+}) {
+  const recentDocuments = (Array.isArray(documents) ? documents : []).slice(0, 4)
+  return <DataTable headers={['文档', '语料范围', '格式', '状态', '操作']}>
+    {recentDocuments.map((item) => {
+      const submitting = Boolean(submittingIds?.has?.(item.document_id))
+      const canRetry = canWrite && isActionableIngestFailure(item, jobs)
+      return <TableRow key={item.document_id}>
+        <TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell>
+        <TableCell>{item.corpus_id}</TableCell>
+        <TableCell>{String(item.source_format ?? '').toUpperCase()} · {documentContentCount(item)}</TableCell>
+        <TableCell><StatusTag status={documentDisplayStatus(item, jobs)} /></TableCell>
+        <TableCell className="row-actions">
+          {canRetry && <Button variant="primary" size="small" disabled={submitting} onClick={() => onRetry?.(item)}>{submitting ? '正在提交…' : '重试写入图谱'}</Button>}
+        </TableCell>
+      </TableRow>
+    })}
+    {!recentDocuments.length && <EmptyRow colSpan={5}>{loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
+  </DataTable>
 }
 
 export function WorkspaceIdentityMark() {
@@ -3058,20 +3091,29 @@ function App() {
   ) ?? graphResults?.relations[0]
 
   function renderOverview() {
+    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
+    const scopedDocuments = filterScopedDocuments(documents, identity)
     const queue = summarizeOverviewWork({
-      documents,
+      documents: scopedDocuments,
       jobs,
       pendingReviewCount: overviewStats.pendingReviewCount ?? 0,
     })
     return (
       <>
         <PageHeader eyebrow="工作区" title="工作台" />
-        <div className="metric-grid">
+        <div className="metric-grid overview-metrics">
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>可入图文档 <ArrowRight size={15} aria-hidden="true" /></span>
             <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.documentsReadyForIngestion}</strong>
             <small>打开文档处理</small>
           </button>
+          {!documentState.loading && !documentState.error && queue.documentsFailedIngestion > 0 && (
+            <button className="metric metric-action metric-danger" type="button" onClick={() => navigate('documents')}>
+              <span>入库失败文档 <ArrowRight size={15} aria-hidden="true" /></span>
+              <strong>{queue.documentsFailedIngestion}</strong>
+              <small>打开文档处理并重试</small>
+            </button>
+          )}
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>待识别页面 <ArrowRight size={15} aria-hidden="true" /></span>
             <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.unresolvedPageCount}</strong>
@@ -3093,10 +3135,14 @@ function App() {
         <div className="overview-grid">
           <section className="panel">
             <div className="panel-heading"><div><h2>最近文档</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
-            <DataTable headers={['文档', '语料范围', '格式', '状态']}>
-              {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.source_format.toUpperCase()} · {documentContentCount(item)}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
-              {!documents.length && <EmptyRow colSpan={4}>{documentState.loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
-            </DataTable>
+            <OverviewRecentDocuments
+              documents={scopedDocuments}
+              jobs={jobs}
+              canWrite={capabilities.documentWrites}
+              submittingIds={ingestSubmittingIds}
+              loading={documentState.loading}
+              onRetry={ingestDocument}
+            />
           </section>
           <section className="panel">
             <div className="panel-heading"><div><h2>最近任务</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button></div>
