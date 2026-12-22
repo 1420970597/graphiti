@@ -29,7 +29,12 @@ from test_business_generation_api import (
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.exports import DatasetExportRepository
-from graph_service.business.generation import DatasetSampleRepository, ExportRequest
+from graph_service.business.generation import (
+    SCENARIO_FIELD_EXCERPT_LIMIT,
+    SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
+    DatasetSampleRepository,
+    ExportRequest,
+)
 from graph_service.business.generation_router import (
     DatasetExportRevokeRequest,
     download_dataset_export,
@@ -1117,6 +1122,78 @@ async def test_new_stage_source_samples_without_unused_think_templates_export(
 
 
 @pytest.mark.asyncio
+async def test_omit_think_export_redacts_legacy_think_template_snapshot(export_state):
+    sample = new_stage_sample(export_state, include_think=False)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state, include_think=False)
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    serialized = bytes(response.body).decode()
+    assert '"think_template_snapshot"' not in serialized
+    assert '按步骤整理证据依据。' not in serialized
+    assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
+
+
+@pytest.mark.asyncio
+async def test_large_scenario_field_export_uses_bounded_evidence(export_state):
+    huge = '态势' * 20_000
+    template = export_state.repository.create_template(
+        ScenarioTemplateCreate(
+            name='Large export scenario',
+            initial_situation={'situation': huge},
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(export_state.repository, template)
+    snapshot = export_state.repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = export_state.repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='alpaca', task_id=str(task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = json.loads(bytes(response.body))
+    scenario_references = [
+        reference
+        for reference in record['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert all(
+        len(reference['excerpt']) <= SCENARIO_FIELD_EXCERPT_LIMIT
+        for reference in scenario_references
+    )
+    assert any(
+        reference['excerpt'].endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+        for reference in scenario_references
+    )
+
+
+@pytest.mark.asyncio
 async def test_new_stage_source_sample_with_teacher_scoring_uses_full_evidence(export_state):
     sample = new_stage_sample(export_state, with_grpo=True)
     save_supported_reviews_for_sample(export_state.repository, sample)
@@ -1409,7 +1486,7 @@ async def test_metadata_think_marker_is_scoped_to_disabled_think(export_state):
         update={
             'metadata': {
                 **base.metadata,
-                'nested': {'trace': f'prefix {think_close} suffix'},
+                'answer_template_snapshot': f'prefix {think_close} suffix',
             }
         }
     )

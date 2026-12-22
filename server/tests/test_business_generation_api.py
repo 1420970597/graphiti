@@ -34,6 +34,9 @@ from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
+    SCENARIO_FIELD_EXCERPT_LIMIT,
+    SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
+    SCENARIO_FIELD_MAX_DEPTH,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
@@ -297,6 +300,124 @@ def create_snapshot_and_task(
         )
     )
     return snapshot, task
+
+
+def scenario_snapshot(data: dict[str, Any]) -> ScenarioSnapshot:
+    return ScenarioSnapshot(
+        scenario_id=uuid4(),
+        template_id=uuid4(),
+        template_version=1,
+        snapshot_version=1,
+        graph_scope='books-graph',
+        data=data,
+        has_instantiation=False,
+        created_at=datetime.now(UTC),
+    )
+
+
+def test_scenario_field_evidence_preserves_ordinary_excerpts_order_and_paths() -> None:
+    data = {
+        'zeta': [{'b': 2, 'a': 1}],
+        'alpha': {'k/x': 'slash', 'k~y': 'tilde'},
+        'empty': {},
+        'blank': '',
+    }
+    snapshot = scenario_snapshot(data)
+
+    references = scenario_field_evidence(snapshot)
+
+    assert [reference.field_path for reference in references] == [
+        '/alpha/k~1x',
+        '/alpha/k~0y',
+        '/blank',
+        '/empty',
+        '/zeta/0/a',
+        '/zeta/0/b',
+    ]
+    assert [reference.excerpt for reference in references] == [
+        '"slash"',
+        '"tilde"',
+        '""',
+        '{}',
+        '1',
+        '2',
+    ]
+    assert references[0].source_id == (
+        f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
+        f'{hashlib.sha256(b"/alpha/k~1x").hexdigest()}'
+    )
+    assert all(reference.kind == 'scenario_field' for reference in references)
+    assert references == scenario_field_evidence(snapshot)
+
+
+def test_scenario_field_evidence_bounds_large_leaf_excerpt() -> None:
+    huge = '态势' * 20_000
+    snapshot = scenario_snapshot({'situation': huge})
+
+    references = scenario_field_evidence(snapshot)
+
+    assert len(references) == 1
+    excerpt = references[0].excerpt
+    assert len(excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+    assert excerpt.startswith('"态势态势')
+
+
+def test_scenario_field_evidence_never_serializes_a_whole_large_leaf() -> None:
+    class GuardedText(str):
+        def __getitem__(self, key: Any) -> str:
+            if isinstance(key, slice) and key.stop is None:
+                raise AssertionError('the whole leaf was consumed')
+            return super().__getitem__(key)
+
+    snapshot = scenario_snapshot({'situation': GuardedText('x' * 50_000)})
+    assert isinstance(snapshot.data['situation'], GuardedText)
+    reference = scenario_field_evidence(snapshot)[0]
+
+    assert len(reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert reference.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_stops_descending_at_the_depth_limit() -> None:
+    value: Any = 'deep-leaf'
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH + 5):
+        value = {'nested': value}
+
+    references = scenario_field_evidence(scenario_snapshot({'root': value}))
+
+    assert len(references) == 1
+    assert references[0].field_path == '/root' + '/nested' * (SCENARIO_FIELD_MAX_DEPTH - 1)
+    assert 'deep-leaf' in references[0].excerpt
+
+    deeper: Any = 'deeper-leaf'
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH * 4):
+        deeper = {'nested': deeper}
+    deeper_reference = scenario_field_evidence(scenario_snapshot({'root': deeper}))[0]
+    assert deeper_reference.field_path == references[0].field_path
+    assert len(deeper_reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert deeper_reference.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_bounds_depth_limited_subtree_excerpt() -> None:
+    value: Any = {'situation': 'x' * 50_000}
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH):
+        value = {'nested': value}
+
+    references = scenario_field_evidence(scenario_snapshot({'root': value}))
+
+    assert len(references) == 1
+    assert len(references[0].excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert references[0].excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_keeps_exact_path_when_a_child_path_is_too_long() -> None:
+    long_key = 'k' * 600
+
+    references = scenario_field_evidence(scenario_snapshot({'root': {long_key: 'value'}}))
+
+    assert len(references) == 1
+    assert references[0].field_path == '/root'
+    assert long_key in references[0].excerpt
 
 
 def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads(
@@ -875,6 +996,63 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         ref.source_title == 'Public book' for ref in sample.evidence if ref.kind != 'scenario_field'
     )
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+
+@pytest.mark.asyncio
+async def test_generation_bounds_large_scenario_field_evidence(app_state):
+    repository, samples, _, _ = app_state
+    huge = '态势' * 20_000
+    template = repository.create_template(
+        ScenarioTemplateCreate(
+            name='Large scenario sample',
+            initial_situation={'situation': huge},
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
+    assert scenario_references == scenario_field_evidence(snapshot)
+    assert all(len(ref.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT for ref in scenario_references)
+    assert any(
+        ref.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK) for ref in scenario_references
+    )
 
 
 @pytest.mark.asyncio

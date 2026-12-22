@@ -288,7 +288,7 @@
         "server/tests/test_business_graph_ranking.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存完整追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；仍缺批量审核、大规模导出及正式审批责任人验收，需业务方指定审批责任人。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；仍缺批量审核、大规模导出及正式审批责任人验收，需业务方指定审批责任人。"
     },
     {
       "id": "FR-11",
@@ -720,7 +720,7 @@
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；项目读取器兼容旧 `data.json` 包，v2 仅含 `data.jsonl` 与 `dataset_info.json` 且以 `metadata_json` 保存完整追溯列、不进入训练/预处理；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方 `get_dataset_list`/`_get_merged_dataset`/`get_dataset` 实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），开发镜像未安装框架/模型；仍缺正式训练规模、真实已审批样本、其他目标训练框架读取器与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
+      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；项目读取器兼容旧 `data.json` 包，v2 仅含 `data.jsonl` 与 `dataset_info.json` 且以 `metadata_json` 保存导出元数据白名单追溯列、不进入训练/预处理；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方 `get_dataset_list`/`_get_merged_dataset`/`get_dataset` 实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），开发镜像未安装框架/模型；仍缺正式训练规模、真实已审批样本、其他目标训练框架读取器与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
     },
     {
       "id": "AC-11",
@@ -844,7 +844,7 @@
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留完整追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
     },
     {
       "id": "AC-15",

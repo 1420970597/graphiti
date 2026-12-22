@@ -349,6 +349,124 @@ def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> N
     assert metadata['provenance'] == sample.provenance.model_dump(mode='json')
 
 
+def test_export_metadata_is_limited_to_the_documented_allowlist() -> None:
+    workflow_metadata: dict[str, Any] = {
+        'answer_template_snapshot': '按公文模板回答。',
+        'answer_template_version': 'answer-v1',
+        'chosen_completion_id': 'completion-a',
+        'coverage_goals': ['关系识别'],
+        'correction_document_ids': ['book-1'],
+        'generated_at': '2026-12-22T00:00:00+00:00',
+        'graph_scope': 'books-graph',
+        'preference_decided_at': '2026-12-18T09:00:00+00:00',
+        'preference_reason': '候选 A 证据更充分。',
+        'preference_reviewer': 'reviewer-1',
+        'preference_source': 'teacher_scored_candidates_human_selected',
+        'rejected_completion_id': 'completion-b',
+        'scenario_evidence_version': 'snapshot-fields.v1',
+        'stage_sources': {
+            'answer': {'prompt_version': 'answer-v1', 'source_keys': [], 'source_sha256': 'a' * 64}
+        },
+        'stage_sources_version': 'stage-sources.v1',
+        'teacher_scoring': {
+            'actor': 'reviewer-1',
+            'model_id': 'teacher-v1',
+            'prompt_version': 'teacher-score.v1',
+            'rubric_version': 'rubric-v1',
+            'evidence_sha256': 'b' * 64,
+            'scored_at': '2026-12-18T08:00:00+00:00',
+        },
+        'think_template_snapshot': '按步骤整理证据。',
+        'think_template_version': 'think-v1',
+    }
+    sample = _sample(metadata={**workflow_metadata, 'unlisted': {'think': 'secret'}})
+
+    metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
+
+    canonical = {
+        'sample_id',
+        'task_id',
+        'scenario_id',
+        'scenario_version',
+        'status',
+        'include_think',
+        'review_reason',
+        'evidence_refs',
+        'coverage_units',
+        'provenance',
+        'schema_version',
+    }
+    assert set(metadata) == canonical | set(datasets_module.EXPORT_METADATA_KEYS)
+    for key, value in workflow_metadata.items():
+        assert metadata[key] == value
+    assert 'unlisted' not in metadata
+    assert sample.metadata['unlisted'] == {'think': 'secret'}
+
+
+def test_omit_think_export_drops_think_template_snapshot_only() -> None:
+    snapshot_text = f'按步骤整理 {THINK_OPEN} 证据。'
+    sample = _sample(
+        think=None,
+        metadata={
+            'include_think': False,
+            'think_template_version': 'think-v1',
+            'think_template_snapshot': snapshot_text,
+            'answer_template_snapshot': '按公文模板回答。',
+        },
+    )
+
+    alpaca = SftAlpacaExporter.to_records([sample], include_think=False)[0]
+    sharegpt = SftShareGptExporter.to_records([sample], include_think=False)[0]
+    llamafactory = read_llamafactory_sft_zip(
+        LlamaFactorySftExporter.to_zip_bytes([sample], include_think=False)
+    )[0]
+
+    for record in (alpaca, sharegpt, llamafactory):
+        metadata = record['metadata']
+        assert metadata['think_template_version'] == 'think-v1'
+        assert 'think_template_snapshot' not in metadata
+        assert metadata['answer_template_snapshot'] == '按公文模板回答。'
+        serialized = json.dumps(record, ensure_ascii=False)
+        assert '按步骤整理' not in serialized
+        assert THINK_OPEN not in serialized
+    assert sample.metadata['think_template_snapshot'] == snapshot_text
+
+
+def test_omit_think_export_still_scrubs_nested_think_metadata() -> None:
+    sample = _dpo_with_metadata(
+        {
+            'teacher_scoring': {
+                **_dpo_sample().metadata['teacher_scoring'],
+                'think': 'SECRET_THINK',
+                'details': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            }
+        }
+    )
+
+    metadata = DpoExporter.to_records([sample], include_think=False)[0]['metadata']
+
+    assert 'think' not in metadata['teacher_scoring']
+    assert 'think' not in metadata['teacher_scoring']['details']
+    assert metadata['teacher_scoring']['details']['keep'] == 'kept'
+    serialized = json.dumps(metadata, ensure_ascii=False)
+    assert 'SECRET_THINK' not in serialized
+    assert 'SECRET_NESTED_THINK' not in serialized
+
+
+def test_include_think_export_keeps_think_template_provenance() -> None:
+    sample = _sample(
+        metadata={
+            'think_template_version': 'think-v1',
+            'think_template_snapshot': '按步骤整理证据。',
+        }
+    )
+
+    metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
+
+    assert metadata['think_template_version'] == 'think-v1'
+    assert metadata['think_template_snapshot'] == '按步骤整理证据。'
+
+
 def test_generation_stages_retain_each_model_and_parameter_snapshot() -> None:
     stages = _sample().provenance.generation_stages
 
@@ -1574,10 +1692,12 @@ def test_dpo_reader_round_trip_and_rejects_equal_preferences() -> None:
 
 def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> None:
     secret_metadata = {
-        'think': 'SECRET_THINK',
-        'chosen_think': 'SECRET_CHOSEN_THINK',
-        'rejected_think': 'SECRET_REJECTED_THINK',
-        'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        'stage_sources': {
+            'think': 'SECRET_THINK',
+            'chosen_think': 'SECRET_CHOSEN_THINK',
+            'rejected_think': 'SECRET_REJECTED_THINK',
+            'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        },
         'include_think': True,
     }
     sample = _sample(metadata=secret_metadata)
@@ -1592,12 +1712,13 @@ def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> Non
     for record in (alpaca_without_think, sharegpt_without_think):
         metadata = record['metadata']
         assert metadata['include_think'] is False
-        assert metadata['nested'] == {'keep': 'kept'}
+        assert metadata['stage_sources'] == {'nested': {'keep': 'kept'}}
         serialized = json.dumps(metadata, ensure_ascii=False)
         assert 'SECRET_THINK' not in serialized
         assert 'SECRET_CHOSEN_THINK' not in serialized
         assert 'SECRET_REJECTED_THINK' not in serialized
         assert 'SECRET_NESTED_THINK' not in serialized
+    assert sample.metadata['stage_sources']['think'] == 'SECRET_THINK'
 
     grpo_without_think = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
     assert [item['text'] for item in grpo_without_think['completions']] == [
@@ -1714,18 +1835,17 @@ def test_preference_and_ranking_exports_reject_candidate_markers() -> None:
 
 def test_metadata_think_markers_are_rejected_only_when_think_is_omitted() -> None:
     trace = f'prefix {THINK_CLOSE} suffix'
-    think_value = f'secret {THINK_CLOSE} value'
-    sample = _sample(metadata={'nested': {'trace': trace}, 'think': think_value})
+    sample = _sample(metadata={'answer_template_snapshot': trace, 'think_template_snapshot': trace})
     with_think = SftAlpacaExporter.to_records([sample])[0]
-    assert with_think['metadata']['nested']['trace'] == trace
-    assert with_think['metadata']['think'] == think_value
+    assert with_think['metadata']['answer_template_snapshot'] == trace
+    assert with_think['metadata']['think_template_snapshot'] == trace
 
     with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
         SftAlpacaExporter.to_records([sample], include_think=False)
 
-    scrubbed = _sample(metadata={'think': f'secret {THINK_OPEN} value'})
+    scrubbed = _sample(metadata={'think_template_snapshot': f'secret {THINK_OPEN} value'})
     record = SftAlpacaExporter.to_records([scrubbed], include_think=False)[0]
-    assert 'think' not in record['metadata']
+    assert 'think_template_snapshot' not in record['metadata']
 
 
 def test_omitted_think_scans_fully_assembled_canonical_metadata() -> None:
@@ -1818,9 +1938,16 @@ def test_omitted_think_scans_grpo_parquet() -> None:
 
 def test_omitted_think_marker_error_reports_only_trusted_field_names() -> None:
     arbitrary_key = f'user-{THINK_CLOSE}-key'
-    sample = _sample(metadata={arbitrary_key: {'deep': [f'prefix {THINK_OPEN} suffix']}})
+    sample = _dpo_with_metadata(
+        {
+            'teacher_scoring': {
+                **_dpo_sample().metadata['teacher_scoring'],
+                arbitrary_key: {'deep': [f'prefix {THINK_OPEN} suffix']},
+            }
+        }
+    )
     with pytest.raises(DatasetValidationError) as error:
-        SftAlpacaExporter.to_records([sample], include_think=False)
+        DpoExporter.to_records([sample], include_think=False)
 
     message = str(error.value)
     assert "export field 'metadata'" in message
@@ -1831,10 +1958,10 @@ def test_omitted_think_marker_error_reports_only_trusted_field_names() -> None:
 def test_omitted_think_allows_ordinary_angle_brackets_in_metadata() -> None:
     comparison = 'a < b and <thought> tags'
     record = SftAlpacaExporter.to_records(
-        [_sample(metadata={'comparison': comparison})], include_think=False
+        [_sample(metadata={'answer_template_snapshot': comparison})], include_think=False
     )[0]
 
-    assert record['metadata']['comparison'] == comparison
+    assert record['metadata']['answer_template_snapshot'] == comparison
 
 
 def test_complete_think_structure_round_trips_in_every_format() -> None:
@@ -2563,17 +2690,21 @@ def test_llamafactory_v2_zip_bytes_are_stable_for_equivalent_json_key_orders() -
     assert list(reordered_sft_metadata['nested']) != list(sft_metadata['nested'])
     assert list(reordered_sft_metadata['nested']['z'][1]) != list(sft_metadata['nested']['z'][1])
 
-    sft_sample = _sample(sample_id='sft-json-order', metadata=sft_metadata)
-    reordered_sft_sample = _sample(sample_id='sft-json-order', metadata=reordered_sft_metadata)
+    sft_sample = _sample(sample_id='sft-json-order', metadata={'stage_sources': sft_metadata})
+    reordered_sft_sample = _sample(
+        sample_id='sft-json-order', metadata={'stage_sources': reordered_sft_metadata}
+    )
     sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
     reordered_sft_zip = LlamaFactorySftExporter.to_zip_bytes([reordered_sft_sample])
     assert sft_zip == reordered_sft_zip
 
     base_dpo_metadata = {
         **_dpo_sample().metadata,
-        'custom': {
-            '中文': '保留🙂',
-            'values': [3, {'right': '右', 'left': '左'}, False, None, '0007'],
+        'stage_sources': {
+            'custom': {
+                '中文': '保留🙂',
+                'values': [3, {'right': '右', 'left': '左'}, False, None, '0007'],
+            },
         },
     }
     reordered_dpo_metadata = reverse_object_key_order(base_dpo_metadata)
@@ -2611,23 +2742,25 @@ def test_llamafactory_v2_zip_bytes_are_stable_for_equivalent_json_key_orders() -
         )
         assert '保留' in payload['data.jsonl'].decode('utf-8')
 
-    read_sft_metadata = read_llamafactory_sft_zip(sft_zip)[0]['metadata']
+    read_sft_metadata = read_llamafactory_sft_zip(sft_zip)[0]['metadata']['stage_sources']
     assert read_sft_metadata['中文键'] == '保留值🙂'
     assert read_sft_metadata['array_order'] == ['乙', {'later': 2, 'earlier': 1}, '甲']
     typed = read_sft_metadata['typed']
     assert type(typed[0]) is int and type(typed[1]) is float
     assert typed[2] is True and typed[3] is False and typed[4] is None
     assert type(typed[5]) is str and typed[5] == '0007'
-    read_dpo_metadata = read_llamafactory_dpo_zip(dpo_zip)[0]['metadata']
-    assert read_dpo_metadata['custom'] == base_dpo_metadata['custom']
+    read_dpo_metadata = read_llamafactory_dpo_zip(dpo_zip)[0]['metadata']['stage_sources']
+    assert read_dpo_metadata['custom'] == base_dpo_metadata['stage_sources']['custom']
     assert type(read_dpo_metadata['custom']['values'][0]) is int
     assert type(read_dpo_metadata['custom']['values'][4]) is str
 
     array_swapped_sample = _sample(
         sample_id='sft-json-order',
         metadata={
-            **sft_metadata,
-            'array_order': ['甲', {'later': 2, 'earlier': 1}, '乙'],
+            'stage_sources': {
+                **sft_metadata,
+                'array_order': ['甲', {'later': 2, 'earlier': 1}, '乙'],
+            },
         },
     )
     assert LlamaFactorySftExporter.to_zip_bytes([array_swapped_sample]) != sft_zip
@@ -2670,8 +2803,10 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
     assert list(reordered_nested['nested']) != list(mixed_nested['nested'])
     assert list(reordered_nested['items'][0]) != list(mixed_nested['items'][0])
 
-    sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'mixed': mixed_nested})
-    reordered_sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'mixed': reordered_nested})
+    sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'stage_sources': mixed_nested})
+    reordered_sft_sample = _sample(
+        sample_id='sft-mixed-keys', metadata={'stage_sources': reordered_nested}
+    )
     sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
     reordered_sft_zip = LlamaFactorySftExporter.to_zip_bytes([reordered_sft_sample])
     assert sft_zip == reordered_sft_zip
@@ -2697,12 +2832,12 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
         'true': '布尔键',
         '中文键': '保留值🙂',
     }
-    assert sft_metadata_json['mixed'] == normalized_mixed
-    assert list(sft_metadata_json['mixed']) == sorted(normalized_mixed)
+    assert sft_metadata_json['stage_sources'] == normalized_mixed
+    assert list(sft_metadata_json['stage_sources']) == sorted(normalized_mixed)
 
     base_dpo_metadata = {
         **_dpo_sample().metadata,
-        'mixed': mixed_nested,
+        'stage_sources': mixed_nested,
     }
     reordered_dpo_metadata = reverse_object_key_order(base_dpo_metadata)
     assert reordered_dpo_metadata == base_dpo_metadata
@@ -2723,18 +2858,18 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
     assert dpo_raw['metadata_json'] == json.dumps(
         dpo_metadata_json, ensure_ascii=False, sort_keys=True, separators=(',', ':')
     )
-    assert dpo_metadata_json['mixed'] == normalized_mixed
+    assert dpo_metadata_json['stage_sources'] == normalized_mixed
 
     alias_sft_sample = _sample(
         sample_id='sft-key-aliases',
-        metadata={'aliases': {3: '整数别名', '3': '字符串别名'}},
+        metadata={'stage_sources': {'aliases': {3: '整数别名', '3': '字符串别名'}}},
     )
     with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
         LlamaFactorySftExporter.to_zip_bytes([alias_sft_sample])
 
     alias_dpo_metadata = {
         **_dpo_sample().metadata,
-        'aliases': {3: '整数别名', '3': '字符串别名'},
+        'stage_sources': {'aliases': {3: '整数别名', '3': '字符串别名'}},
     }
     with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
         LlamaFactoryDpoExporter.to_zip_bytes(
@@ -2743,7 +2878,7 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
 
     unsupported_key_sample = _sample(
         sample_id='sft-unsupported-key',
-        metadata={'invalid': {('tuple',): 'value'}},
+        metadata={'stage_sources': {'invalid': {('tuple',): 'value'}}},
     )
     with pytest.raises(TypeError, match='keys must be str, int, float, bool or None'):
         LlamaFactorySftExporter.to_zip_bytes([unsupported_key_sample])
@@ -2752,9 +2887,15 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
 @pytest.mark.parametrize(
     ('export', 'make_sample'),
     [
-        (SftAlpacaExporter.to_jsonl, lambda metadata: _sample(metadata=metadata)),
-        (SftShareGptExporter.to_jsonl, lambda metadata: _sample(metadata=metadata)),
-        (DpoExporter.to_jsonl, _dpo_with_metadata),
+        (
+            SftAlpacaExporter.to_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (DpoExporter.to_jsonl, lambda metadata: _dpo_with_metadata({'stage_sources': metadata})),
     ],
     ids=['alpaca', 'sharegpt', 'dpo'],
 )
@@ -2783,14 +2924,18 @@ def test_jsonl_writers_reject_ambiguous_coerced_json_keys(
         (
             SftAlpacaExporter.to_jsonl,
             read_alpaca_jsonl,
-            lambda metadata: _sample(metadata=metadata),
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
         ),
         (
             SftShareGptExporter.to_jsonl,
             read_sharegpt_jsonl,
-            lambda metadata: _sample(metadata=metadata),
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
         ),
-        (DpoExporter.to_jsonl, read_dpo_jsonl, _dpo_with_metadata),
+        (
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda metadata: _dpo_with_metadata({'stage_sources': metadata}),
+        ),
     ],
     ids=['alpaca', 'sharegpt', 'dpo'],
 )
@@ -2812,7 +2957,7 @@ def test_jsonl_writers_preserve_valid_mixed_key_coercion_unicode_and_list_order(
     content = export([sample])
 
     assert '中文键' in content and '保留值🙂' in content
-    exported = reader(content.encode('utf-8'))[0]['metadata']['mixed']
+    exported = reader(content.encode('utf-8'))[0]['metadata']['stage_sources']['mixed']
     normalized = {
         '1.5': '浮点键',
         '3': '整数键',
@@ -3019,20 +3164,24 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
             sample_id='sft-hetero-1',
             review_reason='已核对来源证据。',
             metadata={
-                'custom_key': 'text',
-                'tags': ['a', 'b'],
-                'flag': True,
-                'source': {'document': 'book-1', 'rights': 'allowed'},
+                'stage_sources': {
+                    'custom_key': 'text',
+                    'tags': ['a', 'b'],
+                    'flag': True,
+                    'source': {'document': 'book-1', 'rights': 'allowed'},
+                }
             },
         ),
         _sample(
             sample_id='sft-hetero-2',
             metadata={
-                'custom_key': 42,
-                'tags': [1, 2],
-                'flag': False,
-                'nested': {'score': 1.5, 'none': None},
-                'source': {'document': 'book-2', 'rights': 'allowed', 'version': 3},
+                'stage_sources': {
+                    'custom_key': 42,
+                    'tags': [1, 2],
+                    'flag': False,
+                    'nested': {'score': 1.5, 'none': None},
+                    'source': {'document': 'book-2', 'rights': 'allowed', 'version': 3},
+                }
             },
         ),
     ]
@@ -3040,11 +3189,14 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
     dpo_samples = [
         _dpo_sample(
             sample_id='dpo-hetero-1',
-            metadata={**base_dpo_metadata, 'custom_key': 'text', 'tags': ['a']},
+            metadata={**base_dpo_metadata, 'stage_sources': {'custom_key': 'text', 'tags': ['a']}},
         ),
         _dpo_sample(
             sample_id='dpo-hetero-2',
-            metadata={**base_dpo_metadata, 'custom_key': 7, 'tags': [1, 2], 'flag': True},
+            metadata={
+                **base_dpo_metadata,
+                'stage_sources': {'custom_key': 7, 'tags': [1, 2], 'flag': True},
+            },
         ),
     ]
     sft_zip = LlamaFactorySftExporter.to_zip_bytes(sft_samples)
@@ -3059,13 +3211,16 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
         SftAlpacaExporter.to_records([sample])[0]['metadata'] for sample in sft_samples
     ]
     assert sft_metadata == expected_sft_metadata
-    assert type(sft_metadata[0]['custom_key']) is str
-    assert type(sft_metadata[1]['custom_key']) is int
-    assert sft_metadata[1]['custom_key'] == 42
-    assert sft_metadata[1]['tags'] == [1, 2]
-    assert sft_metadata[1]['nested'] == {'score': 1.5, 'none': None}
-    assert sft_metadata[0]['source'] == {'document': 'book-1', 'rights': 'allowed'}
-    assert sft_metadata[1]['source']['version'] == 3
+    assert type(sft_metadata[0]['stage_sources']['custom_key']) is str
+    assert type(sft_metadata[1]['stage_sources']['custom_key']) is int
+    assert sft_metadata[1]['stage_sources']['custom_key'] == 42
+    assert sft_metadata[1]['stage_sources']['tags'] == [1, 2]
+    assert sft_metadata[1]['stage_sources']['nested'] == {'score': 1.5, 'none': None}
+    assert sft_metadata[0]['stage_sources']['source'] == {
+        'document': 'book-1',
+        'rights': 'allowed',
+    }
+    assert sft_metadata[1]['stage_sources']['source']['version'] == 3
     assert sft_metadata[0]['evidence_refs'] == expected_sft_metadata[0]['evidence_refs']
     assert sft_metadata[0]['evidence_refs'][0]['document_id'] == 'book'
     assert sft_metadata[0]['review_reason'] == '已核对来源证据。'
@@ -3076,8 +3231,8 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
     assert dpo_metadata == [
         DpoExporter.to_records([sample])[0]['metadata'] for sample in dpo_samples
     ]
-    assert type(dpo_metadata[0]['custom_key']) is str
-    assert type(dpo_metadata[1]['custom_key']) is int
+    assert type(dpo_metadata[0]['stage_sources']['custom_key']) is str
+    assert type(dpo_metadata[1]['stage_sources']['custom_key']) is int
     assert read_llamafactory_sft_zip(sft_zip) == SftAlpacaExporter.to_records(sft_samples)
     assert read_llamafactory_dpo_zip(dpo_zip) == DpoExporter.to_records(dpo_samples)
 
@@ -3122,7 +3277,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
         question='1e5',
         scenario_context='42',
         answer='007',
-        metadata={'code': '00123', 'version_text': '2.0'},
+        metadata={'stage_sources': {'code': '00123', 'version_text': '2.0'}},
     )
     expected_sft = SftAlpacaExporter.to_records([sft_sample], include_think=False)
     sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample], include_think=False)
@@ -3130,7 +3285,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
     assert sft_raw[0]['instruction'] == '000123'
     assert sft_raw[0]['input'] == '42\n\n问题：1e5'
     assert sft_raw[0]['output'] == '007'
-    sft_metadata = json.loads(sft_raw[0]['metadata_json'])
+    sft_metadata = json.loads(sft_raw[0]['metadata_json'])['stage_sources']
     assert sft_metadata['code'] == '00123'
     assert type(sft_metadata['code']) is str
     assert sft_metadata['version_text'] == '2.0'
@@ -3141,7 +3296,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
         instruction='007',
         question='00042',
         scenario_context='1e2',
-        metadata={**_dpo_sample().metadata, 'code': '0007'},
+        metadata={**_dpo_sample().metadata, 'stage_sources': {'code': '0007'}},
     )
     expected_dpo = DpoExporter.to_records([dpo_sample], include_think=False)
     dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample], include_think=False)
@@ -3150,7 +3305,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
     assert dpo_raw[0]['system'] == '007'
     assert dpo_raw[0]['chosen'] == 'candidate A'
     assert dpo_raw[0]['rejected'] == 'candidate B'
-    assert json.loads(dpo_raw[0]['metadata_json'])['code'] == '0007'
+    assert json.loads(dpo_raw[0]['metadata_json'])['stage_sources']['code'] == '0007'
     assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
 
 
@@ -3158,8 +3313,10 @@ def test_llamafactory_v2_exports_include_only_requested_samples_and_honor_think_
     sft_second = _sample(
         sample_id='sft-2',
         metadata={
-            'think': 'SECRET_THINK',
-            'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            'stage_sources': {
+                'think': 'SECRET_THINK',
+                'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            },
         },
     )
     sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sft_second]))
@@ -3172,12 +3329,15 @@ def test_llamafactory_v2_exports_include_only_requested_samples_and_honor_think_
     without_think_metadata = json.loads(without_think['metadata_json'])
     assert without_think['output'] == sft_second.answer
     assert without_think_metadata['include_think'] is False
-    assert without_think_metadata['nested'] == {'keep': 'kept'}
+    assert without_think_metadata['stage_sources'] == {'nested': {'keep': 'kept'}}
     serialized = without_think_payloads['data.jsonl'].decode('utf-8')
     assert 'SECRET_THINK' not in serialized
     assert 'SECRET_NESTED_THINK' not in serialized
 
-    dpo_metadata = {**_dpo_sample().metadata, 'chosen_think': 'SECRET_CHOSEN_THINK'}
+    dpo_metadata = {
+        **_dpo_sample().metadata,
+        'stage_sources': {'chosen_think': 'SECRET_CHOSEN_THINK'},
+    }
     dpo_second = _dpo_sample(sample_id='dpo-2', metadata=dpo_metadata)
     dpo_payloads = _llamafactory_payloads(
         LlamaFactoryDpoExporter.to_zip_bytes([dpo_second], include_think=False)
