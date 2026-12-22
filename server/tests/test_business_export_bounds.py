@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
@@ -8,10 +10,12 @@ from typing import Any
 import pytest
 from business_core.datasets import (
     MAX_SAMPLE_TEXT_CHARS,
+    MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     DatasetStatus,
     DatasetValidationError,
     SftAlpacaExporter,
 )
+from business_core.documents import CHUNKING_STRATEGY_VERSION
 from fastapi import HTTPException
 from test_business_export_integrity import (
     export_request,
@@ -20,17 +24,24 @@ from test_business_export_integrity import (
     preview,
 )
 from test_business_generation_api import (
+    FILE_HASH,
+    FakeDocumentStore,
     approved_sample,
     save_supported_reviews_for_sample,
 )
 
 import graph_service.business.exports as exports_module
+import graph_service.business.generation_router as generation_router
 from graph_service.business.exports import (
     DatasetExportQuotaExceededError,
     DatasetExportRepository,
     new_export_manifest,
 )
-from graph_service.business.generation import DatasetSampleRepository, ExportRequest
+from graph_service.business.generation import (
+    DatasetSamplePayloadTooLarge,
+    DatasetSampleRepository,
+    ExportRequest,
+)
 from graph_service.business.generation_router import (
     ExportArtifactTooLarge,
     _serialize_export_samples_bounded,
@@ -339,7 +350,10 @@ async def test_export_selection_pages_stable_across_tiny_batches(export_state, m
     for index in range(5):
         persist_distinct_sample(export_state, index)
     monkeypatch.setattr('graph_service.business.generation_router.EXPORT_SELECTION_BATCH_SIZE', 2)
-    monkeypatch.setattr('graph_service.business.generation_router.EXPORT_HYDRATION_BATCH_BYTES', 1)
+    monkeypatch.setattr(
+        'graph_service.business.generation_router.EXPORT_HYDRATION_BATCH_BYTES',
+        8 * 1024 * 1024,
+    )
 
     result = await preview(export_state, ExportRequest(format='alpaca'))
 
@@ -368,7 +382,7 @@ def test_export_selection_keyset_is_stable_when_approvals_change(tmp_path, expor
     reader.create_many(samples)
 
     iterator = reader.iter_list(
-        status=DatasetStatus.APPROVED, batch_rows=2, batch_bytes=1024 * 1024
+        status=DatasetStatus.APPROVED, batch_rows=2, batch_bytes=8 * 1024 * 1024
     )
     seen = [next(iterator)[0].sample_id for _ in range(2)]
 
@@ -460,3 +474,243 @@ async def test_grpo_export_is_bounded_before_materialization(export_state, monke
     assert response.status_code == 200
     assert response.body[:4] == b'PAR1'
     assert len(export_state.exports.list()) == 1
+
+
+class _RecordingCursor:
+    """Cursor wrapper that records payloads returned to Python."""
+
+    def __init__(self, cursor: Any, records: list[int]) -> None:
+        self._cursor = cursor
+        self._records = records
+
+    def fetchone(self) -> Any:
+        row = self._cursor.fetchone()
+        # sqlite3.Row membership tests values, so the column names are checked
+        # explicitly instead of using ``'payload' in row``.
+        if row is not None and 'payload' in row.keys():  # noqa: SIM118
+            self._records.append(len(row['payload']))
+        return row
+
+    def fetchall(self) -> list[Any]:
+        rows = self._cursor.fetchall()
+        for row in rows:
+            if 'payload' in row.keys():  # noqa: SIM118
+                self._records.append(len(row['payload']))
+        return rows
+
+    def close(self) -> None:
+        self._cursor.close()
+
+
+class _RecordingConnection:
+    """Connection wrapper that groups returned payload lengths by statement."""
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+        self.payload_statements: list[list[int]] = []
+
+    def execute(self, statement: str, parameters: tuple[Any, ...] = ()) -> _RecordingCursor:
+        records: list[int] = []
+        self.payload_statements.append(records)
+        return _RecordingCursor(self._connection.execute(statement, parameters), records)
+
+
+def _insert_stored_sample(
+    repository: BusinessRepository,
+    sample: Any,
+    *,
+    created_at: str = '9999-12-31T23:59:59+00:00',
+) -> None:
+    payload = sample.model_dump_json()
+    repository._connection.execute(
+        'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
+        (sample.sample_id, sample.task_id, sample.status.value, payload, created_at, created_at),
+    )
+    repository._connection.commit()
+
+
+def test_iter_list_never_buffers_more_than_the_exact_batch_budget(export_state, monkeypatch):
+    samples = [
+        approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot).model_copy(
+            update={
+                'sample_id': f'sample-{index}',
+                'question': 'q' * length,
+                'answer': 'answer',
+            }
+        )
+        for index, length in enumerate((10, 100, 100_000))
+    ]
+    for sample in samples:
+        save_supported_reviews_for_sample(export_state.repository, sample)
+        export_state.samples.create_many([sample])
+    batch_bytes = max(len(sample.model_dump_json().encode('utf-8')) for sample in samples)
+    monkeypatch.setattr(
+        'graph_service.business.generation.MAX_STORED_SAMPLE_PAYLOAD_BYTES', batch_bytes
+    )
+    reader = export_state.samples
+    recorder = _RecordingConnection(reader.connection)
+    reader.connection = recorder
+    try:
+        yielded = [
+            sample.sample_id
+            for sample, _ in reader.iter_list(
+                status=DatasetStatus.APPROVED,
+                batch_rows=10,
+                batch_bytes=batch_bytes,
+            )
+        ]
+    finally:
+        reader.connection = recorder._connection
+
+    assert yielded == [sample.sample_id for sample in samples]
+    payload_statements = [records for records in recorder.payload_statements if records]
+    assert payload_statements
+    assert all(sum(records) <= batch_bytes for records in payload_statements)
+
+
+def test_iter_list_rejects_oversized_payload_before_returning_it(export_state):
+    persist_distinct_sample(export_state, 0)
+    oversized = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(
+        update={
+            'sample_id': 'sample-legacy-oversized',
+            'question': 'q' * (MAX_STORED_SAMPLE_PAYLOAD_BYTES + 1024),
+        }
+    )
+    _insert_stored_sample(export_state.repository, oversized)
+
+    reader = export_state.samples
+    recorder = _RecordingConnection(reader.connection)
+    reader.connection = recorder
+    try:
+        with pytest.raises(DatasetSamplePayloadTooLarge):
+            list(
+                reader.iter_list(
+                    status=DatasetStatus.APPROVED,
+                    batch_rows=10,
+                    batch_bytes=MAX_STORED_SAMPLE_PAYLOAD_BYTES,
+                )
+            )
+    finally:
+        reader.connection = recorder._connection
+
+    returned_payloads = [size for records in recorder.payload_statements for size in records]
+    assert max(returned_payloads, default=0) <= MAX_STORED_SAMPLE_PAYLOAD_BYTES
+
+
+def test_legacy_oversized_sample_stays_readable_and_reviewable(export_state):
+    sample = persist_distinct_sample(export_state, 0)
+    legacy = sample.model_copy(
+        update={
+            'sample_id': 'sample-legacy-text',
+            'question': 'q' * (MAX_SAMPLE_TEXT_CHARS + 1),
+        }
+    )
+    export_state.samples.create_many([legacy])
+
+    assert export_state.samples.get(legacy.sample_id) == legacy
+    assert [item.sample_id for item in export_state.samples.list(task_id=legacy.task_id)] == [
+        sample.sample_id,
+        legacy.sample_id,
+    ]
+    stored, updated_at = export_state.samples.get_with_updated_at(legacy.sample_id)
+    assert stored == legacy
+    assert updated_at
+
+    rejected = legacy.model_copy(update={'status': DatasetStatus.REJECTED})
+    assert export_state.samples.update_review(rejected) == rejected
+    assert export_state.samples.get(legacy.sample_id).status is DatasetStatus.REJECTED
+
+
+def test_legacy_payload_over_stored_cap_keeps_reads_and_status_changes(export_state):
+    oversized = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(
+        update={
+            'sample_id': 'sample-legacy-big',
+            'question': 'q' * (MAX_STORED_SAMPLE_PAYLOAD_BYTES + 1024),
+        }
+    )
+    assert len(oversized.model_dump_json().encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES
+    _insert_stored_sample(export_state.repository, oversized)
+
+    assert export_state.samples.get(oversized.sample_id) == oversized
+    assert [item.sample_id for item in export_state.samples.list()] == [oversized.sample_id]
+    stored, updated_at = export_state.samples.get_with_updated_at(oversized.sample_id)
+    assert stored == oversized
+    assert updated_at
+
+    rejected = oversized.model_copy(update={'status': DatasetStatus.REJECTED})
+    export_state.samples.update_review(rejected)
+    assert export_state.samples.get(oversized.sample_id).status is DatasetStatus.REJECTED
+
+    with pytest.raises(DatasetValidationError, match='stored payload size'):
+        export_state.samples.update_review(
+            rejected.model_copy(update={'question': rejected.question + 'grown'})
+        )
+
+
+class _WeakDocument:
+    """Attribute-forwarding document wrapper that supports weak references."""
+
+    def __init__(self, document: Any) -> None:
+        object.__setattr__(self, '_document', document)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, '_document'), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, '_document'), name, value)
+
+
+class _TrackingDocumentStore(FakeDocumentStore):
+    def __init__(self) -> None:
+        self.references: list[weakref.ref[_WeakDocument]] = []
+
+    def live_documents(self) -> int:
+        gc.collect()
+        return sum(1 for reference in self.references if reference() is not None)
+
+    def get(self, document_id: str) -> Any:
+        document = super().get(document_id)
+        if document is None:
+            return None
+        tracked = _WeakDocument(document)
+        self.references.append(weakref.ref(tracked))
+        return tracked
+
+
+@pytest.mark.asyncio
+async def test_formal_export_builds_manifest_without_retaining_documents(export_state, monkeypatch):
+    persist_distinct_sample(export_state, 0)
+    documents = _TrackingDocumentStore()
+    live_at_manifest: list[int] = []
+    original_new_manifest = generation_router.new_export_manifest
+
+    def recording_new_manifest(**kwargs: Any) -> Any:
+        live_at_manifest.append(documents.live_documents())
+        return original_new_manifest(**kwargs)
+
+    monkeypatch.setattr(generation_router, 'new_export_manifest', recording_new_manifest)
+
+    response = await formal_export(export_state, export_request(export_state), documents=documents)
+
+    assert response.status_code == 200
+    assert live_at_manifest == [0]
+    manifest = export_state.exports.list()[0]
+    assert manifest.source_document_versions == [
+        {
+            'document_id': 'book-1',
+            'corpus_id': 'books',
+            'graph_scope': 'books-graph',
+            'title': 'Public book',
+            'author': '',
+            'source_url': '',
+            'authorization_note': '',
+            'usage_note': '',
+            'file_sha256': FILE_HASH,
+            'parser_version': 'test-parser-v1',
+            'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
+        }
+    ]

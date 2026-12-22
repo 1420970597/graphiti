@@ -1159,17 +1159,22 @@ class DatasetSampleRepository:
         Rows are read through one ordered keyset ``(created_at, sample_id)``.
         Both columns are immutable for a sample, so approvals that change
         between pages can neither skip nor duplicate the remaining survivors,
-        unlike OFFSET over fresh SELECTs. Each statement is buffered up to
-        ``batch_rows`` rows and ``batch_bytes`` stored payload bytes and is
-        closed before the caller processes the buffer, so no read transaction
-        spans post-filtering and the hydrated working set stays bounded.
-        Yields ``(sample, stored payload bytes)``.
+        unlike OFFSET over fresh SELECTs. A page selects at most ``batch_rows``
+        identities and lengths without returning ``payload``; each payload is
+        then hydrated with its own statement bounded by the remaining
+        ``batch_bytes`` budget, and every statement is closed before the caller
+        processes a row. A page therefore never buffers more than
+        ``batch_bytes`` stored payload bytes, and a stored payload larger than
+        ``MAX_STORED_SAMPLE_PAYLOAD_BYTES`` is rejected before it is returned to
+        Python or parsed. ``batch_bytes`` must be at least
+        ``MAX_STORED_SAMPLE_PAYLOAD_BYTES`` so any accepted sample fits one
+        empty batch. Yields ``(sample, stored payload bytes)``.
         """
 
         if batch_rows < 1:
             raise ValueError('batch_rows must be positive')
-        if batch_bytes < 1:
-            raise ValueError('batch_bytes must be positive')
+        if batch_bytes < MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+            raise ValueError('batch_bytes must be at least MAX_STORED_SAMPLE_PAYLOAD_BYTES')
         if sample_ids is not None and not sample_ids:
             return
         if coverage_units is not None and not coverage_units:
@@ -1181,8 +1186,6 @@ class DatasetSampleRepository:
 
         last_created_at: str | None = None
         last_sample_id: str | None = None
-        buffered: list[tuple[str, int]] = []
-        buffered_bytes = 0
         exhausted = False
         while not exhausted:
             where, values = self._list_statement(
@@ -1206,14 +1209,16 @@ class DatasetSampleRepository:
                 where = f'{where} AND {keyset}' if where else f' WHERE {keyset}'
                 parameters.extend((last_created_at, last_created_at, last_sample_id))
             cursor = self.connection.execute(
-                'SELECT created_at, sample_id, payload, '
+                'SELECT created_at, sample_id, '
                 'LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
                 f'FROM dataset_samples AS sample_record{where} '
                 'ORDER BY created_at, sample_id',
                 parameters,
             )
+            page: list[tuple[str, str]] = []
+            page_bytes = 0
             try:
-                while len(buffered) < batch_rows and buffered_bytes < batch_bytes:
+                while len(page) < batch_rows:
                     row = cursor.fetchone()
                     if row is None:
                         exhausted = True
@@ -1224,23 +1229,68 @@ class DatasetSampleRepository:
                             'stored dataset sample exceeds the supported payload size of '
                             f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
                         )
-                    last_created_at = row['created_at']
-                    last_sample_id = row['sample_id']
-                    buffered.append((row['payload'], payload_bytes))
-                    buffered_bytes += payload_bytes
+                    if page and page_bytes + payload_bytes > batch_bytes:
+                        # Leave this identity for the next page so the buffered
+                        # bytes never exceed the documented batch budget.
+                        break
+                    page.append((row['created_at'], row['sample_id']))
+                    page_bytes += payload_bytes
             finally:
                 cursor.close()
-            for payload, payload_bytes in buffered:
+            if not page:
+                if exhausted:
+                    return
+                raise ValueError('batch_bytes cannot hold one stored sample')
+            buffered_bytes = 0
+            for created_at, sample_id in page:
+                remaining = batch_bytes - buffered_bytes
+                cursor = self.connection.execute(
+                    'SELECT payload, LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                    'FROM dataset_samples WHERE sample_id = ? '
+                    'AND LENGTH(CAST(payload AS BLOB)) <= ?',
+                    (sample_id, remaining),
+                )
+                try:
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+                if row is None:
+                    current = self.connection.execute(
+                        'SELECT LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                        'FROM dataset_samples WHERE sample_id = ?',
+                        (sample_id,),
+                    ).fetchone()
+                    if current is None:
+                        # The sample was removed after the page was read; the
+                        # keyset moves past it so it is never selected twice.
+                        last_created_at, last_sample_id = created_at, sample_id
+                        continue
+                    if int(current['payload_bytes']) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                        raise DatasetSamplePayloadTooLarge(
+                            'stored dataset sample exceeds the supported payload size of '
+                            f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                        )
+                    # The payload grew past this page's remaining budget;
+                    # retry it at the start of the next page.
+                    break
+                payload = row['payload']
+                payload_bytes = int(row['payload_bytes'])
+                if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                    raise DatasetSamplePayloadTooLarge(
+                        'stored dataset sample exceeds the supported payload size of '
+                        f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                    )
+                buffered_bytes += payload_bytes
+                last_created_at, last_sample_id = created_at, sample_id
                 try:
                     sample = DatasetSample.model_validate_json(payload)
                 except ValidationError as error:
                     raise DatasetSamplePayloadTooLarge(
-                        'stored dataset sample is invalid or exceeds the supported '
-                        'resource bounds'
+                        'stored dataset sample is invalid or exceeds the supported resource bounds'
                     ) from error
                 yield sample, payload_bytes
-            buffered = []
-            buffered_bytes = 0
+            # A row that no longer fits the remaining budget stays unread for
+            # the next page, which starts from the last accepted keyset entry.
 
     def update_review(
         self,
@@ -1252,11 +1302,30 @@ class DatasetSampleRepository:
     ) -> DatasetSample:
         conditions = ['sample_id = ?']
         payload = sample.model_dump_json()
-        if len(payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
-            raise DatasetValidationError(
-                'dataset sample exceeds the allowed stored payload size of '
-                f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
-            )
+        payload_bytes = len(payload.encode('utf-8'))
+        if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+            # Legacy rows stored before the payload cap stay reviewable: a
+            # status-only change rewrites the same oversized payload instead of
+            # being rejected, while any other edit still has to fit the cap.
+            existing = self.connection.execute(
+                'SELECT payload FROM dataset_samples WHERE sample_id = ?',
+                (sample.sample_id,),
+            ).fetchone()
+            existing_payload = existing['payload'] if existing is not None else ''
+            status_only_legacy_update = False
+            if len(existing_payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                try:
+                    stored = DatasetSample.model_validate_json(existing_payload)
+                except ValidationError:
+                    stored = None
+                status_only_legacy_update = stored is not None and sample.model_dump(
+                    exclude={'status'}
+                ) == stored.model_dump(exclude={'status'})
+            if not status_only_legacy_update:
+                raise DatasetValidationError(
+                    'dataset sample exceeds the allowed stored payload size of '
+                    f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                )
         values: list[str] = [
             sample.status.value,
             payload,

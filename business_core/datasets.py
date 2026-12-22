@@ -1005,12 +1005,15 @@ def validate_export_content(format_name: str, content: bytes) -> None:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
 
 
-# Per-sample resource bounds for the dataset contract.
+# Per-sample resource bounds for the dataset export working set.
 #
-# Every bound below is checked while a sample is validated, so one accepted
-# sample cannot grow without limit even when the caller controls its text,
-# completion, evidence, or provenance payloads. The numbers are chosen from
-# the surrounding contracts:
+# These bounds are enforced at the export boundary by
+# ``validate_export_sample_limits`` (and by the stored payload cap on writes),
+# not by the stored DTOs themselves: samples persisted before the bounds existed
+# remain readable for history and review, while one selected export sample
+# cannot grow without limit even when the caller controls its text, completion,
+# evidence, or provenance payloads. The numbers are chosen from the surrounding
+# contracts:
 #
 # - Text fields: review preference fields and scoring candidate answers are
 #   already capped at 50,000 characters by ``request_limits``; 1 MiB leaves
@@ -1049,20 +1052,20 @@ class DatasetStatus(StrEnum):
 class GenerationStageProvenance(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    model_id: str = Field(min_length=1, max_length=500)
-    prompt_version: str = Field(min_length=1, max_length=500)
+    model_id: str = Field(min_length=1)
+    prompt_version: str = Field(min_length=1)
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 class GenerationProvenance(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    graph_version: str = Field(min_length=1, max_length=500)
-    scenario_snapshot_id: str = Field(min_length=1, max_length=500)
-    model_id: str = Field(min_length=1, max_length=500)
-    prompt_version: str = Field(min_length=1, max_length=500)
-    generator_version: str = Field(min_length=1, max_length=500)
-    schema_version: str = Field(min_length=1, max_length=500)
+    graph_version: str = Field(min_length=1)
+    scenario_snapshot_id: str = Field(min_length=1)
+    model_id: str = Field(min_length=1)
+    prompt_version: str = Field(min_length=1)
+    generator_version: str = Field(min_length=1)
+    schema_version: str = Field(min_length=1)
     generation_stages: dict[Literal['question', 'think', 'answer'], GenerationStageProvenance] = (
         Field(default_factory=dict)
     )
@@ -1078,22 +1081,14 @@ class GenerationProvenance(BaseModel):
             )
         return value
 
-    @model_validator(mode='after')
-    def validate_serialized_size(self) -> GenerationProvenance:
-        if len(self.model_dump_json().encode('utf-8')) > MAX_SAMPLE_PROVENANCE_BYTES:
-            raise ValueError(
-                f'provenance must serialize to at most {MAX_SAMPLE_PROVENANCE_BYTES} UTF-8 bytes'
-            )
-        return self
-
 
 class RewardScore(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     total: float
     dimensions: dict[str, float] = Field(default_factory=dict)
-    rationale: str = Field(default='', max_length=MAX_SAMPLE_COMPLETION_TEXT_CHARS)
-    reward_model_version: str = Field(min_length=1, max_length=500)
+    rationale: str = ''
+    reward_model_version: str = Field(min_length=1)
 
     @field_validator('total', mode='before')
     @classmethod
@@ -1135,9 +1130,9 @@ class RewardScore(BaseModel):
 class CandidateCompletion(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    completion_id: str = Field(min_length=1, max_length=200)
-    answer: str = Field(min_length=1, max_length=MAX_SAMPLE_COMPLETION_TEXT_CHARS)
-    think: str | None = Field(default=None, max_length=MAX_SAMPLE_COMPLETION_TEXT_CHARS)
+    completion_id: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    think: str | None = None
     reward: RewardScore
 
     @field_validator('completion_id')
@@ -1169,14 +1164,6 @@ class Rubric(BaseModel):
         if not value.strip():
             raise ValueError('rubric version must not be blank')
         return value
-
-    @model_validator(mode='after')
-    def validate_serialized_size(self) -> Rubric:
-        if len(self.model_dump_json().encode('utf-8')) > MAX_SAMPLE_RUBRIC_BYTES:
-            raise ValueError(
-                f'rubric must serialize to at most {MAX_SAMPLE_RUBRIC_BYTES} UTF-8 bytes'
-            )
-        return self
 
     @field_validator('dimensions')
     @classmethod
@@ -1235,23 +1222,19 @@ class DatasetSample(BaseModel):
     task_id: str = Field(min_length=1, max_length=200)
     scenario_id: str = Field(min_length=1, max_length=200)
     scenario_version: str = Field(min_length=1, max_length=100)
-    question: str = Field(min_length=1, max_length=MAX_SAMPLE_TEXT_CHARS)
-    think: str | None = Field(default=None, max_length=MAX_SAMPLE_TEXT_CHARS)
-    answer: str = Field(default='', max_length=MAX_SAMPLE_TEXT_CHARS)
-    instruction: str = Field(default='', max_length=MAX_SAMPLE_TEXT_CHARS)
-    scenario_context: str = Field(default='', max_length=MAX_SAMPLE_TEXT_CHARS)
-    evidence: list[EvidenceRef] = Field(default_factory=list, max_length=MAX_SAMPLE_EVIDENCE_COUNT)
-    coverage_units: list[str] = Field(
-        default_factory=list, max_length=MAX_SAMPLE_COVERAGE_UNIT_COUNT
-    )
-    completions: list[CandidateCompletion] = Field(
-        default_factory=list, max_length=MAX_SAMPLE_COMPLETION_COUNT
-    )
+    question: str = Field(min_length=1)
+    think: str | None = None
+    answer: str = ''
+    instruction: str = ''
+    scenario_context: str = ''
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    coverage_units: list[str] = Field(default_factory=list)
+    completions: list[CandidateCompletion] = Field(default_factory=list)
     rubric: Rubric | None = None
     status: DatasetStatus = DatasetStatus.DRAFT
     provenance: GenerationProvenance
-    chosen: str | None = Field(default=None, max_length=MAX_SAMPLE_TEXT_CHARS)
-    rejected: str | None = Field(default=None, max_length=MAX_SAMPLE_TEXT_CHARS)
+    chosen: str | None = None
+    rejected: str | None = None
     review_reason: str | None = Field(default=None, max_length=2_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -1260,37 +1243,6 @@ class DatasetSample(BaseModel):
     def validate_identifiers(cls, value: str) -> str:
         if not value.strip():
             raise ValueError('dataset sample identifiers must not be blank')
-        return value
-
-    @field_validator('evidence')
-    @classmethod
-    def validate_evidence_bounds(cls, value: list[EvidenceRef]) -> list[EvidenceRef]:
-        for reference in value:
-            if len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES:
-                raise ValueError(
-                    'each evidence reference must serialize to at most '
-                    f'{MAX_SAMPLE_EVIDENCE_REF_BYTES} UTF-8 bytes'
-                )
-        return value
-
-    @field_validator('coverage_units')
-    @classmethod
-    def validate_coverage_units(cls, value: list[str]) -> list[str]:
-        for unit in value:
-            if len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS:
-                raise ValueError(
-                    'each coverage unit must be at most '
-                    f'{MAX_SAMPLE_COVERAGE_UNIT_CHARS} characters'
-                )
-        return value
-
-    @field_validator('metadata')
-    @classmethod
-    def validate_metadata_bounds(cls, value: dict[str, Any]) -> dict[str, Any]:
-        if _json_payload_size(value) > MAX_SAMPLE_METADATA_BYTES:
-            raise ValueError(
-                f'metadata must serialize to at most {MAX_SAMPLE_METADATA_BYTES} UTF-8 bytes'
-            )
         return value
 
     @model_validator(mode='after')
@@ -1356,6 +1308,98 @@ def validate_sample(
             break
     if failures:
         raise DatasetValidationError('; '.join(failures))
+
+
+def validate_export_sample_limits(sample: DatasetSample) -> None:
+    """Enforce the per-sample working-set bounds for one selected export sample.
+
+    The stored DTOs stay lenient so samples persisted before these bounds remain
+    readable for history and review outside an export. The export boundary uses
+    this check so one selected sample cannot make request memory, the rendered
+    artifact, or a retained export unbounded.
+    """
+
+    failures: list[str] = []
+    for field_name in (
+        'question',
+        'think',
+        'answer',
+        'instruction',
+        'scenario_context',
+        'chosen',
+        'rejected',
+    ):
+        value = getattr(sample, field_name)
+        if value is not None and len(value) > MAX_SAMPLE_TEXT_CHARS:
+            failures.append(f'{field_name} exceeds the export text bound')
+    if len(sample.completions) > MAX_SAMPLE_COMPLETION_COUNT:
+        failures.append('completions exceed the export completion count bound')
+    for completion in sample.completions:
+        if len(completion.completion_id) > 200:
+            failures.append('completion_id exceeds the export identifier bound')
+            break
+        completion_text = [completion.answer]
+        if completion.think is not None:
+            completion_text.append(completion.think)
+        if any(len(value) > MAX_SAMPLE_COMPLETION_TEXT_CHARS for value in completion_text):
+            failures.append('completion text exceeds the export text bound')
+            break
+        if len(completion.reward.rationale) > MAX_SAMPLE_COMPLETION_TEXT_CHARS:
+            failures.append('reward rationale exceeds the export text bound')
+            break
+        if len(completion.reward.reward_model_version) > 500:
+            failures.append('reward_model_version exceeds the export identifier bound')
+            break
+    if len(sample.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
+        failures.append('evidence exceeds the export evidence count bound')
+    else:
+        for reference in sample.evidence:
+            if len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES:
+                failures.append('evidence reference exceeds the export byte bound')
+                break
+    if len(sample.coverage_units) > MAX_SAMPLE_COVERAGE_UNIT_COUNT:
+        failures.append('coverage_units exceed the export count bound')
+    elif any(len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS for unit in sample.coverage_units):
+        failures.append('coverage unit exceeds the export text bound')
+    for label, value, limit in (
+        ('metadata', sample.metadata, MAX_SAMPLE_METADATA_BYTES),
+        (
+            'provenance',
+            sample.provenance.model_dump(mode='json'),
+            MAX_SAMPLE_PROVENANCE_BYTES,
+        ),
+        (
+            'rubric',
+            sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+            MAX_SAMPLE_RUBRIC_BYTES,
+        ),
+    ):
+        if value is None:
+            continue
+        try:
+            size = _json_payload_size(value)
+        except (TypeError, ValueError):
+            failures.append(f'{label} must serialize to finite JSON')
+            continue
+        if size > limit:
+            failures.append(f'{label} exceeds the export byte bound')
+    provenance = sample.provenance
+    provenance_strings = [
+        provenance.graph_version,
+        provenance.scenario_snapshot_id,
+        provenance.model_id,
+        provenance.prompt_version,
+        provenance.generator_version,
+        provenance.schema_version,
+    ]
+    for stage in provenance.generation_stages.values():
+        provenance_strings.extend((stage.model_id, stage.prompt_version))
+    if any(len(value) > 500 for value in provenance_strings):
+        failures.append('provenance identifier exceeds the export text bound')
+    if failures:
+        raise DatasetValidationError(
+            'export sample exceeds resource bounds: ' + '; '.join(failures)
+        )
 
 
 def _resolve_dpo_preference(

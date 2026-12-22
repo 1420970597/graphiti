@@ -24,6 +24,7 @@ from business_core.datasets import (
     iter_jsonl_export_records,
     validate_dpo_preference,
     validate_export_content,
+    validate_export_sample_limits,
     validate_sample,
 )
 from business_core.documents import EvidenceRef
@@ -248,6 +249,34 @@ def _sample_source_documents(
     return documents
 
 
+def _source_document_manifest_metadata(
+    document_store: DocumentStore, document_id: str
+) -> dict[str, str] | None:
+    """Project one source document onto the manifest fields an export records.
+
+    The stored document can carry pages, chunks, and integrity details that are
+    far larger than the manifest. Returning only this projection keeps the full
+    document alive for one lookup instead of for the whole export.
+    """
+
+    document = document_store.get(document_id)
+    if document is None:
+        return None
+    return {
+        'document_id': document.document_id,
+        'corpus_id': document.corpus_id,
+        'graph_scope': document.group_id,
+        'title': document.title,
+        'author': getattr(document, 'author', ''),
+        'source_url': getattr(document, 'source_url', ''),
+        'authorization_note': getattr(document, 'authorization_note', ''),
+        'usage_note': getattr(document, 'usage_note', ''),
+        'file_sha256': document.file_sha256,
+        'parser_version': document.parser_version,
+        'chunking_strategy_version': document.chunking_strategy_version,
+    }
+
+
 def _sample_export_visible(
     sample: DatasetSample,
     principal: BusinessPrincipal,
@@ -378,6 +407,12 @@ async def _matching_export_samples(
         ):
             if not matches_post_filters(sample):
                 continue
+            try:
+                validate_export_sample_limits(sample)
+            except DatasetValidationError as error:
+                raise DatasetSamplePayloadTooLarge(
+                    'stored dataset sample exceeds the supported export resource bounds'
+                ) from error
             if max_samples is not None and len(selected) >= max_samples:
                 truncated = True
                 break
@@ -1819,27 +1854,14 @@ async def export_dataset(
         for document_ids in sample_source_document_ids.values()
         for document_id in document_ids
     }
-    source_documents = {
-        document_id: document
-        for document_id in source_document_ids
-        if (document := document_store.get(document_id)) is not None
-    }
-    corpus_ids = {document.corpus_id for document in source_documents.values()}
+    source_document_metadata: dict[str, dict[str, str]] = {}
+    for document_id in sorted(source_document_ids):
+        document_metadata = _source_document_manifest_metadata(document_store, document_id)
+        if document_metadata is not None:
+            source_document_metadata[document_id] = document_metadata
+    corpus_ids = {metadata['corpus_id'] for metadata in source_document_metadata.values()}
     source_document_versions = [
-        {
-            'document_id': document.document_id,
-            'corpus_id': document.corpus_id,
-            'graph_scope': document.group_id,
-            'title': document.title,
-            'author': getattr(document, 'author', ''),
-            'source_url': getattr(document, 'source_url', ''),
-            'authorization_note': getattr(document, 'authorization_note', ''),
-            'usage_note': getattr(document, 'usage_note', ''),
-            'file_sha256': document.file_sha256,
-            'parser_version': document.parser_version,
-            'chunking_strategy_version': document.chunking_strategy_version,
-        }
-        for document in sorted(source_documents.values(), key=lambda item: item.document_id)
+        source_document_metadata[document_id] for document_id in sorted(source_document_metadata)
     ]
     scenario_snapshot_versions: set[str] = set()
     scenario_snapshot_hashes: list[dict[str, str]] = []
@@ -1866,13 +1888,13 @@ async def export_dataset(
             )
     source_provenance_verified = (
         bool(source_document_ids)
-        and source_document_ids == set(source_documents)
+        and source_document_ids == set(source_document_metadata)
         and all(
-            document.group_id == sample.metadata.get('graph_scope')
+            metadata['graph_scope'] == sample.metadata.get('graph_scope')
             for sample in export_samples
             for document_id in sample_source_document_ids[sample.sample_id]
-            for document in [source_documents.get(document_id)]
-            if document is not None
+            for metadata in [source_document_metadata.get(document_id)]
+            if metadata is not None
         )
     )
     if not source_provenance_verified:

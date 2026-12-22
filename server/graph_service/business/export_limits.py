@@ -34,13 +34,15 @@ Hydration and selection
 -----------------------
 
 ``EXPORT_SELECTION_BATCH_SIZE`` rows and ``EXPORT_HYDRATION_BATCH_BYTES``
-stored payload bytes bound one buffered read. Selection walks a stable ordered
+stored payload bytes bound one buffered page. Selection walks a stable ordered
 keyset ``(created_at, sample_id)`` instead of OFFSET across fresh SELECTs, so
-approvals that change between pages can neither skip nor duplicate survivors,
-and each statement is closed before the caller post-filters the buffer. Stored
-samples are themselves bounded by the ``DatasetSample`` contract in
-``business_core.datasets`` (text, completion, evidence, provenance and 8 MiB
-stored payload), so ``batch_rows`` cannot multiply an unbounded payload.
+approvals that change between pages can neither skip nor duplicate survivors.
+A page first reads only identities and stored lengths, then hydrates each
+payload with a statement bounded by the remaining byte budget, and every
+statement is closed before the caller post-filters a row. A stored payload is
+rejected before it is returned or parsed when it exceeds the 8 MiB stored
+payload cap, and ``EXPORT_HYDRATION_BATCH_BYTES`` is required to be at least
+that cap so one accepted sample always fits an empty page.
 
 Remaining format memory costs
 ----------------------------
@@ -67,12 +69,13 @@ MAX_EXPORT_SAMPLES = 1_000
 MAX_EXPORT_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_SELECTION_BYTES = 128 * 1024 * 1024
 
-# Rows fetched per query while selecting authorized samples. Selection keeps
-# at most MAX_EXPORT_SAMPLES visible samples in memory regardless of how many
-# approved samples exist.
+# Sample identities selected per page. Selection keeps at most
+# MAX_EXPORT_SAMPLES visible samples in memory regardless of how many approved
+# samples exist.
 EXPORT_SELECTION_BATCH_SIZE = 256
-# Stored payload bytes buffered before hydration. Two maximum-size stored
-# samples (8 MiB each) fit in one buffer without copying an aggregate batch.
+# Stored payload bytes hydrated per page. Two maximum-size stored samples
+# (8 MiB each) fit in one buffer, and the repository requires this to be at
+# least MAX_STORED_SAMPLE_PAYLOAD_BYTES so one accepted sample always fits.
 EXPORT_HYDRATION_BATCH_BYTES = 16 * 1024 * 1024
 
 MAX_ACTIVE_EXPORTS_PER_ACTOR = 20

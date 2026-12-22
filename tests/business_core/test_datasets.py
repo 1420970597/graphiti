@@ -16,7 +16,6 @@ from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
-from pydantic import ValidationError
 
 import business_core.datasets as datasets_module
 from business_core.datasets import (
@@ -45,6 +44,7 @@ from business_core.datasets import (
     read_llamafactory_sft_zip,
     read_sharegpt_jsonl,
     validate_export_content,
+    validate_export_sample_limits,
 )
 from business_core.documents import EvidenceRef, SourceLocator
 
@@ -4879,41 +4879,86 @@ def test_llamafactory_exporters_enforce_matching_archive_bounds(monkeypatch) -> 
             LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
 
 
-def test_dataset_sample_contract_bounds_text_completions_evidence_and_provenance() -> None:
-    _sample()
-    _grpo_sample()
-    assert DatasetSample.model_validate_json(_sample().model_dump_json()) == _sample()
+def test_export_sample_limits_keep_legacy_dtos_readable() -> None:
+    sample = _sample()
+    grpo_sample = _grpo_sample()
+    assert DatasetSample.model_validate_json(sample.model_dump_json()) == sample
+    validate_export_sample_limits(sample)
+    validate_export_sample_limits(grpo_sample)
 
-    with pytest.raises(ValidationError, match='question'):
-        _sample(question='q' * (datasets_module.MAX_SAMPLE_TEXT_CHARS + 1))
-    with pytest.raises(ValidationError, match='completions'):
-        _grpo_sample(
-            completions=[
-                _grpo_sample().completions[0]
-                for _ in range(datasets_module.MAX_SAMPLE_COMPLETION_COUNT + 1)
-            ]
-        )
-    with pytest.raises(ValidationError, match='answer'):
-        CandidateCompletion(
-            completion_id='completion-long',
-            answer='a' * (datasets_module.MAX_SAMPLE_COMPLETION_TEXT_CHARS + 1),
-            reward=_grpo_sample().completions[0].reward,
-        )
-    evidence = _sample().evidence[0]
-    with pytest.raises(ValidationError, match='evidence'):
-        _sample(evidence=[evidence] * (datasets_module.MAX_SAMPLE_EVIDENCE_COUNT + 1))
-    locator = SourceLocator(kind='paragraph', block_start=0, block_end=1)
-    with pytest.raises(ValidationError, match='evidence reference'):
-        _sample(
-            evidence=[evidence.model_copy(update={'source_locators': tuple([locator] * 2_000)})]
-        )
-    with pytest.raises(ValidationError, match='metadata'):
-        _sample(metadata={'blob': 'm' * (datasets_module.MAX_SAMPLE_METADATA_BYTES + 1)})
-    oversized_provenance = _with_provenance_parameters(
-        _sample(), {'blob': 'p' * (datasets_module.MAX_SAMPLE_PROVENANCE_BYTES + 1)}
-    ).provenance
-    with pytest.raises(ValidationError, match='provenance'):
-        GenerationProvenance.model_validate(oversized_provenance.model_dump())
+    oversized_cases = [
+        ('question', _sample(question='q' * (datasets_module.MAX_SAMPLE_TEXT_CHARS + 1))),
+        (
+            'completions',
+            _grpo_sample(
+                completions=[
+                    _grpo_sample().completions[0]
+                    for _ in range(datasets_module.MAX_SAMPLE_COMPLETION_COUNT + 1)
+                ]
+            ),
+        ),
+        (
+            'completion text',
+            _grpo_sample(
+                completions=[
+                    _grpo_sample()
+                    .completions[0]
+                    .model_copy(
+                        update={
+                            'answer': 'a' * (datasets_module.MAX_SAMPLE_COMPLETION_TEXT_CHARS + 1)
+                        }
+                    )
+                ]
+            ),
+        ),
+        ('evidence', _sample(evidence=[_sample().evidence[0]] * 257)),
+        (
+            'evidence reference',
+            _sample(
+                evidence=[
+                    _sample()
+                    .evidence[0]
+                    .model_copy(
+                        update={
+                            'source_locators': tuple(
+                                [SourceLocator(kind='paragraph', block_start=0, block_end=1)]
+                                * 2_000
+                            )
+                        }
+                    )
+                ]
+            ),
+        ),
+        ('coverage unit', _sample(coverage_units=['u' * 501])),
+        (
+            'metadata',
+            _sample(metadata={'blob': 'm' * (datasets_module.MAX_SAMPLE_METADATA_BYTES + 1)}),
+        ),
+        (
+            'provenance',
+            _with_provenance_parameters(
+                _sample(), {'blob': 'p' * (datasets_module.MAX_SAMPLE_PROVENANCE_BYTES + 1)}
+            ),
+        ),
+        (
+            'rubric',
+            _grpo_sample(
+                rubric=_grpo_sample().rubric.model_copy(
+                    update={
+                        'dimensions': {
+                            'quality': 'x' * (datasets_module.MAX_SAMPLE_RUBRIC_BYTES + 1)
+                        }
+                    }
+                )
+            ),
+        ),
+    ]
+    for expected_error, oversized in oversized_cases:
+        # The stored DTO remains lenient so rows persisted before the export
+        # bounds existed stay readable outside an export.
+        assert DatasetSample.model_validate_json(oversized.model_dump_json()).sample_id
+        with pytest.raises(DatasetValidationError, match=expected_error):
+            validate_export_sample_limits(oversized)
 
 
 def test_grpo_writer_bounds_rendered_rows_and_output_bytes(monkeypatch) -> None:
