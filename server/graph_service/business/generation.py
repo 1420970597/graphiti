@@ -2124,24 +2124,28 @@ class _QuestionSignature:
     text: str
     bigrams: frozenset[str]
     characters: Counter[str]
-    numbers: tuple[str, ...]
-    operators: tuple[str, ...]
+    numeric_expressions: tuple[tuple[str, ...], ...]
 
 
-# Operators are only meaningful for deduplication when they join numeric
-# expressions, so normalization keeps them next to a digit and drops them from
-# ordinary hyphenated or punctuated prose as before.
-QUESTION_EXPRESSION_OPERATORS = frozenset('+-*/×÷^=<>%.')
+_QUESTION_NUMERIC_SPAN = re.compile(r'[\d+\-*/×÷^=<>≤≥≠±%(). \t]+')
+_QUESTION_EXPRESSION_TOKEN = re.compile(r'\d+(?:\.\d+)?|\.\d+|[+\-*/×÷^=<>≤≥≠±%()]')
 
 
 def _question_signature(question: str) -> _QuestionSignature:
-    text = _normalize_question(question)
+    normalized = unicodedata.normalize('NFKC', question).casefold().replace('−', '-')
+    text = ''.join(character for character in normalized if character.isalnum())
+    # Extract tokens before dropping whitespace and punctuation from the prose.
+    # Adjacent tokens retain their order and grouping without joining spaced numbers.
+    expressions = []
+    for span in _QUESTION_NUMERIC_SPAN.finditer(normalized):
+        tokens = _QUESTION_EXPRESSION_TOKEN.findall(span[0])
+        if any(token[-1].isdecimal() for token in tokens):
+            expressions.append(tuple(tokens))
     return _QuestionSignature(
         text=text,
         bigrams=frozenset(text[index : index + 2] for index in range(len(text) - 1)),
         characters=Counter(text),
-        numbers=tuple(re.findall(r'\d+(?:\.\d+)?', text)),
-        operators=tuple(re.findall(r'[+\-*/×÷^=<>%]', text)),
+        numeric_expressions=tuple(expressions),
     )
 
 
@@ -2179,45 +2183,20 @@ def _unique_questions(
     return _QuestionDeduplicator(existing_questions).deduplicate(questions)
 
 
-def _normalize_question(question: str) -> str:
-    normalized = unicodedata.normalize('NFKC', question).casefold()
-    compact = ''.join(
-        character
-        for character in normalized
-        if character.isalnum() or character in QUESTION_EXPRESSION_OPERATORS
-    )
-    return ''.join(
-        character
-        for index, character in enumerate(compact)
-        if character.isalnum()
-        or (
-            character in QUESTION_EXPRESSION_OPERATORS
-            and (
-                (index > 0 and compact[index - 1].isdigit())
-                or (index + 1 < len(compact) and compact[index + 1].isdigit())
-            )
-        )
-    )
-
-
 def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
     """Decide whether two questions express the same request.
 
-    This is an approximate heuristic, not semantic understanding: normalized
-    equality is always a duplicate, and near matches must keep the same number
-    tokens and numeric operators and may only add characters to the shorter
-    question. Questions that are paraphrases with different wording can be
-    missed, while filler variants above the similarity threshold are merged.
+    Matches must preserve numeric expressions. Near matches may only add
+    characters to the shorter question. Paraphrases with different wording may
+    be missed, while filler variants above the similarity threshold are merged.
     """
 
     if not left.text or not right.text:
         return left.text == right.text
+    if left.numeric_expressions != right.numeric_expressions:
+        return False
     if left.text == right.text:
         return True
-    if left.numbers != right.numbers:
-        return False
-    if left.operators != right.operators:
-        return False
     if sum(left.characters.values()) <= sum(right.characters.values()):
         shorter, longer = left.characters, right.characters
     else:
@@ -2232,8 +2211,7 @@ def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) ->
         return 1.0
     shorter_length = min(len(left.text), len(right.text))
     longer_length = max(len(left.text), len(right.text))
-    # Both bigram Jaccard overlap and SequenceMatcher are bounded by the length
-    # ratio, so incompatible lengths never need an expensive comparison.
+    # Require comparable lengths even when repeated bigrams make the sets similar.
     if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
         return 0.0
     if left.bigrams and right.bigrams:

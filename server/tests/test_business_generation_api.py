@@ -720,6 +720,10 @@ def test_question_deduplication_threshold_merges_filler_variants_only():
         ('12.5是什么意思？', '125是什么意思？'),
         ('1+2等于几？', '1-2等于几？'),
         ('第12章讲了什么？', '第1章和第2章讲什么？'),
+        ('比较 1 12 两个值', '比较 11 2 两个值'),
+        ('2*(3+4) 等于几？', '2*3+4 等于几？'),
+        ('3−1 等于几？', '31 等于几？'),
+        ('值应 ≤ 2 吗？', '值应 ≥ 2 吗？'),
     ],
 )
 def test_question_deduplication_keeps_numeric_boundaries_and_operators(left, right):
@@ -731,19 +735,32 @@ def test_question_deduplication_keeps_numeric_boundaries_and_operators(left, rig
 
 def test_question_deduplication_still_merges_fullwidth_and_punctuation_variants():
     unique, duplicate_count = _unique_questions(
-        ['１＋１等于几？', '1+1等于几。', '12.5是多少？', '12.5是多少']
+        [
+            '１＋１等于几？',
+            '1+1等于几。',
+            '12.5是多少？',
+            '12.5是多少',
+            '２＊（３＋４）等于几？',
+            '2 * (3 + 4) 等于几',
+            '3−1 等于几？',
+            '3 - 1 等于几',
+        ]
     )
 
-    assert unique == ['１＋１等于几？', '12.5是多少？']
-    assert duplicate_count == 2
+    assert unique == ['１＋１等于几？', '12.5是多少？', '２＊（３＋４）等于几？', '3−1 等于几？']
+    assert duplicate_count == 4
 
 
 def test_question_deduplicator_carries_history_across_coverage_goals():
     deduplicator = _QuestionDeduplicator(['甲乙之间有什么关系'])
 
-    first, first_duplicates = deduplicator.deduplicate(['甲乙之间有什么关系？', '甲丙之间有什么关系？'])
+    first, first_duplicates = deduplicator.deduplicate(
+        ['甲乙之间有什么关系？', '甲丙之间有什么关系？']
+    )
     deduplicator.remember(first)
-    second, second_duplicates = deduplicator.deduplicate(['甲丙之间有什么关系', '甲丁之间有什么关系？'])
+    second, second_duplicates = deduplicator.deduplicate(
+        ['甲丙之间有什么关系', '甲丁之间有什么关系？']
+    )
 
     assert first == ['甲丙之间有什么关系？']
     assert first_duplicates == 1
