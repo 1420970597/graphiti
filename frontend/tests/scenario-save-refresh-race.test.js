@@ -14,6 +14,7 @@ import {
   createRequestState,
   isCurrentRequest,
 } from '../src/request-state.js'
+import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -60,6 +61,7 @@ function createScenarioHarness() {
   let scenarioError = ''
   let scenarios = []
   let scenarioState = { loading: false, error: '' }
+  let scenarioPage = { offset: 0, hasMore: false, total: 0 }
 
   const scenariosApi = {
     create: () => {
@@ -89,6 +91,7 @@ function createScenarioHarness() {
     'setScenarioSaving', 'setScenarioError', 'scenarioDialog', 'scenariosApi',
     'setScenarioDialog', 'setScenarioSearch', 'scenarioSearchRef', 'setScenarios',
     'setScenarioState', 'scenarioListRequest', 'beginRequest', 'isCurrentRequest',
+    'scenarioPage', 'setScenarioPage', 'pageRequestKey', 'DEFAULT_PAGE_SIZE',
     `${searchBody}\n${saveBody}\n${loadBody}\nreturn { saveScenario, loadScenarios }`,
   )
   const handlers = createHandlers(
@@ -132,6 +135,10 @@ function createScenarioHarness() {
     { current: scenarioListRequest },
     beginRequest,
     isCurrentRequest,
+    scenarioPage,
+    (value) => { scenarioPage = typeof value === 'function' ? value(scenarioPage) : value },
+    pageRequestKey,
+    DEFAULT_PAGE_SIZE,
   )
 
   return {

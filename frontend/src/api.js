@@ -376,10 +376,12 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
 }
 
 export const scenariosApi = {
-  list(search = '', status = '') {
+  list(search = '', status = '', { limit = null, offset = 0 } = {}) {
     const parameters = new URLSearchParams()
     if (search) parameters.set('search', search)
     if (status) parameters.set('status', status)
+    if (limit !== null) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/scenarios/templates${query}`)
   },
@@ -494,6 +496,22 @@ export const samplesApi = {
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/samples${query}`)
   },
+  page({ taskId = '', status = '', search = '', limit = 50, offset = 0 } = {}) {
+    const parameters = new URLSearchParams({ limit: String(limit) })
+    if (taskId) parameters.set('task_id', taskId)
+    if (status) parameters.set('status', status)
+    if (search) parameters.set('search', search)
+    if (offset) parameters.set('offset', String(offset))
+    return request(`/samples/page?${parameters}`)
+  },
+  counts({ taskId = '', status = '', search = '' } = {}) {
+    const parameters = new URLSearchParams()
+    if (taskId) parameters.set('task_id', taskId)
+    if (status) parameters.set('status', status)
+    if (search) parameters.set('search', search)
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/samples/counts${query}`)
+  },
   get(sampleId) {
     return request(`/samples/${encodeURIComponent(sampleId)}`)
   },
@@ -553,8 +571,10 @@ export const datasetsApi = {
       },
     })
   },
-  listExports() {
-    return request('/datasets/exports?limit=100')
+  listExports({ limit = 100, offset = 0 } = {}) {
+    const parameters = new URLSearchParams({ limit: String(limit) })
+    if (offset) parameters.set('offset', String(offset))
+    return request(`/datasets/exports?${parameters}`)
   },
   downloadExport(exportId, options = {}) {
     return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`, {
@@ -654,8 +674,13 @@ export const documentsApi = {
   formats() {
     return request('/documents/formats')
   },
-  list(corpusId = '') {
-    const query = corpusId ? `?corpus_id=${encodeURIComponent(corpusId)}` : ''
+  list(corpusId = '', { search = '', limit = null, offset = 0 } = {}) {
+    const parameters = new URLSearchParams()
+    if (corpusId) parameters.set('corpus_id', corpusId)
+    if (search) parameters.set('search', search)
+    if (limit !== null) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
+    const query = parameters.size ? `?${parameters}` : ''
     return request(`/documents${query}`)
   },
   get(documentId) {

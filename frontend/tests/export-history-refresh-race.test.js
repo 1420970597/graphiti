@@ -7,6 +7,12 @@ import {
   createRequestState,
   isCurrentRequest,
 } from '../src/request-state.js'
+import {
+  EXPORT_HISTORY_PAGE_SIZE,
+  pageRequestKey,
+  probePageSize,
+  splitProbedPage,
+} from '../src/pagination.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -32,7 +38,9 @@ function createExportHistoryHarness() {
   const exportHistoryRequest = createRequestState()
   const sessionEpoch = { current: 1 }
   const listCalls = []
+  const listArguments = []
   let exportHistory = []
+  let exportHistoryPage = { offset: 0, hasMore: false }
   let exportHistoryState = {
     loading: false,
     error: '',
@@ -41,36 +49,48 @@ function createExportHistoryHarness() {
   }
 
   const datasetsApi = {
-    listExports: () => {
+    listExports: (options) => {
       const request = deferred()
       listCalls.push(request)
+      listArguments.push(options)
       return request.promise
     },
   }
   const setExportHistory = (value) => { exportHistory = value }
+  const setExportHistoryPage = (value) => { exportHistoryPage = value }
   const setExportHistoryState = (update) => {
     exportHistoryState = typeof update === 'function' ? update(exportHistoryState) : update
   }
   const body = flowBody('async function reloadExportHistory(', 'async function downloadExportRecord(')
   const reloadExportHistory = new Function(
-    'sessionEpoch', 'exportHistoryRequest', 'beginRequest', 'isCurrentRequest',
-    'setExportHistoryState', 'datasetsApi', 'setExportHistory',
+    'sessionEpoch', 'exportHistoryRequest', 'exportHistoryPage', 'beginRequest',
+    'isCurrentRequest', 'pageRequestKey', 'probePageSize', 'splitProbedPage',
+    'EXPORT_HISTORY_PAGE_SIZE', 'setExportHistoryState', 'datasetsApi',
+    'setExportHistory', 'setExportHistoryPage',
     `${body}\nreturn reloadExportHistory`,
   )(
     sessionEpoch,
     { current: exportHistoryRequest },
+    exportHistoryPage,
     beginRequest,
     isCurrentRequest,
+    pageRequestKey,
+    probePageSize,
+    splitProbedPage,
+    EXPORT_HISTORY_PAGE_SIZE,
     setExportHistoryState,
     datasetsApi,
     setExportHistory,
+    setExportHistoryPage,
   )
 
   return {
     reloadExportHistory,
     listCalls,
+    listArguments,
     sessionEpoch,
     get exportHistory() { return exportHistory },
+    get exportHistoryPage() { return exportHistoryPage },
     get exportHistoryState() { return exportHistoryState },
     setAction({ actionId, error = '' }) {
       exportHistoryState = { ...exportHistoryState, actionId, error }
@@ -230,6 +250,45 @@ test('a failed export history reload is separate from a newer row action error',
   assert.equal(harness.exportHistoryState.error, 'B synthetic failure')
   assert.equal(harness.exportHistoryState.refreshError, 'A list failure')
   assert.equal(harness.exportHistoryState.loading, false)
+})
+
+test('export history asks for one extra record so a full page is never a silent limit', async () => {
+  const harness = createExportHistoryHarness()
+  const run = harness.reloadExportHistory()
+  await Promise.resolve()
+  harness.listCalls[0].resolve(
+    Array.from({ length: EXPORT_HISTORY_PAGE_SIZE + 1 }, (_, index) => `export-${index}`),
+  )
+  await run
+
+  assert.deepEqual(harness.listArguments[0], {
+    limit: EXPORT_HISTORY_PAGE_SIZE + 1,
+    offset: 0,
+  })
+  assert.equal(harness.exportHistory.length, EXPORT_HISTORY_PAGE_SIZE)
+  assert.equal(harness.exportHistoryPage.hasMore, true)
+  assert.equal(harness.exportHistoryPage.offset, 0)
+})
+
+test('export history reaches older pages and rejects a response a newer offset superseded', async () => {
+  const harness = createExportHistoryHarness()
+  const firstPage = harness.reloadExportHistory({ offset: 0 })
+  await Promise.resolve()
+  harness.listCalls[0].resolve(['first'])
+  await firstPage
+  assert.deepEqual(harness.exportHistory, ['first'])
+
+  const secondPage = harness.reloadExportHistory({ offset: EXPORT_HISTORY_PAGE_SIZE })
+  const backToFirst = harness.reloadExportHistory({ offset: 0 })
+  await Promise.resolve()
+  harness.listCalls[1].resolve(['second'])
+  await secondPage
+  assert.deepEqual(harness.exportHistory, ['first'])
+
+  harness.listCalls[2].resolve(['first-again'])
+  await backToFirst
+  assert.deepEqual(harness.exportHistory, ['first-again'])
+  assert.deepEqual(harness.exportHistoryPage, { offset: 0, hasMore: false })
 })
 
 test('export history settles only the newest request and ignores a previous session', async () => {
