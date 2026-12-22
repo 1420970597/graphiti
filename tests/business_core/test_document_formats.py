@@ -1782,6 +1782,133 @@ def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
     )
 
 
+def test_markdown_unclosed_blockquote_fence_ends_at_quote_boundary() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+> ```text
+> # quoted heading literal
+> quoted code line
+## After Quote
+After quote prose.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('code_block', '# quoted heading literal\nquoted code line', ('Outer Section',)),
+        ('heading', 'After Quote', ('Outer Section', 'After Quote')),
+        ('paragraph', 'After quote prose.', ('Outer Section', 'After Quote')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_blockquote_fence_closers_match_marker_type_length_and_whitespace() -> None:
+    source = (
+        b'> ~~~text\n'
+        b'> # literal heading\n'
+        b'> ``` not a closer\n'
+        b'> ~~~ extra\n'
+        b'> ~~\n'
+        b'> ~~~~   \n'
+        b'> Quoted paragraph after fence.\n'
+        b'\n'
+        b'Unquoted paragraph.\n'
+    )
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        (
+            'code_block',
+            '# literal heading\n``` not a closer\n~~~ extra\n~~',
+            (),
+        ),
+        ('paragraph', 'Quoted paragraph after fence.', ()),
+        ('paragraph', 'Unquoted paragraph.', ()),
+    ]
+
+
+def test_markdown_blockquote_headings_restore_outer_outline_on_exit() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+Paragraph before quote.
+
+> ## Quoted ATX
+> Quoted ATX body.
+>
+> Quoted Setext
+> -------------
+> Quoted Setext body.
+
+Paragraph after quote.
+
+## Next Outer
+Next outer body.
+
+> # Quoted Top
+> Quoted top body.
+
+Final paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('paragraph', 'Paragraph before quote.', ('Outer Section',)),
+        ('heading', 'Quoted ATX', ('Outer Section', 'Quoted ATX')),
+        ('paragraph', 'Quoted ATX body.', ('Outer Section', 'Quoted ATX')),
+        ('heading', 'Quoted Setext', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Quoted Setext body.', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Paragraph after quote.', ('Outer Section',)),
+        ('heading', 'Next Outer', ('Outer Section', 'Next Outer')),
+        ('paragraph', 'Next outer body.', ('Outer Section', 'Next Outer')),
+        ('heading', 'Quoted Top', ('Quoted Top',)),
+        ('paragraph', 'Quoted top body.', ('Quoted Top',)),
+        ('paragraph', 'Final paragraph.', ('Outer Section', 'Next Outer')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_code_spans_match_exact_backtick_runs() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Inline `alpha ``` [kept](https://example.test) beta` stays literal.
+
+[Code `alpha ``` [inner](https://example.test) beta` label](https://example.test/outer) normalizes the outer label.
+
+Unmatched [ bracket and [linked](https://example.test) text.
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
+        'Code `alpha ``` [inner](https://example.test) beta` label normalizes the outer label.',
+        'Unmatched [ bracket and linked text.',
+    ]
+
+
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
     parsed = parse_text_document(
         'source.html',
