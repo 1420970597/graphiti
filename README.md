@@ -208,8 +208,11 @@ session.
   `POST /documents/{document_id}/ingest`, and `GET/PUT /documents/{document_id}/export-policy`.
 - **Scenarios/tasks/jobs:** `/scenarios/templates` create/list/get, version create/diff, submit/review/publish/
   deactivate, instantiate; `/scenarios/instances` snapshot creation/read and instantiation reads; `/tasks` create/
-  list/get and `PATCH /tasks/{task_id}`; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and
-  `POST /jobs/{job_id}/cancel`.
+  list/get; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and `POST /jobs/{job_id}/cancel`.
+  The worker and job-cancellation reconciliation manage task `status`, `progress`, and `error`.
+  `PATCH /tasks/{task_id}` returns 405. To cancel queued or running generation, call
+  `POST /jobs/{job_id}/cancel`. To retry failed or cancelled generation, create a new task and submit
+  `POST /tasks/{task_id}/generate` for that task. Existing tasks remain readable through the list/get endpoints.
 - **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
   `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
 - **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,

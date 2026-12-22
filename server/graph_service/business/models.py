@@ -337,12 +337,6 @@ class TaskCreate(BusinessModel):
         return value
 
 
-class TaskUpdate(BusinessModel):
-    status: TaskStatus
-    progress: int = Field(ge=0, le=100)
-    error: str | None = None
-
-
 class DatasetTask(BusinessModel):
     task_id: UUID
     task_type: str
