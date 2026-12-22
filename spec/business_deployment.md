@@ -56,7 +56,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 
 `.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须同时提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。只设置其中一项会启动失败；即使提供了用户名，已公开的示例 bootstrap 密码也会被拒绝。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
 
-- `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。
+- `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。每个作业尝试另有基于单调时钟的总时限/无进展时限：生成 1 小时/5 分钟、文档入图 4 小时/15 分钟、页增强 2 小时/15 分钟；租约续期不计为进展，超时后先取消下游，能排空的尝试才按有界策略重试，不能排空的尝试直接终态。PDF 渲染和同步 SDK 调用运行在原生线程中，asyncio 取消不能强制终止线程；业务写入仍由作业租约围栏保护，同时运行的作业尝试（含未排空的保留任务）合计不超过 `BUSINESS_WORKER_CONCURRENCY` 个，占满后暂停领取新作业。
 - `BUSINESS_JOB_ACTIVE_LIMIT`（默认 200）与 `BUSINESS_JOB_ACTOR_ACTIVE_LIMIT`（默认 50）由 `business-api` 读取，在同一入队写事务内分别限制全局活动任务积压和单个已认证账号的活动任务数；精确幂等/活动资源重放不受上限影响，超限分别返回固定脱敏 503 与 429。旧任务没有可信账号归属时只计入全局积压。`system_admin`/`data_admin` 可通过 `GET /api/v1/jobs/queue-depth` 查看聚合深度和配置上限。
 - `BUSINESS_MODEL_CALL_CONCURRENCY`（1-16，默认 4）、`BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY`（1-4，默认 1）、`BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT`（默认 30）与 `BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS`（默认 900）由 `business-api` 读取，限制直接单页增强与教师评分等同步模型调用的全局并发、每账号并发和每账号滚动窗口；超限立即返回固定脱敏 503/429 与 `Retry-After`，不排队等待。
 - `BUSINESS_GRAPH_INGESTION_WINDOW`（1-64，默认 4）限制每个 API/worker 进程内单图谱并发摄取单元数。
@@ -65,7 +65,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
 - `BUSINESS_WEB_PORT`（默认 8080）仅改变宿主机到 web 容器 8080 监听端口的映射；`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
 
-Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENABLED=false` 和 `BUSINESS_TRUST_PROXY_HEADERS=true`；未由 `docker-compose.business.yml` 转发的设置（例如服务端会话 TTL）保持代码内置默认值。
+Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENABLED=false` 和 `BUSINESS_TRUST_PROXY_HEADERS=true`（只表示信任前端覆盖后的单一 `X-Real-IP`，不表示信任任意客户端转发头；外层代理信任另见“外层 TLS 代理与真实客户端地址”）；未由 `docker-compose.business.yml` 转发的设置（例如服务端会话 TTL）保持代码内置默认值。
 
 ### 上传大小与临时存储
 
@@ -85,7 +85,7 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 
 新部署统一使用显式独立项目 `-p graphiti-business` 与上述仓库外受保护 env 文件。已有部署升级必须沿用其现有项目名和卷，不能盲目换名、重建或删卷，也不能与开发或参考栈共用项目名；旧部署若仍与开发或参考栈同名，应先备份并规划隔离迁移，不要直接切换项目名或删除数据卷。
 
-前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
+前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源（真实客户端地址的可信传递见“外层 TLS 代理与真实客户端地址”）；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
 
 部署环境必须把 `BUSINESS_CODE_VERSION` 设置为本次实际发布版本或源码提交修订号，不要保留示例中的空值或填写 `unknown`。生产 `business-api` 与 `business-worker` 共享 `graphiti-business-backend:local` 镜像引用以及相同的显式 `build` 契约（仓库根目录 context、`server/Dockerfile.business`、相同的 `VCS_REF` 构建参数）。Compose 将部署环境中的 `VCS_REF` 仅作为构建参数传入；`Dockerfile.business` 将其写入镜像内置 `ENV VCS_REF` 以及 OCI 标签 `org.opencontainers.image.revision`。该标签只反映构建时提供的修订字符串，不是对镜像内源码或构建来源的已验证证明。运行时非空且非 `unknown` 的 `BUSINESS_CODE_VERSION` 优先；只有其未设置或为空时，应用才回退读取镜像内置的 `VCS_REF`（Compose 不把 `VCS_REF` 注入运行时环境）。缺失、空值或 `unknown` 不会阻止 API/worker 启动，导出预览（`POST /api/v1/datasets/export/preview`）仍可返回结果并在 `warnings` 中提示 `production code version must be explicitly configured and cannot be unknown`；但正式导出（`POST /api/v1/datasets/export`）会以 HTTP 422 拒绝，不会生成 manifest 或下载文件。只有设置为非空且非 `unknown` 的实际版本后，manifest 才会记录该代码版本并允许正式导出。开发 Compose 默认注入 `development` 仅用于本地开发，不能作为生产版本。
 
@@ -173,9 +173,31 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
 
 业务与开发镜像使用多架构 manifest digest 固定 `python:3.12-slim`、`node:22-alpine`、`nginxinc/nginx-unprivileged:1.27-alpine`、`neo4j:5.26-community` 和 `falkordb/falkordb:latest`，并保留原 tag 供辨认。更新时用 `docker buildx imagetools inspect` 确认 digest 同时包含 linux/amd64 和 linux/arm64，再同步替换各处引用。
 
-业务 CI 运行 `scripts/check_business_container_smoke.sh` 检查两种架构的 manifest，以及 Neo4j 健康检查所需的 `wget`、`jq`、`base64`、`mktemp`、`tr` 和 nginx 所需的 `wget`。脚本用合成凭据和匿名数据卷，在独立 Compose 项目的内部 `graph` 网络中启动 Neo4j，等待实际健康检查通过。该步骤只运行 Neo4j，运行器为 linux/amd64，无宿主机端口和部署环境文件，并需要支持 `!override` 的 Docker Compose 2.24.4+。`scripts/check_business_upload_proxy_smoke.sh` 在固定 nginx 镜像中校验 `frontend/nginx.conf` 语法，并用缩小上限的同一配置和本地上游验证 multipart 余量、其他路由上限、413 拒绝与流式转发；只发送合成字节，不发布端口，也不需要外部网络。`scripts/check_business_nginx_security_headers.sh` 用同一 nginx 镜像渲染真实配置和合成 SPA 产物，对 SPA 导航、深链接、静态资源缺失、API 成功/错误、nginx 502 与 413 响应逐一断言安全头恰好一份，并确认 API 自带的 `Cache-Control`、`WWW-Authenticate`、`Content-Disposition` 与 bearer 转发未被改写或重复；同样只使用合成上游与临时文件，不发布端口、不使用真实凭据或外部网络。
+业务 CI 运行 `scripts/check_business_container_smoke.sh` 检查两种架构的 manifest，以及 Neo4j 健康检查所需的 `wget`、`jq`、`base64`、`mktemp`、`tr` 和 nginx 所需的 `wget`。脚本用合成凭据和匿名数据卷，在独立 Compose 项目的内部 `graph` 网络中启动 Neo4j，等待实际健康检查通过。该步骤只运行 Neo4j，运行器为 linux/amd64，无宿主机端口和部署环境文件，并需要支持 `!override` 的 Docker Compose 2.24.4+。`scripts/check_business_upload_proxy_smoke.sh` 在固定 nginx 镜像中校验 `frontend/nginx.conf` 语法，并用缩小上限的同一配置和本地上游验证 multipart 余量、其他路由上限、413 拒绝与流式转发；只发送合成字节，不发布端口，也不需要外部网络。`scripts/check_business_nginx_security_headers.sh` 用同一 nginx 镜像渲染真实配置和合成 SPA 产物，对 SPA 导航、深链接、静态资源缺失、API 成功/错误、nginx 502 与 413 响应逐一断言安全头恰好一份，并确认 API 自带的 `Cache-Control`、`WWW-Authenticate`、`Content-Disposition` 与 bearer 转发未被改写或重复；同样只使用合成上游与临时文件，不发布端口、不使用真实凭据或外部网络。`scripts/check_business_real_ip_smoke.sh` 在同一 nginx 镜像和共享回环命名空间中验证：默认不信任转发头时直连客户端保持区分；经本地外层测试代理后默认退化为共用代理地址；只信任实际代理地址后恢复客户端区分且客户端伪造的转发头无效；信任无关地址不会生效。它不创建地址池、不发布端口，也不使用真实服务、凭据或外部网络；真实部署中的 Docker 端口发布/NAT 可能改变代理看到的来源，操作员必须以实际观测地址配置信任。
 
-业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个来源地址最多 30 次、每个地址与账号组合最多 10 次、每个账号最多 30 次；限速记录持久化在 SQLite，成功登录会重置账号和账号/地址组合的失败计数。生产 Compose 仅信任前端容器转发的 `X-Real-IP`。如果外层还有 TLS 代理，应仅信任已配置的代理网段并由前端代理正确解析客户端地址，否则所有外层客户端会共用同一限速地址。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。文档登记与解析在 API 请求内同步执行，每个 API 进程固定最多同时处理 2 个登记/解析请求（不新增操作员配置项）；直接单页增强与教师评分的同步模型调用由 `BUSINESS_MODEL_CALL_*` 的全局/账号并发与账号窗口准入限制，超限固定脱敏拒绝而不是排队：路由按有界分块暂存到 `BUSINESS_STORAGE_PATH` 下的隐藏临时文件，增量计算 SHA-256，在 512 MiB 上限内原子发布暂存文件，并在返回响应前将文档清单与分块同步写入 SQLite；PDF、DOCX、DOC 使用文件路径解析，解析与分块移入受限工作线程。TXT、HTML、Markdown 及仅支持字节接口的自定义适配器仍需在受限工作线程内将文件内容读入内存（受单文件上限约束）。FastAPI/Starlette 在进入路由前完成 multipart 解析，超过 1 MiB 的上传会由每个请求暂存到进程临时目录（生产 API 的 `/tmp` 为 600 MiB tmpfs），该 ASGI multipart 暂存阶段不受路由内 2 并发信号量约束。web 代理只在文档登记路由（`POST /api/v1/documents`）将整请求上限提高到 513 MiB（512 MiB 文件加上 multipart 边界、字段头与元数据余量），并以 `proxy_request_buffering off` 流式转发到 API，不再先写入 web 容器的 600 MiB `/tmp`；其他 API 路由保持 512 MiB 整请求上限。`web`、`business-api` 和 `business-worker` 使用非 root 镜像并设置 `read_only: true` 根文件系统；API 与 worker 可写的是 `/data` 持久卷，三者均可写各自的 `/tmp` tmpfs。Neo4j 服务未设置 `read_only: true`，不能被笼统包含在“只读根文件系统”范围内。生产环境镜像、Compose 配置与开发热重载配置分离。
+业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个来源地址最多 30 次、每个地址与账号组合最多 10 次、每个账号最多 30 次；限速记录持久化在 SQLite，成功登录会重置账号和账号/地址组合的失败计数。生产 Compose 仅信任前端容器覆盖后的 `X-Real-IP`；外层 TLS 代理的可信地址解析默认关闭，配置方法及未配置时的共享限速降级见“外层 TLS 代理与真实客户端地址”。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。文档登记与解析在 API 请求内同步执行，每个 API 进程固定最多同时处理 2 个登记/解析请求（不新增操作员配置项）；直接单页增强与教师评分的同步模型调用由 `BUSINESS_MODEL_CALL_*` 的全局/账号并发与账号窗口准入限制，超限固定脱敏拒绝而不是排队：路由按有界分块暂存到 `BUSINESS_STORAGE_PATH` 下的隐藏临时文件，增量计算 SHA-256，在 512 MiB 上限内原子发布暂存文件，并在返回响应前将文档清单与分块同步写入 SQLite；PDF、DOCX、DOC 使用文件路径解析，解析与分块移入受限工作线程。TXT、HTML、Markdown 及仅支持字节接口的自定义适配器仍需在受限工作线程内将文件内容读入内存（受单文件上限约束）。FastAPI/Starlette 在进入路由前完成 multipart 解析，超过 1 MiB 的上传会由每个请求暂存到进程临时目录（生产 API 的 `/tmp` 为 600 MiB tmpfs），该 ASGI multipart 暂存阶段不受路由内 2 并发信号量约束。web 代理只在文档登记路由（`POST /api/v1/documents`）将整请求上限提高到 513 MiB（512 MiB 文件加上 multipart 边界、字段头与元数据余量），并以 `proxy_request_buffering off` 流式转发到 API，不再先写入 web 容器的 600 MiB `/tmp`；其他 API 路由保持 512 MiB 整请求上限。`web`、`business-api` 和 `business-worker` 使用非 root 镜像并设置 `read_only: true` 根文件系统；API 与 worker 可写的是 `/data` 持久卷，三者均可写各自的 `/tmp` tmpfs。Neo4j 服务未设置 `read_only: true`，不能被笼统包含在“只读根文件系统”范围内。生产环境镜像、Compose 配置与开发热重载配置分离。
+
+### 外层 TLS 代理与真实客户端地址
+
+生产 web 容器以 HTTP 监听，TLS 由外层反向代理终止；证书、HSTS 和允许来源由该代理负责。`business-api` 不发布宿主机端口，只在内部 `application` 网络可达；Compose 显式设置 `BUSINESS_TRUST_PROXY_HEADERS=true`，API 只读取前端覆盖后的单一 `X-Real-IP`，不把 `X-Forwarded-For` 或 `X-Forwarded-Proto` 作为信任依据。
+
+默认不信任任何转发头：`frontend/trusted-proxies.conf` 只有注释，web 的 `$remote_addr` 就是直接 TCP 对端。直连 web 时各客户端地址保持区分；若外层代理后仍保持默认，web 看到的对端是外层代理，所有客户端在登录限速中共用同一来源地址。Docker 端口发布/NAT 还可能把该来源改写成网桥或网关地址，因此这是已知降级行为，不能把“登录都来自同一个地址”误判为客户端行为。
+
+需要在外层 TLS 代理后恢复客户端区分时必须显式 opt-in：
+
+1. 在仓库外创建部署自有的 nginx 片段（例如 `/etc/graphiti/trusted-proxies.conf`），只列出外层代理在 web 容器看来实际使用的地址或窄 CIDR，并启用递归解析：
+
+   ```nginx
+   set_real_ip_from <实际外层代理地址或窄 CIDR>;
+   real_ip_header X-Forwarded-For;
+   real_ip_recursive on;
+   ```
+
+2. 在 `$HOME/.config/graphiti/.env.business` 设置 `BUSINESS_TRUSTED_PROXIES_FILE=/etc/graphiti/trusted-proxies.conf`，再重新创建 web 服务。
+
+web 以只读方式挂载该文件到 `/etc/nginx/snippets/trusted-proxies.conf`；未设置或留空时挂载仓库内只有注释的默认文件。不要列出 `0.0.0.0/0`、客户端网段或同时包含不可信容器的共享网桥：被列出的来源可以断言转发头。若链路上有多层可信代理，每一层都要单独列出。修改后应执行 `nginx -t` 并检查实际 `X-Real-IP`，而不是只按代理主机的地址推断。
+
+本次不向 API 传递客户端提供的 `X-Forwarded-For` 链或 `X-Forwarded-Proto`：web 代理显式清空这两个头，只保留解析后的单一 `X-Real-IP`；TLS 边界在外层代理，应用不消费 scheme。如果将来需要原始 scheme，必须像真实地址一样只从已列出的可信 hop 推导，不能让任意请求头决定。开发栈的 Vite 代理直接设置 `X-Real-IP`，不使用该生产 nginx 片段。
 
 ## 尚未完成的运行与发布工作
 

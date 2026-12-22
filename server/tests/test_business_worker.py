@@ -250,6 +250,55 @@ def setup_job(
 
 
 @pytest.mark.asyncio
+async def test_generation_progress_extends_worker_idle_deadline(tmp_path, monkeypatch):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
+    monkeypatch.setitem(
+        worker_module.JOB_TIME_LIMITS,
+        'dataset_generation',
+        worker_module.JobTimeLimit(total_seconds=2.0, idle_seconds=0.05),
+    )
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: graph)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: object())
+
+    class ProgressingGenerationService:
+        def __init__(self, **kwargs):
+            self._progress = kwargs['on_progress']
+
+        async def generate(self, task_id, _request):
+            for index in range(8):
+                await asyncio.sleep(0.02)
+                self._progress('generating_questions', index + 1, {})
+            return SimpleNamespace(
+                model_dump=lambda mode: {
+                    'task_id': task_id,
+                    'sample_ids': [],
+                    'status': TaskStatus.REVIEW.value,
+                    'question_count': 0,
+                    'retrieved_evidence_count': 0,
+                    'duplicate_question_count': 0,
+                    'unsupported_question_count': 0,
+                    'coverage_goals': [],
+                    'coverage': [],
+                    'uncovered_goals': [],
+                    'stop_reason': 'test',
+                    'coverage_exhaustive': False,
+                    'candidate_coverage_units': [],
+                    'covered_coverage_unit_ids': [],
+                    'uncovered_coverage_unit_ids': [],
+                }
+            )
+
+    monkeypatch.setattr(worker_module, 'GenerationService', ProgressingGenerationService)
+
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) is True
+    completed = queue.get(job.job_id)
+    assert completed.status is JobStatus.SUCCEEDED
+    assert samples.list(task_id=str(task.task_id)) == []
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
 async def test_worker_completes_generation_and_persists_result(tmp_path, monkeypatch):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
     answers = iter(
@@ -332,7 +381,7 @@ async def test_worker_pool_recovers_from_transient_sqlite_errors(
     async def initialize(_settings):
         return None
 
-    async def dispatch(_job, _cancelled):
+    async def dispatch(_job, _cancelled, _watch):
         return {'ok': True}
 
     monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)

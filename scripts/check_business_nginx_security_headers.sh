@@ -67,6 +67,7 @@ nginx_run() {
     --tmpfs /var/log/nginx:rw,size=8m,mode=777 \
     --tmpfs /var/cache/nginx:rw,size=8m,mode=777 \
     -v "$repo_root/frontend/security-headers.conf:/etc/nginx/snippets/security-headers.conf:ro" \
+    -v "$repo_root/frontend/trusted-proxies.conf:/etc/nginx/snippets/trusted-proxies.conf:ro" \
     -v "$1:/etc/nginx/conf.d/default.conf:ro" \
     --entrypoint nginx "$nginx_image" -t
 }
@@ -78,6 +79,7 @@ nginx_start() {
     --tmpfs /var/cache/nginx:rw,size=8m,mode=777 \
     -v "$1:/etc/nginx/conf.d/default.conf:ro" \
     -v "$repo_root/frontend/security-headers.conf:/etc/nginx/snippets/security-headers.conf:ro" \
+    -v "$repo_root/frontend/trusted-proxies.conf:/etc/nginx/snippets/trusted-proxies.conf:ro" \
     -v "$work/html:/usr/share/nginx/html:ro" \
     --entrypoint nginx "$nginx_image" -g 'daemon off;' >/dev/null
 
