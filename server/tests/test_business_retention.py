@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
-from typing import Any
+from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
@@ -643,6 +643,9 @@ def test_retention_rolls_back_clear_when_metadata_insert_fails(queue_database, m
     )
     connection.commit()
     archive_dir = repository_archive_dir(queue.database_path)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    unrelated = archive_dir / 'unrelated.jsonl'
+    unrelated.write_text('keep me', encoding='utf-8')
     retention = BusinessRetention(repository, archive_dir=archive_dir)
 
     def fail_metadata(*_args, **_kwargs):
@@ -654,8 +657,9 @@ def test_retention_rolls_back_clear_when_metadata_insert_fails(queue_database, m
 
     assert _event_ids(connection, 'job-meta') == [event, latest_event]
     assert repository._connection.in_transaction is False
-    # The verified file is an unreferenced orphan, never a committed archive.
-    assert list(archive_dir.glob('*.jsonl'))
+    # A known rollback removes the files published by this attempt and only
+    # those; unrelated files are never touched.
+    assert [path.name for path in archive_dir.glob('*')] == [unrelated.name]
     assert (
         repository._connection.execute(
             'SELECT COUNT(*) FROM business_retention_archives'
@@ -1244,7 +1248,7 @@ def test_data_corruption_before_clear_rolls_back(queue_database, monkeypatch) ->
     assert not list(archive_dir.glob('*'))
 
 
-def test_archive_record_and_row_bounds_roll_back(queue_database, monkeypatch) -> None:
+def test_archive_record_and_row_bounds_defer_without_failing(queue_database, monkeypatch) -> None:
     queue, repository = queue_database
     connection = queue._connection
     old = NOW - timedelta(days=120)
@@ -1259,15 +1263,20 @@ def test_archive_record_and_row_bounds_roll_back(queue_database, monkeypatch) ->
     archive_dir = repository_archive_dir(queue.database_path)
     retention = BusinessRetention(repository, archive_dir=archive_dir)
 
+    # An individually oversized record is left intact and reported; it must not
+    # fail the whole run forever or pin the rows behind it.
     monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 512)
-    with pytest.raises(ValueError, match='record exceeds the size bound'):
-        retention.run(now=NOW, kinds=('job_events',))
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+    assert result.archived == 0
+    assert result.deferred == 1
     assert _event_ids(connection, 'job-bounds') == [event, latest]
+    assert not list(archive_dir.glob('*'))
 
     monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 8 * 1024 * 1024)
     monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_ROWS', 0)
-    with pytest.raises(ValueError, match='row bound'):
-        retention.run(now=NOW, kinds=('job_events',))
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+    assert result.archived == 0
+    assert result.deferred == 1
     assert _event_ids(connection, 'job-bounds') == [event, latest]
     assert not list(archive_dir.glob('*'))
 
@@ -1397,3 +1406,448 @@ def test_audit_archive_progresses_beyond_the_first_prefix(tmp_path) -> None:
         assert [row['event_id'] for row in _audit_rows(repository)] == event_ids
     finally:
         repository.close()
+
+
+# ----------------------------------------------------------------------
+# Review follow-up: exact counts, resumable cursors, byte-bounded archives,
+# durable first-use publication
+# ----------------------------------------------------------------------
+
+
+def _insert_malformed_event(connection: sqlite3.Connection, *, job_id: str) -> int:
+    cursor = connection.execute(
+        'INSERT INTO business_job_events '
+        '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+        "VALUES (?, 'progress', 'succeeded', NULL, 100, 1, NULL, '0000-00-00')",
+        (_job_id(job_id),),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def test_session_plan_counts_a_dual_timestamp_row_once(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'dual-timestamp.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        token = _insert_session(
+            connection,
+            expires_at=_iso(CUTOFF_30D - timedelta(days=1)),
+            revoked_at=_iso(CUTOFF_30D - timedelta(hours=1)),
+        )
+        connection.commit()
+        policy = RetentionPolicy(batch_size=1, max_batches=3)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive', policy=policy)
+
+        planned = retention.run(now=NOW, kinds=('sessions',), dry_run=True).results['sessions']
+
+        assert planned.cleared == 1
+        assert planned.has_more is False
+        assert _session_hashes(connection) == {token}
+
+        executed = retention.run(now=NOW, kinds=('sessions',)).results['sessions']
+        assert executed.cleared == 1
+        assert _session_hashes(connection) == set()
+    finally:
+        repository.close()
+
+
+def test_session_scan_continues_across_bounded_invocations(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'session-cursor.db'))
+    try:
+        store = _session_store(repository)
+        connection = store._connection
+        _insert_user(connection)
+        for _ in range(16):
+            _insert_session(connection, expires_at='0000-00-00')
+        eligible = _insert_session(connection, expires_at=_iso(CUTOFF_30D - timedelta(days=1)))
+        connection.commit()
+        policy = RetentionPolicy(batch_size=1, max_batches=2)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive', policy=policy)
+
+        planned = retention.run(now=NOW, kinds=('sessions',), dry_run=True).results['sessions']
+        assert planned.cleared == 0
+        assert planned.has_more is True
+        assert planned.next_cursor is not None
+        resumed = retention.run(
+            now=NOW,
+            kinds=('sessions',),
+            dry_run=True,
+            cursors={'sessions': planned.next_cursor},
+        ).results['sessions']
+        assert resumed.cleared == 1
+        # plan never deletes or writes, even when it consumes a cursor
+        assert len(_session_hashes(connection)) == 17
+
+        first = retention.run(now=NOW, kinds=('sessions',)).results['sessions']
+        assert first.cleared == 0
+        assert first.has_more is True
+        second = retention.run(
+            now=NOW, kinds=('sessions',), cursors={'sessions': first.next_cursor}
+        ).results['sessions']
+        assert second.cleared == 1
+        assert eligible not in _session_hashes(connection)
+
+        with pytest.raises(ValueError, match='cursor cutoff'):
+            retention.run(
+                now=NOW - timedelta(days=1),
+                kinds=('sessions',),
+                cursors={'sessions': first.next_cursor},
+            )
+    finally:
+        repository.close()
+
+
+def test_job_event_scan_continues_across_bounded_invocations(queue_database) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-cursor', status='succeeded', reconciled=1, updated_at=old)
+    for _ in range(3):
+        _insert_malformed_event(connection, job_id='job-cursor')
+    eligible = _insert_event(connection, job_id='job-cursor', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-cursor', occurred_at=NOW)
+    connection.commit()
+    policy = RetentionPolicy(batch_size=1, max_batches=2)
+    retention = BusinessRetention(
+        repository,
+        archive_dir=repository_archive_dir(queue.database_path),
+        policy=policy,
+    )
+
+    first = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+    assert first.archived == 0
+    assert first.has_more is True
+    assert first.next_cursor is not None
+    second = retention.run(
+        now=NOW, kinds=('job_events',), cursors={'job_events': first.next_cursor}
+    ).results['job_events']
+
+    assert second.archived == 1
+    assert eligible not in _event_ids(connection, 'job-cursor')
+    assert latest in _event_ids(connection, 'job-cursor')
+
+
+def test_export_manifest_scan_continues_across_bounded_invocations(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'exports-cursor.db'))
+    try:
+        exports = DatasetExportRepository(repository)
+        connection = repository._connection
+        bad_ids = []
+        for index in range(3):
+            export = exports.create(
+                new_export_manifest(**_manifest_kwargs(sample_ids=[f'bad-{index}'])).model_copy(
+                    update={'expires_at': NOW - timedelta(seconds=1)}
+                ),
+                _manifest_kwargs()['content'],
+            )
+            bad_ids.append(export.export_id)
+        eligible = exports.create(
+            new_export_manifest(**_manifest_kwargs(sample_ids=['good'])).model_copy(
+                update={'expires_at': NOW - timedelta(seconds=1)}
+            ),
+            _manifest_kwargs()['content'],
+        )
+        exports.purge_expired(now=NOW)
+        for export_id in bad_ids:
+            connection.execute(
+                'UPDATE dataset_exports SET archived_at = ? WHERE export_id = ?',
+                ('0000-00-00', str(export_id)),
+            )
+        _age_export(repository, eligible.export_id, archived_days=400)
+        connection.commit()
+        policy = RetentionPolicy(batch_size=1, max_batches=2)
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive', policy=policy)
+
+        first = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
+        assert first.archived == 0
+        assert first.has_more is True
+        assert first.next_cursor is not None
+        second = retention.run(
+            now=NOW,
+            kinds=('export_manifests',),
+            cursors={'export_manifests': first.next_cursor},
+        ).results['export_manifests']
+
+        assert second.archived == 1
+        assert (
+            connection.execute(
+                'SELECT COUNT(*) FROM dataset_exports WHERE export_id = ?',
+                (str(eligible.export_id),),
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        repository.close()
+
+
+def test_archive_budget_defers_unfittable_records_and_stops_fitting_rows(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_BYTES', 100)
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_ROWS', 10)
+    budget = retention_module._ArchiveBudget(archive_id='0' * 32, used=40)
+
+    assert budget.classify(b'a' * 70) == 'defer'
+    assert budget.classify(b'a' * 30) == 'fit'
+    budget.take(b'a' * 30)
+    assert budget.rows == 1
+    assert budget.classify(b'a' * 40) == 'stop'
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_ROWS', 0)
+    empty = retention_module._ArchiveBudget(archive_id='0' * 32, used=40)
+    assert empty.classify(b'a') == 'defer'
+
+
+def test_job_event_archive_shrinks_to_a_fitting_prefix(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-cap', status='succeeded', reconciled=1, updated_at=old)
+    events = []
+    for index in range(4):
+        event = _insert_event(
+            connection, job_id='job-cap', occurred_at=old + timedelta(minutes=index)
+        )
+        connection.execute(
+            'UPDATE business_job_events SET detail = ? WHERE event_id = ?',
+            ('x' * 200, event),
+        )
+        events.append(event)
+    latest = _insert_event(connection, job_id='job-cap', occurred_at=NOW)
+    connection.commit()
+    retention = BusinessRetention(
+        repository,
+        archive_dir=repository_archive_dir(queue.database_path),
+        policy=RetentionPolicy(max_batches=1),
+    )
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_BYTES', 1024)
+    outcomes = []
+    for _ in range(10):
+        outcome = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+        outcomes.append(outcome)
+        if sum(item.cleared for item in outcomes) == len(events):
+            break
+
+    assert sum(item.cleared for item in outcomes) == len(events)
+    # The cap forces several verified archives instead of one failing run.
+    assert len(outcomes) > 1
+    assert all(item.cleared >= 1 for item in outcomes)
+    assert all(item.has_more for item in outcomes[:-1])
+    assert outcomes[-1].has_more is False
+    for outcome in outcomes:
+        for archive_id in outcome.archive_ids:
+            assert retention.read_archive(archive_id)
+    assert _event_ids(connection, 'job-cap') == [latest]
+    assert connection.execute('SELECT COUNT(*) FROM business_retention_archives').fetchone()[
+        0
+    ] == len(outcomes)
+
+
+def test_job_event_oversized_record_does_not_pin_later_rows(queue_database, monkeypatch) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-huge', status='succeeded', reconciled=1, updated_at=old)
+    oversized = _insert_event(connection, job_id='job-huge', occurred_at=old)
+    connection.execute(
+        'UPDATE business_job_events SET detail = ? WHERE event_id = ?',
+        ('x' * 2000, oversized),
+    )
+    normal = _insert_event(connection, job_id='job-huge', occurred_at=old + timedelta(minutes=1))
+    latest = _insert_event(connection, job_id='job-huge', occurred_at=NOW)
+    connection.commit()
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 512)
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+
+    assert result.deferred == 1
+    assert result.archived == 1
+    remaining = _event_ids(connection, 'job-huge')
+    assert oversized in remaining
+    assert normal not in remaining
+    assert latest in remaining
+    assert [record['event_id'] for record in retention.read_archive(result.archive_ids[0])] == [
+        normal
+    ]
+
+
+def test_audit_archive_reports_oversized_event_and_continues(tmp_path, monkeypatch) -> None:
+    repository = BusinessRepository(str(tmp_path / 'audit-oversized.db'))
+    try:
+        for index in range(2):
+            repository.record_audit(
+                actor='synthetic',
+                action='synthetic_read',
+                object_ref=f'/api/v1/objects/{index}',
+                method='GET',
+                status_code=200,
+            )
+        repository.record_audit(
+            actor='synthetic',
+            action='synthetic_read',
+            object_ref='/api/v1/objects/huge',
+            method='GET',
+            status_code=200,
+            details={'blob': 'x' * 5000},
+        )
+        repository.record_audit(
+            actor='synthetic',
+            action='synthetic_read',
+            object_ref='/api/v1/objects/last',
+            method='GET',
+            status_code=200,
+        )
+        rows = _audit_rows(repository)
+        event_ids = [row['event_id'] for row in rows]
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+
+        monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 1024)
+        result = retention.archive_audit_events(limit=10)
+
+        assert result.archived == 3
+        assert result.deferred == 1
+        assert result.deferred_event_ids == [event_ids[2]]
+        assert result.next_after_event_id == event_ids[3]
+        assert [row['event_id'] for row in _audit_rows(repository)] == event_ids
+        assert [record['event_id'] for record in retention.read_archive(result.archive_ids[0])] == [
+            event_ids[0],
+            event_ids[1],
+            event_ids[3],
+        ]
+    finally:
+        repository.close()
+
+
+def test_archive_publication_fsyncs_new_ancestor_entries(
+    queue_database, monkeypatch, tmp_path
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-nested', status='succeeded', reconciled=1, updated_at=old)
+    _insert_event(connection, job_id='job-nested', occurred_at=old)
+    _insert_event(connection, job_id='job-nested', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = tmp_path / 'nested' / 'deeper' / 'archive'
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+
+    synced: list[Path] = []
+    real = retention_module._fsync_directory
+
+    def record(directory):
+        synced.append(Path(directory))
+        real(directory)
+
+    monkeypatch.setattr(retention_module, '_fsync_directory', record)
+    result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
+
+    assert result.archived == 1
+    for created in (tmp_path / 'nested', tmp_path / 'nested' / 'deeper', archive_dir):
+        assert created in synced
+        assert created.parent in synced
+
+
+def test_ancestor_directory_fsync_failure_rolls_back_before_clear(
+    queue_database, monkeypatch, tmp_path
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-ancestor', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-ancestor', occurred_at=old)
+    latest = _insert_event(
+        connection, job_id='job-ancestor', occurred_at=old + timedelta(minutes=1)
+    )
+    connection.commit()
+    audit_before = len(_audit_rows(repository))
+    archive_dir = tmp_path / 'fresh-parent' / 'archive'
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+    real = retention_module._fsync_directory
+    target = tmp_path / 'fresh-parent'
+
+    def fail_ancestor(directory):
+        if Path(directory) == target:
+            raise OSError('synthetic ancestor fsync failure')
+        real(directory)
+
+    monkeypatch.setattr(retention_module, '_fsync_directory', fail_ancestor)
+    with pytest.raises(OSError, match='synthetic ancestor fsync failure'):
+        retention.run(now=NOW, kinds=('job_events',))
+
+    assert _event_ids(connection, 'job-ancestor') == [event, latest]
+    assert len(_audit_rows(repository)) == audit_before
+    assert repository._connection.in_transaction is False
+    assert not list(archive_dir.glob('*'))
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM business_retention_archives'
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_audit_archive_metadata_failure_removes_published_files(tmp_path, monkeypatch) -> None:
+    repository = BusinessRepository(str(tmp_path / 'audit-rollback.db'))
+    try:
+        repository.record_audit(
+            actor='synthetic',
+            action='synthetic_read',
+            object_ref='/api/v1/objects/rollback',
+            method='GET',
+            status_code=200,
+        )
+        archive_dir = tmp_path / 'archive'
+        retention = BusinessRetention(repository, archive_dir=archive_dir)
+
+        def fail_metadata(*_args, **_kwargs):
+            raise RuntimeError('synthetic metadata failure')
+
+        monkeypatch.setattr(retention, '_insert_archive_record', fail_metadata)
+        with pytest.raises(RuntimeError, match='synthetic metadata failure'):
+            retention.archive_audit_events(limit=5)
+
+        assert not list(archive_dir.glob('*'))
+        assert len(_audit_rows(repository)) == 1
+        assert repository._connection.in_transaction is False
+    finally:
+        repository.close()
+
+
+class _FailingCommit:
+    """Connection proxy whose commit fails before reaching SQLite."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def commit(self) -> None:
+        raise RuntimeError('synthetic commit failure')
+
+
+def test_uncertain_commit_keeps_published_files(queue_database) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    _insert_job(connection, job_id='job-commit', status='succeeded', reconciled=1, updated_at=old)
+    event = _insert_event(connection, job_id='job-commit', occurred_at=old)
+    latest = _insert_event(connection, job_id='job-commit', occurred_at=old + timedelta(minutes=1))
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+    retention.connection = cast(sqlite3.Connection, _FailingCommit(repository._connection))
+
+    with pytest.raises(RuntimeError, match='synthetic commit failure'):
+        retention.run(now=NOW, kinds=('job_events',))
+
+    # The rollback succeeded but the commit outcome is unknown, so the verified
+    # files stay for an operator instead of being deleted.
+    assert list(archive_dir.glob('*.jsonl'))
+    assert _event_ids(connection, 'job-commit') == [event, latest]
+    assert repository._connection.in_transaction is False

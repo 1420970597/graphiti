@@ -37,43 +37,69 @@ What is retained
   retention path for the chain.
 
 Bounded progression
-------------------
+-------------------
 Each kind keeps a keyset cursor inside one run, so a batch that is full of
 malformed or not-yet-eligible rows cannot pin the scan to the same head
 forever: the next batch continues after the last row examined. Eligible rows
 are counted at most once, ``skipped`` reports the examined but ineligible rows,
 and ``has_more`` says whether the configured batch budget may have cut the scan
-short. ``plan`` runs the same scan on a read-only SQLite connection without
-creating or migrating the database, so a missing path is an error instead of an
-empty plan.
+short. When the budget ends a scan, the report carries ``next_cursor``; the
+``plan`` and ``run`` commands accept a previous report's cursors with
+``--cursor`` (a JSON object keyed by kind) so repeated bounded invocations
+finish the scan deterministically. A cursor embeds the cutoff it was produced
+with and is only accepted by a run that derives the same cutoff (same kind,
+``--now`` and retention settings); completing the scan before repairing row
+timestamps keeps a cursor from skipping rows that become eligible behind it.
+Cursors are opaque JSON values holding the last examined timestamp and
+id/token, so their size is bounded by the stored key values.
+
+The session scan uses two disjoint indexed queries: the expiry query handles
+every row whose ``expires_at`` is inside the lexical prefilter (it already
+checks both parsed instants), and the revocation query only rows outside that
+prefilter. A session whose expiry and revocation are both old is therefore
+counted once, in ``plan`` and ``run`` alike.
+
+``plan`` runs the same scan on a read-only SQLite connection without creating
+or migrating the database, so a missing path is an error instead of an empty
+plan; it never writes a cursor or anything else.
 
 Publication and rollback
 ------------------------
 Archive files are streamed to ``<name>.partial`` created exclusively with
 owner-only permissions, flushed, fsynced and renamed into place; the directory
-entry is fsynced too and a failure there is a publication failure. A sidecar
-manifest records the SHA-256 and row count, and the published sidecar and data
-file are read back and bound against the expected metadata before any row is
-cleared. Total archive bytes, each record, the row count and read/restore
-memory are bounded. Clearing happens in one ``BEGIN IMMEDIATE`` transaction
-that also records the archive metadata, replay tombstones and the maintenance
-audit event; a handled failure rolls the database back and removes its
-published files. A crash before commit therefore never loses a row. Restore verifies the
-same manifest, refuses an archive superseded by a newer tombstone, preserves
-archived/non-downloadable status and revocation, inserts only missing rows
-(existing rows always win) and is idempotent.
+entry is fsynced too and a failure there is a publication failure. A newly
+created archive directory chain is made durable from its first existing
+ancestor down before anything is committed. A sidecar manifest records the
+SHA-256 and row count, and the published sidecar and data file are read back
+and bound against the expected metadata before any row is cleared. Total
+archive bytes, each record, the row count and read/restore memory are bounded:
+a batch selects the largest prefix that fits using exact serialized record
+sizes, so an over-large batch shrinks instead of failing on every retry. A
+record that cannot fit even an empty archive is deferred and reported
+(``deferred``, plus the event id for audit archives) without pinning later
+rows; a fitting row that does not fit the current archive stops the batch
+before the cursor advances past it. Clearing happens in one
+``BEGIN IMMEDIATE`` transaction that also records the archive metadata, replay
+tombstones and the maintenance audit event; a handled failure rolls the
+database back and removes the files published by that attempt, while an
+uncertain commit outcome keeps them for inspection. A crash before commit
+therefore never loses a row. Restore verifies the same manifest, refuses an
+archive superseded by a newer tombstone, preserves archived/non-downloadable
+status and revocation, inserts only missing rows (existing rows always win)
+and is idempotent.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import sqlite3
 import sys
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -139,12 +165,55 @@ class RetentionKindResult:
     archived: int = 0
     cleared: int = 0
     skipped: int = 0
+    deferred: int = 0
     has_more: bool = False
     archive_ids: list[str] = field(default_factory=list)
     next_after_event_id: int | None = None
+    deferred_event_ids: list[int] = field(default_factory=list)
+    next_cursor: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class _BatchOutcome:
+    """Bounded progress of one archive-and-clear batch."""
+
+    archived: int = 0
+    cleared: int = 0
+    skipped: int = 0
+    deferred: int = 0
+    has_more: bool = False
+    archive_ids: list[str] = field(default_factory=list)
+    cursor: Any = None
+
+
+@dataclass
+class _ArchiveBudget:
+    """Exact serialized-byte budget for one archive publication.
+
+    ``archive_id`` is chosen before selecting records so the header size is
+    exact, and the same id is passed to the writer.
+    """
+
+    archive_id: str
+    used: int
+    rows: int = 0
+
+    def classify(self, line: bytes) -> str:
+        """Return ``fit``, ``defer`` (never fits) or ``stop`` (retry later)."""
+
+        if len(line) > MAX_ARCHIVE_RECORD_BYTES:
+            return 'defer'
+        full = self.rows >= MAX_ARCHIVE_ROWS or self.used + len(line) + 1 > MAX_ARCHIVE_BYTES
+        if not full:
+            return 'fit'
+        return 'stop' if self.rows else 'defer'
+
+    def take(self, line: bytes) -> None:
+        self.used += len(line) + 1
+        self.rows += 1
 
 
 @dataclass
@@ -249,6 +318,51 @@ def _fsync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+def _ensure_directory(directory: Path) -> None:
+    """Create a directory chain and make every new entry durable.
+
+    Only the leaf used to be fsynced by the later file renames, so a crash
+    could lose the entries linking a freshly created archive directory from an
+    existing parent. Each newly created directory is linked into its parent
+    durably before anything is written inside it.
+    """
+
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for path in reversed(missing):
+        try:
+            path.mkdir()
+        except FileExistsError:
+            continue
+        _fsync_directory(path.parent)
+        _fsync_directory(path)
+
+
+def _remove_publication(publication: ArchivePublication) -> None:
+    """Remove the files of one uncommitted publication, never unrelated ones."""
+
+    for path in (publication.path, _archive_manifest_path(publication.path)):
+        with contextlib.suppress(OSError):
+            # Keep the original failure; an operator can inspect the orphan.
+            path.unlink(missing_ok=True)
+
+
+def _archive_header(kind: str, cutoff: datetime, now: datetime, archive_id: str) -> dict[str, Any]:
+    return {
+        'format': RETENTION_ARCHIVE_FORMAT,
+        'archive_id': archive_id,
+        'kind': kind,
+        'cutoff': _cutoff_text(cutoff),
+        'created_at': now.isoformat(),
+    }
+
+
 def _json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode(
         'utf-8'
@@ -257,6 +371,70 @@ def _json_bytes(value: object) -> bytes:
 
 def _archive_manifest_path(data_path: Path) -> Path:
     return data_path.with_name(f'{data_path.name}.manifest.json')
+
+
+def _cursor_cutoff(cursor: dict[str, Any]) -> datetime:
+    raw = cursor.get('cutoff')
+    parsed = parse_timestamp(raw)
+    if parsed is None:
+        # A cursor is only meaningful with the cutoff that produced it; fixing
+        # it prevents skipping rows that become eligible behind the cursor.
+        raise ValueError('cursor cutoff is missing or not a valid timestamp')
+    return parsed
+
+
+def _cursor_pair(value: object, name: str) -> tuple[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f'{name} cursor must be a [timestamp, id] pair')
+    timestamp, identifier = value
+    if not isinstance(timestamp, str) or not isinstance(identifier, str):
+        raise ValueError(f'{name} cursor must contain two strings')
+    return timestamp, identifier
+
+
+def _job_event_cursor(value: object) -> tuple[datetime | None, tuple[str, int] | None]:
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        raise ValueError('job_events cursor must be an object')
+    cutoff = _cursor_cutoff(value)
+    after = value.get('after')
+    if after is None:
+        return cutoff, None
+    if (
+        not isinstance(after, (list, tuple))
+        or len(after) != 2
+        or not isinstance(after[0], str)
+        or not isinstance(after[1], int)
+        or isinstance(after[1], bool)
+    ):
+        raise ValueError('job_events cursor after must be [timestamp, event_id]')
+    return cutoff, (after[0], after[1])
+
+
+def _export_manifest_cursor(value: object) -> tuple[datetime | None, tuple[str, str] | None]:
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        raise ValueError('export_manifests cursor must be an object')
+    cutoff = _cursor_cutoff(value)
+    after = _cursor_pair(value.get('after'), 'export_manifests')
+    return cutoff, after
+
+
+def _session_cursor(
+    value: object,
+) -> tuple[datetime | None, tuple[str, str] | None, tuple[str, str] | None]:
+    if value is None:
+        return None, None, None
+    if not isinstance(value, dict):
+        raise ValueError('sessions cursor must be an object')
+    cutoff = _cursor_cutoff(value)
+    expires = _cursor_pair(value.get('expires'), 'sessions expires')
+    revoked = _cursor_pair(value.get('revoked'), 'sessions revoked')
+    return cutoff, expires, revoked
 
 
 class BusinessRetention:
@@ -294,20 +472,30 @@ class BusinessRetention:
         now: datetime | None = None,
         kinds: Iterable[str] = RETENTION_KINDS,
         dry_run: bool = False,
+        cursors: Mapping[str, Any] | None = None,
     ) -> RetentionReport:
         current = _as_utc(now) if now is not None else utc_now()
         selected = tuple(kinds)
         unknown = set(selected) - set(RETENTION_KINDS)
         if unknown:
             raise ValueError(f'unknown retention kinds: {sorted(unknown)}')
+        if cursors is not None:
+            unknown_cursors = set(cursors) - set(RETENTION_KINDS)
+            if unknown_cursors:
+                raise ValueError(f'unknown retention cursor kinds: {sorted(unknown_cursors)}')
+            outside = set(cursors) - set(selected)
+            if outside:
+                raise ValueError(f'cursors for unselected retention kinds: {sorted(outside)}')
+        cursor_map = cursors or {}
         results: dict[str, RetentionKindResult] = {}
         for kind in selected:
+            cursor = cursor_map.get(kind)
             if kind == 'sessions':
-                results[kind] = self._run_sessions(current, dry_run=dry_run)
+                results[kind] = self._run_sessions(current, dry_run=dry_run, cursor=cursor)
             elif kind == 'job_events':
-                results[kind] = self._run_job_events(current, dry_run=dry_run)
+                results[kind] = self._run_job_events(current, dry_run=dry_run, cursor=cursor)
             else:
-                results[kind] = self._run_export_manifests(current, dry_run=dry_run)
+                results[kind] = self._run_export_manifests(current, dry_run=dry_run, cursor=cursor)
         return RetentionReport(now=current.isoformat(), dry_run=dry_run, results=results)
 
     def archive_audit_events(
@@ -323,6 +511,11 @@ class BusinessRetention:
         operation, not retention. Nothing in ``audit_events`` is updated or
         deleted. ``after_event_id`` continues a previous bounded export instead
         of re-reading its first prefix, so repeated calls walk the whole chain.
+        The published file is the largest prefix that fits the archive byte
+        bound. ``next_after_event_id`` names the last event examined so the
+        continuation never repeats a prefix, ``has_more`` says whether more
+        events may remain, and an event too large for any archive is left in
+        place and named in ``deferred_event_ids`` instead of being lost.
         """
 
         if not 1 <= limit <= MAX_AUDIT_ARCHIVE_LIMIT:
@@ -334,31 +527,94 @@ class BusinessRetention:
         result = RetentionKindResult(kind='audit_events', cutoff=_cutoff_text(cutoff))
         with self.repository._lock:
             self.connection.execute('BEGIN IMMEDIATE')
+            publication: ArchivePublication | None = None
+            commit_attempted = False
+            committed = False
             try:
-                parameters: list[object] = [_cutoff_text(cutoff)]
+                parameters: list[object] = [MAX_ARCHIVE_RECORD_BYTES, _cutoff_text(cutoff)]
                 continuation = ''
                 if after_event_id is not None:
                     continuation = ' AND event_id > ?'
                     parameters.append(after_event_id)
                 parameters.append(limit)
                 rows = self.connection.execute(
-                    'SELECT * FROM audit_events WHERE created_at <= ?'
+                    'SELECT event_id, actor, action, object_ref, '
+                    'CASE WHEN LENGTH(CAST(details_json AS BLOB)) > ? THEN NULL '
+                    'ELSE details_json END AS details_json, '
+                    'LENGTH(CAST(details_json AS BLOB)) AS details_bytes, '
+                    'method, status_code, created_at, previous_hash, event_hash '
+                    'FROM audit_events WHERE created_at <= ?'
                     f'{continuation} ORDER BY event_id LIMIT ?',
                     parameters,
-                ).fetchall()
-                if rows:
-                    records = [dict(row) for row in rows]
-                    publication = self._publish_archive('audit_events', cutoff, records, now)
+                )
+                archive_id = uuid4().hex
+                header = _json_bytes(_archive_header('audit_events', cutoff, now, archive_id))
+                budget = _ArchiveBudget(archive_id=archive_id, used=len(header) + 1)
+                records: list[dict[str, Any]] = []
+                examined = 0
+                last_event_id = after_event_id
+                stopped = False
+                try:
+                    for row in rows:
+                        examined += 1
+                        event_id = int(row['event_id'])
+                        last_event_id = event_id
+                        if int(row['details_bytes']) > MAX_ARCHIVE_RECORD_BYTES:
+                            # The oversized text never reaches Python; the row
+                            # stays intact and is named in the report.
+                            result.deferred += 1
+                            result.deferred_event_ids.append(event_id)
+                            continue
+                        record = {
+                            'event_id': event_id,
+                            'actor': row['actor'],
+                            'action': row['action'],
+                            'object_ref': row['object_ref'],
+                            'details_json': row['details_json'],
+                            'method': row['method'],
+                            'status_code': int(row['status_code']),
+                            'created_at': row['created_at'],
+                            'previous_hash': row['previous_hash'],
+                            'event_hash': row['event_hash'],
+                        }
+                        line = _json_bytes({'record': record})
+                        decision = budget.classify(line)
+                        if decision == 'fit':
+                            budget.take(line)
+                            records.append(record)
+                        elif decision == 'defer':
+                            result.deferred += 1
+                            result.deferred_event_ids.append(event_id)
+                        else:
+                            stopped = True
+                            break
+                finally:
+                    rows.close()
+                if stopped and records:
+                    last_event_id = int(records[-1]['event_id'])
+                if records:
+                    publication = self._publish_archive(
+                        'audit_events', cutoff, records, now, archive_id=archive_id
+                    )
                     self._insert_archive_record(publication)
                     result.archived = len(records)
                     result.archive_ids.append(publication.archive_id)
-                    result.has_more = len(rows) == limit
-                    result.next_after_event_id = int(rows[-1]['event_id'])
                     result.batches = 1
+                result.has_more = stopped or examined >= limit
+                result.next_after_event_id = last_event_id
+                commit_attempted = True
                 self.connection.commit()
+                committed = True
             except BaseException:
                 if self.connection.in_transaction:
                     self.connection.rollback()
+                if (
+                    publication is not None
+                    and not committed
+                    and not commit_attempted
+                    and not self.connection.in_transaction
+                ):
+                    _remove_publication(publication)
                 raise
         return result
 
@@ -434,13 +690,18 @@ class BusinessRetention:
     # Sessions
     # ------------------------------------------------------------------
 
-    def _run_sessions(self, now: datetime, *, dry_run: bool) -> RetentionKindResult:
+    def _run_sessions(
+        self, now: datetime, *, dry_run: bool, cursor: object = None
+    ) -> RetentionKindResult:
         cutoff = now - self.policy.session_retention
         # A future --now must never retire a session that is still usable.
         cutoff = min(cutoff, utc_now())
+        cursor_cutoff, expires_cursor, revoked_cursor = _session_cursor(cursor)
+        if cursor_cutoff is not None and cursor_cutoff != cutoff:
+            raise ValueError(
+                'sessions cursor cutoff does not match this run; repeat the original --now'
+            )
         result = RetentionKindResult(kind='sessions', cutoff=_cutoff_text(cutoff), dry_run=dry_run)
-        expires_cursor: tuple[str, str] | None = None
-        revoked_cursor: tuple[str, str] | None = None
         for _ in range(self.policy.max_batches):
             cleared, skipped, has_more, expires_cursor, revoked_cursor = self._session_batch(
                 cutoff,
@@ -454,6 +715,11 @@ class BusinessRetention:
             if not has_more:
                 return result
         result.has_more = True
+        result.next_cursor = {
+            'cutoff': _cutoff_text(cutoff),
+            'expires': list(expires_cursor) if expires_cursor is not None else None,
+            'revoked': list(revoked_cursor) if revoked_cursor is not None else None,
+        }
         return result
 
     def _session_batch(
@@ -477,9 +743,9 @@ class BusinessRetention:
         expires_params.append(candidate_limit)
         revoked_sql = (
             'SELECT token_hash, expires_at, revoked_at FROM business_sessions '
-            'WHERE revoked_at IS NOT NULL AND revoked_at <= ?'
+            'WHERE revoked_at IS NOT NULL AND revoked_at <= ? AND NOT (expires_at <= ?)'
         )
-        revoked_params: list[object] = [prefilter]
+        revoked_params: list[object] = [prefilter, prefilter]
         if revoked_cursor is not None:
             revoked_sql += ' AND (revoked_at, token_hash) > (?, ?)'
             revoked_params.extend(revoked_cursor)
@@ -550,24 +816,34 @@ class BusinessRetention:
     # Job events
     # ------------------------------------------------------------------
 
-    def _run_job_events(self, now: datetime, *, dry_run: bool) -> RetentionKindResult:
+    def _run_job_events(
+        self, now: datetime, *, dry_run: bool, cursor: object = None
+    ) -> RetentionKindResult:
         cutoff = now - self.policy.job_event_retention
         result = RetentionKindResult(
             kind='job_events', cutoff=_cutoff_text(cutoff), dry_run=dry_run
         )
-        cursor: tuple[str, int] | None = None
-        for _ in range(self.policy.max_batches):
-            archived, cleared, skipped, has_more, archive_ids, cursor = self._job_event_batch(
-                cutoff, now=now, dry_run=dry_run, cursor=cursor
+        cursor_cutoff, after = _job_event_cursor(cursor)
+        if cursor_cutoff is not None and cursor_cutoff != cutoff:
+            raise ValueError(
+                'job_events cursor cutoff does not match this run; repeat the original --now'
             )
+        for _ in range(self.policy.max_batches):
+            outcome = self._job_event_batch(cutoff, now=now, dry_run=dry_run, cursor=after)
             result.batches += 1
-            result.archived += archived
-            result.cleared += cleared
-            result.skipped += skipped
-            result.archive_ids.extend(archive_ids)
-            if not has_more:
+            result.archived += outcome.archived
+            result.cleared += outcome.cleared
+            result.skipped += outcome.skipped
+            result.deferred += outcome.deferred
+            result.archive_ids.extend(outcome.archive_ids)
+            after = outcome.cursor
+            if not outcome.has_more:
                 return result
         result.has_more = True
+        result.next_cursor = {
+            'cutoff': _cutoff_text(cutoff),
+            'after': list(after) if after is not None else None,
+        }
         return result
 
     def _job_event_batch(
@@ -577,7 +853,7 @@ class BusinessRetention:
         now: datetime,
         dry_run: bool,
         cursor: tuple[str, int] | None,
-    ) -> tuple[int, int, int, bool, list[str], tuple[str, int] | None]:
+    ) -> _BatchOutcome:
         prefilter = _prefilter_text(cutoff)
         terminal_placeholders = ', '.join('?' for _ in TERMINAL_JOB_STATUSES)
         where = (
@@ -589,45 +865,88 @@ class BusinessRetention:
             '  WHERE latest.job_id = e.job_id'
             ')'
         )
-        parameters: list[object] = [prefilter, *TERMINAL_JOB_STATUSES]
+        parameters: list[object] = [MAX_ARCHIVE_RECORD_BYTES, prefilter, *TERMINAL_JOB_STATUSES]
         if cursor is not None:
             where += ' AND (e.occurred_at, e.event_id) > (?, ?)'
             parameters.extend(cursor)
         parameters.append(self.policy.batch_size)
+        outcome = _BatchOutcome(cursor=cursor)
         with self.repository._lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
+            publication: ArchivePublication | None = None
+            commit_attempted = False
+            committed = False
             try:
                 rows = self.connection.execute(
                     'SELECT e.event_id, e.job_id, e.event_type, e.status, e.stage, '
-                    'e.progress, e.attempt, e.detail, e.occurred_at '
+                    'e.progress, e.attempt, '
+                    'CASE WHEN LENGTH(CAST(e.detail AS BLOB)) > ? THEN NULL '
+                    'ELSE e.detail END AS detail, '
+                    'COALESCE(LENGTH(CAST(e.detail AS BLOB)), 0) AS detail_bytes, '
+                    'e.occurred_at '
                     'FROM business_job_events AS e '
                     'JOIN business_jobs AS j ON j.job_id = e.job_id '
                     f'WHERE {where} '
                     'ORDER BY e.occurred_at, e.event_id LIMIT ?',
                     parameters,
-                ).fetchall()
-                if rows:
-                    cursor = (str(rows[-1]['occurred_at']), int(rows[-1]['event_id']))
-                eligible = [
-                    row
-                    for row in rows
-                    if (occurred := parse_timestamp(row['occurred_at'])) is not None
-                    and occurred <= cutoff
-                ]
-                skipped = len(rows) - len(eligible)
-                archived = 0
-                archive_ids: list[str] = []
-                if eligible and not dry_run:
+                )
+                archive_id = uuid4().hex
+                header = _json_bytes(_archive_header('job_events', cutoff, now, archive_id))
+                budget = _ArchiveBudget(archive_id=archive_id, used=len(header) + 1)
+                records: list[dict[str, Any]] = []
+                event_ids: list[int] = []
+                examined = 0
+                stopped = False
+                last_key: tuple[str, int] | None = cursor
+                try:
+                    for row in rows:
+                        examined += 1
+                        key = (str(row['occurred_at']), int(row['event_id']))
+                        last_key = key
+                        occurred = parse_timestamp(row['occurred_at'])
+                        if occurred is None or occurred > cutoff:
+                            outcome.skipped += 1
+                            continue
+                        if int(row['detail_bytes']) > MAX_ARCHIVE_RECORD_BYTES:
+                            # Never materialized: the oversized row stays and is
+                            # reported instead of pinning the rest of the scan.
+                            outcome.deferred += 1
+                            continue
+                        record = {
+                            'event_id': int(row['event_id']),
+                            'job_id': row['job_id'],
+                            'event_type': row['event_type'],
+                            'status': row['status'],
+                            'stage': row['stage'],
+                            'progress': int(row['progress']),
+                            'attempt': int(row['attempt']),
+                            'detail': row['detail'],
+                            'occurred_at': row['occurred_at'],
+                        }
+                        line = _json_bytes({'record': record})
+                        decision = budget.classify(line)
+                        if decision == 'fit':
+                            budget.take(line)
+                            records.append(record)
+                            event_ids.append(record['event_id'])
+                        elif decision == 'defer':
+                            outcome.deferred += 1
+                        else:
+                            stopped = True
+                            break
+                finally:
+                    rows.close()
+                if stopped and records:
+                    last_key = (str(records[-1]['occurred_at']), int(records[-1]['event_id']))
+                outcome.cursor = last_key
+                outcome.has_more = stopped or examined >= self.policy.batch_size
+                if records and not dry_run:
                     publication = self._publish_archive(
-                        'job_events',
-                        cutoff,
-                        (dict(row) for row in eligible),
-                        now,
+                        'job_events', cutoff, records, now, archive_id=archive_id
                     )
                     self._insert_archive_record(publication)
-                    archive_ids.append(publication.archive_id)
-                    event_ids = [int(row['event_id']) for row in eligible]
+                    outcome.archive_ids.append(publication.archive_id)
                     placeholders = ', '.join('?' for _ in event_ids)
                     self.connection.execute(
                         f'DELETE FROM business_job_events WHERE event_id IN ({placeholders}) '
@@ -644,44 +963,57 @@ class BusinessRetention:
                         (*event_ids, *TERMINAL_JOB_STATUSES),
                     )
                     self._record_maintenance_audit(publication)
-                    archived = len(event_ids)
+                    outcome.archived = len(event_ids)
+                    outcome.cleared = outcome.archived
                 if not dry_run:
+                    commit_attempted = True
                     self.connection.commit()
-                return (
-                    archived,
-                    archived,
-                    skipped,
-                    len(rows) >= self.policy.batch_size,
-                    archive_ids,
-                    cursor,
-                )
+                    committed = True
+                return outcome
             except BaseException:
                 if not dry_run and self.connection.in_transaction:
                     self.connection.rollback()
+                if (
+                    publication is not None
+                    and not committed
+                    and not commit_attempted
+                    and not self.connection.in_transaction
+                ):
+                    _remove_publication(publication)
                 raise
 
     # ------------------------------------------------------------------
     # Export manifests
     # ------------------------------------------------------------------
 
-    def _run_export_manifests(self, now: datetime, *, dry_run: bool) -> RetentionKindResult:
+    def _run_export_manifests(
+        self, now: datetime, *, dry_run: bool, cursor: object = None
+    ) -> RetentionKindResult:
         cutoff = now - self.policy.export_manifest_retention
         result = RetentionKindResult(
             kind='export_manifests', cutoff=_cutoff_text(cutoff), dry_run=dry_run
         )
-        cursor: tuple[str, str] | None = None
-        for _ in range(self.policy.max_batches):
-            archived, cleared, skipped, has_more, archive_ids, cursor = self._export_manifest_batch(
-                cutoff, now=now, dry_run=dry_run, cursor=cursor
+        cursor_cutoff, after = _export_manifest_cursor(cursor)
+        if cursor_cutoff is not None and cursor_cutoff != cutoff:
+            raise ValueError(
+                'export_manifests cursor cutoff does not match this run; repeat the original --now'
             )
+        for _ in range(self.policy.max_batches):
+            outcome = self._export_manifest_batch(cutoff, now=now, dry_run=dry_run, cursor=after)
             result.batches += 1
-            result.archived += archived
-            result.cleared += cleared
-            result.skipped += skipped
-            result.archive_ids.extend(archive_ids)
-            if not has_more:
+            result.archived += outcome.archived
+            result.cleared += outcome.cleared
+            result.skipped += outcome.skipped
+            result.deferred += outcome.deferred
+            result.archive_ids.extend(outcome.archive_ids)
+            after = outcome.cursor
+            if not outcome.has_more:
                 return result
         result.has_more = True
+        result.next_cursor = {
+            'cutoff': _cutoff_text(cutoff),
+            'after': list(after) if after is not None else None,
+        }
         return result
 
     def _export_manifest_batch(
@@ -691,57 +1023,73 @@ class BusinessRetention:
         now: datetime,
         dry_run: bool,
         cursor: tuple[str, str] | None,
-    ) -> tuple[int, int, int, bool, list[str], tuple[str, str] | None]:
+    ) -> _BatchOutcome:
         prefilter = _prefilter_text(cutoff)
         where = 'archived_at IS NOT NULL AND archived_at <= ? AND LENGTH(content) = 0'
-        parameters: list[object] = [prefilter]
+        parameters: list[object] = [MAX_ARCHIVE_RECORD_BYTES, prefilter]
         if cursor is not None:
             where += ' AND (archived_at, export_id) > (?, ?)'
             parameters.extend(cursor)
         parameters.append(self.policy.batch_size)
+        outcome = _BatchOutcome(cursor=cursor)
         with self.repository._lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
+            publication: ArchivePublication | None = None
+            commit_attempted = False
+            committed = False
             try:
                 rows = self.connection.execute(
-                    'SELECT export_id, created_at, payload, archived_at '
+                    'SELECT export_id, created_at, '
+                    'CASE WHEN LENGTH(CAST(payload AS BLOB)) > ? THEN NULL '
+                    'ELSE payload END AS payload, '
+                    'LENGTH(CAST(payload AS BLOB)) AS payload_bytes, '
+                    'archived_at '
                     'FROM dataset_exports '
                     f'WHERE {where} '
                     'ORDER BY archived_at, export_id LIMIT ?',
                     parameters,
-                ).fetchall()
-                if rows:
-                    cursor = (str(rows[-1]['archived_at']), str(rows[-1]['export_id']))
-                eligible: list[tuple[sqlite3.Row, DatasetExportManifest]] = []
-                skipped = 0
-                for row in rows:
-                    archived_at = parse_timestamp(row['archived_at'])
-                    if archived_at is None or archived_at > cutoff:
-                        skipped += 1
-                        continue
-                    try:
-                        manifest = DatasetExportManifest.model_validate_json(row['payload'])
-                    except ValueError:
-                        skipped += 1
-                        continue
-                    if manifest.revoked_at is None and manifest.expires_at > now:
-                        # Inconsistent live row: never clear what a lifecycle may use.
-                        skipped += 1
-                        continue
-                    tombstone = self.connection.execute(
-                        'SELECT 1 FROM dataset_export_manifest_tombstones '
-                        'WHERE export_id = ? LIMIT 1',
-                        (str(row['export_id']),),
-                    ).fetchone()
-                    if tombstone is not None:
-                        skipped += 1
-                        continue
-                    eligible.append((row, manifest))
-                archived = 0
-                archive_ids: list[str] = []
-                if eligible and not dry_run:
-                    records = (
-                        {
+                )
+                archive_id = uuid4().hex
+                header = _json_bytes(_archive_header('export_manifests', cutoff, now, archive_id))
+                budget = _ArchiveBudget(archive_id=archive_id, used=len(header) + 1)
+                records: list[dict[str, Any]] = []
+                selected: list[tuple[sqlite3.Row, DatasetExportManifest]] = []
+                examined = 0
+                stopped = False
+                last_key: tuple[str, str] | None = cursor
+                try:
+                    for row in rows:
+                        examined += 1
+                        key = (str(row['archived_at']), str(row['export_id']))
+                        last_key = key
+                        archived_at = parse_timestamp(row['archived_at'])
+                        if archived_at is None or archived_at > cutoff:
+                            outcome.skipped += 1
+                            continue
+                        if int(row['payload_bytes']) > MAX_ARCHIVE_RECORD_BYTES:
+                            # Never materialized: the oversized row stays and is
+                            # reported instead of pinning the rest of the scan.
+                            outcome.deferred += 1
+                            continue
+                        try:
+                            manifest = DatasetExportManifest.model_validate_json(row['payload'])
+                        except ValueError:
+                            outcome.skipped += 1
+                            continue
+                        if manifest.revoked_at is None and manifest.expires_at > now:
+                            # Inconsistent live row: never clear what a lifecycle may use.
+                            outcome.skipped += 1
+                            continue
+                        tombstone = self.connection.execute(
+                            'SELECT 1 FROM dataset_export_manifest_tombstones '
+                            'WHERE export_id = ? LIMIT 1',
+                            (str(row['export_id']),),
+                        ).fetchone()
+                        if tombstone is not None:
+                            outcome.skipped += 1
+                            continue
+                        record = {
                             'export_id': str(row['export_id']),
                             'created_at': row['created_at'],
                             'payload': row['payload'],
@@ -750,12 +1098,33 @@ class BusinessRetention:
                             # source BLOB is empty and never loaded here.
                             'content_base64': '',
                         }
-                        for row, _manifest in eligible
+                        line = _json_bytes({'record': record})
+                        decision = budget.classify(line)
+                        if decision == 'fit':
+                            budget.take(line)
+                            records.append(record)
+                            selected.append((row, manifest))
+                        elif decision == 'defer':
+                            outcome.deferred += 1
+                        else:
+                            stopped = True
+                            break
+                finally:
+                    rows.close()
+                if stopped and selected:
+                    last_key = (
+                        str(selected[-1][0]['archived_at']),
+                        str(selected[-1][0]['export_id']),
                     )
-                    publication = self._publish_archive('export_manifests', cutoff, records, now)
+                outcome.cursor = last_key
+                outcome.has_more = stopped or examined >= self.policy.batch_size
+                if records and not dry_run:
+                    publication = self._publish_archive(
+                        'export_manifests', cutoff, records, now, archive_id=archive_id
+                    )
                     self._insert_archive_record(publication)
-                    archive_ids.append(publication.archive_id)
-                    for row, manifest in eligible:
+                    outcome.archive_ids.append(publication.archive_id)
+                    for row, manifest in selected:
                         self.connection.execute(
                             'INSERT INTO dataset_export_manifest_tombstones '
                             '(export_id, request_sha256, created_at, expires_at, '
@@ -781,20 +1150,23 @@ class BusinessRetention:
                             (str(row['export_id']), row['archived_at'], row['payload']),
                         )
                     self._record_maintenance_audit(publication)
-                    archived = len(eligible)
+                    outcome.archived = len(records)
+                    outcome.cleared = outcome.archived
                 if not dry_run:
+                    commit_attempted = True
                     self.connection.commit()
-                return (
-                    archived,
-                    archived,
-                    skipped,
-                    len(rows) >= self.policy.batch_size,
-                    archive_ids,
-                    cursor,
-                )
+                    committed = True
+                return outcome
             except BaseException:
                 if not dry_run and self.connection.in_transaction:
                     self.connection.rollback()
+                if (
+                    publication is not None
+                    and not committed
+                    and not commit_attempted
+                    and not self.connection.in_transaction
+                ):
+                    _remove_publication(publication)
                 raise
 
     # ------------------------------------------------------------------
@@ -807,23 +1179,21 @@ class BusinessRetention:
         cutoff: datetime,
         records: Iterable[dict[str, Any]],
         now: datetime,
+        *,
+        archive_id: str | None = None,
     ) -> ArchivePublication:
-        archive_id = uuid4().hex
+        archive_id = archive_id or uuid4().hex
         created_at = now.isoformat()
         stamp = created_at.replace(':', '').replace('-', '').replace('+', 'Z').replace('.', '')
         data_path = self.archive_dir / f'{kind}-{stamp}-{archive_id}.jsonl'
         manifest_path = _archive_manifest_path(data_path)
         data_partial = data_path.with_name(f'{data_path.name}.partial')
         manifest_partial = manifest_path.with_name(f'{manifest_path.name}.partial')
-        header = {
-            'format': RETENTION_ARCHIVE_FORMAT,
-            'archive_id': archive_id,
-            'kind': kind,
-            'cutoff': _cutoff_text(cutoff),
-            'created_at': created_at,
-        }
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        header = _archive_header(kind, cutoff, now, archive_id)
         try:
+            # The directory chain is durable before anything inside it can be
+            # committed: a crash must not lose the entries linking it.
+            _ensure_directory(self.archive_dir)
             hasher = hashlib.sha256()
             row_count = 0
             total_bytes = 0
@@ -1069,18 +1439,13 @@ class BusinessRetention:
                 # A previous restore may have merged newer revocation from the
                 # tombstone: the same request with revocation preserved is an
                 # idempotent repeat, not a conflict.
-                same_request = _export_request_sha256(
-                    existing_manifest
-                ) == _export_request_sha256(archived_manifest)
-                keeps_revocation = (
-                    archived_manifest.revoked_at is None
-                    or existing_manifest.revoked_at is not None
+                same_request = _export_request_sha256(existing_manifest) == _export_request_sha256(
+                    archived_manifest
                 )
-                if not (
-                    same_request
-                    and keeps_revocation
-                    and existing['archived_at'] is not None
-                ):
+                keeps_revocation = (
+                    archived_manifest.revoked_at is None or existing_manifest.revoked_at is not None
+                )
+                if not (same_request and keeps_revocation and existing['archived_at'] is not None):
                     raise ValueError(f'export {export_id} exists with different content')
             result.skipped_existing += 1
             return
@@ -1185,6 +1550,13 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument('--now', help='fixed ISO-8601 run time (default: current time)')
     common.add_argument('--batch-size', type=int, help='rows per batch')
     common.add_argument('--max-batches', type=int, help='maximum batches per kind')
+    common.add_argument(
+        '--cursor',
+        help=(
+            'JSON continuation cursors from a previous bounded report, keyed by kind; '
+            'only valid with the same --now and retention settings'
+        ),
+    )
     common.add_argument('--json', action='store_true', help='print machine-readable output')
 
     subcommands = parser.add_subparsers(dest='command', required=True)
@@ -1220,6 +1592,21 @@ def _kinds_from_args(values: list[str] | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+def _cursors_from_args(parser: argparse.ArgumentParser, raw: str | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError as error:
+        parser.error(f'invalid --cursor JSON: {error}')
+    if not isinstance(parsed, dict):
+        parser.error('--cursor must be a JSON object keyed by retention kind')
+    unknown = set(parsed) - set(RETENTION_KINDS)
+    if unknown:
+        parser.error(f'unknown kinds in --cursor: {sorted(unknown)}')
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1251,11 +1638,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         retention = BusinessRetention(repository, archive_dir=archive_dir, policy=policy)
         if args.command in {'plan', 'run'}:
-            report = retention.run(
-                now=_parse_now(getattr(args, 'now', None)),
-                kinds=_kinds_from_args(getattr(args, 'kind', None)),
-                dry_run=args.command == 'plan',
-            )
+            cursors = _cursors_from_args(parser, getattr(args, 'cursor', None))
+            try:
+                report = retention.run(
+                    now=_parse_now(getattr(args, 'now', None)),
+                    kinds=_kinds_from_args(getattr(args, 'kind', None)),
+                    dry_run=args.command == 'plan',
+                    cursors=cursors,
+                )
+            except ValueError as error:
+                parser.error(str(error))
             print(json.dumps(report.as_dict(), indent=2, sort_keys=True))
         elif args.command == 'archive-audit':
             result = retention.archive_audit_events(
