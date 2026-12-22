@@ -170,6 +170,10 @@ class BusinessRepository:
                         ON dataset_samples(task_id, status)
                     """,
                     """
+                    CREATE INDEX IF NOT EXISTS dataset_samples_created
+                        ON dataset_samples(created_at, sample_id)
+                    """,
+                    """
                     CREATE TABLE IF NOT EXISTS dataset_exports (
                         export_id TEXT PRIMARY KEY,
                         created_at TEXT NOT NULL,

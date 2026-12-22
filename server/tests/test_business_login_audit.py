@@ -405,3 +405,68 @@ async def test_authenticated_route_audits_remain_single_events_after_login(
     ]
     assert [row['actor'] for row in rows[1:]] == [ADMIN_USERNAME, ADMIN_USERNAME]
     assert len(_login_events(repository)) == 1
+
+
+@pytest.mark.asyncio
+async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
+    harness: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: AsyncClient = harness.client
+    users: BusinessUserStore = harness.users
+    observed: list[str] = []
+    original_begin = users.begin_login_attempt
+
+    def capture_begin(username: str, remote_address: str):
+        observed.append(remote_address)
+        return original_begin(username, remote_address)
+
+    monkeypatch.setattr(users, 'begin_login_attempt', capture_begin)
+
+    def settings(*, trust: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            business_trust_proxy_headers=trust,
+            business_auth_token_ttl_seconds=43200,
+        )
+
+    forwarded = {
+        'X-Real-IP': '203.0.113.7',
+        'X-Forwarded-For': '198.51.100.9',
+    }
+    monkeypatch.setattr(
+        'graph_service.business.auth_router.get_settings', lambda: settings(trust=False)
+    )
+    untrusted = await client.post(
+        '/api/v1/auth/login',
+        headers=forwarded,
+        json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+    )
+    assert untrusted.status_code == 401
+    assert observed[-1] == '127.0.0.1'
+
+    monkeypatch.setattr(
+        'graph_service.business.auth_router.get_settings', lambda: settings(trust=True)
+    )
+    trusted = await client.post(
+        '/api/v1/auth/login',
+        headers=forwarded,
+        json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+    )
+    assert trusted.status_code == 401
+    assert observed[-1] == forwarded['X-Real-IP']
+
+    # Only one parseable address is accepted; chains, garbage and empty values
+    # fall back to the direct peer, and X-Forwarded-For alone is never used.
+    for headers in (
+        {'X-Real-IP': '203.0.113.7, 198.51.100.9'},
+        {'X-Real-IP': 'not-an-ip'},
+        {'X-Real-IP': ''},
+        {'X-Forwarded-For': '198.51.100.9'},
+    ):
+        response = await client.post(
+            '/api/v1/auth/login',
+            headers=headers,
+            json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+        )
+        assert response.status_code == 401
+        assert observed[-1] == '127.0.0.1', headers
