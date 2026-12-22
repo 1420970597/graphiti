@@ -4282,22 +4282,33 @@ export function DocumentRegistrationScopeFields({
   </div>
 }
 
-function Field({ label, children, error = '' }) {
+function Field({ id, label, children, error = '' }) {
   const generatedId = useId()
-  const inputId = React.isValidElement(children) ? children.props.id ?? generatedId : generatedId
+  const items = React.Children.toArray(children)
+  const knownControlIndex = items.findIndex((child) => React.isValidElement(child) && (
+    child.type === Input
+    || child.type === TextArea
+    || (typeof child.type === 'string' && ['input', 'textarea', 'select'].includes(child.type))
+  ))
+  const controlIndex = knownControlIndex >= 0
+    ? knownControlIndex
+    : items.findIndex((child) => React.isValidElement(child) && typeof child.type !== 'string')
+  const control = controlIndex >= 0 ? items[controlIndex] : null
+  const inputId = control?.props.id ?? id ?? generatedId
   const errorId = `${inputId}-error`
-  const control = React.isValidElement(children)
-    ? React.cloneElement(children, {
-        id: inputId,
-        ...(error ? {
-          'aria-invalid': true,
-          'aria-describedby': [children.props['aria-describedby'], errorId].filter(Boolean).join(' '),
-        } : {}),
-      })
+  const controlProps = control && {
+    id: inputId,
+    ...(error ? {
+      'aria-invalid': true,
+      'aria-describedby': [control.props['aria-describedby'], errorId].filter(Boolean).join(' '),
+    } : {}),
+  }
+  const renderedChildren = control
+    ? items.map((child, index) => index === controlIndex ? React.cloneElement(child, controlProps) : child)
     : children
   return <FormControl className="field-control" hasError={Boolean(error)}>
     <Label htmlFor={inputId}>{label}</Label>
-    {control}
+    {renderedChildren}
     {error && <span id={errorId} className="field-error" role="alert">{error}</span>}
   </FormControl>
 }
@@ -4478,7 +4489,7 @@ function ScenarioObjectKey({ fieldKey, existingKeys, onCommit }) {
     if (!nextError) onCommit(nextKey)
   }
 
-  return <Field label="字段名称">
+  return <Field label="字段名称" error={error}>
     <Input
       value={draft}
       required
@@ -4490,7 +4501,6 @@ function ScenarioObjectKey({ fieldKey, existingKeys, onCommit }) {
       }}
       onBlur={commit}
     />
-    {error && <span className="scenario-editor-error">{error}</span>}
   </Field>
 }
 
@@ -4537,7 +4547,7 @@ function ScenarioNumberInput({ value, onChange }) {
     setError('')
   }, [value])
 
-  return <Field label="字段值">
+  return <Field label="字段值" error={error}>
     <Input
       type="text"
       inputMode="decimal"
@@ -4554,7 +4564,6 @@ function ScenarioNumberInput({ value, onChange }) {
         if (parsed.valid) onChange(parsed.value)
       }}
     />
-    {error && <span className="scenario-editor-error">{error}</span>}
   </Field>
 }
 
