@@ -9,12 +9,22 @@ from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from graph_service.business.export_limits import (
+    MAX_ACTIVE_EXPORTS_PER_ACTOR,
+    MAX_EXPORT_ARTIFACT_BYTES,
+    MAX_EXPORT_SAMPLES,
+    MAX_RETAINED_EXPORT_BYTES_PER_ACTOR,
+)
 from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
 
 EXPORT_RETENTION = timedelta(days=7)
 _EXPORT_ID_NAMESPACE = UUID('75b8de62-e10f-40ed-9e80-0aca31b2f317')
 _EXPORT_INITIAL_AUDIT_ACTIONS = ('dataset_export_created', 'dataset_export_downloaded')
+
+
+class DatasetExportQuotaExceededError(RuntimeError):
+    """Raised when an account has no active export slot or retained bytes left."""
 
 
 class DatasetExportManifest(BaseModel):
@@ -169,6 +179,52 @@ class DatasetExportRepository:
                 return candidate
             attempt += 1
 
+    def _active_usage(self, actor: str, *, now: datetime) -> tuple[int, int]:
+        """Return active export count and retained bytes for one account.
+
+        Expired and revoked rows still awaiting purge are excluded by reading the stored
+        manifest, matching ``purge_expired`` so quota is released as soon as an export
+        stops being downloadable.
+        """
+
+        row = self.connection.execute(
+            """SELECT COUNT(*) AS export_count,
+                      COALESCE(SUM(LENGTH(content)), 0) AS content_bytes
+               FROM dataset_exports
+               WHERE archived_at IS NULL
+                 AND CASE WHEN json_valid(payload) THEN
+                     CASE WHEN json_extract(payload, '$.revoked_at') IS NOT NULL
+                              OR julianday(json_extract(payload, '$.expires_at'))
+                                 <= julianday(?)
+                          THEN 0 ELSE 1 END
+                     ELSE 1 END = 1
+                 AND CASE WHEN json_valid(payload) THEN
+                     CASE WHEN json_extract(payload, '$.actor') = ? THEN 1 ELSE 0 END
+                     ELSE 0 END = 1""",
+            (now.isoformat(), actor),
+        ).fetchone()
+        return int(row['export_count']), int(row['content_bytes'])
+
+    def _check_quota(self, actor: str, content_bytes: int, *, now: datetime) -> None:
+        """Enforce the per-account export count and retained-byte quotas.
+
+        Counting and insertion share the caller's ``BEGIN IMMEDIATE`` transaction, so
+        concurrent requests cannot both admit the last slot. Equivalent retries resolve
+        to the stored manifest before this check and never consume quota twice.
+        """
+
+        active_count, retained_bytes = self._active_usage(actor, now=now)
+        if active_count >= MAX_ACTIVE_EXPORTS_PER_ACTOR:
+            raise DatasetExportQuotaExceededError(
+                f'dataset export quota exceeded: at most {MAX_ACTIVE_EXPORTS_PER_ACTOR} '
+                'active exports per account'
+            )
+        if retained_bytes + content_bytes > MAX_RETAINED_EXPORT_BYTES_PER_ACTOR:
+            raise DatasetExportQuotaExceededError(
+                'dataset export quota exceeded: at most '
+                f'{MAX_RETAINED_EXPORT_BYTES_PER_ACTOR} retained bytes per account'
+            )
+
     def create(
         self,
         manifest: DatasetExportManifest,
@@ -184,6 +240,17 @@ class DatasetExportRepository:
         requests; revoked archives are never resurrected.
         """
 
+        if manifest.sample_count > MAX_EXPORT_SAMPLES or (
+            len(manifest.sample_ids) > MAX_EXPORT_SAMPLES
+        ):
+            raise ValueError(
+                f'dataset export exceeds the allowed sample count of {MAX_EXPORT_SAMPLES}'
+            )
+        if len(content) > MAX_EXPORT_ARTIFACT_BYTES:
+            raise ValueError(
+                'dataset export exceeds the allowed artifact size of '
+                f'{MAX_EXPORT_ARTIFACT_BYTES} bytes'
+            )
         _validate_export_content(manifest, content)
         request_sha256 = _export_request_sha256(manifest)
         with self.business_repository._lock:
@@ -198,6 +265,7 @@ class DatasetExportRepository:
                 ).fetchone()
                 if row is None:
                     stored = manifest
+                    self._check_quota(stored.actor, len(content), now=now)
                     self.connection.execute(
                         'INSERT INTO dataset_exports (export_id, created_at, payload, content) '
                         'VALUES (?, ?, ?, ?)',
@@ -252,6 +320,7 @@ class DatasetExportRepository:
                                     )
                                 }
                             )
+                            self._check_quota(stored.actor, len(content), now=now)
                             self.connection.execute(
                                 'INSERT INTO dataset_exports '
                                 '(export_id, created_at, payload, content) '

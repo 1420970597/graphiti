@@ -40,6 +40,10 @@ services:
       BUSINESS_TRUST_PROXY_HEADERS: "true"
       BUSINESS_JOB_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTIVE_LIMIT:-200}
       BUSINESS_JOB_ACTOR_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTOR_ACTIVE_LIMIT:-50}
+      BUSINESS_MODEL_CALL_CONCURRENCY: ${BUSINESS_MODEL_CALL_CONCURRENCY:-4}
+      BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY: ${BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY:-1}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT:-30}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS:-900}
     volumes:
       - business_data:/data
     depends_on:
@@ -150,6 +154,10 @@ services:
     restart: unless-stopped
     logging: *bounded-logging
     read_only: true
+    volumes:
+      # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
+      # deployment-owned snippet to trust an outer TLS proxy.
+      - ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}:/etc/nginx/snippets/trusted-proxies.conf:ro
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:

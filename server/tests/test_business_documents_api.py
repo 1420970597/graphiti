@@ -40,6 +40,7 @@ from graph_service.business.documents_router import (
     DocumentIngestionResult,
     enrich_document_pages_work,
     get_document_store,
+    get_model_call_admission,
     ingest_document_work,
 )
 from graph_service.business.graph_extraction_profiles import DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH
@@ -50,6 +51,7 @@ from graph_service.business.jobs import (
     SQLiteJobQueue,
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.model_admission import ModelCallAdmission
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
@@ -3461,3 +3463,384 @@ async def test_interrupted_document_ingestion_is_marked_retryable(client, docume
     assert recovered_count == 1
     assert recovered.ingest_status == 'failed'
     assert 'retry available' in recovered.ingest_error
+
+
+def _enrichment_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://provider.example.invalid/v1',
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=100,
+        business_model_call_actor_window_seconds=60,
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_bounds_actor_concurrency(client, monkeypatch):
+    started = Event()
+    release = Event()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError('test did not release the first enrichment')
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('admission.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = asyncio.create_task(client.post(f'/api/v1/documents/{document_id}/pages/1/enrich'))
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+    try:
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/documents/{document_id}/pages/2/enrich'),
+            timeout=2,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=6)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    assert int(second.headers['Retry-After']) >= 1
+    assert 'provider.example.invalid' not in second.text
+    assert 'test-key' not in second.text
+
+    retried = await client.post(f'/api/v1/documents/{document_id}/pages/2/enrich')
+    assert retried.status_code == 200, retried.text
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_renews_lease_while_model_runs(
+    client, repository, monkeypatch
+):
+    started = Event()
+    release = Event()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            started.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError('test did not release the first enrichment')
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('renew.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = asyncio.create_task(client.post(f'/api/v1/documents/{document_id}/pages/1/enrich'))
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), timeout=11)
+    try:
+        # The lease is one second; the in-flight owner must renew it instead of
+        # letting a second request reclaim the slot.
+        await asyncio.sleep(1.6)
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/documents/{document_id}/pages/2/enrich'),
+            timeout=5,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    retried = await client.post(f'/api/v1/documents/{document_id}/pages/2/enrich')
+    assert retried.status_code == 200, retried.text
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_stale_owner_cannot_overwrite_newer_result(
+    client, repository, document_store, monkeypatch
+):
+    first_started = Event()
+    second_started = Event()
+    release_first = Event()
+    release_second = Event()
+    calls = {'count': 0}
+    calls_lock = Lock()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            with calls_lock:
+                calls['count'] += 1
+                index = calls['count']
+            if index == 1:
+                first_started.set()
+                release_first.wait(timeout=15)
+                text = 'stale enrichment'
+            else:
+                second_started.set()
+                release_second.wait(timeout=15)
+                text = 'newer enrichment'
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text=text,
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('stale.pdf', _blank_pdf_pages(1), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    url = f'/api/v1/documents/{document_id}/pages/1/enrich'
+
+    first = asyncio.create_task(client.post(url, headers={'Idempotency-Key': 'stale-1'}))
+    assert await asyncio.wait_for(asyncio.to_thread(first_started.wait, 10), timeout=11)
+    # Simulate the lease being declared lost while the worker is still running.
+    repository._connection.execute("UPDATE business_model_call_admissions SET status = 'expired'")
+    repository._connection.commit()
+    second = asyncio.create_task(client.post(url, headers={'Idempotency-Key': 'stale-1'}))
+    assert await asyncio.wait_for(asyncio.to_thread(second_started.wait, 10), timeout=11)
+
+    release_first.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+    release_second.set()
+    second_response = await asyncio.wait_for(second, timeout=10)
+
+    # The stale owner's page write and receipt must not commit after the newer
+    # owner took the lease, and the newer owner's result must survive.
+    assert first_response.status_code == 409, first_response.text
+    assert second_response.status_code == 200, second_response.text
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.pages[0].text == 'newer enrichment'
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_idempotency_replays_completed_page(client, monkeypatch):
+    calls = 0
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('replay.pdf', _blank_pdf_pages(1), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    request_url = f'/api/v1/documents/{document_id}/pages/1/enrich'
+
+    first = await client.post(request_url, headers={'Idempotency-Key': 'enrich-1'})
+    second = await client.post(request_url, headers={'Idempotency-Key': 'enrich-1'})
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json() == second.json()
+    assert calls == 1
+
+    repeated = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-1'},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json() == first.json()
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_idempotency_conflicts_and_stale_replay(
+    client, document_store, monkeypatch
+):
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('stale.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert first.status_code == 200, first.text
+    different_page = await client.post(
+        f'/api/v1/documents/{document_id}/pages/2/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert different_page.status_code == 409
+    assert different_page.json()['detail'] == (
+        'idempotency key is already bound to a different request'
+    )
+
+    stored = document_store.get(document_id)
+    document_store.update_page(
+        document_id=document_id,
+        expected_page=stored.pages[0],
+        page=stored.pages[0].model_copy(update={'text': 'Edited after enrichment'}),
+    )
+    stale = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert stale.status_code == 409
+    assert stale.json()['detail'] == (
+        'the resource changed after the original request; use a new idempotency key'
+    )

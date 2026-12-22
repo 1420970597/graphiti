@@ -20,6 +20,7 @@ const baseNavigationIds = [
   'generation',
   'review',
   'exports',
+  'account',
   'help',
 ]
 
@@ -62,6 +63,7 @@ test('settings navigation is hidden unless the account has system_admin', () => 
     'generation',
     'review',
     'exports',
+    'account',
     'settings',
     'help',
   ]

@@ -10,6 +10,7 @@
 
 - **身份与权限**：[auth.py](../server/graph_service/business/auth.py)、`auth_router.py`、`identity.py` 管理用户、角色、语料/图谱范围、可撤销 bearer 会话和登录限流。`get_business_principal` 按请求读取角色范围，各路由调用 `require_roles`、`require_corpus_scope`、`require_graph_scope`，无中央授权模块。`audit_repository` 复用时共用仓储连接写审计。队列任务在持久载荷中另存稳定账号 ID，worker 领取后经 `job_authorization.py` 复用同一套角色与范围规则重新授权，见 4.3。
 - **文档解析与存储**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、`document_integrity.py`、`page_enrichment.py` 及 `business_core` 文档模块提供登记、解析、分块预览/应用、页面图像、单页增强和入图路由。`enrich_document_pages_work`、`ingest_document_work` 仍在 `documents_router.py`。`business_core` 提供无服务端依赖的解析、分块、来源定位与完整性契约。
+- **同步模型调用准入**：[model_admission.py](../server/graph_service/business/model_admission.py) 为仍在 API 请求内同步执行的一次性模型调用（直接单页增强、教师评分）提供 SQLite 台账准入：全局与每账号并发上限、每账号滚动窗口预算、带租约的运行预留、固定脱敏拒绝与可选 `Idempotency-Key` 重放。台账复用 `BusinessRepository` 的连接与锁，表建于 `business.db`；请求身份只保存账号、操作、资源引用、规范化请求哈希与结果摘要，不保存请求内容、模型输出、端点或凭据。重放由路由重读当前持久资源并核对摘要，失败/取消/回滚释放键，过期租约不会被旧响应完成。
 - **模型供应商绑定**：`provider_config.py` 为队列页增强与单轮生成任务校验并规范化绝对 HTTP/HTTPS 有效非敏感 provider 目标（含默认 base URL 解析；拒绝 userinfo、query/fragment、非法主机/端口、内部空白与控制字符，保留显式 scheme、路径与端口）、模型 ID 与 SHA-256 配置指纹；不存储或哈希密钥。非法当前配置在路由入队前返回固定脱敏 503；队列为页增强/生成任务保留等价升级前原始有效载荷的内部请求身份以兼容幂等键与活动资源重放，持久载荷仍为规范化绑定与指纹且不影响其他任务类型。同目标密钥轮换允许，漂移、非法当前/旧配置或不可验证状态在构造模型/图客户端前以固定脱敏原因非重试失败。
 - **图谱构建与检索**：[graph_router.py](../server/graph_service/business/graph_router.py)、`graph_ingestion.py`、`graph_resolution.py`、`graph_corrections.py`、`graph_extraction_profiles.py`、`graph_review.py`、`provenance.py`、`ingestion_diagnostics.py`、`retrieval.py`、`embedding.py` 经 [zep_graphiti.py](../server/graph_service/zep_graphiti.py) 适配 Graphiti/Neo4j，提供搜索、来源核对、抽取配置版本、入图恢复、失败诊断与重试分类、端点修订、关系复核、检索与嵌入。`provenance.py` 对 episode 元数据与持久化证据核对 `author`/`source_url`/`authorization_note`/`usage_note`：完全缺少声明键的旧 episode 保持历史兼容并取登记文档声明；一旦记录任一声明键，四个字段须与登记文档精确一致（缺失字段仅在登记值为空时接受），非法或冲突值拒绝且不回写元数据。旧持久化证据缺少声明字段时按空默认值比对，仅登记声明也为空时接受；校验不回溯、不回填。
 - **场景、生成与审核**：[router.py](../server/graph_service/business/router.py)、`repository.py`、`models.py`、`generation.py`、[generation_router.py](../server/graph_service/business/generation_router.py) 提供模板草稿/版本/审核/发布/停用/差异、显式实例化/不可变快照、数据集任务、生成/覆盖报告/教师评分/样本状态机。审核评分集中在上述生成模块和仓储。生成请求入队在队列写事务内校验任务状态与既有样本，复用队列完整 `request_hash`/内部请求身份，并按 `resource_key` 与任务筛选读取只读样本 ID：无样本仅接受 `queued` 任务；已有样本时只承认任务 ID、当前精确样本 ID 集合和完整请求哈希同时匹配且由同一事务持久化到 `business_jobs.result` 的生成结果作为所有权证据（旧 `original_result_unavailable` 结果，以及仅相同任务号、请求哈希、尝试次数、状态、创建时间或 payload 字段齐全的作业均不构成证据），任务须处于可恢复状态；不同请求返回固定 409，缺少完整身份或可信结果锚点的旧载荷/旧样本同样固定 409 不猜测相等；拒绝发生在入队前且不调用模型、不改已有样本。worker 在构造模型或图客户端前复查同一身份与结果锚点约束；场景/版本冲突或缺少可信证据返回固定可行动错误并在首次失败即终止，保留原任务状态、进度与现存样本，即时失败对账与重启后的终态对账保持一致，固定错误文案不因凭据脱敏替换而改变分类；已与样本同事务持久化的结果仍可在未完成队列作业时崩溃恢复，既有精确幂等重放保持兼容。
@@ -21,13 +22,13 @@
 ### 2.1 依赖方向（当前）
 
 - `business_core` 以标准库、Pydantic 和自身模块为基础，并按需延迟导入 `pymupdf`/`pypdf` 解析 PDF、`pyarrow` 读写 Parquet；旧 DOC 经 `subprocess` 调用外部 `antiword`。它不导入 `server`、`graph_service`、`graphiti_core` 或 `fastapi`。`graphiti_core` 不反向引用 `business_core`、`graph_service` 或 `server`，业务侧经 `zep_graphiti` 和图谱模块调用它。AST 回归只限定 Python 导入方向，不覆盖上述可选库或外部 `antiword` 依赖。
-- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`request_limits`、`identity`、`exports`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放、以持久别名保持已接受键重放，并在页码集合与固定字段一致时为旧页码顺序比对历史哈希，而不改变其他任务类型哈希。
+- 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`request_limits`、`identity`、`exports`、`export_limits`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`provider_config`、`model_admission`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放、以持久别名保持已接受键重放，并在页码集合与固定字段一致时为旧页码顺序比对历史哈希，而不改变其他任务类型哈希。
 - HTTP router/适配层（`auth_router`、`documents_router`、`generation_router`、`graph_router`、`jobs_router`、`router` 和混合的 `source_policy`）依赖认证、领域服务、仓储、配置和 Graphiti 适配器，由 `business_app.py` 装配。业务模块没有消息总线，队列事件表即持久事件流，任务进度经 `/api/v1` 查询，不依赖浏览器长连接。
 
 ### 2.2 当前例外与非隔离事实
 
 1. **worker 调用 router 文件内 work 函数**：`worker.py` 从 `documents_router.py` 导入 `enrich_document_pages_work`、`ingest_document_work`、`get_document_store`，并直接 `from fastapi import HTTPException`（重试分类），不在纯模块扫描范围内。
-2. **router 耦合与延迟导入**：`documents_router.py` 导入 `jobs_router` 的 `JobQueueDep`/`JobResponse`，`jobs_router.py` 在 `_get_document_store` 内延迟导入 `documents_router.get_document_store`。`generation_router.py`、`graph_router.py`、`source_policy.py` 导入 `documents_router.DocumentStoreDep`，`generation_router.py` 还从 `source_policy.py` 导入 `disabled_export_sources`。
+2. **router 耦合与延迟导入**：`documents_router.py` 导入 `jobs_router` 的 `JobQueueDep`/`JobResponse`，`jobs_router.py` 在 `_get_document_store` 内延迟导入 `documents_router.get_document_store`。`generation_router.py`、`graph_router.py`、`source_policy.py` 导入 `documents_router.DocumentStoreDep`，`generation_router.py` 还导入 `documents_router.ModelCallAdmissionDep` 并从 `source_policy.py` 导入 `disabled_export_sources`。
 3. **混合模块**：`documents_router.py` 同含 HTTP 路由与 worker work 函数，`source_policy.py` 同含 HTTP 路由与来源策略/导出撤销逻辑。`auth.py` 是 FastAPI 依赖适配层，`worker.py` 是队列编排与适配层。
 4. **私有连接、锁和跨表 SQL**：`DatasetSampleRepository`、`DatasetExportRepository`、`source_policy`、`graph_corrections` 直接访问 `BusinessRepository._connection`/`_lock`；`BusinessUserStore` 在传入 `audit_repository` 时复用其连接与锁。`DatasetSampleRepository` 在同一个仓储事务内写 `dataset_samples` 并更新 `business_jobs.result`（同时读取 job 的 `status`/lease/`cancellation_requested` 与 payload 校验任务和样本一致性）；`document_store.py` 在 `claim_ingestion`、带 `expected_job_id`/`expected_lease_token` 的 `set_ingest_status`、页面增强写入租约校验以及终态取消/失败对账中读取 `business_jobs`；`jobs.py` 在生成终态校验读取 `dataset_samples`。`set_ingest_status` 仍用于 `ingest_document_work` 的 job/lease 围栏状态更新（完成、失败及 `allow_cancelled_lease` 取消），保留 `only_if_unclaimed` 参数但不被取消路由使用；取消路由改用 `DocumentStore.reconcile_cancelled_ingestion`。
 5. **跨模块状态更新不是统一事务**：文档、队列与仓储各自持有 SQLite 连接/锁，模块间没有全局事务协调器、外键约束或 outbox。队列先在自己的事务中将取消/失败写入 `business_jobs` 终态并置 `domain_reconciled=0`；当队列返回 `cancelled` 时，HTTP 取消路由随后在独立事务同步领域状态：取消前 job 非终态时任务经 `BusinessRepository.update_task` 转为 `CANCELLED`（保留进度、错误 `Cancelled by user`，不改已 `CANCELLED`/`FAILED` 任务），`document_ingest` 调 `DocumentStore.reconcile_cancelled_ingestion`，未对账时再调 `mark_domain_reconciled`。任一步失败（如路由内领域同步抛错）都留下 `domain_reconciled=0`，由 worker 启动/轮询时的 `_reconcile_terminal_jobs` 用持久 job 类型/状态/作用域/来源快照与所有权复核后重试；取消/失败对账细节见 4.3。生成样本与任务/作业结果、来源策略与导出撤销/审计、图谱修订与旧复核清除/审计各自同事务，但模块间无全局事务。
@@ -41,7 +42,26 @@
 | `SQLiteJobQueue` | `business_jobs`、`business_job_events`、`business_job_queue_migrations` | 保存任务、持久事件和队列迁移状态。 |
 | `BusinessRepository` | `scenario_templates`、`scenario_snapshots`、`dataset_tasks`、`dataset_samples`、`dataset_exports`、`graph_relation_reviews`、`graph_relation_endpoint_corrections`、`graph_relation_endpoint_provenance`、`audit_events`、`schema_migrations` | 初始化并主要管理这些表。`save_graph_relation_review` 同事务检查端点修订、写复核并写审计，`scenario_snapshots`、`audit_events` 和修订表有不可变/追加触发器。 |
 | `source_policy.py` | `source_export_policies`（经仓储连接懒创建） | `set_source_export_policy` 同事务写策略、按 manifest 来源扫描/撤销并清空 `dataset_exports`、写审计，`disabled_export_sources` 为只读辅助。 |
-| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。 |
+| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见 2.4。 |
+
+### 2.4 会话上限与自助账户管理（当前）
+
+`BusinessUserStore` 对每个账户最多保留 10 个有效会话（未撤销且未过期）。登录在同一 `BEGIN IMMEDIATE` 事务内插入新会话，并按 `created_at`、`token_hash` 顺序撤销最旧的多余会话，因此并发登录串行化且不会超过上限；已过期或已撤销的会话不占名额，刚签发的会话不参与本次淘汰。`business_sessions.session_id` 是迁移补列的不透明描述 ID，不是凭据。
+
+上限在签发（登录）时执行，不做启动时批量清理：历史账户可能已有超过上限的有效会话，它们保持可用，直到下一次成功登录在同一事务内把多余的最旧会话淘汰到上限。淘汰用集合式更新，只投影并撤销需要失效的 `token_hash`，不把全部历史有效行读入内存，保留相同的 `created_at`、`token_hash` 排序和新签发会话保护。
+
+自助接口只要求已认证，不扩大管理员权限：
+
+- `GET /api/v1/auth/sessions`：列出调用者自己的有效会话，只含 `session_id`、创建/到期时间和 `current` 标记，不返回 bearer token、token 摘要、密码哈希或其他账户的数据。
+- `DELETE /api/v1/auth/sessions/{session_id}`：撤销调用者自己的单个会话；撤销当前会话会立即使其失效，其他账户的会话 ID 返回 404。
+- `POST /api/v1/auth/sessions/revoke-others`：撤销调用者除当前会话外的其他有效会话。
+- `POST /api/v1/auth/password`：校验现有密码后改密，保留当前会话并撤销其他有效会话；并发改密以事务内哈希复核为准，不覆盖管理员重置。「当前密码错误」保持既有 400 反馈。
+
+依赖在把工作交给线程池前校验 bearer 会话，但排队期间并发的退出、管理员停用、会话淘汰或过期都可能使其失效。因此撤销/改密写操作在自己的 SQLite 写事务内再次校验：调用者会话必须仍属于同一活跃账户且未过期、未撤销；否则返回既有的固定 401（`business session is invalid or expired`），不做部分写入、不写审计，CAS 失败与审计失败仍整体回滚。
+
+`POST /api/v1/auth/password` 的请求校验失败（缺字段、类型错误、多余字段、非法 Unicode、JSON 解码失败）统一返回固定消息 `invalid password change request`，不回显字段名、输入值或上下文；凭据编码失败也只返回固定策略文本，不透传原始 `ValueError`。其他接口的校验响应不变。
+
+自助写操作在各自事务内写审计并在审计失败时回滚，审计不含密码、token 或摘要。
 
 ## 3. 今后规则（拟议，尚未全部落实）
 
@@ -140,6 +160,7 @@
 - [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口、筛选、迁移和并发初始化等基础行为。
 - [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合及拒绝时无钩子/事件副作用。
 - [test_business_document_queue_admission.py](../server/tests/test_business_document_queue_admission.py) 使用真实 ASGI 业务 API 与临时 SQLite 覆盖入图和页增强的相同请求重放、选项/provider 冲突、互不相交页批次、重叠守卫、旧带键页请求跨页码排序的授权重放与 provider/选项变化拒绝、409/429/503 固定脱敏映射及队列深度运维权限。
+- [test_business_model_admission.py](../server/tests/test_business_model_admission.py) 覆盖同步模型调用台账的全局/账号并发、滚动窗口、幂等重放与冲突、运行中拒绝、失败重试、重启后过期租约回收、丢失租约的旧响应不能完成、调用方事务回滚、行数上限与不持久化请求内容；[test_business_documents_api.py](../server/tests/test_business_documents_api.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 以合成 enricher/teacher 模型覆盖两个同步端点的 429 固定脱敏拒绝、`Retry-After`、幂等重放、键冲突、陈旧重放与部分写入不产生重放。
 - [test_business_ingest_cancellation.py](../server/tests/test_business_ingest_cancellation.py) 覆盖取消/失败对账的同 job 租约切换、重复取消、来源变更、后续 job、已完成/失败/越范围文档保护及旧负载缺快照兼容。
 - [test_business_worker.py](../server/tests/test_business_worker.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 覆盖生成作业 `succeeded`/业务结果 `failed` 的三个停止原因、取消优先于空结果诊断、覆盖与空白候选标签、无样本写入/不送审，以及 worker 取消与终态对账。
 - [test_business_provenance.py](../server/tests/test_business_provenance.py) 覆盖来源声明元数据/持久化证据校验及旧 episode 与旧证据的历史兼容。

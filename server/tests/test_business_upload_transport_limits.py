@@ -96,6 +96,8 @@ def test_nginx_upload_route_admits_the_file_limit_plus_multipart_overhead():
     assert _directive_values(parent_block, 'proxy_set_header') == [
         'Host $host',
         'X-Real-IP $remote_addr',
+        'X-Forwarded-For ""',
+        'X-Forwarded-Proto ""',
     ]
     assert _directive_values(parent_block, 'proxy_read_timeout') == ['300s']
     assert _directive_values(parent_block, 'proxy_send_timeout') == ['300s']

@@ -380,10 +380,14 @@ persistent defaults:
   `EMBEDDING_BASE_URL`.
 - `BUSINESS_WEB_PORT` (default 8080) changes only the host port mapped to the web container's 8080 listener, and
   `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and fallback.
+- `BUSINESS_TRUSTED_PROXIES_FILE` optionally points the web container's read-only
+  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. Leave it unset to trust no
+  forwarded header; the tracked default is inert. Only list the actual outer TLS proxy address/CIDR in that file.
 
 Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
-`BUSINESS_TRUST_PROXY_HEADERS=true`; settings not forwarded by `docker-compose.business.yml`, such as the server's
-session TTL, keep their built-in defaults.
+`BUSINESS_TRUST_PROXY_HEADERS=true` (only the frontend's single resolved `X-Real-IP`, not arbitrary client
+forwarding headers); settings not forwarded by `docker-compose.business.yml`, such as the server's session TTL,
+keep their built-in defaults.
 
 New deployments use the explicit isolated project `-p graphiti-business` and this protected env file outside the
 repository. Business deployments must not share a project name with the development (`graphiti`) or reference stack.
@@ -419,8 +423,10 @@ retention. Neo4j is not included in the read-only root scope. Existing `business
 bind mounts must be checked and repaired offline when their owner differs; never add recursive chown to startup. Web,
 API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API publishes no host
 port, and Neo4j is only on the internal `graph` network. Put the web service behind a TLS-terminating proxy and
-restrict network access at the host firewall. Credential, volume-owner, and deployment details are in
-[spec/business_deployment.md](spec/business_deployment.md).
+restrict network access at the host firewall. Real client addresses behind that proxy are opt-in: by default nginx
+trusts no forwarded header and all proxied clients share one login rate-limit address. Set
+`BUSINESS_TRUSTED_PROXIES_FILE` to a snippet that lists only the actual outer proxy address/CIDR; the trust boundary,
+Docker NAT caveat, and the unconfigured degradation are documented in [spec/business_deployment.md](spec/business_deployment.md).
 
 ## Limits and validation status
 

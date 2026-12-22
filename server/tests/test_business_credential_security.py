@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -474,11 +475,24 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         page_count=1,
         pages=[page],
         file_sha256=sha256_bytes(b'pdf'),
+        parser_version='test-parser-v1',
     )
     repository = SimpleNamespace(
         get=lambda _document_id: document,
         read_pdf=lambda _document_id: b'pdf',
         update_page=lambda **_kwargs: None,
+    )
+    @asynccontextmanager
+    async def hold_lease(_ticket):
+        yield
+
+    admission = SimpleNamespace(
+        admit=lambda **_kwargs: SimpleNamespace(
+            admission_id='admission-1', lease_token='lease-1', idempotency_key=None
+        ),
+        fail=lambda _ticket: True,
+        complete=lambda _ticket, **_kwargs: True,
+        hold_lease=hold_lease,
     )
 
     class Parser:
@@ -501,7 +515,9 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
     monkeypatch.setattr(documents_router, 'OpenAICompatiblePageEnricher', FailingEnricher)
 
     with pytest.raises(HTTPException) as caught:
-        await enrich_document_page('book-1', 1, cast(Any, repository), _principal())
+        await enrich_document_page(
+            'book-1', 1, cast(Any, repository), _principal(), cast(Any, admission)
+        )
 
     assert caught.value.status_code == 502
     assert enrich_calls == 1
