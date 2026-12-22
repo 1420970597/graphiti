@@ -7,7 +7,8 @@ examples. `save_graph_gold_set` creates a new file atomically and refuses to ove
 an existing revision. Store revisions under distinct paths, such as
 `<dataset-id>-v<revision>.json`. `load_graph_gold_set` bounds reads to files no larger
 than the 32 MiB `MAX_GRAPH_GOLD_SET_BYTES` limit and rejects oversized files before
-parsing.
+parsing. `save_graph_gold_set` enforces the same limit on the serialized UTF-8 bytes
+before creating any target or temporary file.
 
 Each example records its split, input modality, evaluation scope, source documents,
 entity annotations, relation annotations, and retrieval queries. Modality and scope
@@ -29,12 +30,18 @@ been labeled. Without that flag, Recall@k reports coverage of known relevant ite
 
 Evaluation requires `status='reviewed'`, review timestamps and reviewer identifiers.
 These fields preserve the claimed review record. They do not independently verify the
-reviewer's identity or the semantic correctness of labels. When the selected examples
-contain no entity or relation annotations, classification metrics remain undefined
-(`null`), `classification_metrics_are_valid` is `False`, and the serialized report marks
+reviewer's identity or the semantic correctness of labels. Classification metrics are
+valid only when every selected example is exhaustive and at least one entity or relation
+classification item is present in the gold labels or predictions. An exhaustive negative
+selection with no gold classification annotations but false-positive predictions has
+valid precision `0.0` (recall and F1 remain `null` because the gold count is zero); an
+incomplete negative selection remains diagnostic. When both gold and predicted
+classification counts are zero, classification rates remain `null`,
+`classification_metrics_are_valid` is `False`, and the serialized report marks
 `classification_metric_status` as `not_evaluated_no_annotations` rather than treating an
-empty annotation set as valid accuracy. Entity types and explicit aliases are preserved
-in the annotation set and are scored independently of name-level entity P/R/F1.
+empty annotation set as valid accuracy; retrieval-only gold sets still evaluate
+retrieval. Entity types and explicit aliases are preserved in the annotation set and are
+scored independently of name-level entity P/R/F1.
 
 `evaluate_graph_gold_set` accepts predictions keyed by each selected `example_id`,
 including an empty prediction for examples that produced no facts. Each prediction

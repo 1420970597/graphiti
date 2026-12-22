@@ -515,6 +515,8 @@ def save_graph_gold_set(path: str | Path, gold_set: GraphGoldSet) -> str:
         )
         + '\n'
     ).encode('utf-8')
+    if len(payload) > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(_gold_set_size_limit_message())
     temporary_path: str | None = None
     try:
         file_descriptor, temporary_path = tempfile.mkstemp(
@@ -537,9 +539,7 @@ def save_graph_gold_set(path: str | Path, gold_set: GraphGoldSet) -> str:
 
 def load_graph_gold_set(path: str | Path, *, require_reviewed: bool = False) -> GraphGoldSet:
     source = Path(path)
-    size_limit_message = (
-        f'gold set file exceeds the {MAX_GRAPH_GOLD_SET_BYTES // (1024 * 1024)} MiB size limit'
-    )
+    size_limit_message = _gold_set_size_limit_message()
     if source.stat().st_size > MAX_GRAPH_GOLD_SET_BYTES:
         raise ValueError(size_limit_message)
     with source.open('rb') as file:
@@ -550,6 +550,19 @@ def load_graph_gold_set(path: str | Path, *, require_reviewed: bool = False) -> 
     if require_reviewed and gold_set.status != 'reviewed':
         raise ValueError('evaluation requires a manually reviewed gold set')
     return gold_set
+
+
+def _gold_set_size_limit_message() -> str:
+    return f'gold set file exceeds the {MAX_GRAPH_GOLD_SET_BYTES // (1024 * 1024)} MiB size limit'
+
+
+def _has_classification_items(metrics: GraphEvaluationReport) -> bool:
+    return bool(
+        metrics.entities.gold
+        or metrics.entities.predicted
+        or metrics.relations.gold
+        or metrics.relations.predicted
+    )
 
 
 def _validate_ranked_retrieval_ids(values: object) -> tuple[str, ...]:
@@ -574,11 +587,15 @@ def evaluate_graph_gold_set(
 ) -> VersionedGraphEvaluationReport:
     """Evaluate predictions against reviewed labels pinned to a graph snapshot.
 
-    Classification metrics are valid as precision/recall only when every selected
-    example is exhaustively annotated and at least one selected example has entity or
-    relation annotations. When no selected example has classification annotations,
+    Classification metrics are valid when every selected example is exhaustively
+    annotated and at least one entity or relation classification item exists in the
+    gold labels or predictions. An exhaustive negative selection with no gold
+    classification items but false-positive predictions therefore reports valid
+    precision zero while recall and F1 remain None; incomplete labels keep diagnostic
+    semantics. When both gold and predicted classification counts are zero,
     ``classification_metrics_are_valid`` is False and the serialized status is
-    ``not_evaluated_no_annotations``. Entity and relation metrics are scored per
+    ``not_evaluated_no_annotations``; retrieval-only selections remain evaluable.
+    Entity and relation metrics are scored per
     example and aggregated by counts, so repeated labels keep their multiplicity
     instead of collapsing into one global set member. Duplicate same-name gold
     entities keep distinct annotation identities: when a prediction supplies an
@@ -782,10 +799,7 @@ def evaluate_graph_gold_set(
             entity_source_locator_metrics
         ),
     )
-    classification_annotations_present = any(
-        example.entities or example.relations for example in selected_examples
-    )
-    classification_metrics_are_valid = classification_annotations_present and all(
+    classification_metrics_are_valid = _has_classification_items(report) and all(
         example.annotation_completeness == 'exhaustive' for example in selected_examples
     )
     retrieval_relevance_is_complete = bool(queries) and all(
@@ -826,7 +840,7 @@ def graph_evaluation_report_to_dict(
         'retrieval_relevance_is_complete': report.retrieval_relevance_is_complete,
         'classification_metric_status': (
             'not_evaluated_no_annotations'
-            if not (metrics.entities.gold or metrics.relations.gold)
+            if not _has_classification_items(metrics)
             else 'valid'
             if report.classification_metrics_are_valid
             else 'diagnostic_only_incomplete_labels'

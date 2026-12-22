@@ -568,6 +568,92 @@ def test_retrieval_only_gold_set_keeps_classification_metrics_explicitly_empty()
     assert serialized['retrieval_metric_status'] == 'complete'
 
 
+def test_exhaustive_negative_gold_set_with_false_positives_reports_valid_precision() -> None:
+    base = _reviewed_gold_set()
+    gold_set = base.model_copy(
+        update={
+            'examples': (
+                base.examples[0].model_copy(
+                    update={
+                        'annotation_completeness': 'exhaustive',
+                        'entities': (),
+                        'relations': (),
+                        'retrieval_queries': (),
+                    }
+                ),
+            )
+        }
+    )
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(EntityPrediction('False Entity', 'Unit'),),
+                relations=(RelationTriple('False Entity', 'supports', 'Other Entity'),),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert report.classification_metrics_are_valid
+    assert report.metrics.entities.true_positive == 0
+    assert report.metrics.entities.predicted == 1
+    assert report.metrics.entities.gold == 0
+    assert report.metrics.entities.precision == 0.0
+    assert report.metrics.entities.recall is None
+    assert report.metrics.entities.f1 is None
+    assert report.metrics.relations.true_positive == 0
+    assert report.metrics.relations.predicted == 1
+    assert report.metrics.relations.gold == 0
+    assert report.metrics.relations.precision == 0.0
+    assert report.metrics.relations.recall is None
+    assert report.metrics.relations.f1 is None
+    assert report.metrics.entity_types is not None
+    assert report.metrics.entity_types.extra == 1
+    assert report.metrics.entity_types.precision == 0.0
+    assert report.metrics.entity_types.recall is None
+    assert report.metrics.entity_types.f1 is None
+    serialized = graph_evaluation_report_to_dict(report)
+    assert serialized['classification_metric_status'] == 'valid'
+    assert serialized['retrieval_metric_status'] == 'not_evaluated_no_queries'
+
+
+def test_incomplete_negative_gold_set_with_false_positives_stays_diagnostic() -> None:
+    base = _reviewed_gold_set()
+    gold_set = base.model_copy(
+        update={
+            'examples': (
+                base.examples[0].model_copy(
+                    update={
+                        'annotation_completeness': 'targeted',
+                        'entities': (),
+                        'relations': (),
+                        'retrieval_queries': (),
+                    }
+                ),
+            )
+        }
+    )
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=('False Entity',),
+                relations=(RelationTriple('False Entity', 'supports', 'Other Entity'),),
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    assert not report.classification_metrics_are_valid
+    assert report.metrics.entities.precision == 0.0
+    assert report.metrics.entities.recall is None
+    assert report.metrics.relations.precision == 0.0
+    assert report.metrics.relations.recall is None
+    serialized = graph_evaluation_report_to_dict(report)
+    assert serialized['classification_metric_status'] == 'diagnostic_only_incomplete_labels'
+
+
 def test_missed_gold_relation_remains_in_evidence_locator_denominator() -> None:
     report = evaluate_graph(
         gold_entities=[],
@@ -1872,6 +1958,49 @@ def test_load_graph_gold_set_rejects_oversized_file(tmp_path: Path) -> None:
         file.truncate(MAX_GRAPH_GOLD_SET_BYTES + 1)
     with pytest.raises(ValueError, match='size limit'):
         load_graph_gold_set(path)
+
+
+def test_save_graph_gold_set_matches_byte_limit_before_creating_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    import business_core.graph_evaluation as graph_evaluation
+
+    gold_set = _reviewed_gold_set()
+    payload = (
+        json.dumps(
+            gold_set.model_dump(mode='json'),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + '\n'
+    ).encode('utf-8')
+    monkeypatch.setattr(graph_evaluation, 'MAX_GRAPH_GOLD_SET_BYTES', len(payload))
+
+    exact_path = tmp_path / 'exact-gold-set.json'
+    digest = save_graph_gold_set(exact_path, gold_set)
+    assert exact_path.read_bytes() == payload
+    assert load_graph_gold_set(exact_path) == gold_set
+    assert digest == graph_gold_set_sha256(gold_set)
+
+    monkeypatch.setattr(graph_evaluation, 'MAX_GRAPH_GOLD_SET_BYTES', len(payload) - 1)
+    with pytest.raises(ValueError, match='size limit'):
+        load_graph_gold_set(exact_path)
+
+    oversized_dir = tmp_path / 'oversized'
+    oversized_dir.mkdir()
+    oversized_path = oversized_dir / 'oversized-gold-set.json'
+
+    def forbidden_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        raise AssertionError('size-limited save must not create a temporary file')
+
+    monkeypatch.setattr(tempfile, 'mkstemp', forbidden_mkstemp)
+    with pytest.raises(ValueError, match='size limit'):
+        save_graph_gold_set(oversized_path, gold_set)
+    assert not oversized_path.exists()
+    assert list(oversized_dir.iterdir()) == []
 
 
 def test_gold_set_rejects_example_referencing_unknown_document() -> None:
