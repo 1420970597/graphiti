@@ -2601,6 +2601,48 @@ def test_docx_part_chunks_do_not_merge_or_overlap_across_part_boundaries() -> No
         )
 
 
+def test_docx_orphan_heading_folding_does_not_cross_part_boundaries() -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Shared title', style='Heading1')),
+            ),
+            (
+                'word/footer1.xml',
+                _docx_part_xml(
+                    'ftr',
+                    ''.join(
+                        [
+                            _docx_paragraph('Shared title', style='Heading1'),
+                            _docx_paragraph('Footer body.'),
+                        ]
+                    ),
+                ),
+            ),
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'Shared title\nFooter body.'
+    assert all(
+        locator.part_path == 'word/footer1.xml'
+        and locator.page_start is None
+        and locator.page_end is None
+        for locator in chunks[0].source_locators
+    )
+
+
 def test_docx_rejects_unsafe_or_invalid_auxiliary_xml(monkeypatch) -> None:
     unsafe_header = (
         b'<?xml version="1.0"?>'

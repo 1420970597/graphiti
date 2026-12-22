@@ -1030,6 +1030,14 @@ def chunk_source_blocks(
         def is_header_only_group(parts: list[tuple[str, SourceLocator]]) -> bool:
             return bool(parts) and all(is_source_heading(locator) for _, locator in parts)
 
+        def same_part_boundary(
+            left_parts: list[tuple[str, SourceLocator]],
+            right_parts: list[tuple[str, SourceLocator]],
+        ) -> bool:
+            return {locator.part_path for _, locator in left_parts} == {
+                locator.part_path for _, locator in right_parts
+            }
+
         def parts_start_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
             for _, locator in parts:
                 if not is_source_heading(locator):
@@ -1358,7 +1366,11 @@ def chunk_source_blocks(
                 next_candidate = next_index[index]
                 if next_candidate != -1:
                     next_section, next_parts, next_overlap, next_budget = groups[next_candidate]
-                    if next_parts and _same_chunk_section(orphan_section, next_section):
+                    if (
+                        next_parts
+                        and _same_chunk_section(orphan_section, next_section)
+                        and same_part_boundary(orphan_parts, next_parts)
+                    ):
                         combined_parts = orphan_parts + next_parts
                         if len(render(combined_parts)) <= next_budget:
                             groups[next_candidate] = (
@@ -1387,7 +1399,11 @@ def chunk_source_blocks(
                     previous_section, previous_parts, previous_overlap, previous_budget = groups[
                         previous_candidate
                     ]
-                    if previous_parts and _same_chunk_section(previous_section, orphan_section):
+                    if (
+                        previous_parts
+                        and _same_chunk_section(previous_section, orphan_section)
+                        and same_part_boundary(previous_parts, orphan_parts)
+                    ):
                         combined_parts = previous_parts + orphan_parts
                         if len(render(combined_parts)) <= previous_budget:
                             groups[previous_candidate] = (
@@ -1550,6 +1566,15 @@ def chunk_source_blocks(
 
 
 def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
+    part_paths = tuple(
+        sorted(
+            {
+                locator.part_path
+                for locator in chunk.source_locators
+                if locator.part_path is not None
+            }
+        )
+    )
     table_indexes = sorted(
         {
             locator.table_index
@@ -1557,8 +1582,6 @@ def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
             if locator.kind == 'table_row' and locator.table_index is not None
         }
     )
-    if table_indexes:
-        return ('table', tuple(table_indexes))
     code_starts = sorted(
         {
             locator.block_start
@@ -1566,6 +1589,14 @@ def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
             if locator.kind == 'code_block' and locator.block_start is not None
         }
     )
+    if part_paths:
+        if table_indexes:
+            return ('part-table', (part_paths, tuple(table_indexes)))
+        if code_starts:
+            return ('part-code', (part_paths, tuple(code_starts)))
+        return ('part-prose', part_paths)
+    if table_indexes:
+        return ('table', tuple(table_indexes))
     if code_starts:
         return ('code', tuple(code_starts))
     return ('prose', None)
@@ -1658,7 +1689,11 @@ def build_chunk_diagnostics(
     for document_id in sorted(blocks_by_document):
         document_blocks = blocks_by_document[document_id]
         document_chunks = chunks_by_document.get(document_id, [])
-        chunk_sections = {chunk.section_path[:1] for chunk in document_chunks}
+        chunk_section_parts = {
+            (chunk.section_path[:1], locator.part_path)
+            for chunk in document_chunks
+            for locator in chunk.source_locators
+        }
         for block in document_blocks:
             if block.block_type != 'heading' and block.locator.kind != 'heading':
                 continue
@@ -1699,7 +1734,9 @@ def build_chunk_diagnostics(
                 gaps.append((cursor, text_length))
             heading_section = (block.section_path or block.locator.section_path)[:1]
             drop_reason: DroppedHeaderOnlyReason = (
-                'size_limit' if heading_section in chunk_sections else 'no_adjacent_content'
+                'size_limit'
+                if (heading_section, block.locator.part_path) in chunk_section_parts
+                else 'no_adjacent_content'
             )
             for run_start, run_end in gaps:
                 fragment = block.text[run_start:run_end]
