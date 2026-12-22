@@ -110,3 +110,5 @@ jobs:
           persist-credentials: false
       - name: Smoke digest pins, healthcheck tools and Neo4j probe
         run: bash scripts/check_business_container_smoke.sh
+      - name: Smoke document upload proxy limits
+        run: bash scripts/check_business_upload_proxy_smoke.sh
