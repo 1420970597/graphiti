@@ -535,7 +535,9 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     range into its own normalized ``text`` (``char_start=0``,
     ``char_end=len(text)``), matching the HTML and DOCX adapters. Document order
     and structure remain in ``sequence``, ``section_path``, ``table_index`` and
-    ``row_index``.
+    ``row_index``. Table headers use row index 0, data rows are numbered
+    sequentially from 1 (the delimiter row is not emitted), and escaped pipes
+    remain inside their normalized cell text.
     """
     blocks: list[DocumentSourceBlock] = []
     heading_outline = _HeadingOutline()
@@ -583,11 +585,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             return
         rows = [_markdown_cells(line) for line in table_lines]
         headers = rows[0] if rows else []
-        for row_index in range(len(table_lines)):
-            cells = rows[row_index]
-            if row_index == 1 and all(re.fullmatch(r':?-{3,}:?', cell.strip()) for cell in cells):
+        emitted_row_index = 0
+        for source_row_index, cells in enumerate(rows):
+            if source_row_index == 1 and _is_markdown_separator_row(cells):
                 continue
-            if row_index == 0:
+            if source_row_index == 0:
                 formatted = ' | '.join(cells)
             else:
                 formatted = ' | '.join(
@@ -597,9 +599,10 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             emit(
                 formatted,
                 'table_row',
-                row_index=row_index,
+                row_index=emitted_row_index,
                 current_table=table_index,
             )
+            emitted_row_index += 1
         table_index += 1
         table_lines.clear()
 
@@ -662,21 +665,73 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     return blocks
 
 
+_MARKDOWN_DELIMITER_CELL = re.compile(r':?-+:?')
+
+
 def _markdown_cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip('|').split('|')]
+    text = line.strip()
+    cells: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == '\\' and index + 1 < len(text) and text[index + 1] in {'\\', '|'}:
+            current.append(text[index + 1])
+            index += 2
+            continue
+        if char == '|':
+            cells.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    cells.append(''.join(current).strip())
+    if text.startswith('|') and len(cells) > 1:
+        cells = cells[1:]
+    if _is_unescaped_markdown_pipe(text, len(text) - 1) and len(cells) > 1:
+        cells = cells[:-1]
+    return cells
+
+
+def _is_unescaped_markdown_pipe(text: str, index: int) -> bool:
+    if index < 0 or text[index] != '|':
+        return False
+    backslashes = 0
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] == '\\':
+        backslashes += 1
+        cursor -= 1
+    return backslashes % 2 == 0
+
+
+def _has_unescaped_markdown_pipe(line: str) -> bool:
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == '\\' and index + 1 < len(line) and line[index + 1] in {'\\', '|'}:
+            index += 2
+            continue
+        if char == '|':
+            return True
+        index += 1
+    return False
+
+
+def _is_markdown_separator_row(cells: list[str]) -> bool:
+    return bool(cells) and all(_MARKDOWN_DELIMITER_CELL.fullmatch(cell) for cell in cells)
 
 
 def _is_markdown_table_row(line: str, *, next_line: str, inside_table: bool) -> bool:
-    if '|' not in line:
+    if not _has_unescaped_markdown_pipe(line):
         return False
     if inside_table:
         return True
     cells = _markdown_cells(line)
     separator_cells = _markdown_cells(next_line)
     return (
-        len(cells) > 1
+        _has_unescaped_markdown_pipe(next_line)
         and len(separator_cells) == len(cells)
-        and all(re.fullmatch(r':?-{3,}:?', cell.strip()) for cell in separator_cells)
+        and _is_markdown_separator_row(separator_cells)
     )
 
 
