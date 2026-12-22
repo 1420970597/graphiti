@@ -7,6 +7,10 @@ const SUBMITTED_SECRET = 'synthetic-submitted-secret'
 const INPUT_SECRET = 'synthetic-input-secret'
 const CTX_SECRET = 'synthetic-ctx-secret'
 const OBJECT_SECRET = 'synthetic-object-secret'
+const FORCE_ID_SECRET = 'synthetic-force-id'
+const UNIT_ID_SECRET = 'synthetic-unit-id'
+const UNKNOWN_FIELD_SECRET = 'synthetic_extra_field'
+const PATH_SECRET = 'synthetic path secret'
 const EXPECTED_VALIDATION_MESSAGE = (
   'body.scenario.name: Field required; '
   + 'body.steps.0.prompt: String should have at least 1 character'
@@ -99,6 +103,124 @@ test('normal requests format FastAPI validation loc and msg arrays with status a
     assert.equal(error.message.includes(INPUT_SECRET), false)
     assert.equal(error.message.includes(CTX_SECRET), false)
     assert.equal(error.message.includes('[object Object]'), false)
+  })
+})
+
+test('custom 422 validation messages use fixed safe wording without echoing submitted ids', async () => {
+  const payload = {
+    detail: [
+      {
+        type: 'value_error',
+        loc: ['body'],
+        msg: `Value error, duplicate force id: ${FORCE_ID_SECRET}`,
+        input: { secret: INPUT_SECRET },
+        ctx: { error: CTX_SECRET },
+      },
+      {
+        type: 'synthetic_custom_validator',
+        loc: ['body', 'forces', 0],
+        msg: `duplicate unit id: ${UNIT_ID_SECRET}`,
+        input: SUBMITTED_SECRET,
+      },
+    ],
+  }
+  await withErrorResponse({ status: 422, body: payload }, async (calls) => {
+    const values = { name: 'Synthetic scenario', forces: [{ id: FORCE_ID_SECRET }] }
+    const error = await captureError(scenariosApi.create(values))
+
+    assert.equal(error.message, 'body: Invalid input; body.forces.0: Invalid input')
+    assert.equal(error.status, 422)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, '/api/v1/scenarios/templates')
+    assert.equal(calls[0].options.method, 'POST')
+    assert.equal(calls[0].options.headers.Authorization, `Bearer ${SESSION_TOKEN}`)
+    assert.deepEqual(JSON.parse(calls[0].options.body), values)
+    assert.equal(error.message.includes(FORCE_ID_SECRET), false)
+    assert.equal(error.message.includes(UNIT_ID_SECRET), false)
+    assert.equal(error.message.includes(INPUT_SECRET), false)
+    assert.equal(error.message.includes(CTX_SECRET), false)
+    assert.equal(error.message.includes(SUBMITTED_SECRET), false)
+    assert.equal(error.message.includes('Value error'), false)
+  })
+})
+
+test('extra field 422 locations hide unknown field names and keep safe parent paths', async () => {
+  await withErrorResponse(
+    {
+      status: 422,
+      body: {
+        detail: [{
+          type: 'extra_forbidden',
+          loc: ['body', UNKNOWN_FIELD_SECRET],
+          msg: 'Extra inputs are not permitted',
+          input: SUBMITTED_SECRET,
+        }],
+      },
+    },
+    async (calls) => {
+      const values = { name: 'Synthetic scenario', [UNKNOWN_FIELD_SECRET]: SUBMITTED_SECRET }
+      const error = await captureError(scenariosApi.create(values))
+
+      assert.equal(error.message, 'body: Extra inputs are not permitted')
+      assert.equal(error.status, 422)
+      assert.equal(calls.length, 1)
+      assert.deepEqual(JSON.parse(calls[0].options.body), values)
+      assert.equal(error.message.includes(UNKNOWN_FIELD_SECRET), false)
+      assert.equal(error.message.includes(SUBMITTED_SECRET), false)
+      assert.equal(error.message.includes('[object Object]'), false)
+    },
+  )
+})
+
+test('unexpected validation path segments use fixed safe location wording', async () => {
+  const payload = {
+    detail: [
+      {
+        type: 'int_parsing',
+        loc: ['body', `synthetic field: ${PATH_SECRET}`],
+        msg: 'Input should be a valid integer',
+      },
+      {
+        type: 'value_error',
+        loc: ['synthetic-root', PATH_SECRET],
+        msg: `Value error, ${PATH_SECRET}`,
+      },
+    ],
+  }
+  await withErrorResponse({ status: 422, body: payload }, async () => {
+    const error = await captureError(scenariosApi.list())
+
+    assert.equal(error.message, 'request: Input should be a valid integer; request: Invalid input')
+    assert.equal(error.status, 422)
+    assert.equal(error.message.includes(PATH_SECRET), false)
+  })
+})
+
+test('validation detail arrays on non-422 responses use operation-specific fallbacks', async () => {
+  await withErrorResponse({ status: 409, body: validationPayload() }, async (calls) => {
+    const error = await captureError(
+      scenariosApi.review('template-1', 2, { approved: true, note: SUBMITTED_SECRET }),
+    )
+    assert.equal(error.message, '请求失败 (409)')
+    assert.equal(error.status, 409)
+    assert.equal(calls.length, 1)
+  })
+
+  await withErrorResponse({ status: 400, body: validationPayload() }, async () => {
+    const error = await captureError(datasetsApi.export({ format: 'alpaca', task_id: 'task-1' }))
+    assert.equal(error.message, '导出失败 (400)')
+  })
+
+  await withErrorResponse({ status: 400, body: validationPayload() }, async () => {
+    const error = await captureError(datasetsApi.downloadExport('export-1'))
+    assert.equal(error.message, '下载失败 (400)')
+  })
+
+  await withErrorResponse({ status: 400, body: validationPayload() }, async () => {
+    const error = await captureError(
+      documentsApi.upload(new Blob(['synthetic']), uploadMetadata()),
+    )
+    assert.equal(error.message, '上传失败 (400)')
   })
 })
 
