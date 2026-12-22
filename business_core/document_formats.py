@@ -225,6 +225,35 @@ class _StructuredHtmlParser(HTMLParser):
         'ol',
     }
     _IGNORED_TAGS = {'script', 'style', 'noscript', 'template'}
+    _CELL_BLOCK_BOUNDARY_TAGS = {
+        'address',
+        'article',
+        'aside',
+        'blockquote',
+        'caption',
+        'dd',
+        'div',
+        'dl',
+        'dt',
+        'figcaption',
+        'figure',
+        'footer',
+        'h1',
+        'h2',
+        'h3',
+        'h4',
+        'h5',
+        'h6',
+        'header',
+        'li',
+        'main',
+        'nav',
+        'ol',
+        'p',
+        'pre',
+        'section',
+        'ul',
+    }
 
     def __init__(self, *, document_id: str) -> None:
         super().__init__(convert_charrefs=True)
@@ -254,7 +283,12 @@ class _StructuredHtmlParser(HTMLParser):
     def _flush_block(self) -> None:
         if self.active_type is None:
             return
-        value = ' '.join(''.join(self.active_parts).split())
+        raw_value = ''.join(self.active_parts)
+        if self.active_type == 'code_block':
+            normalized = raw_value.replace('\r\n', '\n').replace('\r', '\n')
+            value = normalized if normalized.strip() else ''
+        else:
+            value = ' '.join(raw_value.split())
         if value:
             if self.active_type == 'heading' and self.active_heading_level is not None:
                 self.heading_outline.push(self.active_heading_level, value)
@@ -362,18 +396,21 @@ class _StructuredHtmlParser(HTMLParser):
             alt_text = next((value for name, value in attrs if name.lower() == 'alt' and value), '')
             normalized_alt_text = ' '.join(alt_text.split())
             if normalized_alt_text:
+                separated_alt_text = f' {normalized_alt_text} '
                 if self.cell_parts is not None:
-                    self.cell_parts.append(normalized_alt_text)
+                    self.cell_parts.append(separated_alt_text)
                 else:
                     if self.active_type is None:
                         self.active_tag = None
                         self.active_type = 'text_block'
                         self.active_parts = []
-                    self.active_parts.append(normalized_alt_text)
+                    self.active_parts.append(separated_alt_text)
             return
         if tag == 'br':
             if self.cell_parts is not None:
                 self.cell_parts.append(' ')
+            elif self.active_type == 'code_block':
+                self.active_parts.append('\n')
             elif self.active_type is not None:
                 self.active_parts.append(' ')
             return
@@ -416,6 +453,8 @@ class _StructuredHtmlParser(HTMLParser):
                 )
             return
         if self.cell_parts is not None:
+            if tag in self._CELL_BLOCK_BOUNDARY_TAGS:
+                self.cell_parts.append(' ')
             return
         block_type = self._BLOCK_TAGS.get(tag)
         if block_type is not None:
@@ -448,6 +487,10 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if tag == 'thead':
             self.in_table_head = False
+            return
+        if self.cell_parts is not None:
+            if tag in self._CELL_BLOCK_BOUNDARY_TAGS:
+                self.cell_parts.append(' ')
             return
         if tag == self.active_tag or tag in self._CONTAINER_TAGS:
             self._flush_block()

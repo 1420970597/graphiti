@@ -273,15 +273,79 @@ export function shouldRenderGraphReviewDialog(currentPage, graphReviewDialog) {
   return currentPage === 'documents' && Boolean(graphReviewDialog)
 }
 
-export function pageNumbersForEvidence(evidence = {}) {
-  if (
-    !evidence.document_id
-    || !Number.isInteger(evidence.page_start)
-    || evidence.page_start < 1
-  ) return []
-  const lastPage = evidence.page_end == null ? evidence.page_start : evidence.page_end
-  if (!Number.isInteger(lastPage) || lastPage < evidence.page_start) return []
-  return Array.from({ length: lastPage - evidence.page_start + 1 }, (_, index) => evidence.page_start + index)
+export const GRAPH_REVIEW_PAGE_RANGE_LIMIT = 10000
+
+const GRAPH_REVIEW_INVALID_PAGE_RANGE_MESSAGE =
+  '来源证据包含无效或不安全的页码，无法加载原始页面进行核对。请按来源定位核对完整分块。'
+const GRAPH_REVIEW_MISSING_DOCUMENT_MESSAGE =
+  '来源证据缺少文档标识，无法加载原始页面进行核对。'
+const GRAPH_REVIEW_INVALID_EVIDENCE_MESSAGE =
+  '来源证据格式无效，无法加载原始页面进行核对。'
+
+export function graphReviewPageRange(
+  evidence = {},
+  limit = GRAPH_REVIEW_PAGE_RANGE_LIMIT,
+) {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+    return {
+      status: 'invalid',
+      pageNumbers: [],
+      message: GRAPH_REVIEW_INVALID_EVIDENCE_MESSAGE,
+    }
+  }
+  const hasPageStart = evidence.page_start != null
+  const hasPageEnd = evidence.page_end != null
+  if (!hasPageStart && !hasPageEnd) {
+    return { status: 'none', pageNumbers: [], message: '' }
+  }
+  if (!evidence.document_id) {
+    return {
+      status: 'invalid',
+      pageNumbers: [],
+      message: GRAPH_REVIEW_MISSING_DOCUMENT_MESSAGE,
+    }
+  }
+  if (!Number.isSafeInteger(evidence.page_start) || evidence.page_start < 1) {
+    return {
+      status: 'invalid',
+      pageNumbers: [],
+      message: GRAPH_REVIEW_INVALID_PAGE_RANGE_MESSAGE,
+    }
+  }
+  const lastPage = hasPageEnd ? evidence.page_end : evidence.page_start
+  if (!Number.isSafeInteger(lastPage) || lastPage < evidence.page_start) {
+    return {
+      status: 'invalid',
+      pageNumbers: [],
+      message: GRAPH_REVIEW_INVALID_PAGE_RANGE_MESSAGE,
+    }
+  }
+  const maxPages = Number.isSafeInteger(limit) && limit > 0
+    ? limit
+    : GRAPH_REVIEW_PAGE_RANGE_LIMIT
+  const pageCount = lastPage - evidence.page_start + 1
+  if (pageCount > maxPages) {
+    return {
+      status: 'exceeded',
+      pageNumbers: [],
+      message: `来源证据页码范围超过支持上限（最多 ${maxPages} 页），无法加载原始页面进行核对。请按来源定位核对完整分块。`,
+    }
+  }
+  return {
+    status: 'ready',
+    pageNumbers: Array.from(
+      { length: pageCount },
+      (_, index) => evidence.page_start + index,
+    ),
+    message: '',
+  }
+}
+
+export function pageNumbersForEvidence(
+  evidence = {},
+  limit = GRAPH_REVIEW_PAGE_RANGE_LIMIT,
+) {
+  return graphReviewPageRange(evidence, limit).pageNumbers
 }
 
 export function canSubmitGraphReview({
@@ -294,9 +358,11 @@ export function canSubmitGraphReview({
   if (correctionStale) return false
   if (saving || evidenceState.loading || evidenceState.error) return false
   return evidence.every((item) => {
-    if (!pageNumbersForEvidence(item).length) return true
+    const pageRange = graphReviewPageRange(item)
+    if (pageRange.status === 'none') return true
+    if (pageRange.status !== 'ready') return false
     const sourceState = sourceStates[item.episode_id]
-    return sourceState && !sourceState.loading && !sourceState.error
+    return Boolean(sourceState && !sourceState.loading && !sourceState.error)
   })
 }
 
@@ -463,6 +529,47 @@ export function buildDocumentUploadMetadata(formData) {
 
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
+}
+
+export function resolveDatasetExportAvailability(preview) {
+  if (!preview) {
+    return {
+      canDownload: false,
+      title: '',
+      description: '请先对当前筛选运行服务端预检。',
+    }
+  }
+  const eligible = preview.eligible_sample_count
+  const invalid = preview.invalid_sample_count
+  if (!Number.isInteger(eligible) || !Number.isInteger(invalid) || eligible < 0 || invalid < 0) {
+    return {
+      canDownload: false,
+      title: '预检结果无效',
+      description: '服务端预检结果缺少有效的样本计数，无法确认并下载。请重新运行预检或调整筛选范围。',
+    }
+  }
+  if (eligible === 0) {
+    if (preview.matching_approved_sample_count === 0) {
+      return {
+        canDownload: false,
+        title: '缺少已批准样本',
+        description: '当前筛选范围内没有已批准样本，无法确认并下载。请先完成样本审核批准，或调整筛选范围。',
+      }
+    }
+    return {
+      canDownload: false,
+      title: '预检没有通过的样本',
+      description: '当前筛选没有通过预检的已批准样本，无法确认并下载。请先完成样本审核批准并修复未通过的预检问题，或调整筛选范围。',
+    }
+  }
+  if (invalid > 0) {
+    return {
+      canDownload: false,
+      title: '预检存在未通过样本',
+      description: '当前筛选的已批准样本中存在未通过预检的样本，无法确认并下载。请根据上方校验结果修复问题或调整筛选范围。',
+    }
+  }
+  return { canDownload: true, title: '', description: '' }
 }
 
 function describeJobStage(job) {
@@ -1638,14 +1745,20 @@ function App() {
       setGraphReviewError('关系修订版本已变化，请重新打开复核。')
       return
     }
+    const reviewEvidence = graphReviewDialog.evidence ?? []
     if (!canSubmitGraphReview({
       saving: graphReviewSaving,
       evidenceState: graphReviewEvidenceState,
       sourceStates: graphReviewSourceStates,
-      evidence: graphReviewDialog.evidence ?? [],
+      evidence: reviewEvidence,
       correctionStale: isRelationCorrectionStale(currentRelation),
     })) {
-      setGraphReviewError('请等待完整来源与原始页面核对完成后再保存复核。')
+      const pageRangeIssue = reviewEvidence
+        .map((item) => graphReviewPageRange(item))
+        .find((range) => range.status === 'invalid' || range.status === 'exceeded')
+      setGraphReviewError(
+        pageRangeIssue?.message || '请等待完整来源与原始页面核对完成后再保存复核。',
+      )
       return
     }
     const epoch = sessionEpoch.current
@@ -2419,8 +2532,9 @@ function App() {
       setExportState({ loading: false, error: '请先对当前筛选运行服务端预检。', fileName: '', schemaVersion: '' })
       return
     }
-    if (currentPreview.invalid_sample_count > 0 || currentPreview.eligible_sample_count === 0) {
-      setExportState({ loading: false, error: '当前预检结果存在无效样本或没有可导出的样本，请根据预检报告调整范围。', fileName: '', schemaVersion: '' })
+    const availability = resolveDatasetExportAvailability(currentPreview)
+    if (!availability.canDownload) {
+      setExportState({ loading: false, error: availability.description, fileName: '', schemaVersion: '' })
       return
     }
     const thinkBehavior = ['alpaca', 'sharegpt', 'llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat)
@@ -3563,6 +3677,7 @@ function App() {
     const approvedSamples = filterApprovedExportSamples(samples, request, documents)
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
+    const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
@@ -3600,7 +3715,8 @@ function App() {
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportPreview || currentExportPreview.invalid_sample_count > 0 || currentExportPreview.eligible_sample_count === 0} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
+          {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
+          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
         </form>}
       </section>
       <section className="panel page-panel">
@@ -4100,10 +4216,15 @@ function ScenarioArrayFields({ value, onChange, label, stringItems = false, forc
 }
 
 export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateChange }) {
-  const pageNumbers = pageNumbersForEvidence(evidence)
+  const pageRange = graphReviewPageRange(evidence)
+  const pageNumbers = pageRange.pageNumbers
+  const pageRangeBlocked = pageRange.status === 'invalid' || pageRange.status === 'exceeded'
   const [selectedPageNumber, setSelectedPageNumber] = useState(pageNumbers[0] ?? null)
   const [pageImageUrl, setPageImageUrl] = useState('')
-  const [pageImageState, setPageImageState] = useState({ loading: pageNumbers.length > 0, error: '' })
+  const [pageImageState, setPageImageState] = useState({
+    loading: pageRange.status === 'ready',
+    error: '',
+  })
   const [imageRequest, setImageRequest] = useState(0)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
@@ -4112,11 +4233,17 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
     if (!pageNumbers.includes(selectedPageNumber)) {
       setSelectedPageNumber(pageNumbers[0] ?? null)
     }
-  }, [evidence.episode_id, evidence.page_start, evidence.page_end])
+  }, [evidence.document_id, evidence.episode_id, evidence.page_start, evidence.page_end])
 
   useEffect(() => {
     let active = true
     let objectUrl = ''
+    if (pageRangeBlocked) {
+      setPageImageUrl('')
+      setPageImageState({ loading: false, error: '' })
+      onStateChangeRef.current?.({ loading: false, error: pageRange.message })
+      return undefined
+    }
     if (!selectedPageNumber || !pageNumbers.includes(selectedPageNumber)) {
       setPageImageUrl('')
       setPageImageState({ loading: false, error: '' })
@@ -4145,7 +4272,15 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
       active = false
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [evidence.document_id, evidence.episode_id, imageRequest, onLoadPageImage, selectedPageNumber])
+  }, [
+    evidence.document_id,
+    evidence.episode_id,
+    imageRequest,
+    onLoadPageImage,
+    pageRange.message,
+    pageRange.status,
+    selectedPageNumber,
+  ])
 
   const selectedPageIndex = pageNumbers.indexOf(selectedPageNumber)
   return <article className="graph-review-source">
@@ -4168,7 +4303,7 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
     </div>}
     <p>{evidence.excerpt || '来源片段没有可显示文本。'}</p>
     {evidence.full_excerpt && <details><summary>查看完整来源分块 · {evidence.full_excerpt.length} 字</summary><p>{evidence.full_excerpt}</p></details>}
-    {pageNumbers.length > 0 ? <section className="graph-review-source-preview" aria-label={`${evidence.source_title || evidence.document_id} 原始页面核对`}>
+    {pageRange.status === 'ready' ? <section className="graph-review-source-preview" aria-label={`${evidence.source_title || evidence.document_id} 原始页面核对`}>
       <div className="page-content-block-heading"><h4>原始页面核对</h4><span>复核保存前请对照原始页面与来源定位</span></div>
       <div className="graph-review-page-controls">
         <IconButton icon={<ChevronLeft size={14} />} aria-label="上一来源页" title="上一来源页" variant="tertiary" disabled={selectedPageIndex <= 0 || pageImageState.loading} onClick={() => setSelectedPageNumber(pageNumbers[selectedPageIndex - 1])} />
@@ -4178,6 +4313,10 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
       {pageImageState.loading && <div className="loading-state">正在加载第 {selectedPageNumber} 页原始页面…</div>}
       {pageImageState.error && <div className="detail-error-row"><Callout variant="danger" title="原始页面不可用" description={pageImageState.error} /><Button variant="secondary" size="small" onClick={() => setImageRequest((current) => current + 1)}>重试原图</Button></div>}
       {!pageImageState.loading && !pageImageState.error && pageImageUrl && <img className="page-image-preview" src={pageImageUrl} alt={`${evidence.source_title || evidence.document_id} 第 ${selectedPageNumber} 页原始页面`} />}
+    </section> : pageRange.status === 'exceeded' ? <section className="graph-review-source-preview" role="alert">
+      <div className="page-content-block-heading"><h4>页码范围超出支持上限</h4><span>{pageRange.message}</span></div>
+    </section> : pageRange.status === 'invalid' ? <section className="graph-review-source-preview" role="alert">
+      <div className="page-content-block-heading"><h4>来源页码无效</h4><span>{pageRange.message}</span></div>
     </section> : <section className="graph-review-source-preview"><div className="page-content-block-heading"><h4>来源定位核对</h4><span>此来源没有 PDF 页码，请按结构 locator 对照完整分块。</span></div></section>}
   </article>
 }

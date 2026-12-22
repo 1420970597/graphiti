@@ -20,6 +20,21 @@ from graph_service.business.repository import BusinessRepository
 _SQLITE_NOCASE_TRANSLATION = str.maketrans(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'
 )
+LOGIN_AUDIT_ACTION = 'business_login'
+LOGIN_AUDIT_OBJECT_REF = '/api/v1/auth/login'
+LOGIN_AUDIT_METHOD = 'POST'
+LOGIN_AUDIT_OPERATION = 'login'
+LOGIN_AUDIT_ANONYMOUS_ACTOR = 'anonymous'
+LOGIN_AUDIT_OUTCOME_SUCCESS = 'success'
+LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS = 'invalid_credentials'
+LOGIN_AUDIT_OUTCOME_RATE_LIMITED = 'rate_limited'
+_LOGIN_AUDIT_OUTCOMES = frozenset(
+    {
+        LOGIN_AUDIT_OUTCOME_SUCCESS,
+        LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
+        LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
+    }
+)
 _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS business_users (
@@ -65,6 +80,10 @@ _SCHEMA_STATEMENTS = (
 @dataclass(frozen=True)
 class LoginAttemptReservation:
     buckets: tuple[tuple[str, str, bool], ...]
+
+
+class BusinessAuditPersistenceError(RuntimeError):
+    """Raised when a required business audit event cannot be persisted."""
 
 
 class BusinessUserStore:
@@ -181,11 +200,55 @@ class BusinessUserStore:
 
     def record_audit(self, **event: Any) -> None:
         if self._audit_repository is None:
-            raise RuntimeError('audit repository is not configured')
+            raise BusinessAuditPersistenceError('audit repository is not configured')
         try:
             self._audit_repository.record_audit(commit=False, **event)
         except Exception as error:
-            raise RuntimeError('user audit record could not be written') from error
+            raise BusinessAuditPersistenceError('user audit record could not be written') from error
+
+    def record_login_audit(
+        self,
+        *,
+        actor: str,
+        outcome: str,
+        status_code: int,
+        commit: bool = True,
+    ) -> None:
+        if outcome not in _LOGIN_AUDIT_OUTCOMES:
+            raise ValueError('unsupported business login audit outcome')
+        if not actor:
+            raise ValueError('business login audit actor must be non-empty')
+        expected_status = 200 if outcome == LOGIN_AUDIT_OUTCOME_SUCCESS else 401
+        if status_code != expected_status:
+            raise ValueError('business login audit status does not match outcome')
+        event: dict[str, Any] = {
+            'actor': actor,
+            'action': LOGIN_AUDIT_ACTION,
+            'object_ref': LOGIN_AUDIT_OBJECT_REF,
+            'method': LOGIN_AUDIT_METHOD,
+            'status_code': status_code,
+            'details': {
+                'operation': LOGIN_AUDIT_OPERATION,
+                'outcome': outcome,
+            },
+        }
+        if not commit:
+            self.record_audit(**event)
+            return
+        try:
+            with self._lock:
+                self._connection.execute('BEGIN IMMEDIATE')
+                try:
+                    self.record_audit(**event)
+                    self._connection.commit()
+                except BaseException:
+                    if self._connection.in_transaction:
+                        self._connection.rollback()
+                    raise
+        except BusinessAuditPersistenceError:
+            raise
+        except Exception as error:
+            raise BusinessAuditPersistenceError('user audit record could not be written') from error
 
     def has_users(self) -> bool:
         with self._lock:
@@ -454,7 +517,12 @@ class BusinessUserStore:
         return user
 
     def create_session(
-        self, username: str, password: str, *, ttl_seconds: int = 43200
+        self,
+        username: str,
+        password: str,
+        *,
+        ttl_seconds: int = 43200,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, datetime] | None:
         normalized_username = username.strip()
         with self._lock:
@@ -478,7 +546,7 @@ class BusinessUserStore:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 current = self._connection.execute(
-                    'SELECT password_hash, is_active FROM business_users WHERE user_id = ?',
+                    'SELECT * FROM business_users WHERE user_id = ?',
                     (row['user_id'],),
                 ).fetchone()
                 if (
@@ -498,6 +566,8 @@ class BusinessUserStore:
                         expires_at.isoformat(),
                     ),
                 )
+                if audit_callback is not None:
+                    audit_callback(self._user_from_row(current))
                 self._connection.commit()
             except Exception:
                 self._connection.rollback()

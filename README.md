@@ -81,7 +81,15 @@ queue and worker.
   development image does not install LLaMA-Factory. Reproduce with `tests/business_core/test_llamafactory_int.py` in
   a one-off `graphiti-app-dev:latest` container (`network_mode: none`, `--pull never`) that read-only mounts an
   external LLaMA-Factory 0.9.5 venv at `/opt/lf-venv` and appends `/opt/venv` site-packages for pytest; report at
-  `output/verification/llamafactory-reader-v2-1222.json`. Exports revalidate schema, approval, evidence, reviews,
+  `output/verification/llamafactory-reader-v2-1222.json`. Built-in LLaMA-Factory SFT/DPO readers and writers share
+  format-specific bounds: ZIP input at most 128 MiB, `dataset_info.json` at most 1 MiB, `data.jsonl`/`data.json` at
+  most 64 MiB, and combined declared member sizes at most 65 MiB. Readers accept only `ZIP_STORED` and `ZIP_DEFLATED`
+  members (the writers emit `ZIP_DEFLATED`) and check declared sizes and compression methods before decompressing
+  member content, then stream each member in 64 KiB chunks with CRC-32 validation. These member-read bounds apply
+  after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
+  reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
+  exports remain readable.
+  Exports revalidate schema, approval, evidence, reviews,
   dependencies, and source policy; archive downloads check manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. When generation produces no supported samples, the
   `dataset_generation` job still ends

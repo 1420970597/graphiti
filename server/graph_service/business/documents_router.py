@@ -107,6 +107,11 @@ from graph_service.business.jobs_router import (
     validate_idempotency_key_header,
 )
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_INVALID_ERROR,
+    ProviderConfigInvalidError,
+    bind_provider_config,
+)
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
 
@@ -973,19 +978,29 @@ async def create_page_enrichment_job(
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for page enrichment')
     validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
 
+    request_fields = {
+        'document_id': document.document_id,
+        'graph_scope': document.group_id,
+        'corpus_id': document.corpus_id,
+        'page_numbers': page_numbers,
+    }
+    payload = {**request_fields, **provider_config.payload_fields()}
+    request_identity_payload = {
+        **request_fields,
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+    }
     try:
         job = queue.enqueue(
             'page_enrichment',
-            {
-                'document_id': document.document_id,
-                'graph_scope': document.group_id,
-                'corpus_id': document.corpus_id,
-                'page_numbers': page_numbers,
-                'model_id': settings.model_name,
-                'base_url': settings.openai_base_url,
-            },
+            payload,
             idempotency_key=idempotency_key,
+            request_identity_payload=request_identity_payload,
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

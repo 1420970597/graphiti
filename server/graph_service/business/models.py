@@ -6,7 +6,7 @@ from math import isfinite
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utc_now() -> datetime:
@@ -328,6 +328,13 @@ class TaskCreate(BusinessModel):
     scenario_snapshot_version: int = Field(ge=1)
     graph_scope: str = Field(min_length=1, max_length=200)
     idempotency_key: str | None = Field(default=None, max_length=200)
+
+    @field_validator('idempotency_key')
+    @classmethod
+    def reject_blank_idempotency_key(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        return value
 
 
 class TaskUpdate(BusinessModel):

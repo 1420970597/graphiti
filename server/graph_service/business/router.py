@@ -31,6 +31,7 @@ from graph_service.business.models import (
 from graph_service.business.repository import (
     BusinessRepository,
     IdempotencyConflictError,
+    TemplateConflictError,
     TemplateTransitionError,
     TemplateVersionConflictError,
 )
@@ -99,7 +100,10 @@ async def get_current_identity(principal: BusinessPrincipalDep) -> dict[str, obj
 async def create_template(
     request: ScenarioTemplateCreate, repository: BusinessRepositoryDep
 ) -> ScenarioTemplate:
-    return repository.create_template(request)
+    try:
+        return repository.create_template(request)
+    except TemplateConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.get(

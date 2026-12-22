@@ -48,6 +48,10 @@ class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is reused for different task input."""
 
 
+class TemplateConflictError(ValueError):
+    """Raised when a scenario template identifier already exists."""
+
+
 class TemplateVersionConflictError(ValueError):
     """Raised when a scenario template changed since an edit was opened."""
 
@@ -645,29 +649,46 @@ class BusinessRepository:
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()
-        now = utc_now()
-        payload = request.model_dump(exclude={'template_id'})
-        self._connection.execute(
-            'INSERT INTO scenario_templates '
-            '(template_id, version, status, payload, created_at, updated_at, published_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(template_id),
-                1,
-                TemplateStatus.DRAFT.value,
-                json.dumps(payload),
-                now.isoformat(),
-                now.isoformat(),
-                None,
-            ),
-        )
-        self._connection.commit()
-        return self._template_from_row(
-            self._connection.execute(
-                'SELECT * FROM scenario_templates WHERE template_id = ? AND version = 1',
-                (str(template_id),),
-            ).fetchone()
-        )
+        template: ScenarioTemplate | None = None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT 1 FROM scenario_templates WHERE template_id = ? LIMIT 1',
+                    (str(template_id),),
+                ).fetchone()
+                if existing is not None:
+                    raise TemplateConflictError('scenario template already exists')
+                now = utc_now()
+                payload = request.model_dump(exclude={'template_id'})
+                self._connection.execute(
+                    'INSERT INTO scenario_templates '
+                    '(template_id, version, status, payload, created_at, updated_at, published_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(template_id),
+                        1,
+                        TemplateStatus.DRAFT.value,
+                        json.dumps(payload),
+                        now.isoformat(),
+                        now.isoformat(),
+                        None,
+                    ),
+                )
+                row = self._connection.execute(
+                    'SELECT * FROM scenario_templates WHERE template_id = ? AND version = 1',
+                    (str(template_id),),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError('created scenario template could not be read')
+                template = self._template_from_row(row)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        if template is None:
+            raise RuntimeError('created scenario template could not be read')
+        return template
 
     def list_templates(
         self, status: TemplateStatus | None = None, search: str | None = None
@@ -1081,52 +1102,77 @@ class BusinessRepository:
         )
 
     def create_task(self, request: TaskCreate) -> DatasetTask:
-        snapshot = self.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
-        if snapshot is None:
-            raise ValueError('scenario snapshot not found')
-        if snapshot.graph_scope is None:
-            raise ValueError('scenario snapshot has no graph scope; create a new scoped instance')
-        if snapshot.graph_scope != request.graph_scope:
-            raise ValueError('task graph scope does not match scenario snapshot graph scope')
-        if request.idempotency_key:
-            existing = self._connection.execute(
-                'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
-                (request.idempotency_key,),
-            ).fetchone()
-            if existing:
-                task = self.get_task(UUID(existing['task_id']))
-                if task is None:
-                    raise RuntimeError('idempotency record references a missing task')
-                if (
-                    task.task_type != request.task_type
-                    or task.scenario_id != request.scenario_id
-                    or task.scenario_snapshot_version != request.scenario_snapshot_version
-                    or task.graph_scope != request.graph_scope
-                ):
-                    raise IdempotencyConflictError(
-                        'idempotency key has already been used with different task input'
+        idempotency_key = request.idempotency_key
+        if idempotency_key is not None and (
+            not idempotency_key.strip() or len(idempotency_key) > 200
+        ):
+            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        created: DatasetTask | None = None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                snapshot = self.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
+                if snapshot is None:
+                    raise ValueError('scenario snapshot not found')
+                if snapshot.graph_scope is None:
+                    raise ValueError(
+                        'scenario snapshot has no graph scope; create a new scoped instance'
                     )
-                return task
-        task_id = uuid4()
-        now = utc_now()
-        self._connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(task_id),
-                request.task_type,
-                str(request.scenario_id),
-                request.scenario_snapshot_version,
-                request.graph_scope,
-                TaskStatus.QUEUED.value,
-                0,
-                None,
-                request.idempotency_key,
-                now.isoformat(),
-                now.isoformat(),
-            ),
-        )
-        self._connection.commit()
-        return self.get_task(task_id)  # type: ignore[return-value]
+                if snapshot.graph_scope != request.graph_scope:
+                    raise ValueError(
+                        'task graph scope does not match scenario snapshot graph scope'
+                    )
+                if idempotency_key is not None:
+                    existing = self._connection.execute(
+                        'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        task = self.get_task(UUID(existing['task_id']))
+                        if task is None:
+                            raise RuntimeError('idempotency record references a missing task')
+                        if (
+                            task.task_type != request.task_type
+                            or task.scenario_id != request.scenario_id
+                            or task.scenario_snapshot_version != request.scenario_snapshot_version
+                            or task.graph_scope != request.graph_scope
+                        ):
+                            raise IdempotencyConflictError(
+                                'idempotency key has already been used with different task input'
+                            )
+                        self._connection.commit()
+                        return task
+                task_id = uuid4()
+                now = utc_now()
+                self._connection.execute(
+                    'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(task_id),
+                        request.task_type,
+                        str(request.scenario_id),
+                        request.scenario_snapshot_version,
+                        request.graph_scope,
+                        TaskStatus.QUEUED.value,
+                        0,
+                        None,
+                        idempotency_key,
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError('created dataset task could not be read')
+                created = self._task_from_row(row)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        if created is None:
+            raise RuntimeError('created dataset task could not be read')
+        return created
 
     def get_task(self, task_id: UUID) -> DatasetTask | None:
         row = self._connection.execute(
