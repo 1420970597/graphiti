@@ -58,17 +58,28 @@ function assertSessionScopedSettlement(body, {
   )
 }
 
-test('scenario save guards the create/version settlement and its list refresh', () => {
+test('scenario save separates the mutation settlement from its list refresh', () => {
   const body = flowBody('async function saveScenario(event)', 'async function publishScenario(')
-  assertSessionScopedSettlement(body, {
-    label: 'saveScenario',
-    awaitCall: 'await scenariosApi.createVersion(',
-    followUpCall: 'await scenariosApi.list()',
-    staleWrites: ['setScenarioDialog(null)', "setScenarioSearch('')", 'setScenarios('],
-    staleCatchWrites: ['setScenarioError(error.message)'],
-    guardPattern: 'if (!isCurrentSave()) return',
-    finallyPattern: /if \(settleDialogOperation\(scenarioSaveOperation\.current, operation, epoch\)\) \{\s*setScenarioSaving\(false\)/,
-  })
+  assert.match(body, /const epoch = sessionEpoch\.current/)
+  const createAt = indexAfter(body, 'await scenariosApi.createVersion(')
+  const guardAt = indexAfter(body, 'if (!isCurrentSave()) return', createAt)
+  const closeAt = indexAfter(body, 'setScenarioDialog(null)', createAt)
+  const clearAt = indexAfter(body, "updateScenarioSearch('')", createAt)
+  assert.ok(guardAt < closeAt)
+  assert.ok(guardAt < clearAt)
+  assert.match(
+    body,
+    /await loadScenarios\(\{ query: '', errorPrefix: '场景列表刷新失败' \}\)/,
+  )
+  // The list failure belongs to the page-level scenario state. It must not be
+  // written back into a dialog that the successful mutation already closed.
+  const refreshAt = body.indexOf('await loadScenarios(')
+  assert.ok(refreshAt > clearAt)
+  assert.doesNotMatch(body.slice(refreshAt), /setScenarioError/)
+  assert.match(
+    body,
+    /if \(settleDialogOperation\(scenarioSaveOperation\.current, operation, epoch\)\) \{\s*setScenarioSaving\(false\)/,
+  )
   // The operation token is only current for the dialog instance and session
   // epoch that started it, not just for the epoch alone.
   assert.match(
@@ -178,9 +189,9 @@ test('export revoke guards the revoke settlement before closing or reloading', (
   assertSessionScopedSettlement(body, {
     label: 'revokeExportRecord',
     awaitCall: 'await datasetsApi.revokeExport(',
-    followUpCall: 'await reloadExportHistory()',
+    followUpCall: 'if (revoked) await reloadExportHistory()',
     staleWrites: ['setExportRevokeTarget(null)', "setExportRevokeReason('')"],
-    staleCatchWrites: ['setExportHistoryState({ loading: false, error: error.message'],
+    staleCatchWrites: ['setExportHistoryState((current) => ({ ...current, error: error.message }))'],
     guardPattern: 'if (!isCurrentRevoke()) return',
     catchGuardPattern: 'if (isCurrentRevoke()) {',
     finallyPattern: /if \(settleDialogOperation\(exportRevokeOperation\.current, operation, epoch\)\) \{\s*setExportRevokeSaving\(false\)/,

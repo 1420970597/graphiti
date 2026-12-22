@@ -76,6 +76,12 @@ import {
   settleDialogOperation,
 } from './dialog-operation-state.js'
 import {
+  beginRequest,
+  createRequestState,
+  invalidateRequest,
+  isCurrentRequest,
+} from './request-state.js'
+import {
   INGESTION_STAGE_LABELS,
   resolveIngestionDiagnostic,
 } from './ingestion-diagnostics.js'
@@ -1090,6 +1096,9 @@ function AppContent({ sessionEpoch }) {
   const toastSequence = useRef(0)
   const [scenarios, setScenarios] = useState([])
   const [scenarioSearch, setScenarioSearch] = useState('')
+  const scenarioSearchRef = useRef(scenarioSearch)
+  scenarioSearchRef.current = scenarioSearch
+  const scenarioListRequest = useRef(createRequestState())
   const [scenarioState, setScenarioState] = useState({ loading: false, error: '' })
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
@@ -1231,7 +1240,14 @@ function AppContent({ sessionEpoch }) {
   const [exportPreview, setExportPreview] = useState(null)
   const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '' })
   const [exportHistory, setExportHistory] = useState([])
-  const [exportHistoryState, setExportHistoryState] = useState({ loading: false, error: '', actionId: '' })
+  const [exportHistoryState, setExportHistoryState] = useState({
+    loading: false,
+    error: '',
+    refreshError: '',
+    actionId: '',
+  })
+  const exportHistoryRequest = useRef(createRequestState())
+  const exportHistoryAction = useRef(createRequestState())
   const [selectedExportManifest, setSelectedExportManifest] = useState(null)
   const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
   const [exportRevokeReason, setExportRevokeReason] = useState('')
@@ -1473,15 +1489,12 @@ function AppContent({ sessionEpoch }) {
     if (page !== 'scenarios' || !tokenPresent) return undefined
     let active = true
     setScenarioState({ loading: true, error: '' })
-    const timer = window.setTimeout(async () => {
-      try {
-        const result = await scenariosApi.list(scenarioSearch.trim())
-        if (!active) return
-        setScenarios(result.items ?? [])
-        setScenarioState({ loading: false, error: '' })
-      } catch (error) {
-        if (active) setScenarioState({ loading: false, error: `场景服务不可用：${error.message}` })
-      }
+    const timer = window.setTimeout(() => {
+      loadScenarios({
+        query: scenarioSearch.trim(),
+        markLoading: false,
+        isCancelled: () => !active,
+      })
     }, scenarioSearch ? 250 : 0)
     return () => {
       active = false
@@ -1633,15 +1646,7 @@ function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (page !== 'exports' || !tokenPresent) return undefined
     let active = true
-    setExportHistoryState({ loading: true, error: '', actionId: '' })
-    datasetsApi.listExports().then((result) => {
-      if (active) {
-        setExportHistory(result)
-        setExportHistoryState({ loading: false, error: '', actionId: '' })
-      }
-    }).catch((error) => {
-      if (active) setExportHistoryState({ loading: false, error: error.message, actionId: '' })
-    })
+    reloadExportHistory({ isCancelled: () => !active })
     return () => { active = false }
   }, [page, tokenPresent])
 
@@ -2320,19 +2325,42 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
-  async function reloadScenarios() {
+  function updateScenarioSearch(value) {
+    scenarioSearchRef.current = value
+    setScenarioSearch(value)
+  }
+
+  async function loadScenarios({
+    query = scenarioSearchRef.current.trim(),
+    errorPrefix = '场景服务不可用',
+    isCancelled = () => false,
+    markLoading = true,
+  } = {}) {
     const epoch = sessionEpoch.current
-    setScenarioState({ loading: true, error: '' })
+    const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key: query })
+    if (!request) return null
+    if (markLoading) setScenarioState({ loading: true, error: '' })
+    const isCurrent = () => !isCancelled() && isCurrentRequest(
+      scenarioListRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key: scenarioSearchRef.current.trim() },
+    )
     try {
-      const result = await scenariosApi.list(scenarioSearch.trim())
-      if (sessionEpoch.current !== epoch) return
+      const result = await scenariosApi.list(query)
+      if (!isCurrent()) return null
       setScenarios(result.items ?? [])
       setScenarioState({ loading: false, error: '' })
+      return result
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
-        setScenarioState({ loading: false, error: `场景服务不可用：${error.message}` })
+      if (isCurrent()) {
+        setScenarioState({ loading: false, error: `${errorPrefix}：${error.message}` })
       }
+      return null
     }
+  }
+
+  async function reloadScenarios() {
+    return loadScenarios({ query: scenarioSearchRef.current.trim() })
   }
 
   function openScenarioForm(template = null) {
@@ -2449,6 +2477,7 @@ function AppContent({ sessionEpoch }) {
     )
     setScenarioSaving(true)
     setScenarioError('')
+    let saved = false
     try {
       if (scenarioDialog.templateId) {
         await scenariosApi.createVersion(
@@ -2461,18 +2490,17 @@ function AppContent({ sessionEpoch }) {
       }
       if (!isCurrentSave()) return
       setScenarioDialog(null)
-      setScenarioSearch('')
-      const result = await scenariosApi.list()
-      if (sessionEpoch.current !== epoch) return
-      setScenarios(result.items ?? [])
+      updateScenarioSearch('')
+      saved = true
     } catch (error) {
-      if (!isCurrentSave()) return
-      setScenarioError(error.message)
+      if (isCurrentSave()) setScenarioError(error.message)
     } finally {
       if (settleDialogOperation(scenarioSaveOperation.current, operation, epoch)) {
         setScenarioSaving(false)
       }
     }
+    if (!saved) return
+    await loadScenarios({ query: '', errorPrefix: '场景列表刷新失败' })
   }
 
   async function publishScenario(templateId, version) {
@@ -3268,31 +3296,66 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
-  async function reloadExportHistory() {
+  function beginExportHistoryAction(exportId) {
     const epoch = sessionEpoch.current
-    setExportHistoryState((current) => ({ ...current, loading: true, error: '' }))
+    const token = beginRequest(exportHistoryAction.current, { sessionEpoch: epoch, key: exportId })
+    setExportHistoryState((current) => ({ ...current, error: '', actionId: exportId }))
+    return { token, epoch, exportId }
+  }
+
+  function isCurrentExportHistoryAction(action) {
+    return Boolean(action && action.epoch === sessionEpoch.current && isCurrentRequest(
+      exportHistoryAction.current,
+      action.token,
+      { sessionEpoch: action.epoch, key: action.exportId },
+    ))
+  }
+
+  function settleExportHistoryAction(action) {
+    if (!isCurrentExportHistoryAction(action)) return false
+    setExportHistoryState((current) => ({ ...current, actionId: '' }))
+    return true
+  }
+
+  async function reloadExportHistory({ isCancelled = () => false } = {}) {
+    const epoch = sessionEpoch.current
+    const request = beginRequest(exportHistoryRequest.current, { sessionEpoch: epoch, key: '' })
+    if (!request) return null
+    setExportHistoryState((current) => ({ ...current, loading: true, refreshError: '' }))
+    const isCurrent = () => !isCancelled() && isCurrentRequest(
+      exportHistoryRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key: '' },
+    )
     try {
       const result = await datasetsApi.listExports()
-      if (sessionEpoch.current !== epoch) return
+      if (!isCurrent()) return null
       setExportHistory(result)
-      setExportHistoryState({ loading: false, error: '', actionId: '' })
+      setExportHistoryState((current) => ({ ...current, loading: false, refreshError: '' }))
+      return result
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
-        setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+      if (isCurrent()) {
+        setExportHistoryState((current) => ({
+          ...current,
+          loading: false,
+          refreshError: error.message,
+        }))
       }
+      return null
     }
   }
 
   async function downloadExportRecord(manifest) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).exportDownload) {
-      setExportHistoryState({ loading: false, error: '当前账号无导出下载权限。', actionId: '' })
+      setExportHistoryState((current) => ({ ...current, error: '当前账号无导出下载权限。' }))
       return
     }
-    const epoch = sessionEpoch.current
-    setExportHistoryState({ loading: false, error: '', actionId: manifest.export_id })
+    const action = beginExportHistoryAction(manifest.export_id)
     try {
       const result = await datasetsApi.downloadExport(manifest.export_id)
-      if (sessionEpoch.current !== epoch) return
+      // A newer row action owns the shared busy/error state, but a completed
+      // download for this session should still be delivered to the user.
+      if (action.epoch !== sessionEpoch.current) return
       const url = URL.createObjectURL(result.blob)
       const anchor = document.createElement('a')
       anchor.href = url
@@ -3301,23 +3364,21 @@ function AppContent({ sessionEpoch }) {
       anchor.click()
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setExportHistoryState({ loading: false, error: '', actionId: '' })
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
-        setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+      if (isCurrentExportHistoryAction(action)) {
+        setExportHistoryState((current) => ({ ...current, error: error.message }))
       }
+    } finally {
+      settleExportHistoryAction(action)
     }
   }
 
   function openExportRevoke(manifest) {
     // A reopened dialog supersedes any previous revoke operation so its late
-    // settlement cannot close this dialog or reset its saving flag.
-    const supersededRevoke = Boolean(exportRevokeOperation.current.active)
+    // settlement cannot close this dialog or reset its saving flag. Shared row
+    // action state is left to its own token: it may belong to a newer download.
     invalidateDialogOperation(exportRevokeOperation.current)
     setExportRevokeSaving(false)
-    if (supersededRevoke) {
-      setExportHistoryState((current) => (current.actionId ? { ...current, actionId: '' } : current))
-    }
     setExportRevokeTarget(manifest)
     setExportRevokeReason('')
   }
@@ -3328,7 +3389,7 @@ function AppContent({ sessionEpoch }) {
     const reason = exportRevokeReason.trim()
     if (!target || !reason) return
     if (!getWorkspaceCapabilities(identity?.roles ?? []).exportRevoke) {
-      setExportHistoryState({ loading: false, error: '当前账号无撤销导出权限。', actionId: '' })
+      setExportHistoryState((current) => ({ ...current, error: '当前账号无撤销导出权限。' }))
       return
     }
     const epoch = sessionEpoch.current
@@ -3339,24 +3400,26 @@ function AppContent({ sessionEpoch }) {
       operation,
       epoch,
     )
+    const action = beginExportHistoryAction(target.export_id)
     setExportRevokeSaving(true)
-    setExportHistoryState({ loading: false, error: '', actionId: target.export_id })
+    let revoked = false
     try {
       await datasetsApi.revokeExport(target.export_id, reason)
       if (!isCurrentRevoke()) return
       setExportRevokeTarget(null)
       setExportRevokeReason('')
-      await reloadExportHistory()
+      revoked = true
     } catch (error) {
       if (isCurrentRevoke()) {
-        setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+        setExportHistoryState((current) => ({ ...current, error: error.message }))
       }
     } finally {
       if (settleDialogOperation(exportRevokeOperation.current, operation, epoch)) {
         setExportRevokeSaving(false)
-        setExportHistoryState((current) => ({ ...current, actionId: '' }))
       }
+      settleExportHistoryAction(action)
     }
+    if (revoked) await reloadExportHistory()
   }
 
   async function login(event) {
@@ -3487,6 +3550,9 @@ function AppContent({ sessionEpoch }) {
     sessionEpoch.current += 1
     invalidateDialogOperation(scenarioSaveOperation.current)
     invalidateDialogOperation(exportRevokeOperation.current)
+    invalidateRequest(scenarioListRequest.current)
+    invalidateRequest(exportHistoryRequest.current)
+    invalidateRequest(exportHistoryAction.current)
     authVerificationRequest.current += 1
     extractionProfileRequest.current += 1
     extractionProfileSaveRequest.current += 1
@@ -3515,7 +3581,7 @@ function AppContent({ sessionEpoch }) {
     setToast(null)
     setOverviewStats({ loading: false, error: '', pendingReviewCount: null })
     setScenarios([])
-    setScenarioSearch('')
+    updateScenarioSearch('')
     setScenarioState({ loading: false, error: '' })
     setScenarioDialog(null)
     setScenarioSaving(false)
@@ -3618,7 +3684,7 @@ function AppContent({ sessionEpoch }) {
     setExportPreview(null)
     setExportPreviewState({ loading: false, error: '' })
     setExportHistory([])
-    setExportHistoryState({ loading: false, error: '', actionId: '' })
+    setExportHistoryState({ loading: false, error: '', refreshError: '', actionId: '' })
     setSelectedExportManifest(null)
     setExportRevokeTarget(null)
     setExportRevokeReason('')
@@ -3744,7 +3810,7 @@ function AppContent({ sessionEpoch }) {
         <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
         <section className="panel page-panel">
           <div className="toolbar">
-            <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => setScenarioSearch(event.target.value)} /></div>
+            <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => updateScenarioSearch(event.target.value)} /></div>
             <Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadScenarios}>刷新</Button>
           </div>
           {scenarioState.error && <Callout variant="danger" title="读取场景失败" description={scenarioState.error} />}
@@ -4499,11 +4565,12 @@ function AppContent({ sessionEpoch }) {
         </form>}
       </section>
       <section className="panel page-panel">
-        <div className="panel-heading"><div><h2>导出历史</h2><p>已保存的清单及可用下载</p></div><Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={reloadExportHistory} disabled={exportHistoryState.loading}>刷新</Button></div>
+        <div className="panel-heading"><div><h2>导出历史</h2><p>已保存的清单及可用下载</p></div><Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={() => reloadExportHistory()} disabled={exportHistoryState.loading}>刷新</Button></div>
         {exportHistoryState.error && <Callout variant="danger" title="导出记录操作失败" description={exportHistoryState.error} />}
+        {exportHistoryState.refreshError && <Callout variant="danger" title="导出历史刷新失败" description={exportHistoryState.refreshError} />}
         <DataTable headers={['导出 ID', '格式 / Schema', '样本', '创建时间', '有效期', '文件 SHA-256', '操作']}>
           {exportHistoryState.loading && exportHistory.length === 0 && <EmptyRow colSpan={7}>正在读取导出清单…</EmptyRow>}
-          {!exportHistoryState.loading && !exportHistoryState.error && exportHistory.length === 0 && <EmptyRow colSpan={7}>当前授权范围内没有导出记录。</EmptyRow>}
+          {!exportHistoryState.loading && !exportHistoryState.error && !exportHistoryState.refreshError && exportHistory.length === 0 && <EmptyRow colSpan={7}>当前授权范围内没有导出记录。</EmptyRow>}
           {exportHistory.map((manifest) => {
             const expired = new Date(manifest.expires_at).getTime() <= Date.now()
             const revoked = Boolean(manifest.revoked_at)

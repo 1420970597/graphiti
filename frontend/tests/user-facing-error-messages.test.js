@@ -701,7 +701,7 @@ test('business error paths use localized helpers while preserving session, toast
   const previewBody = sourceBetween(
     mainSource,
     'async function previewDatasetExport()',
-    'async function reloadExportHistory()',
+    'async function reloadExportHistory(',
   )
   assert.ok(previewBody.includes('formatExportPreparationFailure(error)'))
   assert.ok(previewBody.includes("formatExportFailure(error, 'preview')"))
