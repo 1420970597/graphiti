@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
 from business_core.datasets import (
+    DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
@@ -41,9 +42,11 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.export_limits import (
+    EXPORT_HYDRATION_BATCH_BYTES,
     EXPORT_SELECTION_BATCH_SIZE,
     MAX_EXPORT_ARTIFACT_BYTES,
     MAX_EXPORT_SAMPLES,
+    MAX_EXPORT_SELECTION_BYTES,
 )
 from graph_service.business.exports import (
     DatasetExportManifest,
@@ -60,6 +63,7 @@ from graph_service.business.generation import (
     STAGE_SOURCES_VERSION,
     BoundedGenerationRequest,
     DatasetSampleConflictError,
+    DatasetSamplePayloadTooLarge,
     DatasetSampleRepository,
     ExportRequest,
     GenerationModelParameters,
@@ -292,12 +296,16 @@ async def _matching_export_samples(
     graphiti: ZepGraphitiDep,
     max_samples: int | None = None,
 ) -> tuple[list[DatasetSample], bool]:
-    """Select authorized approved samples in bounded pages.
+    """Select authorized approved samples in bounded hydration batches.
 
     Returns the visible samples, at most ``max_samples`` of them, and whether
-    more matching samples were left out. A filterless request pages through the
-    sample table with ``EXPORT_SELECTION_BATCH_SIZE`` rows per query, so memory
-    stays bounded no matter how many approved samples exist.
+    more matching samples were left out. Selection walks one stable ordered
+    keyset of the sample table instead of OFFSET across fresh SELECTs, so
+    approvals that change between pages can neither skip nor duplicate the
+    remaining survivors. Stored payloads are hydrated one at a time from a
+    byte-bounded buffer, and the selected working set is capped by
+    ``MAX_EXPORT_SELECTION_BYTES`` so the 1,000-row bound is not the only
+    limit on memory.
     """
 
     if max_samples is not None and max_samples < 1:
@@ -345,10 +353,10 @@ async def _matching_export_samples(
         )
 
     selected: list[DatasetSample] = []
-    offset = 0
+    selected_bytes = 0
     truncated = False
-    while True:
-        batch = repository.list(
+    try:
+        for sample, payload_bytes in repository.iter_list(
             task_id=request.task_id,
             status=DatasetStatus.APPROVED,
             sample_ids=request.sample_ids or None,
@@ -365,21 +373,29 @@ async def _matching_export_samples(
             filter_document_sources=filter_document_sources,
             require_graph_scope=True,
             require_evidence=True,
-            limit=EXPORT_SELECTION_BATCH_SIZE,
-            offset=offset,
-        )
-        if not batch:
-            break
-        offset += len(batch)
-        for sample in batch:
+            batch_rows=EXPORT_SELECTION_BATCH_SIZE,
+            batch_bytes=EXPORT_HYDRATION_BATCH_BYTES,
+        ):
             if not matches_post_filters(sample):
                 continue
             if max_samples is not None and len(selected) >= max_samples:
                 truncated = True
                 break
+            selected_bytes += payload_bytes
+            if selected_bytes > MAX_EXPORT_SELECTION_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        'matching approved samples exceed the export working set; '
+                        'narrow the export filters'
+                    ),
+                )
             selected.append(sample)
-        if truncated or len(batch) < EXPORT_SELECTION_BATCH_SIZE:
-            break
+    except DatasetSamplePayloadTooLarge as error:
+        raise HTTPException(
+            status_code=413,
+            detail='stored dataset samples exceed the export working set; contact an administrator',
+        ) from error
     return selected, truncated
 
 
@@ -846,7 +862,9 @@ def _ensure_unique_training_content(samples: list[DatasetSample], request: Expor
         raise DatasetValidationError(duplicate_training_content_message(duplicates))
 
 
-def _serialize_export_samples(samples: list[DatasetSample], request: ExportRequest) -> bytes:
+def _serialize_export_samples(
+    samples: list[DatasetSample], request: ExportRequest, *, max_bytes: int | None = None
+) -> bytes:
     if request.format == 'alpaca':
         content: str | bytes = SftAlpacaExporter.to_jsonl(
             samples, include_think=request.include_think
@@ -854,7 +872,9 @@ def _serialize_export_samples(samples: list[DatasetSample], request: ExportReque
     elif request.format == 'sharegpt':
         content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
     elif request.format == 'grpo':
-        content = GrpoExporter.to_parquet_bytes(samples, include_think=request.include_think)
+        content = GrpoExporter.to_parquet_bytes(
+            samples, include_think=request.include_think, max_bytes=max_bytes
+        )
     elif request.format == 'llamafactory_sft':
         content = LlamaFactorySftExporter.to_zip_bytes(samples, include_think=request.include_think)
     elif request.format == 'llamafactory_dpo':
@@ -874,9 +894,11 @@ def _serialize_export_samples_bounded(
 
     JSONL formats are written one record at a time into a single buffer capped
     at ``max_bytes``, so an oversized export fails before the whole artifact
-    exists. Parquet and ZIP formats reuse their established writers, whose
-    member budgets already bound the package, and the finished artifact is
-    checked against ``max_bytes`` before it can be retained or returned.
+    exists. GRPO rows are measured against their rendered-content budget and
+    its Parquet sink is capped at ``max_bytes`` while writing. LLaMA-Factory ZIP
+    formats reuse their established writers, whose member budgets already
+    bound the package, and every finished artifact is checked against
+    ``max_bytes`` before it can be retained or returned.
     """
 
     limit = MAX_EXPORT_ARTIFACT_BYTES if max_bytes is None else max_bytes
@@ -897,7 +919,10 @@ def _serialize_export_samples_bounded(
                 buffer += b'\n'
             buffer += encoded
         return bytes(buffer)
-    content = _serialize_export_samples(samples, request)
+    try:
+        content = _serialize_export_samples(samples, request, max_bytes=limit)
+    except DatasetBudgetExceeded as error:
+        raise ExportArtifactTooLarge(str(error)) from error
     if len(content) > limit:
         raise ExportArtifactTooLarge(f'export artifact exceeds the allowed size of {limit} bytes')
     return content

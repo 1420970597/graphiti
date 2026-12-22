@@ -16,10 +16,12 @@ from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
+from pydantic import ValidationError
 
 import business_core.datasets as datasets_module
 from business_core.datasets import (
     CandidateCompletion,
+    DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
@@ -4875,3 +4877,80 @@ def test_llamafactory_exporters_enforce_matching_archive_bounds(monkeypatch) -> 
             match='^LLaMA-Factory DPO ZIP package exceeds the allowed input size$',
         ):
             LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+
+
+def test_dataset_sample_contract_bounds_text_completions_evidence_and_provenance() -> None:
+    _sample()
+    _grpo_sample()
+    assert DatasetSample.model_validate_json(_sample().model_dump_json()) == _sample()
+
+    with pytest.raises(ValidationError, match='question'):
+        _sample(question='q' * (datasets_module.MAX_SAMPLE_TEXT_CHARS + 1))
+    with pytest.raises(ValidationError, match='completions'):
+        _grpo_sample(
+            completions=[
+                _grpo_sample().completions[0]
+                for _ in range(datasets_module.MAX_SAMPLE_COMPLETION_COUNT + 1)
+            ]
+        )
+    with pytest.raises(ValidationError, match='answer'):
+        CandidateCompletion(
+            completion_id='completion-long',
+            answer='a' * (datasets_module.MAX_SAMPLE_COMPLETION_TEXT_CHARS + 1),
+            reward=_grpo_sample().completions[0].reward,
+        )
+    evidence = _sample().evidence[0]
+    with pytest.raises(ValidationError, match='evidence'):
+        _sample(evidence=[evidence] * (datasets_module.MAX_SAMPLE_EVIDENCE_COUNT + 1))
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=1)
+    with pytest.raises(ValidationError, match='evidence reference'):
+        _sample(
+            evidence=[evidence.model_copy(update={'source_locators': tuple([locator] * 2_000)})]
+        )
+    with pytest.raises(ValidationError, match='metadata'):
+        _sample(metadata={'blob': 'm' * (datasets_module.MAX_SAMPLE_METADATA_BYTES + 1)})
+    oversized_provenance = _with_provenance_parameters(
+        _sample(), {'blob': 'p' * (datasets_module.MAX_SAMPLE_PROVENANCE_BYTES + 1)}
+    ).provenance
+    with pytest.raises(ValidationError, match='provenance'):
+        GenerationProvenance.model_validate(oversized_provenance.model_dump())
+
+
+def test_grpo_writer_bounds_rendered_rows_and_output_bytes(monkeypatch) -> None:
+    pytest.importorskip('pyarrow')
+    sample = _grpo_sample()
+    row_bytes = len(
+        json.dumps(GrpoExporter.to_rows([sample])[0], ensure_ascii=False).encode('utf-8')
+    )
+
+    assert len(GrpoExporter.to_rows([sample], max_rendered_bytes=row_bytes)) == 1
+    with pytest.raises(DatasetBudgetExceeded, match='rendered content'):
+        GrpoExporter.to_rows([sample], max_rendered_bytes=row_bytes - 1)
+    with pytest.raises(DatasetBudgetExceeded, match='artifact size'):
+        GrpoExporter.to_parquet_bytes([sample], max_bytes=1)
+    with pytest.raises(ValueError, match='max_rendered_bytes must be positive'):
+        GrpoExporter.to_rows([sample], max_rendered_bytes=0)
+    with pytest.raises(ValueError, match='max_bytes must be positive'):
+        GrpoExporter.to_parquet_bytes([sample], max_bytes=0)
+
+    monkeypatch.setattr(datasets_module, 'GRPO_MAX_RENDERED_BYTES', 1)
+    with pytest.raises(DatasetBudgetExceeded, match='rendered content'):
+        GrpoExporter.to_rows([sample])
+
+
+def test_grpo_bounded_writer_preserves_established_bytes_and_is_deterministic() -> None:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    sample = _grpo_sample()
+
+    established_sink = pa.BufferOutputStream()
+    parquet.write_table(
+        pa.Table.from_pylist(GrpoExporter.to_rows([sample]), schema=GrpoExporter.arrow_schema(pa)),
+        established_sink,
+    )
+    established = established_sink.getvalue().to_pybytes()
+
+    first = GrpoExporter.to_parquet_bytes([sample])
+    second = GrpoExporter.to_parquet_bytes([sample])
+    assert first == established
+    assert second == first

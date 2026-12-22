@@ -15,9 +15,11 @@ from uuid import UUID, uuid4
 
 import httpx
 from business_core.datasets import (
+    MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     CandidateCompletion,
     DatasetSample,
     DatasetStatus,
+    DatasetValidationError,
     GenerationProvenance,
     GenerationStageProvenance,
     RewardScore,
@@ -31,6 +33,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -262,6 +265,10 @@ class GenerationModelParameters(BaseModel):
 
 class DatasetSampleConflictError(ValueError):
     """Raised when a sample changed while a scoring or review action was in flight."""
+
+
+class DatasetSamplePayloadTooLarge(ValueError):
+    """Raised when a stored sample payload exceeds the supported resource bounds."""
 
 
 class GenerationRequest(BaseModel):
@@ -869,6 +876,15 @@ class DatasetSampleRepository:
                             )
             if before_persist is not None:
                 before_persist()
+            serialized_samples: list[tuple[DatasetSample, str]] = []
+            for sample in samples:
+                payload = sample.model_dump_json()
+                if len(payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                    raise DatasetValidationError(
+                        'dataset sample exceeds the allowed stored payload size of '
+                        f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                    )
+                serialized_samples.append((sample, payload))
             self.connection.executemany(
                 'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
                 [
@@ -876,11 +892,11 @@ class DatasetSampleRepository:
                         sample.sample_id,
                         sample.task_id,
                         sample.status.value,
-                        sample.model_dump_json(),
+                        payload,
                         now,
                         now,
                     )
-                    for sample in samples
+                    for sample, payload in serialized_samples
                 ],
             )
             if result_payload is not None:
@@ -918,7 +934,7 @@ class DatasetSampleRepository:
         ).fetchall()
         return [row['sample_id'] for row in rows]
 
-    def list(
+    def _list_statement(
         self,
         *,
         task_id: str | None = None,
@@ -934,22 +950,7 @@ class DatasetSampleRepository:
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
-        limit: int | None = None,
-        offset: int = 0,
-    ) -> list[DatasetSample]:
-        if limit is not None and limit < 1:
-            raise ValueError('limit must be positive')
-        if offset < 0:
-            raise ValueError('offset must be non-negative')
-        if sample_ids is not None and not sample_ids:
-            return []
-        if coverage_units is not None and not coverage_units:
-            return []
-        if graph_scopes is not None and not graph_scopes:
-            return []
-        if allowed_graph_scopes is not None and not allowed_graph_scopes:
-            return []
-
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         values: list[Any] = []
         if task_id is not None:
@@ -1072,6 +1073,55 @@ class DatasetSampleRepository:
             )
             values.extend(json_values)
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+        return where, values
+
+    def list(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DatasetSample]:
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        if sample_ids is not None and not sample_ids:
+            return []
+        if coverage_units is not None and not coverage_units:
+            return []
+        if graph_scopes is not None and not graph_scopes:
+            return []
+        if allowed_graph_scopes is not None and not allowed_graph_scopes:
+            return []
+
+        where, values = self._list_statement(
+            task_id=task_id,
+            status=status,
+            sample_ids=sample_ids,
+            scenario_id=scenario_id,
+            scenario_version=scenario_version,
+            coverage_units=coverage_units,
+            graph_scopes=graph_scopes,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+        )
         query = (
             f'SELECT payload FROM dataset_samples AS sample_record{where} '
             'ORDER BY created_at, sample_id'
@@ -1085,6 +1135,113 @@ class DatasetSampleRepository:
         rows = self.connection.execute(query, values).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 
+    def iter_list(
+        self,
+        *,
+        batch_rows: int,
+        batch_bytes: int,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+    ) -> Iterator[tuple[DatasetSample, int]]:
+        """Yield matching samples in stable order without OFFSET or aggregate copies.
+
+        Rows are read through one ordered keyset ``(created_at, sample_id)``.
+        Both columns are immutable for a sample, so approvals that change
+        between pages can neither skip nor duplicate the remaining survivors,
+        unlike OFFSET over fresh SELECTs. Each statement is buffered up to
+        ``batch_rows`` rows and ``batch_bytes`` stored payload bytes and is
+        closed before the caller processes the buffer, so no read transaction
+        spans post-filtering and the hydrated working set stays bounded.
+        Yields ``(sample, stored payload bytes)``.
+        """
+
+        if batch_rows < 1:
+            raise ValueError('batch_rows must be positive')
+        if batch_bytes < 1:
+            raise ValueError('batch_bytes must be positive')
+        if sample_ids is not None and not sample_ids:
+            return
+        if coverage_units is not None and not coverage_units:
+            return
+        if graph_scopes is not None and not graph_scopes:
+            return
+        if allowed_graph_scopes is not None and not allowed_graph_scopes:
+            return
+
+        last_created_at: str | None = None
+        last_sample_id: str | None = None
+        buffered: list[tuple[str, int]] = []
+        buffered_bytes = 0
+        exhausted = False
+        while not exhausted:
+            where, values = self._list_statement(
+                task_id=task_id,
+                status=status,
+                sample_ids=sample_ids,
+                scenario_id=scenario_id,
+                scenario_version=scenario_version,
+                coverage_units=coverage_units,
+                graph_scopes=graph_scopes,
+                allowed_graph_scopes=allowed_graph_scopes,
+                allowed_corpus_ids=allowed_corpus_ids,
+                filter_document_sources=filter_document_sources,
+                require_graph_scope=require_graph_scope,
+                require_evidence=require_evidence,
+                require_document_group_match=require_document_group_match,
+            )
+            parameters: list[Any] = list(values)
+            if last_created_at is not None and last_sample_id is not None:
+                keyset = '(created_at > ? OR (created_at = ? AND sample_id > ?))'
+                where = f'{where} AND {keyset}' if where else f' WHERE {keyset}'
+                parameters.extend((last_created_at, last_created_at, last_sample_id))
+            cursor = self.connection.execute(
+                'SELECT created_at, sample_id, payload, '
+                'LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                f'FROM dataset_samples AS sample_record{where} '
+                'ORDER BY created_at, sample_id',
+                parameters,
+            )
+            try:
+                while len(buffered) < batch_rows and buffered_bytes < batch_bytes:
+                    row = cursor.fetchone()
+                    if row is None:
+                        exhausted = True
+                        break
+                    payload_bytes = int(row['payload_bytes'])
+                    if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                        raise DatasetSamplePayloadTooLarge(
+                            'stored dataset sample exceeds the supported payload size of '
+                            f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                        )
+                    last_created_at = row['created_at']
+                    last_sample_id = row['sample_id']
+                    buffered.append((row['payload'], payload_bytes))
+                    buffered_bytes += payload_bytes
+            finally:
+                cursor.close()
+            for payload, payload_bytes in buffered:
+                try:
+                    sample = DatasetSample.model_validate_json(payload)
+                except ValidationError as error:
+                    raise DatasetSamplePayloadTooLarge(
+                        'stored dataset sample is invalid or exceeds the supported '
+                        'resource bounds'
+                    ) from error
+                yield sample, payload_bytes
+            buffered = []
+            buffered_bytes = 0
+
     def update_review(
         self,
         sample: DatasetSample,
@@ -1094,9 +1251,15 @@ class DatasetSampleRepository:
         commit: bool = True,
     ) -> DatasetSample:
         conditions = ['sample_id = ?']
+        payload = sample.model_dump_json()
+        if len(payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+            raise DatasetValidationError(
+                'dataset sample exceeds the allowed stored payload size of '
+                f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+            )
         values: list[str] = [
             sample.status.value,
-            sample.model_dump_json(),
+            payload,
             utc_now().isoformat(),
             sample.sample_id,
         ]

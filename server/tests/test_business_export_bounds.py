@@ -6,7 +6,12 @@ from threading import Barrier
 from typing import Any
 
 import pytest
-from business_core.datasets import SftAlpacaExporter
+from business_core.datasets import (
+    MAX_SAMPLE_TEXT_CHARS,
+    DatasetStatus,
+    DatasetValidationError,
+    SftAlpacaExporter,
+)
 from fastapi import HTTPException
 from test_business_export_integrity import (
     export_request,
@@ -25,7 +30,7 @@ from graph_service.business.exports import (
     DatasetExportRepository,
     new_export_manifest,
 )
-from graph_service.business.generation import ExportRequest
+from graph_service.business.generation import DatasetSampleRepository, ExportRequest
 from graph_service.business.generation_router import (
     ExportArtifactTooLarge,
     _serialize_export_samples_bounded,
@@ -313,3 +318,145 @@ async def test_export_quota_maps_to_429(export_state, monkeypatch):
 
     assert error.value.status_code == 429
     assert 'quota exceeded' in str(error.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_preview_container_estimate_stays_advisory_when_over_limit(export_state, monkeypatch):
+    persist_distinct_sample(export_state, 0)
+    request = ExportRequest(format='llamafactory_sft', task_id=str(export_state.task.task_id))
+    monkeypatch.setattr('graph_service.business.generation_router.MAX_EXPORT_ARTIFACT_BYTES', 1)
+
+    result = await preview(export_state, request)
+
+    assert result.artifact_estimate_kind == 'container_approximation'
+    assert result.artifact_estimate_exceeds_limit is True
+    assert result.estimated_artifact_bytes == 1
+    assert any('estimated artifact exceeds' in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_export_selection_pages_stable_across_tiny_batches(export_state, monkeypatch):
+    for index in range(5):
+        persist_distinct_sample(export_state, index)
+    monkeypatch.setattr('graph_service.business.generation_router.EXPORT_SELECTION_BATCH_SIZE', 2)
+    monkeypatch.setattr('graph_service.business.generation_router.EXPORT_HYDRATION_BATCH_BYTES', 1)
+
+    result = await preview(export_state, ExportRequest(format='alpaca'))
+
+    assert result.matching_approved_sample_count == 5
+    assert result.selection_truncated is False
+    assert result.eligible_sample_count == 5
+
+
+def test_export_selection_keyset_is_stable_when_approvals_change(tmp_path, export_state):
+    database_path = str(tmp_path / 'samples.db')
+    repositories = [BusinessRepository(database_path), BusinessRepository(database_path)]
+    for repository in repositories:
+        repository._connection.execute('PRAGMA journal_mode=WAL')
+    reader = DatasetSampleRepository(repositories[0])
+    writer = DatasetSampleRepository(repositories[1])
+    samples = [
+        approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot).model_copy(
+            update={
+                'sample_id': f'sample-{index}',
+                'question': f'模拟问题 {index}？',
+                'answer': f'模拟答案 {index}。',
+            }
+        )
+        for index in range(6)
+    ]
+    reader.create_many(samples)
+
+    iterator = reader.iter_list(
+        status=DatasetStatus.APPROVED, batch_rows=2, batch_bytes=1024 * 1024
+    )
+    seen = [next(iterator)[0].sample_id for _ in range(2)]
+
+    writer.update_review(
+        samples[0].model_copy(update={'status': DatasetStatus.REJECTED}),
+        expected_status=DatasetStatus.APPROVED,
+    )
+    writer.update_review(
+        samples[3].model_copy(update={'status': DatasetStatus.REJECTED}),
+        expected_status=DatasetStatus.APPROVED,
+    )
+    reader.create_many([samples[0].model_copy(update={'sample_id': 'sample-new'})])
+
+    seen.extend(sample.sample_id for sample, _ in iterator)
+    assert seen == ['sample-0', 'sample-1', 'sample-2', 'sample-4', 'sample-5', 'sample-new']
+    assert len(seen) == len(set(seen))
+    for repository in repositories:
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_export_selection_bounds_payload_and_working_set(export_state, monkeypatch):
+    sample = persist_distinct_sample(export_state, 0)
+    request = export_request(export_state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr('graph_service.business.generation.MAX_STORED_SAMPLE_PAYLOAD_BYTES', 1)
+        with pytest.raises(HTTPException) as error:
+            await preview(export_state, request)
+    assert error.value.status_code == 413
+    assert 'working set' in str(error.value.detail)
+    assert sample.sample_id not in str(error.value.detail)
+
+    with monkeypatch.context() as patch:
+        patch.setattr('graph_service.business.generation_router.MAX_EXPORT_SELECTION_BYTES', 1)
+        with pytest.raises(HTTPException) as error:
+            await preview(export_state, request)
+    assert error.value.status_code == 413
+    assert 'narrow the export filters' in str(error.value.detail)
+    assert sample.sample_id not in str(error.value.detail)
+
+    legacy_oversized = sample.model_copy(
+        update={
+            'sample_id': 'sample-legacy-oversized',
+            'question': 'q' * (MAX_SAMPLE_TEXT_CHARS + 1),
+        }
+    )
+    export_state.samples.create_many([legacy_oversized])
+    with pytest.raises(HTTPException) as error:
+        await preview(export_state, request)
+    assert error.value.status_code == 413
+    assert 'working set' in str(error.value.detail)
+    assert legacy_oversized.sample_id not in str(error.value.detail)
+
+
+def test_sample_repository_rejects_oversized_stored_payload(export_state, monkeypatch):
+    sample = persist_distinct_sample(export_state, 0)
+    monkeypatch.setattr('graph_service.business.generation.MAX_STORED_SAMPLE_PAYLOAD_BYTES', 1)
+
+    with pytest.raises(DatasetValidationError, match='stored payload size'):
+        export_state.samples.create_many([sample.model_copy(update={'sample_id': 'sample-second'})])
+
+
+@pytest.mark.asyncio
+async def test_grpo_export_is_bounded_before_materialization(export_state, monkeypatch):
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='grpo', task_id=str(export_state.task.task_id))
+
+    with monkeypatch.context() as patch:
+        patch.setattr('business_core.datasets.GRPO_MAX_RENDERED_BYTES', 1)
+        with pytest.raises(HTTPException) as error:
+            await formal_export(export_state, request)
+    assert error.value.status_code == 413
+    assert 'working set' in str(error.value.detail)
+    assert export_state.exports.list() == []
+
+    with monkeypatch.context() as patch:
+        patch.setattr('graph_service.business.generation_router.MAX_EXPORT_ARTIFACT_BYTES', 1)
+        with pytest.raises(HTTPException) as error:
+            await formal_export(export_state, request)
+    assert error.value.status_code == 413
+    assert export_state.exports.list() == []
+
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    assert response.body[:4] == b'PAR1'
+    assert len(export_state.exports.list()) == 1
