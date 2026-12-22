@@ -90,6 +90,12 @@ class _HeadingOutline:
     def section_path(self) -> tuple[str, ...]:
         return tuple(title for _, title in self._entries)
 
+    def snapshot(self) -> tuple[tuple[int, str], ...]:
+        return tuple(self._entries)
+
+    def restore(self, snapshot: tuple[tuple[int, str], ...]) -> None:
+        self._entries = list(snapshot)
+
 
 class ParsedTextDocument(BaseModel):
     """Parsed non-PDF content with block-based provenance locations.
@@ -834,27 +840,292 @@ def _parse_plain_text(text: str, *, document_id: str) -> list[DocumentSourceBloc
     return _blocks_from_paragraphs(text, document_id=document_id, source_format='txt')
 
 
+_MARKDOWN_BLOCKQUOTE_PREFIX = re.compile(r'^[ \t]{0,3}>[ \t]?')
+_MARKDOWN_SETEXT_UNDERLINE = re.compile(r'^[ \t]{0,3}(=+|-+)[ \t]*$')
+_MARKDOWN_ATX_HEADING = re.compile(r'^[ \t]{0,3}(#{1,6})(?:[ \t]+(.*))?$')
+_MARKDOWN_ATX_CLOSING = re.compile(r'[ \t]+#+$')
+_MARKDOWN_LIST_ITEM = re.compile(r'^[ \t]*(?:[-*+][ \t]+|\d+[.)][ \t]+)')
+_MARKDOWN_THEMATIC_BREAK = re.compile(
+    r'^[ \t]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$'
+)
+
+
+def _is_markdown_fence_closer(line: str, marker: str) -> bool:
+    stripped = line.lstrip(' \t')
+    fence_end = 0
+    while fence_end < len(stripped) and stripped[fence_end] == marker[0]:
+        fence_end += 1
+    return fence_end >= len(marker) and not stripped[fence_end:].strip(' \t')
+
+
+def _markdown_indentation_width(text: str) -> int:
+    width = 0
+    for char in text:
+        if char == '\t':
+            width += 4 - (width % 4)
+        elif char == ' ':
+            width += 1
+    return width
+
+
+def _strip_markdown_blockquote_prefix(line: str) -> tuple[str, bool]:
+    stripped = line
+    found = False
+    while True:
+        match = _MARKDOWN_BLOCKQUOTE_PREFIX.match(stripped)
+        if match is None:
+            break
+        found = True
+        stripped = stripped[match.end() :]
+    return stripped, found
+
+
+# Unfinished markup can otherwise make every lookahead rescan a long suffix.
+# Bound their combined character work per inline block to a small multiple of
+# the block length; when exhausted, remaining inline markup stays literal.
+_MARKDOWN_INLINE_SCAN_FACTOR = 8
+_MARKDOWN_INLINE_MIN_SCAN_BUDGET = 64
+
+
+class _MarkdownInlineScanBudget:
+    """Track a bounded lookahead-character budget for one inline block."""
+
+    __slots__ = ('remaining',)
+
+    def __init__(self, text_length: int) -> None:
+        self.remaining = max(
+            _MARKDOWN_INLINE_MIN_SCAN_BUDGET,
+            _MARKDOWN_INLINE_SCAN_FACTOR * text_length,
+        )
+
+    def spend(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining <= 0
+
+
+def _markdown_html_tag_end(
+    text: str,
+    start: int,
+    budget: _MarkdownInlineScanBudget,
+) -> int | None:
+    if start + 1 >= len(text):
+        return None
+    next_char = text[start + 1]
+    if not (next_char.isalpha() or next_char in '/!?'):
+        return None
+    quote: str | None = None
+    for index in range(start + 1, len(text)):
+        if not budget.spend():
+            return None
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in {'"', "'"}:
+            quote = char
+        elif char == '>':
+            return index
+        elif char == '<':
+            return None
+    return None
+
+
+def _markdown_link_destination_end(
+    text: str,
+    close_bracket: int,
+    budget: _MarkdownInlineScanBudget,
+) -> int | None:
+    if close_bracket + 1 >= len(text) or text[close_bracket + 1] != '(':
+        return None
+    cursor = close_bracket + 2
+    while cursor < len(text) and text[cursor] in ' \t\r\n':
+        if not budget.spend():
+            return None
+        cursor += 1
+    if cursor < len(text) and text[cursor] == '<':
+        if not budget.spend():
+            return None
+        cursor += 1
+        while cursor < len(text) and text[cursor] != '>':
+            if not budget.spend():
+                return None
+            if text[cursor] == '\\' and cursor + 1 < len(text):
+                cursor += 2
+                continue
+            if text[cursor] in '\r\n':
+                return None
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != '>':
+            return None
+        cursor += 1
+    else:
+        parentheses = 0
+        while cursor < len(text):
+            if not budget.spend():
+                return None
+            char = text[cursor]
+            if char == '\\' and cursor + 1 < len(text):
+                cursor += 2
+                continue
+            if char == '(':
+                parentheses += 1
+            elif char == ')':
+                if parentheses == 0:
+                    break
+                parentheses -= 1
+            elif char in ' \t\r\n':
+                break
+            cursor += 1
+        if parentheses != 0:
+            return None
+    while cursor < len(text) and text[cursor] in ' \t\r\n':
+        if not budget.spend():
+            return None
+        cursor += 1
+    if cursor < len(text) and text[cursor] in {'"', "'", '('}:
+        if not budget.spend():
+            return None
+        opening = text[cursor]
+        closing_quote = ')' if opening == '(' else opening
+        cursor += 1
+        while cursor < len(text):
+            if not budget.spend():
+                return None
+            char = text[cursor]
+            if char == '\\' and cursor + 1 < len(text):
+                cursor += 2
+                continue
+            if char == closing_quote:
+                cursor += 1
+                break
+            cursor += 1
+        else:
+            return None
+        while cursor < len(text) and text[cursor] in ' \t\r\n':
+            if not budget.spend():
+                return None
+            cursor += 1
+    if cursor >= len(text) or text[cursor] != ')':
+        return None
+    return cursor + 1
+
+
+def _markdown_code_span_closers(text: str) -> dict[int, int]:
+    runs_by_length: dict[int, list[tuple[int, int]]] = {}
+    index = 0
+    while index < len(text):
+        if text[index] != '`':
+            index += 1
+            continue
+        run_end = index + 1
+        while run_end < len(text) and text[run_end] == '`':
+            run_end += 1
+        runs_by_length.setdefault(run_end - index, []).append((index, run_end))
+        index = run_end
+    closers: dict[int, int] = {}
+    for runs in runs_by_length.values():
+        for (start, _), (_, next_end) in zip(runs, runs[1:], strict=False):
+            closers[start] = next_end
+    return closers
+
+
+def _normalize_markdown_inline(text: str) -> str:
+    if '[' not in text or '](' not in text:
+        return text
+    budget = _MarkdownInlineScanBudget(len(text))
+    code_span_closers = _markdown_code_span_closers(text)
+    parts: list[str] = []
+    bracket_stack: list[int] = []
+    index = 0
+    length = len(text)
+    literal_start = 0
+    while index < length:
+        char = text[index]
+        if char == '\\' and index + 1 < length:
+            index += 2
+            continue
+        if char == '`':
+            run_end = index + 1
+            while run_end < length and text[run_end] == '`':
+                run_end += 1
+            closing_end = code_span_closers.get(index)
+            index = closing_end if closing_end is not None else run_end
+            continue
+        if char == '<':
+            tag_end = _markdown_html_tag_end(text, index, budget)
+            if tag_end is not None:
+                index = tag_end + 1
+                continue
+            if budget.exhausted:
+                break
+        if char == '!' and index + 1 < length and text[index + 1] == '[':
+            if literal_start < index:
+                parts.append(text[literal_start:index])
+            bracket_stack.append(len(parts))
+            parts.append('![')
+            index += 2
+            literal_start = index
+            continue
+        if char == '[':
+            if literal_start < index:
+                parts.append(text[literal_start:index])
+            bracket_stack.append(len(parts))
+            parts.append('[')
+            index += 1
+            literal_start = index
+            continue
+        if char == ']' and bracket_stack:
+            open_index = bracket_stack.pop()
+            destination_end = _markdown_link_destination_end(text, index, budget)
+            if destination_end is not None:
+                if literal_start < index:
+                    parts.append(text[literal_start:index])
+                parts[open_index] = ''
+                index = destination_end
+                literal_start = destination_end
+                continue
+            if budget.exhausted:
+                break
+        index += 1
+    if literal_start < length:
+        parts.append(text[literal_start:])
+    return ''.join(parts)
+
+
 def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]:
     """Parse Markdown with block-local normalized character offsets.
 
-    Markdown block text removes heading markers and line endings, labels table
-    cells with column headers, and drops code fences, so raw document offsets
-    cannot address the normalized block text that is later split into chunks.
-    Each block therefore records a 0-based, half-open Python ``str`` code-point
-    range into its own normalized ``text`` (``char_start=0``,
-    ``char_end=len(text)``), matching the HTML and DOCX adapters. Document order
-    and structure remain in ``sequence``, ``section_path``, ``table_index`` and
-    ``row_index``. Table headers use row index 0, data rows are numbered
-    sequentially from 1 (the delimiter row is not emitted), and escaped pipes
-    remain inside their normalized cell text.
+    Markdown block text removes heading markers, block-quote markers and line
+    endings, uses link display text and image alt text, labels table cells with
+    column headers, drops code fences, and keeps list continuation lines with
+    their list item. Raw document offsets cannot address normalized block text
+    that is later split into chunks. Each block therefore records a 0-based,
+    half-open Python ``str`` code-point range into its own normalized ``text``
+    (``char_start=0``, ``char_end=len(text)``), matching the HTML and DOCX
+    adapters. Document order and structure remain in ``sequence``,
+    ``section_path``, ``table_index`` and ``row_index``. Table headers use row
+    index 0, data rows are numbered sequentially from 1 (the delimiter row is
+    not emitted), and escaped pipes remain inside their normalized cell text.
     """
     blocks: list[DocumentSourceBlock] = []
     heading_outline = _HeadingOutline()
     paragraph_lines: list[str] = []
+    list_item_lines: list[str] = []
+    list_content_indent = 0
+    list_after_blank = False
     code_lines: list[str] = []
     code_marker: str | None = None
+    code_in_blockquote = False
     table_lines: list[str] = []
     table_index = 0
+    in_blockquote = False
+    blockquote_heading_snapshot: tuple[tuple[int, str], ...] | None = None
 
     def section_path() -> tuple[str, ...]:
         return heading_outline.section_path()
@@ -885,14 +1156,30 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     def flush_paragraph() -> None:
         if not paragraph_lines:
             return
-        emit(''.join(paragraph_lines).strip(), 'paragraph')
+        value = _normalize_markdown_inline(''.join(paragraph_lines).strip()).strip()
         paragraph_lines.clear()
+        if value:
+            emit(value, 'paragraph')
+
+    def flush_list_item() -> None:
+        nonlocal list_item_lines, list_content_indent, list_after_blank
+        if not list_item_lines:
+            return
+        value = _normalize_markdown_inline('\n'.join(list_item_lines).strip()).strip()
+        list_item_lines = []
+        list_content_indent = 0
+        list_after_blank = False
+        if value:
+            emit(value, 'list_item')
 
     def flush_table() -> None:
         nonlocal table_index
         if not table_lines:
             return
-        rows = [_markdown_cells(line) for line in table_lines]
+        rows = [
+            [_normalize_markdown_inline(cell) for cell in _markdown_cells(line)]
+            for line in table_lines
+        ]
         headers = rows[0] if rows else []
         emitted_row_index = 0
         for source_row_index, cells in enumerate(rows):
@@ -915,62 +1202,140 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
         table_index += 1
         table_lines.clear()
 
+    def transition_blockquote(quoted: bool) -> None:
+        nonlocal blockquote_heading_snapshot, in_blockquote
+        if quoted == in_blockquote:
+            return
+        flush_paragraph()
+        flush_table()
+        flush_list_item()
+        if quoted:
+            blockquote_heading_snapshot = heading_outline.snapshot()
+        else:
+            if blockquote_heading_snapshot is not None:
+                heading_outline.restore(blockquote_heading_snapshot)
+            blockquote_heading_snapshot = None
+        in_blockquote = quoted
+
     lines = text.splitlines(keepends=True)
     for line_index, line in enumerate(lines):
         clean = line.rstrip('\r\n')
-        stripped = clean.strip()
+        line_ending = line[len(clean) :]
+        quote_content, is_blockquote = _strip_markdown_blockquote_prefix(clean)
 
         if code_marker is not None:
-            if re.match(rf'^\s*{re.escape(code_marker)}', clean):
-                emit('\n'.join(code_lines), 'code_block')
-                code_lines.clear()
+            if code_in_blockquote and not is_blockquote:
+                if code_lines:
+                    emit('\n'.join(code_lines), 'code_block')
+                code_lines = []
                 code_marker = None
+                code_in_blockquote = False
+                transition_blockquote(False)
             else:
-                code_lines.append(clean)
-            continue
+                code_line = quote_content if code_in_blockquote else clean
+                if _is_markdown_fence_closer(code_line, code_marker):
+                    emit('\n'.join(code_lines), 'code_block')
+                    code_lines = []
+                    code_marker = None
+                    code_in_blockquote = False
+                else:
+                    code_lines.append(code_line)
+                continue
 
-        fence = re.match(r'^\s*(```+|~~~+)', clean)
-        if fence:
-            flush_paragraph()
-            flush_table()
-            code_marker = fence.group(1)
-            code_lines = []
-            continue
+        transition_blockquote(is_blockquote)
 
-        heading = re.match(r'^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$', clean)
-        if heading:
-            flush_paragraph()
-            flush_table()
-            level = len(heading.group(1))
-            title = heading.group(2).strip()
-            heading_outline.push(level, title)
-            emit(title, 'heading')
-            continue
+        content = quote_content if is_blockquote else clean
+        stripped = content.strip()
+        content_line = content + line_ending
 
         if not stripped:
             flush_paragraph()
             flush_table()
+            if list_item_lines:
+                list_after_blank = True
             continue
 
-        next_line = lines[line_index + 1].strip() if line_index + 1 < len(lines) else ''
+        fence = re.match(r'^\s*(```+|~~~+)', content)
+        if fence:
+            flush_paragraph()
+            flush_table()
+            flush_list_item()
+            code_marker = fence.group(1)
+            code_in_blockquote = is_blockquote
+            code_lines = []
+            continue
+
+        setext = _MARKDOWN_SETEXT_UNDERLINE.match(content)
+        if setext and paragraph_lines:
+            title = _normalize_markdown_inline(''.join(paragraph_lines).strip()).strip()
+            paragraph_lines.clear()
+            flush_list_item()
+            if title:
+                level = 1 if setext.group(1).startswith('=') else 2
+                heading_outline.push(level, title)
+                emit(title, 'heading')
+            continue
+
+        atx = _MARKDOWN_ATX_HEADING.match(content)
+        if atx is not None:
+            raw_title = (atx.group(2) or '').rstrip(' \t')
+            closing_hashes = _MARKDOWN_ATX_CLOSING.search(raw_title)
+            if closing_hashes is not None:
+                raw_title = raw_title[: closing_hashes.start()]
+            title = _normalize_markdown_inline(raw_title.strip()).strip()
+            if title:
+                flush_paragraph()
+                flush_table()
+                flush_list_item()
+                level = len(atx.group(1))
+                heading_outline.push(level, title)
+                emit(title, 'heading')
+                continue
+
+        next_raw = lines[line_index + 1].rstrip('\r\n') if line_index + 1 < len(lines) else ''
+        if is_blockquote:
+            next_quote_content, next_is_blockquote = _strip_markdown_blockquote_prefix(next_raw)
+            next_line = (next_quote_content if next_is_blockquote else next_raw).strip()
+        else:
+            next_line = next_raw.strip()
         if _is_markdown_table_row(stripped, next_line=next_line, inside_table=bool(table_lines)):
             flush_paragraph()
+            flush_list_item()
             table_lines.append(stripped)
             continue
         if table_lines:
             flush_table()
 
-        if re.match(r'^\s*(?:[-*+]\s+|\d+[.)]\s+)', clean):
+        list_match = _MARKDOWN_LIST_ITEM.match(content)
+        if list_match is not None:
             flush_paragraph()
-            emit(stripped, 'list_item')
+            flush_table()
+            flush_list_item()
+            list_item_lines = [stripped]
+            list_content_indent = _markdown_indentation_width(list_match.group(0))
+            list_after_blank = False
             continue
 
-        paragraph_lines.append(line)
+        if list_item_lines and _MARKDOWN_THEMATIC_BREAK.match(content):
+            flush_list_item()
+
+        if list_item_lines:
+            leading = content[: len(content) - len(content.lstrip(' \t'))]
+            indentation = _markdown_indentation_width(leading)
+            if list_after_blank and indentation < list_content_indent:
+                flush_list_item()
+            else:
+                list_item_lines.append(content)
+                list_after_blank = False
+                continue
+
+        paragraph_lines.append(content_line)
 
     if code_marker is not None and code_lines:
         emit('\n'.join(code_lines), 'code_block')
     flush_paragraph()
     flush_table()
+    flush_list_item()
     return blocks
 
 

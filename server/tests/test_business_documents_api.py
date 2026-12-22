@@ -917,6 +917,107 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
 
 
 @pytest.mark.asyncio
+async def test_markdown_upload_applies_fidelity_rules_and_preserves_source_bytes(
+    client, document_store
+):
+    source = (
+        b'Fleet Overview\n'
+        b'==============\n\n'
+        b'> Quoted [Alpha](https://example.test) with ![chart](chart.png).\n\n'
+        b'- Alpha acts\n'
+        b'  and reports readiness.\n\n'
+        b'# C#\n\n'
+        b'```text\n'
+        b'# literal [link](https://example.test)\n'
+        b'```\n'
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('notes.md', source, 'text/markdown')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['file_sha256'] == sha256_bytes(source)
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.parser_version == 'markdown-structure-v2'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [(block['block_type'], block['text'], block['section_path']) for block in blocks] == [
+        ('heading', 'Fleet Overview', ['Fleet Overview']),
+        ('paragraph', 'Quoted Alpha with chart.', ['Fleet Overview']),
+        ('list_item', '- Alpha acts\n  and reports readiness.', ['Fleet Overview']),
+        ('heading', 'C#', ['C#']),
+        ('code_block', '# literal [link](https://example.test)', ['C#']),
+    ]
+    for block in blocks:
+        locator = block['locator']
+        assert locator['section_path'] == block['section_path']
+        assert locator['char_start'] == 0
+        assert locator['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_markdown_upload_scopes_blockquote_headings_and_fences(client, document_store):
+    source = (
+        b'# Outer Section\n\n'
+        b'> ## Quoted Heading\n'
+        b'> ```text\n'
+        b'> quoted code\n'
+        b'After quote prose.\n\n'
+        b'Inline `alpha ``` [kept](https://example.test) beta` stays literal.\n'
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('blockquote.md', source, 'text/markdown')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['file_sha256'] == sha256_bytes(source)
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.parser_version == 'markdown-structure-v2'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [(block['block_type'], block['text'], block['section_path']) for block in blocks] == [
+        ('heading', 'Outer Section', ['Outer Section']),
+        ('heading', 'Quoted Heading', ['Outer Section', 'Quoted Heading']),
+        ('code_block', 'quoted code', ['Outer Section', 'Quoted Heading']),
+        ('paragraph', 'After quote prose.', ['Outer Section']),
+        (
+            'paragraph',
+            'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
+            ['Outer Section'],
+        ),
+    ]
+    for block in blocks:
+        locator = block['locator']
+        assert locator['section_path'] == block['section_path']
+        assert locator['char_start'] == 0
+        assert locator['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
 async def test_html_upload_preserves_section_and_table_locators(client):
     response = await client.post(
         '/api/v1/documents',
