@@ -22,7 +22,7 @@ docker compose -f docker-compose.dev.yml --profile integration up -d neo4j busin
 
 ## 部署环境
 
-仅在文件不存在时，将 `.env.business.example` 复制到仓库外受保护部署文件 `$HOME/.config/graphiti/.env.business`（权限 `600`，不纳入版本控制）；若文件已存在，原地保留并编辑，不要覆盖——它可能含真实部署凭据。设置唯一的初始管理员用户名和强密码、外部 LLM 与 Neo4j 凭据以及 `BUSINESS_CODE_VERSION`。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
+仅在文件不存在时，将 `.env.business.example` 复制到仓库外受保护部署文件 `$HOME/.config/graphiti/.env.business`（权限 `600`，不纳入版本控制）；若文件已存在，原地保留并编辑，不要覆盖——它可能含真实部署凭据。设置唯一的初始管理员用户名和强密码、外部 LLM 与 Neo4j 凭据以及 `BUSINESS_CODE_VERSION`；如需在镜像回退与 OCI 标签中记录构建修订，也在同一 env 文件设置 `VCS_REF`。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
 
 ```sh
 set -eu
@@ -46,7 +46,9 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 
 前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS 并限制访问来源；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
 
-部署环境必须把 `BUSINESS_CODE_VERSION` 设置为本次实际发布版本或源码提交修订号，不要保留示例中的空值或填写 `unknown`；未设置或为空时应用还会读取 `VCS_REF`。缺失、空值或 `unknown` 不会阻止 API/worker 启动，导出预览（`POST /api/v1/datasets/export/preview`）仍可返回结果并在 `warnings` 中提示 `production code version must be explicitly configured and cannot be unknown`；但正式导出（`POST /api/v1/datasets/export`）会以 HTTP 422 拒绝，不会生成 manifest 或下载文件。只有设置为非空且非 `unknown` 的实际版本后，manifest 才会记录该代码版本并允许正式导出。开发 Compose 默认注入 `development` 仅用于本地开发，不能作为生产版本。
+部署环境必须把 `BUSINESS_CODE_VERSION` 设置为本次实际发布版本或源码提交修订号，不要保留示例中的空值或填写 `unknown`。生产 `business-api` 与 `business-worker` 共享 `graphiti-business-backend:local` 镜像引用以及相同的显式 `build` 契约（仓库根目录 context、`server/Dockerfile.business`、相同的 `VCS_REF` 构建参数）。Compose 将部署环境中的 `VCS_REF` 仅作为构建参数传入；`Dockerfile.business` 将其写入镜像内置 `ENV VCS_REF` 以及 OCI 标签 `org.opencontainers.image.revision`。该标签只反映构建时提供的修订字符串，不是对镜像内源码或构建来源的已验证证明。运行时非空且非 `unknown` 的 `BUSINESS_CODE_VERSION` 优先；只有其未设置或为空时，应用才回退读取镜像内置的 `VCS_REF`（Compose 不把 `VCS_REF` 注入运行时环境）。缺失、空值或 `unknown` 不会阻止 API/worker 启动，导出预览（`POST /api/v1/datasets/export/preview`）仍可返回结果并在 `warnings` 中提示 `production code version must be explicitly configured and cannot be unknown`；但正式导出（`POST /api/v1/datasets/export`）会以 HTTP 422 拒绝，不会生成 manifest 或下载文件。只有设置为非空且非 `unknown` 的实际版本后，manifest 才会记录该代码版本并允许正式导出。开发 Compose 默认注入 `development` 仅用于本地开发，不能作为生产版本。
+
+更改 `VCS_REF` 属于构建期变更：必须重建共享后端镜像，并同时重新创建 `business-api` 与 `business-worker`。仅执行 `docker compose build` 不会替换正在运行的容器；只重建或只重新创建其中一个服务可能让 API 与 worker 使用不同版本。上文 `up --build -d` 命令会重建共享镜像并同时重新创建两个服务；若只修改 `BUSINESS_CODE_VERSION` 等运行时环境变量则无需重建镜像，但同样要一起重新创建 `business-api` 和 `business-worker`（例如使用 `up -d` 或同一 `up --build -d` 命令，不要只操作单个服务）。修改 `VCS_REF` 后若未重建并重新创建两个服务，OCI 标签、镜像内置回退值和运行中服务仍可能保留旧修订。
 
 网络按访问需求拆分为 `application`、`provider_egress` 和内部 `graph`。`application` 与 `provider_egress` 都是普通桥接网络，不是 `internal`；`graph` 设置为 `internal: true`，只承载 API、worker 与 Neo4j 的内部通信。`web` 加入 `application`。`business-api` 加入 `application` 和 `graph`，因此在默认 Docker 桥接配置下具备出站能力；配置外部模型时，API 在检索查询向量、直接单页增强 API 和教师评分等请求路径也会调用外部嵌入、LLM 或视觉服务。`business-worker` 加入 `provider_egress` 和 `graph`，不加入 `application`，通过 `provider_egress` 访问外部模型服务。`neo4j` 只加入内部 `graph`，没有 `application` 或 `provider_egress` 的默认出口，也不发布宿主机端口或使用 host 网络。
 

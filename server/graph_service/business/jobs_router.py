@@ -106,29 +106,25 @@ async def list_jobs(
     job_type: str | None = Query(default=None, min_length=1, max_length=100),
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> list[JobResponse]:
+    jobs = queue.list_jobs(
+        statuses=set(status_filter) if status_filter else None,
+        job_type=job_type,
+        limit=limit,
+        offset=0,
+        scope_visibility=True,
+        can_access_all_scopes=principal.can_access_all_scopes,
+        graph_scopes=principal.graph_scopes,
+        corpus_ids=principal.corpus_ids,
+    )
     visible: list[JobResponse] = []
-    offset = 0
-    page_size = min(1000, max(limit, 100))
-    while len(visible) < limit:
-        jobs = queue.list_jobs(
-            statuses=set(status_filter) if status_filter else None,
-            job_type=job_type,
-            limit=page_size,
-            offset=offset,
-        )
-        if not jobs:
-            break
-        for job in jobs:
-            try:
-                _require_access(job, principal)
-            except HTTPException as error:
-                if error.status_code == 404:
-                    continue
-                raise
-            visible.append(_response(job))
-            if len(visible) == limit:
-                break
-        offset += len(jobs)
+    for job in jobs:
+        try:
+            _require_access(job, principal)
+        except HTTPException as error:
+            if error.status_code == 404:
+                continue
+            raise
+        visible.append(_response(job))
     return visible
 
 

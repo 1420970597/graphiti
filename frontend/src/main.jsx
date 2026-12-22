@@ -210,6 +210,7 @@ const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
 const DOCUMENT_WRITE_ROLES = ['data_admin', 'data_preparer', 'system_admin']
 const SAMPLE_REVIEW_ROLES = ['reviewer', 'data_admin', 'system_admin']
 const GRAPH_PROFILE_WRITE_ROLES = ['data_admin', 'system_admin']
+const SYSTEM_SETTINGS_ROLES = ['system_admin']
 
 function includesAnyRole(roles, allowedRoles) {
   return allowedRoles.some((role) => roles.includes(role))
@@ -227,7 +228,24 @@ export function getWorkspaceCapabilities(roles = []) {
     exportPreview: documentWrites,
     exportDownload: documentWrites,
     exportRevoke: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
+    systemSettings: includesAnyRole(safeRoles, SYSTEM_SETTINGS_ROLES),
   }
+}
+
+export function getVisibleNavigation(roles = []) {
+  const { systemSettings } = getWorkspaceCapabilities(roles)
+  return navigation.filter((item) => item.id !== 'settings' || systemSettings)
+}
+
+export function resolveSettingsAccess(identity) {
+  if (!identity || typeof identity !== 'object') return 'pending'
+  return getWorkspaceCapabilities(identity.roles).systemSettings ? 'granted' : 'denied'
+}
+
+export function shouldLoadSettingsUsers({ page, tokenPresent, identity }) {
+  return page === 'settings'
+    && Boolean(tokenPresent)
+    && resolveSettingsAccess(identity) === 'granted'
 }
 
 export function createEmptyPreferenceSelection() {
@@ -957,6 +975,8 @@ function App() {
   }, [documentState.loading, graphScope, graphScopeOptions, tokenPresent])
 
   const currentNav = navigation.find((item) => item.id === page)
+  const visibleNavigation = getVisibleNavigation(identity?.roles ?? [])
+  const settingsAccess = resolveSettingsAccess(identity)
 
   useEffect(() => {
     clearLegacyJobStorage()
@@ -1242,7 +1262,7 @@ function App() {
   }, [page, documentCorpus, tokenPresent])
 
   useEffect(() => {
-    if (page !== 'settings' || !tokenPresent || !identity?.roles?.includes('system_admin')) {
+    if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
       setUsers([])
       return undefined
     }
@@ -1285,6 +1305,10 @@ function App() {
   }
 
   function reloadUsers() {
+    if (resolveSettingsAccess(identity) !== 'granted') {
+      setUsers([])
+      return
+    }
     const epoch = sessionEpoch.current
     setUsersState({ loading: true, error: '' })
     usersApi.list().then((result) => {
@@ -2697,7 +2721,7 @@ function App() {
 
   async function saveUser(event) {
     event.preventDefault()
-    if (!identity?.roles?.includes('system_admin')) {
+    if (resolveSettingsAccess(identity) !== 'granted') {
       setUserError('当前账号无用户管理权限。')
       return
     }
@@ -2748,7 +2772,7 @@ function App() {
   }
 
   async function toggleUserActive(user) {
-    if (!identity?.roles?.includes('system_admin')) {
+    if (resolveSettingsAccess(identity) !== 'granted') {
       setUsersState({ loading: false, error: '当前账号无用户管理权限。' })
       return
     }
@@ -3765,11 +3789,17 @@ function App() {
   }
 
   function renderSettings() {
-    const isSystemAdmin = identity?.roles?.includes('system_admin')
+    if (settingsAccess === 'pending') {
+      return <div className="loading-state" role="status">正在确认账号权限…</div>
+    }
+    if (settingsAccess !== 'granted') {
+      return <div role="status">
+        <Callout variant="warning" title="无系统设置权限" description="当前账号不能管理用户与角色。" />
+      </div>
+    }
     return <>
       <PageHeader eyebrow="工作区管理" title="系统设置" />
-      {!isSystemAdmin && <Callout variant="warning" title="无系统设置权限" description="当前账号不能管理用户与角色。" />}
-      {isSystemAdmin && <section className="panel page-panel">
+      <section className="panel page-panel">
         <div className="panel-heading"><div><h2>用户与角色</h2></div><div className="page-actions"><IconButton icon={<RefreshCw size={15} />} aria-label="刷新用户" title="刷新用户" variant="secondary" onClick={reloadUsers} /><Button variant="primary" size="small" iconLeft={<Plus size={15} />} onClick={() => openUserForm()}>创建用户</Button></div></div>
         {usersState.error && <div className="graph-feedback"><Callout variant="danger" title="用户读取失败" description={usersState.error} /></div>}
         <DataTable headers={['账户', '角色', '语料范围', '图谱范围', '状态', '操作']}>
@@ -3787,7 +3817,7 @@ function App() {
           </TableRow>)}
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
         </DataTable>
-      </section>}
+      </section>
       {userDialog && <Modal title={userDialog.user_id ? `编辑用户 · ${userDialog.username}` : '创建用户'} onClose={() => setUserDialog(null)} closeDisabled={userSaving}>
         <form className="form-grid" onSubmit={saveUser}>
           <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
@@ -3894,7 +3924,7 @@ function App() {
         <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
         <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div><ChevronDown size={14} /></div>
         <div className="nav-label">工作区</div>
-        <nav className="primary-nav" aria-label="主导航">{navigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
+        <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">

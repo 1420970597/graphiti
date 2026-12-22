@@ -1,6 +1,7 @@
 FROM python:3.12-slim
 COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /bin/
 
+ARG VCS_REF
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
@@ -9,7 +10,9 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app:/app/server \
     BUSINESS_DATABASE_PATH=/data/business.db \
     BUSINESS_STORAGE_PATH=/data/documents \
+    VCS_REF=${VCS_REF} \
     PATH=/app/server/.venv/bin:$PATH
+LABEL org.opencontainers.image.revision="${VCS_REF}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends antiword ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
