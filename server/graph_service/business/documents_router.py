@@ -1213,6 +1213,8 @@ async def create_page_enrichment_job(
         'page_numbers': page_numbers,
     }
     payload = {**request_fields, **provider_config.payload_fields()}
+    if principal.user_id is not None:
+        payload['actor_user_id'] = principal.user_id
     request_identity_payload = {
         **request_fields,
         'model_id': settings.model_name,
@@ -1550,6 +1552,13 @@ async def ingest_document(
         ).hexdigest(),
         'graph_extraction_profile': extraction_profile_snapshot,
     }
+    if principal.user_id is not None:
+        payload['actor_user_id'] = principal.user_id
+    # The persisted account id is execution authorization, not request identity:
+    # an idempotency key accepted before the upgrade still replays this request.
+    request_identity_payload = {
+        key: value for key, value in payload.items() if key != 'actor_user_id'
+    }
 
     def pin_extraction_profile(connection: sqlite3.Connection) -> None:
         try:
@@ -1570,6 +1579,7 @@ async def ingest_document(
             idempotency_key=idempotency_key,
             resource_key=document_ingest_resource_key(document.document_id),
             quota_actor=principal.subject,
+            request_identity_payload=request_identity_payload,
             transaction_hook=pin_extraction_profile,
         )
     except IdempotencyConflictError as error:

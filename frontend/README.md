@@ -97,9 +97,18 @@ the document detail drawer full-screen. Implementation is in [GraphNeighborhood.
 [main.jsx](src/main.jsx).
 
 **Sessions, roles, and limits.** Login stores only a bearer session token in `sessionStorage`; no model credentials
-are in the browser. Role visibility and server enforcement are described in the
-[UI design guide](../spec/business_ui.md) and [Roles and API](../README.md#roles-and-api). Job tracking stays in session
-memory: after identity confirmation the workspace fetches the latest up to 100 authorized server jobs, clears the
+are in the browser. The production web container adds a Content-Security-Policy (`default-src 'self'`, `script-src
+'self'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' blob:`, `connect-src 'self'`, `object-src`/`frame-src`/
+`worker-src 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, and a restrictive Permissions-Policy from
+[security-headers.conf](security-headers.conf); that file is included in every location that declares its own
+`add_header` because nginx 1.27 drops inherited headers at such levels. `'unsafe-inline'` styles remain because
+OpenUI and cytoscape inject `<style>` elements and Radix uses style attributes. The token stays in `sessionStorage`
+until the API can issue an `HttpOnly`, `Secure`, `SameSite` session cookie with CSRF protection, server-side
+logout/expiry, and a migration path for existing sessions; it survives reloads in one tab, is readable by any script
+in the page, and disappears when the tab closes, while the CSP only reduces what such a script could load. Role
+visibility and server enforcement are described in the [UI design guide](../spec/business_ui.md) and [Roles and
+API](../README.md#roles-and-api). Job tracking stays in session memory: after identity confirmation the workspace fetches the latest up to 100 authorized server jobs, clears the
 legacy browser job cache, and ignores late responses after logout or account changes. New jobs tracked during the
 current login do not push known `queued`, `running`, or `retry_wait` jobs out of the retained list; terminal jobs
 outside the 100-job window are pruned. A refresh does not guarantee restoring jobs outside the API window or local
