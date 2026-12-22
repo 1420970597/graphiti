@@ -4,6 +4,11 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import {
+  createHookHarness,
+  findElement,
+  textOf,
+} from './helpers/hook-harness.js'
 
 let vite
 let GraphEvidenceSource
@@ -681,22 +686,69 @@ test('full-source wrapper rejects duplicate, extra, and missing chunks using the
   )
 })
 
-test('main document views integrate compact source metadata without removing existing controls or content', () => {
+test('review source preview loads the selected page and renders locator, declaration, and full text', async () => {
+  const originalCreate = URL.createObjectURL
+  const originalRevoke = URL.revokeObjectURL
+  URL.createObjectURL = () => 'blob:synthetic-page'
+  URL.revokeObjectURL = () => {}
+  try {
+    const calls = []
+    const stateChanges = []
+    const evidence = {
+      episode_id: 'episode-preview',
+      document_id: 'document-preview',
+      source_title: 'Synthetic Manual',
+      page_start: 1,
+      page_end: 2,
+      source_locators: [{ kind: 'pdf_page', page_start: 1, page_end: 2, block_start: 3, block_end: 4 }],
+      author: 'Synthetic Author',
+      source_url: 'https://example.test/source',
+      authorization_note: 'Internal use.',
+      usage_note: 'Evaluation only.',
+      excerpt: 'Short excerpt.',
+      full_excerpt: 'FULL PRELOADED SYNTHETIC TEXT',
+    }
+    const harness = createHookHarness(GraphReviewSourcePreview, {
+      evidence,
+      onLoadPageImage: async (documentId, pageNumber) => {
+        calls.push([documentId, pageNumber])
+        return { blob: new Blob(['page']) }
+      },
+      onStateChange: (state) => stateChanges.push(state),
+    })
+
+    assert.deepEqual(calls, [['document-preview', 1]])
+    const meta = findElement(harness.tree, (element) => element.type === GraphEvidenceSourceMeta)
+    assert.equal(meta.props.pageStart, 1)
+    assert.equal(meta.props.pageEnd, 2)
+    assert.deepEqual(meta.props.locators, evidence.source_locators)
+
+    const text = textOf(harness.tree)
+    assert.match(text, /作者：Synthetic Author/)
+    assert.match(text, /来源：https:\/\/example\.test\/source/)
+    assert.match(text, /授权说明：Internal use\./)
+    assert.match(text, /用途说明：Evaluation only\./)
+    assert.match(text, new RegExp(`查看完整来源分块 · ${evidence.full_excerpt.length} 字`))
+    assert.match(text, /FULL PRELOADED SYNTHETIC TEXT/)
+
+    findElement(harness.tree, (element) => element.props?.['aria-label'] === '下一来源页')
+      .props.onClick()
+    assert.deepEqual(calls.at(-1), ['document-preview', 2])
+    assert.ok(stateChanges.some((state) => state.loading))
+    harness.unmount()
+  } finally {
+    URL.createObjectURL = originalCreate
+    URL.revokeObjectURL = originalRevoke
+  }
+})
+
+test('main document views keep compact source metadata without a deprecated locator helper', () => {
   const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+  // Absence contract: the compact metadata component replaced this old helper.
   assert.doesNotMatch(mainSource, /sourceLocatorLabel\(/)
-  assert.match(mainSource, /<div className="evidence-heading">/)
-  assert.match(mainSource, /className="evidence-item"/)
-  assert.match(mainSource, /aria-label="查看引用原文页"/)
-  assert.match(mainSource, /<GraphResolutionDetails/)
-  assert.match(mainSource, /<GraphEvidenceExcerpt/)
-  assert.match(mainSource, /getChunks=\{documentsApi\.getChunks\}/)
-  assert.ok(mainSource.includes(
-    '<GraphEvidenceSourceMeta showTitle={false} pageStart={chunk.page_start} pageEnd={chunk.page_end} locators={chunk.source_locators} fallbackLabel="来源定位不可用" />',
-  ))
+  // The sample-review evidence list is outside the graph evidence harness; its
+  // excerpt fallback stays a narrow content contract until a review fixture exists.
   assert.ok(mainSource.includes("ref.excerpt || ref.field_path || '无摘录文本'"))
-  assert.ok(mainSource.includes('className="source-declaration-line"'))
-  assert.ok(mainSource.includes('查看完整来源分块 · {evidence.full_excerpt.length} 字'))
-  assert.ok(mainSource.includes('pageStart={ref.page_start} pageEnd={ref.page_end} locators={ref.source_locators}'))
 })
 
 test('graph evidence source styles remain mobile-safe and keyboard-visible', () => {

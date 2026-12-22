@@ -1789,10 +1789,9 @@ def _parsed_doc_output(
     document_id: str,
 ) -> ParsedTextDocument:
     if return_code != 0:
-        detail = stderr[:500].decode('utf-8', errors='replace').strip()
-        raise DocumentParseError(
-            f'DOC extraction failed: {detail or "antiword exited with an error"}'
-        )
+        # antiword's stderr is untrusted document/tool output and can embed the
+        # source path or document content; only the bounded exit code is public.
+        raise DocumentParseError(f'DOC extraction failed with exit code {return_code}')
     try:
         text = stdout.decode('utf-8', errors='strict')
     except UnicodeDecodeError:

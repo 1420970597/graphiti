@@ -152,7 +152,7 @@ import {
   normalizeDocumentMaxBytes,
   normalizeSupportedExtensions,
 } from './document-formats.js'
-import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
+import { preserveReviewSampleSelection } from './review-sample-selection.js'
 import { nextCandidateCompletionId } from './scoring-candidates.js'
 import {
   SCENARIO_NAME_MAX_LENGTH,
@@ -193,11 +193,21 @@ import {
 } from './scenario-instance-state.js'
 import {
   canIngestDocument,
-  countPendingReviewSamples,
+  countPendingReviewStatusCounts,
   documentDisplayStatus,
   isActionableIngestFailure,
   summarizeOverviewWork,
 } from './overview-work-queue.js'
+import {
+  DEFAULT_PAGE_SIZE,
+  EXPORT_HISTORY_PAGE_SIZE,
+  mergeTaskSampleCounts,
+  pageRangeLabel,
+  pageRequestKey,
+  previousPageOffset,
+  probePageSize,
+  splitProbedPage,
+} from './pagination.js'
 import {
   buildGenerationTaskRequest,
   describeGenerationCandidateQuestionCount,
@@ -1092,6 +1102,20 @@ export function WorkspaceIdentityMark() {
   return <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div></div>
 }
 
+function emptyGenerationTaskDetail() {
+  return {
+    open: false,
+    loading: false,
+    error: '',
+    taskId: '',
+    task: null,
+    samples: [],
+    total: null,
+    nextOffset: null,
+    loadingMore: false,
+  }
+}
+
 export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
   const label = tokenPresent ? '退出登录' : '登录'
   return <Button
@@ -1106,7 +1130,7 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
   >{label}</Button>
 }
 
-function AppContent({ sessionEpoch }) {
+export function AppContent({ sessionEpoch }) {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
   const pageRef = useRef(page)
   const pageFocusRequest = useRef(null)
@@ -1127,6 +1151,7 @@ function AppContent({ sessionEpoch }) {
   scenarioSearchRef.current = scenarioSearch
   const scenarioListRequest = useRef(createRequestState())
   const [scenarioState, setScenarioState] = useState({ loading: false, error: '' })
+  const [scenarioPage, setScenarioPage] = useState({ offset: 0, hasMore: false, total: 0 })
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
   const scenarioSaveOperation = useRef(createDialogOperationState())
@@ -1142,8 +1167,15 @@ function AppContent({ sessionEpoch }) {
   const [scenarioReviewError, setScenarioReviewError] = useState('')
   const [scenarioReviewSaving, setScenarioReviewSaving] = useState(false)
   const [scenarioDiff, setScenarioDiff] = useState(null)
+  // Full authorized document list for the overview and export filters.
   const [documents, setDocuments] = useState([])
+  // The documents workspace reads one page at a time; it must not overwrite the
+  // full list that the overview metrics and export scope options depend on.
+  const [documentPageItems, setDocumentPageItems] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
+  const [documentPage, setDocumentPage] = useState({ offset: 0, hasMore: false })
+  const documentListRequest = useRef(createRequestState())
+  const documentAllRequest = useRef(createRequestState())
   const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', pendingReviewCount: null })
   const [documentSearch, setDocumentSearch] = useState('')
   const [documentCorpus, setDocumentCorpus] = useState('')
@@ -1222,7 +1254,8 @@ function AppContent({ sessionEpoch }) {
   const [templateState, setTemplateState] = useState({ loading: false, error: '' })
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
-  const [generationTaskDetail, setGenerationTaskDetail] = useState({ open: false, loading: false, error: '', taskId: '', task: null, samples: [] })
+  const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
+  const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
@@ -1243,8 +1276,13 @@ function AppContent({ sessionEpoch }) {
   }), [])
   const [sampleFilter, setSampleFilter] = useState('')
   const [sampleSearch, setSampleSearch] = useState('')
+  // Full sample list used by the export filters; the review queue pages into
+  // its own window so neither view can overwrite the other.
   const [samples, setSamples] = useState([])
+  const [reviewSamples, setReviewSamples] = useState([])
   const [sampleState, setSampleState] = useState({ loading: false, error: '' })
+  const [samplePage, setSamplePage] = useState({ offset: 0, hasMore: false, total: null })
+  const sampleListRequest = useRef(createRequestState())
   const [selectedSampleId, setSelectedSampleId] = useState('')
   const [selectedSample, setSelectedSample] = useState(null)
   const [sampleDetailState, setSampleDetailState] = useState({ loading: false, error: '' })
@@ -1277,6 +1315,7 @@ function AppContent({ sessionEpoch }) {
     refreshError: '',
     actionId: '',
   })
+  const [exportHistoryPage, setExportHistoryPage] = useState({ offset: 0, hasMore: false })
   const exportHistoryRequest = useRef(createRequestState())
   const exportHistoryAction = useRef(createRequestState())
   const [selectedExportManifest, setSelectedExportManifest] = useState(null)
@@ -1303,10 +1342,14 @@ function AppContent({ sessionEpoch }) {
   const passwordOperation = useRef(createDialogOperationState())
   const selectedGenerationTemplate = publishedTemplates.find((item) => `${item.template_id}:${item.version}` === generationTemplateKey) ?? null
   const selectedGenerationTemplateKey = scenarioTemplateKey(selectedGenerationTemplate)
-  const graphScopeOptions = useMemo(
-    () => deriveGraphScopeOptions(documents, identity),
-    [documents, identity],
-  )
+  const graphScopeOptions = useMemo(() => {
+    const byId = new Map()
+    for (const document of [...documents, ...documentPageItems]) {
+      const documentId = document?.document_id
+      if (documentId && !byId.has(documentId)) byId.set(documentId, document)
+    }
+    return deriveGraphScopeOptions([...byId.values()], identity)
+  }, [documents, documentPageItems, identity])
 
   generationResultRef.current = generationResult
   jobSessionCallbacks.current = {
@@ -1546,6 +1589,7 @@ function AppContent({ sessionEpoch }) {
     const timer = window.setTimeout(() => {
       loadScenarios({
         query: scenarioSearch.trim(),
+        offset: 0,
         markLoading: false,
         isCancelled: () => !active,
       })
@@ -1560,12 +1604,12 @@ function AppContent({ sessionEpoch }) {
     if (page !== 'overview' || !tokenPresent) return undefined
     let active = true
     setOverviewStats({ loading: true, error: '', pendingReviewCount: null })
-    samplesApi.list().then((samples) => {
+    samplesApi.counts().then((counts) => {
       if (active) {
         setOverviewStats({
           loading: false,
           error: '',
-          pendingReviewCount: countPendingReviewSamples(samples),
+          pendingReviewCount: countPendingReviewStatusCounts(counts?.by_status),
         })
       }
     }).catch((error) => {
@@ -1588,14 +1632,11 @@ function AppContent({ sessionEpoch }) {
     async function loadTasks() {
       setGenerationTaskState({ loading: true, error: '' })
       try {
-        const tasks = await generationApi.listTasks()
-        const records = await Promise.all(tasks.map(async (task) => {
-          const taskSamples = await samplesApi.list({ taskId: task.task_id })
-          return {
-            ...task,
-            sampleCount: taskSamples.length,
-          }
-        }))
+        const [tasks, counts] = await Promise.all([
+          generationApi.listTasks(),
+          samplesApi.counts(),
+        ])
+        const records = mergeTaskSampleCounts(tasks, counts?.by_task)
         if (active) {
           setGenerationTasks(records)
           setGenerationTaskState({ loading: false, error: '' })
@@ -1610,25 +1651,60 @@ function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (page !== 'review' || !tokenPresent) return undefined
-    let active = true
-    setSampleState({ loading: true, error: '' })
-    samplesApi.list({ status: sampleFilter }).then((result) => {
-      if (active) {
-        const normalizedSamples = normalizeSampleList(result)
-        setSamples(normalizedSamples)
-        setSelectedSampleId((current) => preserveReviewSampleSelection(normalizedSamples, current))
-        setSampleState({ loading: false, error: '' })
-      }
-    }).catch((error) => {
-      if (active) setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
-    })
-    return () => { active = false }
-  }, [page, sampleFilter, tokenPresent])
+    // A filter or search switch starts a new window; an old next offset must
+    // not be appended to the new query while its first page is in flight.
+    setSamplePage({ offset: 0, nextOffset: null, total: null })
+    const timer = window.setTimeout(() => {
+      loadSamplePage({ append: false })
+    }, sampleSearch.trim() ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      invalidateRequest(sampleListRequest.current)
+    }
+  }, [page, sampleFilter, sampleSearch, tokenPresent])
 
-  const visibleReviewSamples = useMemo(
-    () => filterReviewSamples(samples, sampleSearch),
-    [samples, sampleSearch],
-  )
+  async function loadSamplePage({ append = false, refreshCount = null } = {}) {
+    const epoch = sessionEpoch.current
+    const status = sampleFilter
+    const search = sampleSearch.trim()
+    const offset = append ? (samplePage.nextOffset ?? 0) : 0
+    const key = pageRequestKey({ filter: status, search, offset })
+    const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key })
+    if (!request) return null
+    const isCurrent = () => isCurrentRequest(
+      sampleListRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
+    setSampleState({ loading: true, error: '' })
+    try {
+      const result = await samplesApi.page({
+        status,
+        search,
+        limit: refreshCount ?? DEFAULT_PAGE_SIZE,
+        offset,
+      })
+      if (!isCurrent()) return null
+      const items = normalizeSampleList(result?.items)
+      const merged = append ? [...reviewSamples, ...items] : items
+      setReviewSamples(merged)
+      setSamplePage({
+        offset,
+        nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
+        total: typeof result?.total === 'number' ? result.total : null,
+      })
+      setSelectedSampleId((current) => preserveReviewSampleSelection(merged, current))
+      setSampleState({ loading: false, error: '' })
+      return result
+    } catch (error) {
+      if (isCurrent()) {
+        setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
+      }
+      return null
+    }
+  }
+
+  const visibleReviewSamples = reviewSamples
 
   useEffect(() => {
     if (page !== 'review' || sampleState.loading) return
@@ -1705,18 +1781,24 @@ function AppContent({ sessionEpoch }) {
   }, [page, tokenPresent])
 
   useEffect(() => {
-    if (!['documents', 'overview', 'exports'].includes(page) || !tokenPresent) return undefined
-    let active = true
-    setDocumentState({ loading: true, error: '' })
-    documentsApi.list(page === 'exports' ? '' : documentCorpus.trim()).then((result) => {
-      if (active) {
-        setDocuments(normalizeRecordList(result))
-        setDocumentState({ loading: false, error: '' })
-      }
-    }).catch((error) => {
-      if (active) setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
-    })
-    return () => { active = false }
+    if (page !== 'documents' || !tokenPresent) return undefined
+    // A corpus or search switch restarts at the first page.
+    setDocumentPage({ offset: 0, hasMore: false })
+    const timer = window.setTimeout(() => {
+      reloadDocuments(0)
+    }, documentSearch.trim() ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      invalidateRequest(documentListRequest.current)
+    }
+  }, [page, documentCorpus, documentSearch, tokenPresent])
+
+  useEffect(() => {
+    if ((page !== 'overview' && page !== 'exports') || !tokenPresent) return undefined
+    // The overview summarizes every registered document and the export form
+    // derives its scope options from them, so those pages keep the full list.
+    reloadAllDocuments()
+    return () => { invalidateRequest(documentAllRequest.current) }
   }, [page, documentCorpus, tokenPresent])
 
   useEffect(() => {
@@ -1783,18 +1865,69 @@ function AppContent({ sessionEpoch }) {
     setPage(route)
   }
 
-  function reloadDocuments() {
-    const epoch = sessionEpoch.current
+  function reloadDocuments(offset = documentPage.offset) {
+    const corpus = documentCorpus.trim()
+    const search = documentSearch.trim()
+    const key = pageRequestKey({ filter: corpus, search, offset })
+    const request = beginRequest(documentListRequest.current, {
+      sessionEpoch: sessionEpoch.current,
+      key,
+    })
+    if (!request) return
+    const isCurrent = () => isCurrentRequest(
+      documentListRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setDocumentState({ loading: true, error: '' })
-    documentsApi.list(documentCorpus.trim()).then((result) => {
-      if (sessionEpoch.current !== epoch) return
-      setDocuments(normalizeRecordList(result))
+    documentsApi.list(corpus, {
+      search,
+      limit: probePageSize(DEFAULT_PAGE_SIZE),
+      offset,
+    }).then((result) => {
+      if (!isCurrent()) return
+      const { items, hasMore } = splitProbedPage(normalizeRecordList(result), DEFAULT_PAGE_SIZE)
+      setDocumentPageItems(items)
+      setDocumentPage({ offset, hasMore })
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrent()) {
         setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
       }
     })
+  }
+
+  function reloadAllDocuments() {
+    const corpus = pageRef.current === 'exports' ? '' : documentCorpus.trim()
+    const key = pageRequestKey({ filter: corpus, offset: 0 })
+    const request = beginRequest(documentAllRequest.current, {
+      sessionEpoch: sessionEpoch.current,
+      key,
+    })
+    if (!request) return
+    const isCurrent = () => isCurrentRequest(
+      documentAllRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
+    setDocumentState({ loading: true, error: '' })
+    documentsApi.list(corpus).then((result) => {
+      if (!isCurrent()) return
+      setDocuments(normalizeRecordList(result))
+      setDocumentState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (isCurrent()) {
+        setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
+      }
+    })
+  }
+
+  function refreshDocumentsForCurrentView() {
+    if (pageRef.current === 'documents') {
+      reloadDocuments()
+    } else if (pageRef.current === 'overview' || pageRef.current === 'exports') {
+      reloadAllDocuments()
+    }
   }
 
   function reloadUsers() {
@@ -2052,7 +2185,7 @@ function AppContent({ sessionEpoch }) {
       if (job.status === 'succeeded') notify('success', '文档内容已写入图谱')
       if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))
       if (job.status === 'cancelled') notify('info', '文档图谱入库已取消')
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
     }
 
@@ -2065,7 +2198,7 @@ function AppContent({ sessionEpoch }) {
       }
       if (job.status === 'failed') notify('danger', `页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
       if (job.status === 'cancelled') notify('info', '页面视觉识别任务已取消')
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
       refreshDocumentDetails(job.document_id)
     }
   }
@@ -2513,25 +2646,34 @@ function AppContent({ sessionEpoch }) {
 
   async function loadScenarios({
     query = scenarioSearchRef.current.trim(),
+    offset = scenarioPage.offset,
     errorPrefix = '场景服务不可用',
     isCancelled = () => false,
     markLoading = true,
   } = {}) {
     const epoch = sessionEpoch.current
-    const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key: query })
+    const key = pageRequestKey({ filter: query, offset })
+    const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key })
     if (!request) return null
     if (markLoading) setScenarioState({ loading: true, error: '' })
     const isCurrent = () => !isCancelled() && isCurrentRequest(
       scenarioListRequest.current,
       request,
-      { sessionEpoch: sessionEpoch.current, key: scenarioSearchRef.current.trim() },
+      { sessionEpoch: sessionEpoch.current, key },
     )
     try {
-      const result = await scenariosApi.list(query)
+      const result = await scenariosApi.list(query, '', {
+        limit: DEFAULT_PAGE_SIZE,
+        offset,
+      })
       if (!isCurrent()) return null
-      setScenarios(result.items ?? [])
+      const rawItems = Array.isArray(result?.items) ? result.items : []
+      const total = typeof result?.total === 'number' ? result.total : rawItems.length
+      const items = rawItems.slice(0, DEFAULT_PAGE_SIZE)
+      setScenarios(items)
+      setScenarioPage({ offset, hasMore: offset + items.length < total, total })
       setScenarioState({ loading: false, error: '' })
-      return result
+      return { ...result, items }
     } catch (error) {
       if (isCurrent()) {
         setScenarioState({ loading: false, error: `${errorPrefix}：${error.message}` })
@@ -2681,7 +2823,7 @@ function AppContent({ sessionEpoch }) {
       }
     }
     if (!saved) return
-    await loadScenarios({ query: '', errorPrefix: '场景列表刷新失败' })
+    await loadScenarios({ query: '', offset: 0, errorPrefix: '场景列表刷新失败' })
   }
 
   async function publishScenario(templateId, version) {
@@ -2693,9 +2835,17 @@ function AppContent({ sessionEpoch }) {
     try {
       await scenariosApi.publish(templateId, version)
       if (sessionEpoch.current !== epoch) return
-      const result = await scenariosApi.list(scenarioSearch.trim())
+      const result = await scenariosApi.list(scenarioSearch.trim(), '', {
+        limit: DEFAULT_PAGE_SIZE,
+        offset: scenarioPage.offset,
+      })
       if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
+      setScenarioPage((current) => ({
+        ...current,
+        hasMore: current.offset + (result.items?.length ?? 0) < (result.total ?? 0),
+        total: result.total ?? current.total,
+      }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       notify('danger', `发布失败：${error.message}`)
@@ -2713,9 +2863,17 @@ function AppContent({ sessionEpoch }) {
     try {
       await scenariosApi.submitForReview(templateId, version)
       if (sessionEpoch.current !== epoch) return
-      const result = await scenariosApi.list(scenarioSearch.trim())
+      const result = await scenariosApi.list(scenarioSearch.trim(), '', {
+        limit: DEFAULT_PAGE_SIZE,
+        offset: scenarioPage.offset,
+      })
       if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
+      setScenarioPage((current) => ({
+        ...current,
+        hasMore: current.offset + (result.items?.length ?? 0) < (result.total ?? 0),
+        total: result.total ?? current.total,
+      }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       notify('danger', `提交审核失败：${error.message}`)
@@ -2826,9 +2984,17 @@ function AppContent({ sessionEpoch }) {
       setScenarioDeactivateTarget(null)
       if (sessionEpoch.current !== epoch) return
       try {
-        const result = await scenariosApi.list(scenarioSearch.trim())
+        const result = await scenariosApi.list(scenarioSearch.trim(), '', {
+          limit: DEFAULT_PAGE_SIZE,
+          offset: scenarioPage.offset,
+        })
         if (sessionEpoch.current !== epoch) return
         setScenarios(result.items ?? [])
+        setScenarioPage((current) => ({
+          ...current,
+          hasMore: current.offset + (result.items?.length ?? 0) < (result.total ?? 0),
+          total: result.total ?? current.total,
+        }))
         setScenarioState({ loading: false, error: '' })
       } catch (error) {
         if (sessionEpoch.current !== epoch) return
@@ -2974,6 +3140,7 @@ function AppContent({ sessionEpoch }) {
       setDocumentCorpus(metadata.corpus_id)
       setDocumentCorpusInput(metadata.corpus_id)
       setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
+      setDocumentPageItems((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
     } catch (error) {
       if (!isCurrentUpload()) return
       if (!isAbortError(error)) setDocumentError(error.message)
@@ -2992,7 +3159,8 @@ function AppContent({ sessionEpoch }) {
     }
     const document = documentDetail?.document_id === documentId
       ? documentDetail
-      : documents.find((item) => item.document_id === documentId)
+      : (documentPageItems.find((item) => item.document_id === documentId)
+        ?? documents.find((item) => item.document_id === documentId))
     if (!document || document.ingest_status !== 'not_started') {
       throw new Error('图谱摄取开始后不可再更改页面识别内容。')
     }
@@ -3050,7 +3218,7 @@ function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       notify('danger', formatIngestionSubmitFailure(error))
-      reloadDocuments()
+      refreshDocumentsForCurrentView()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
         setIngestSubmittingIds((current) => {
@@ -3066,14 +3234,11 @@ function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     setGenerationTaskState({ loading: true, error: '' })
     try {
-      const tasks = await generationApi.listTasks()
-      const records = await Promise.all(tasks.map(async (task) => {
-        const taskSamples = await samplesApi.list({ taskId: task.task_id })
-        return {
-          ...task,
-          sampleCount: taskSamples.length,
-        }
-      }))
+      const [tasks, counts] = await Promise.all([
+        generationApi.listTasks(),
+        samplesApi.counts(),
+      ])
+      const records = mergeTaskSampleCounts(tasks, counts?.by_task)
       if (sessionEpoch.current !== epoch) return
       setGenerationTasks(records)
       setGenerationTaskState({ loading: false, error: '' })
@@ -3085,23 +3250,73 @@ function AppContent({ sessionEpoch }) {
   }
 
   async function openGenerationTaskDetails(taskId) {
-    const epoch = sessionEpoch.current
-    setGenerationTaskDetail({ open: true, loading: true, error: '', taskId, task: null, samples: [] })
+    const settle = beginGenerationTaskPageRequest(taskId, 0)
+    setGenerationTaskDetail({ ...emptyGenerationTaskDetail(), open: true, loading: true, taskId })
     try {
-      const [task, taskSamples] = await Promise.all([
+      const [task, samplePageResult] = await Promise.all([
         generationApi.getTask(taskId),
-        samplesApi.list({ taskId }),
+        samplesApi.page({ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 }),
       ])
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
-        ? { open: true, loading: false, error: '', taskId, task, samples: taskSamples }
+        ? {
+            ...current,
+            open: true,
+            loading: false,
+            error: '',
+            task,
+            samples: normalizeSampleList(samplePageResult?.items),
+            total: typeof samplePageResult?.total === 'number' ? samplePageResult.total : null,
+            nextOffset: typeof samplePageResult?.next_offset === 'number'
+              ? samplePageResult.next_offset
+              : null,
+          }
         : current)
     } catch (error) {
-      if (sessionEpoch.current !== epoch) return
+      if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
         : current)
     }
+  }
+
+  async function loadMoreGenerationTaskSamples() {
+    const { taskId, nextOffset } = generationTaskDetail
+    if (!taskId || nextOffset === null || generationTaskDetailRequest.current.active) return
+    const settle = beginGenerationTaskPageRequest(taskId, nextOffset)
+    setGenerationTaskDetail((current) => ({ ...current, loadingMore: true, error: '' }))
+    try {
+      const result = await samplesApi.page({
+        taskId,
+        limit: DEFAULT_PAGE_SIZE,
+        offset: nextOffset,
+      })
+      if (!settle()) return
+      setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
+        ...current,
+        loadingMore: false,
+        samples: [...current.samples, ...normalizeSampleList(result?.items)],
+        total: typeof result?.total === 'number' ? result.total : current.total,
+        nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
+      })
+    } catch (error) {
+      if (!settle()) return
+      setGenerationTaskDetail((current) => current.taskId === taskId
+        ? { ...current, loadingMore: false, error: `读取更多样本失败：${error.message}` }
+        : current)
+    }
+  }
+
+  function beginGenerationTaskPageRequest(taskId, offset) {
+    const key = pageRequestKey({ taskId, offset })
+    const state = generationTaskDetailRequest.current
+    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key })
+    return () => settleRequest(state, request, { sessionEpoch: sessionEpoch.current, key })
+  }
+
+  function closeGenerationTaskDetails() {
+    invalidateRequest(generationTaskDetailRequest.current)
+    setGenerationTaskDetail(emptyGenerationTaskDetail())
   }
 
   async function createGenerationTask(event) {
@@ -3227,9 +3442,18 @@ function AppContent({ sessionEpoch }) {
     exportPreviewRequest.current += 1
     setExportPreview(null)
     setExportPreviewState({ loading: false, error: '' })
+    if (page === 'review') {
+      // Re-read the window the reviewer already had open, capped at the page
+      // endpoint's maximum, so a write does not silently jump back to page one.
+      await loadSamplePage({
+        append: false,
+        refreshCount: Math.min(Math.max(reviewSamples.length, DEFAULT_PAGE_SIZE), 200),
+      })
+      return
+    }
     setSampleState({ loading: true, error: '' })
     try {
-      const result = await samplesApi.list({ status: page === 'review' ? sampleFilter : '' })
+      const result = await samplesApi.list({ status: '' })
       if (sessionEpoch.current !== epoch) return
       setSamples(normalizeSampleList(result))
       setSampleState({ loading: false, error: '' })
@@ -3498,22 +3722,30 @@ function AppContent({ sessionEpoch }) {
     return true
   }
 
-  async function reloadExportHistory({ isCancelled = () => false } = {}) {
+  async function reloadExportHistory({ offset = exportHistoryPage.offset, isCancelled = () => false } = {}) {
     const epoch = sessionEpoch.current
-    const request = beginRequest(exportHistoryRequest.current, { sessionEpoch: epoch, key: '' })
+    const key = pageRequestKey({ offset })
+    const request = beginRequest(exportHistoryRequest.current, { sessionEpoch: epoch, key })
     if (!request) return null
     setExportHistoryState((current) => ({ ...current, loading: true, refreshError: '' }))
     const isCurrent = () => !isCancelled() && isCurrentRequest(
       exportHistoryRequest.current,
       request,
-      { sessionEpoch: sessionEpoch.current, key: '' },
+      { sessionEpoch: sessionEpoch.current, key },
     )
     try {
-      const result = await datasetsApi.listExports()
+      // One extra record proves whether older history exists; the page never
+      // silently stops at the requested size.
+      const result = await datasetsApi.listExports({
+        limit: probePageSize(EXPORT_HISTORY_PAGE_SIZE),
+        offset,
+      })
       if (!isCurrent()) return null
-      setExportHistory(result)
+      const { items, hasMore } = splitProbedPage(result, EXPORT_HISTORY_PAGE_SIZE)
+      setExportHistory(items)
+      setExportHistoryPage({ offset, hasMore })
       setExportHistoryState((current) => ({ ...current, loading: false, refreshError: '' }))
-      return result
+      return items
     } catch (error) {
       if (isCurrent()) {
         setExportHistoryState((current) => ({
@@ -3764,6 +3996,7 @@ function AppContent({ sessionEpoch }) {
     setScenarios([])
     updateScenarioSearch('')
     setScenarioState({ loading: false, error: '' })
+    setScenarioPage({ offset: 0, hasMore: false, total: 0 })
     setScenarioDialog(null)
     setScenarioSaving(false)
     setScenarioError('')
@@ -3777,7 +4010,9 @@ function AppContent({ sessionEpoch }) {
     setScenarioReviewSaving(false)
     setScenarioDiff(null)
     setDocuments([])
+    setDocumentPageItems([])
     setDocumentState({ loading: false, error: '' })
+    setDocumentPage({ offset: 0, hasMore: false })
     setDocumentSearch('')
     setDocumentCorpus('')
     setDocumentCorpusInput('')
@@ -3830,7 +4065,7 @@ function AppContent({ sessionEpoch }) {
     setTemplateState({ loading: false, error: '' })
     setGenerationTasks([])
     setGenerationTaskState({ loading: false, error: '' })
-    setGenerationTaskDetail({ open: false, loading: false, error: '', taskId: '', task: null, samples: [] })
+    closeGenerationTaskDetails()
     setGenerationSaving(false)
     setGenerationError('')
     setGenerationResult(null)
@@ -3842,7 +4077,9 @@ function AppContent({ sessionEpoch }) {
     setSampleFilter('')
     setSampleSearch('')
     setSamples([])
+    setReviewSamples([])
     setSampleState({ loading: false, error: '' })
+    setSamplePage({ offset: 0, hasMore: false, total: null })
     setSelectedSampleId('')
     setSelectedSample(null)
     setSampleDetailState({ loading: false, error: '' })
@@ -3870,6 +4107,7 @@ function AppContent({ sessionEpoch }) {
     setExportPreviewState({ loading: false, error: '' })
     setExportHistory([])
     setExportHistoryState({ loading: false, error: '', refreshError: '', actionId: '' })
+    setExportHistoryPage({ offset: 0, hasMore: false })
     setSelectedExportManifest(null)
     setExportRevokeTarget(null)
     setExportRevokeReason('')
@@ -3896,16 +4134,10 @@ function AppContent({ sessionEpoch }) {
     setLoginSaving(false)
   }
 
-  const visibleDocuments = useMemo(() => filterScopedDocuments(
-    documents,
-    identity,
-    documentCorpus,
-  ).filter((item) => {
-    const query = documentSearch.trim().toLocaleLowerCase()
-    if (!query) return true
-    return [item.title, item.file_name, item.corpus_id, item.group_id]
-      .some((value) => String(value ?? '').toLocaleLowerCase().includes(query))
-  }), [documents, documentSearch, documentCorpus, identity])
+  const visibleDocuments = useMemo(
+    () => filterScopedDocuments(documentPageItems, identity, documentCorpus),
+    [documentPageItems, documentCorpus, identity],
+  )
   const selectedGraphRelation = graphResults?.relations.find(
     (relation) => relation.uuid === selectedGraphRelationId,
   ) ?? graphResults?.relations[0]
@@ -4036,7 +4268,14 @@ function AppContent({ sessionEpoch }) {
             })}
             {!scenarioState.loading && !scenarioState.error && scenarios.length === 0 && <EmptyRow colSpan={6}>尚无场景模板。新建模板后可以继续建立版本并发布。</EmptyRow>}
           </DataTable>
-          <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>任务引用已发布版本及固定快照</span></div>
+          <div className="table-footer">
+            <span>{scenarioState.error ? '结果未能读取' : pageRangeLabel({ offset: scenarioPage.offset, itemCount: scenarios.length, total: scenarioPage.total })}</span>
+            <div className="page-navigation">
+              <Button variant="secondary" size="small" disabled={scenarioPage.offset === 0 || scenarioState.loading} onClick={() => loadScenarios({ offset: previousPageOffset({ offset: scenarioPage.offset, pageSize: DEFAULT_PAGE_SIZE }) })}>上一页</Button>
+              <Button variant="secondary" size="small" disabled={!scenarioPage.hasMore || scenarioState.loading} onClick={() => loadScenarios({ offset: scenarioPage.offset + DEFAULT_PAGE_SIZE })}>下一页</Button>
+            </div>
+            <span>任务引用已发布版本及固定快照</span>
+          </div>
         </section>
         {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)} closeDisabled={scenarioSaving}>
           <ScenarioDraftForm
@@ -4174,7 +4413,7 @@ function AppContent({ sessionEpoch }) {
         <PageHeader eyebrow="资料与知识" title="文档与图谱" action={capabilities.documentWrites && <Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
         <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
           <TabsList variant="title">
-            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
+            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documentPageItems.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
             <TabsTrigger value="profile" text="抽取配置" />
           </TabsList>
@@ -4183,7 +4422,7 @@ function AppContent({ sessionEpoch }) {
               <div className="toolbar">
                 <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
                 <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
-                <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={reloadDocuments} />
+                <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={() => reloadDocuments()} />
               </div>
               {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
               <DataTable headers={['文档', '语料 / 图谱范围', '格式 / 内容量', '片段', '处理状态', '操作']}>
@@ -4200,7 +4439,14 @@ function AppContent({ sessionEpoch }) {
                 />)}
                 {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
               </DataTable>
-              <div className="table-footer">显示 {visibleDocuments.length} 份，共 {documents.length} 份<span>来源哈希 · 原文定位 · 语料范围隔离</span></div>
+              <div className="table-footer">
+                <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documentPageItems.length })} · 当前页显示 {visibleDocuments.length} 份</span>
+                <div className="page-navigation">
+                  <Button variant="secondary" size="small" disabled={documentPage.offset === 0 || documentState.loading} onClick={() => reloadDocuments(previousPageOffset({ offset: documentPage.offset, pageSize: DEFAULT_PAGE_SIZE }))}>上一页</Button>
+                  <Button variant="secondary" size="small" disabled={!documentPage.hasMore || documentState.loading} onClick={() => reloadDocuments(documentPage.offset + DEFAULT_PAGE_SIZE)}>下一页</Button>
+                </div>
+                <span>来源哈希 · 原文定位 · 语料范围隔离</span>
+              </div>
             </section>
           </TabsContent>
           <TabsContent value="entities">
@@ -4540,12 +4786,7 @@ function AppContent({ sessionEpoch }) {
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
           <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
           <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
-          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <div className="coverage-uncovered">
-            <h3>未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</h3>
-            <ul>{describeGenerationUncoveredCoverageUnits(generationResult).map((unit) => (
-              <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
-            ))}</ul>
-          </div>}
+          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
           <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
@@ -4575,7 +4816,7 @@ function AppContent({ sessionEpoch }) {
           </section>
         </TabsContent>
       </Tabs>
-      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={() => setGenerationTaskDetail({ open: false, loading: false, error: '', taskId: '', task: null, samples: [] })}>
+      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={closeGenerationTaskDetails}>
         {generationTaskDetail.loading && <div className="loading-state">正在读取任务详情…</div>}
         {generationTaskDetail.error && <Callout variant="danger" title="任务详情不可用" description={generationTaskDetail.error} />}
         {generationTaskDetail.task && <div className="generation-task-detail">
@@ -4585,13 +4826,17 @@ function AppContent({ sessionEpoch }) {
             <div><span>图谱范围</span><strong>{generationTaskDetail.task.graph_scope}</strong></div>
             <div><span>场景快照</span><strong>{generationTaskDetail.task.scenario_id} · v{generationTaskDetail.task.scenario_snapshot_version}</strong></div>
             <div><span>进度</span><strong>{generationTaskDetail.task.progress}%</strong></div>
-            <div><span>样本数</span><strong>{generationTaskDetail.samples.length}</strong></div>
+            <div><span>样本数</span><strong>{generationTaskDetail.total ?? generationTaskDetail.samples.length}</strong></div>
           </div>
           {generationTaskDetail.task.error && <Callout variant="danger" title="任务错误" description={generationTaskDetail.task.error} />}
           <DataTable headers={['样本 ID', '问题', '状态']}>
             {generationTaskDetail.samples.map((sample) => <TableRow key={sample.sample_id}><TableCell>{sample.sample_id}</TableCell><TableCell><span className="task-sample-question">{sample.question}</span></TableCell><TableCell><StatusTag status={sample.status} /></TableCell></TableRow>)}
             {!generationTaskDetail.samples.length && <EmptyRow colSpan={3}>该任务尚未生成样本。</EmptyRow>}
           </DataTable>
+          <div className="table-footer">
+            <span>{pageRangeLabel({ offset: 0, itemCount: generationTaskDetail.samples.length, total: generationTaskDetail.total })}</span>
+            {generationTaskDetail.nextOffset !== null && <Button variant="secondary" size="small" onClick={loadMoreGenerationTaskSamples} disabled={generationTaskDetail.loadingMore}>{generationTaskDetail.loadingMore ? '正在读取…' : '加载更多样本'}</Button>}
+          </div>
         </div>}
       </Modal>}
     </>
@@ -4630,7 +4875,7 @@ function AppContent({ sessionEpoch }) {
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
       <div className="review-workspace">
       <section className="panel page-panel review-queue">
-        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `${visibleReviewSamples.length} / ${samples.length} 条`}</span></div>
+        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
@@ -4643,6 +4888,10 @@ function AppContent({ sessionEpoch }) {
             </button>
           })}
           {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
+        </div>
+        <div className="table-footer">
+          <span>{pageRangeLabel({ offset: 0, itemCount: reviewSamples.length, total: samplePage.total })}</span>
+          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading}>{sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
         </div>
       </section>
       {selectedSampleId && <section className="panel review-detail-panel">
@@ -4783,7 +5032,14 @@ function AppContent({ sessionEpoch }) {
             </TableRow>
           })}
         </DataTable>
-        <div className="table-footer">显示 {exportHistory.length} 条清单<span>范围按当前身份权限过滤</span></div>
+        <div className="table-footer">
+          <span>{pageRangeLabel({ offset: exportHistoryPage.offset, itemCount: exportHistory.length })}{exportHistoryPage.hasMore ? ' · 还有更早的导出记录' : ''}</span>
+          <div className="page-navigation">
+            <Button variant="secondary" size="small" disabled={exportHistoryPage.offset === 0 || exportHistoryState.loading} onClick={() => reloadExportHistory({ offset: previousPageOffset({ offset: exportHistoryPage.offset, pageSize: EXPORT_HISTORY_PAGE_SIZE }) })}>上一页</Button>
+            <Button variant="secondary" size="small" disabled={!exportHistoryPage.hasMore || exportHistoryState.loading} onClick={() => reloadExportHistory({ offset: exportHistoryPage.offset + EXPORT_HISTORY_PAGE_SIZE })}>下一页</Button>
+          </div>
+          <span>范围按当前身份权限过滤</span>
+        </div>
       </section>
       {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
         <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
@@ -5360,7 +5616,7 @@ export function ScenarioDraftForm({
   </form>
 }
 
-function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
+export function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
   const fieldId = useId()
   return <FormControl className="field-control">
     <Label id={`${fieldId}-label`} htmlFor={fieldId}>{label}</Label>
@@ -5579,6 +5835,19 @@ function ScenarioArrayFields({ value, onChange, label, stringItems = false, forc
     <Button type="button" variant="secondary" size="small" iconLeft={<Plus size={15} />} onClick={addItem}>
       {forceItems ? '添加兵力记录' : stringItems ? `添加${label}` : '添加数组项'}
     </Button>
+  </div>
+}
+
+export function GenerationUncoveredUnits({ result }) {
+  const unitIds = Array.isArray(result?.uncovered_coverage_unit_ids)
+    ? result.uncovered_coverage_unit_ids
+    : []
+  if (!unitIds.length) return null
+  return <div className="coverage-uncovered">
+    <h3>未覆盖关系单元（{unitIds.length}）</h3>
+    <ul>{describeGenerationUncoveredCoverageUnits(result).map((unit) => (
+      <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
+    ))}</ul>
   </div>
 }
 

@@ -43,7 +43,9 @@ from business_core.documents import (
     source_blocks_sha256,
 )
 from business_core.parsers import (
+    PDF_ENCRYPTED_ERROR,
     PDF_HEADER_PROBE_BYTES,
+    PdfEncryptionError,
     PyMuPdfPageParser,
     has_pdf_header,
 )
@@ -162,6 +164,10 @@ from graph_service.business.provider_config import (
     ProviderConfigInvalidError,
     bind_provider_config,
 )
+from graph_service.business.public_errors import (
+    DOCUMENT_PARSE_FAILED_DETAIL,
+    public_document_parse_error,
+)
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
@@ -185,6 +191,19 @@ UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
+PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
+PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
+DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
+MAX_PUBLIC_PARSE_ERROR_CHARACTERS = 200
+# Parser exception type -> (HTTP status, fixed public detail). The text of the
+# original exception is never part of the response: it can embed provider
+# bodies, staged paths, or document content.
+_PDF_PARSER_ERROR_RESPONSES: tuple[tuple[type[BaseException], int, str], ...] = (
+    (PdfEncryptionError, 422, PDF_ENCRYPTED_ERROR),
+    (MemoryError, 503, PDF_PARSING_UNAVAILABLE_DETAIL),
+    (RuntimeError, 503, PDF_PARSING_UNAVAILABLE_DETAIL),
+)
+_SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 _WorkResult = TypeVar('_WorkResult')
 
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
@@ -407,7 +426,51 @@ def _private_staged_error_detail(detail: str, staged_path: Path) -> str:
     for private_value in (str(staged_path), staged_path.name):
         if private_value:
             detail = detail.replace(private_value, 'staged upload')
-    return detail
+    return detail[:MAX_PUBLIC_PARSE_ERROR_CHARACTERS]
+
+
+def _bounded_error_type_name(error: BaseException) -> str:
+    name = type(error).__name__
+    return name if _SAFE_ERROR_TYPE_NAME.fullmatch(name) else 'UnknownError'
+
+
+def _log_document_parse_failure(format_name: str, error: Exception, status_code: int) -> None:
+    """Record bounded operator context without the parser's exception text."""
+
+    logger.warning(
+        'document registration parse failed '
+        '(operation=register_document, format=%s, error_type=%s, status=%s)',
+        format_name,
+        _bounded_error_type_name(error),
+        status_code,
+    )
+
+
+def _pdf_parser_error_response(error: Exception) -> HTTPException:
+    for error_type, status_code, detail in _PDF_PARSER_ERROR_RESPONSES:
+        if isinstance(error, error_type):
+            return HTTPException(status_code=status_code, detail=detail)
+    return HTTPException(
+        status_code=422,
+        detail=PDF_PARSE_FAILED_DETAIL,
+    )
+
+
+def _text_parser_error_response(error: Exception, staged_path: Path) -> HTTPException:
+    if isinstance(error, MemoryError):
+        return HTTPException(
+            status_code=503,
+            detail=DOCUMENT_PARSING_UNAVAILABLE_DETAIL,
+        )
+    if isinstance(error, DocumentParseError):
+        return HTTPException(
+            status_code=422,
+            detail=_private_staged_error_detail(public_document_parse_error(error), staged_path),
+        )
+    return HTTPException(
+        status_code=422,
+        detail=DOCUMENT_PARSE_FAILED_DETAIL,
+    )
 
 
 def _publish_staged_upload(staged: _StagedDocumentUpload, storage_path: Path) -> None:
@@ -888,22 +951,10 @@ async def register_document(
                             document_id=document_id,
                         )
                     )
-                except MemoryError as error:
-                    raise HTTPException(
-                        status_code=503, detail='PDF parsing temporarily unavailable'
-                    ) from error
-                except RuntimeError as error:
-                    raise HTTPException(
-                        status_code=503,
-                        detail=_private_staged_error_detail(str(error), staged.path),
-                    ) from error
                 except Exception as error:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=_private_staged_error_detail(
-                            f'PDF parsing failed: {error}', staged.path
-                        ),
-                    ) from error
+                    response = _pdf_parser_error_response(error)
+                    _log_document_parse_failure('pdf', error, response.status_code)
+                    raise response from error
                 content_type = 'application/pdf'
             else:
                 try:
@@ -915,11 +966,10 @@ async def register_document(
                             document_id=document_id,
                         )
                     )
-                except DocumentParseError as error:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=_private_staged_error_detail(str(error), staged.path),
-                    ) from error
+                except Exception as error:
+                    response = _text_parser_error_response(error, staged.path)
+                    _log_document_parse_failure('text', error, response.status_code)
+                    raise response from error
                 parser_version = parsed_document.parser_version
                 source_blocks = list(parsed_document.source_blocks)
                 content_type = parsed_document.content_type
@@ -1008,6 +1058,9 @@ async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     corpus_id: str | None = Query(default=None, max_length=200),
+    search: str | None = Query(default=None, max_length=200),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
     if corpus_id is not None:
         require_corpus_scope(principal, corpus_id)
@@ -1023,17 +1076,11 @@ async def list_documents(
         corpus_id,
         corpus_ids=corpus_ids,
         group_ids=group_ids,
+        search=search.strip() if search else None,
+        limit=limit,
+        offset=offset,
     )
-    documents = [DocumentSummary.model_validate(summary) for summary in summaries]
-    if not principal.can_access_all_scopes:
-        allowed_corpora = set(principal.corpus_ids or set())
-        allowed_graph_scopes = set(principal.graph_scopes or set())
-        documents = [
-            document
-            for document in documents
-            if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
-        ]
-    return documents
+    return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
 @router.get('/documents/{document_id}', response_model=DocumentResponse)
@@ -2071,7 +2118,7 @@ async def ingest_document_work(
                         'page_start': failed_chunk.page_start,
                         'page_end': failed_chunk.page_end,
                         'failure_type': type(error).__name__,
-                        **diagnostic.event_detail(),
+                        **(diagnostic.event_detail() or {}),
                     },
                 )
             except (JobCancelledError, LeaseLostError):

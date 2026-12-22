@@ -253,7 +253,7 @@ test('deactivate confirmation names the target and version before any request', 
   assert.notEqual(confirmEnd, -1)
   const confirmBody = mainSource.slice(confirmStart, confirmEnd)
   assert.match(confirmBody, /await scenariosApi\.deactivate\(target\.templateId, target\.version\)/)
-  assert.match(confirmBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
+  assert.match(confirmBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\), '', \{/)
   assert.doesNotMatch(confirmBody, /notify\('success'|已停用`\)/)
 
   const modalStart = mainSource.indexOf('{scenarioDeactivateTarget && <Modal')
@@ -295,7 +295,7 @@ test('deactivate flow guards each session epoch settlement and closes confirmati
   const postGuardAt = afterDeactivate.indexOf('if (sessionEpoch.current !== epoch) return')
   const closeModalAt = afterDeactivate.indexOf('setScenarioDeactivateTarget(null)')
   const preListGuardAt = afterDeactivate.indexOf('if (sessionEpoch.current !== epoch) return', postGuardAt + 1)
-  const listAt = afterDeactivate.indexOf('await scenariosApi.list(scenarioSearch.trim())')
+  const listAt = afterDeactivate.indexOf("await scenariosApi.list(scenarioSearch.trim(), '', {")
   assert.ok(postGuardAt >= 0)
   assert.ok(postGuardAt < closeModalAt)
   assert.ok(closeModalAt < preListGuardAt)

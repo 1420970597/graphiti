@@ -30,6 +30,7 @@ from graph_service.business.documents_router import (
 )
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.public_errors import DOCUMENT_PARSE_FAILED_DETAIL
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -235,7 +236,9 @@ async def test_document_registration_cleans_staging_on_validation_and_parser_fai
 
     assert header_mismatch.status_code == 415
     assert parse_failure.status_code == 422
-    assert 'PDF parsing failed' in parse_failure.json()['detail']
+    assert parse_failure.json()['detail'] == (
+        'PDF could not be parsed; the PDF may be corrupt or unsupported'
+    )
     assert _storage_files(document_store) == []
     assert document_store.list() == []
     assert _job_count(job_queue) == 0
@@ -756,8 +759,7 @@ async def test_document_registration_hides_staged_path_in_parser_errors(
     assert value_failure.status_code == 422
     value_detail = value_failure.json()['detail']
     value_path = leaked_paths[-1]
-    assert value_detail.startswith('PDF parsing failed:')
-    assert 'cannot read staged upload' in value_detail
+    assert value_detail == 'PDF could not be parsed; the PDF may be corrupt or unsupported'
     assert str(value_path) not in value_detail
     assert value_path.name not in value_detail
 
@@ -770,7 +772,7 @@ async def test_document_registration_hides_staged_path_in_parser_errors(
     assert runtime_failure.status_code == 503
     runtime_detail = runtime_failure.json()['detail']
     runtime_path = leaked_paths[-1]
-    assert runtime_detail == 'fallback failed for staged upload'
+    assert runtime_detail == 'PDF parsing temporarily unavailable'
     assert str(runtime_path) not in runtime_detail
     assert runtime_path.name not in runtime_detail
 
@@ -790,12 +792,231 @@ async def test_document_registration_hides_staged_path_in_parser_errors(
     assert text_failure.status_code == 422
     text_detail = text_failure.json()['detail']
     text_path = text_leaked_paths[-1]
-    assert text_detail == 'cannot parse text staged upload'
+    assert text_detail == (
+        'document could not be parsed; verify the file matches its extension and is not corrupt'
+    )
     assert str(text_path) not in text_detail
     assert text_path.name not in text_detail
     assert not value_path.exists()
     assert not runtime_path.exists()
     assert not text_path.exists()
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_maps_pdf_parser_failures_to_fixed_public_errors(
+    client, document_store, job_queue, monkeypatch, caplog
+):
+    from business_core.parsers import PdfEncryptionError
+
+    marker = 'synthetic-parser-marker'
+    private_path = Path('/private/synthetic/upload.pdf')
+
+    async def register_after(error):
+        def fail(_path, *, document_id):
+            del document_id
+            raise error
+
+        monkeypatch.setattr(documents_router_module, '_parse_staged_pdf', fail)
+        return await client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('bounded.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+        )
+
+    with caplog.at_level('WARNING'):
+        encrypted = await register_after(PdfEncryptionError(f'{marker} at {private_path}'))
+        exhausted = await register_after(MemoryError(f'{marker} at {private_path}'))
+        fallback_failed = await register_after(RuntimeError(f'{marker} at {private_path}'))
+        unexpected = await register_after(TypeError(f'{marker} at {private_path}'))
+
+    assert encrypted.status_code == 422
+    assert encrypted.json() == {'detail': 'PDF is encrypted and requires a password'}
+    assert exhausted.status_code == 503
+    assert exhausted.json() == {'detail': 'PDF parsing temporarily unavailable'}
+    assert fallback_failed.status_code == 503
+    assert fallback_failed.json() == {'detail': 'PDF parsing temporarily unavailable'}
+    assert unexpected.status_code == 422
+    assert unexpected.json() == {
+        'detail': 'PDF could not be parsed; the PDF may be corrupt or unsupported'
+    }
+    for response in (encrypted, exhausted, fallback_failed, unexpected):
+        assert marker not in response.text
+        assert str(private_path) not in response.text
+    assert marker not in caplog.text
+    assert str(private_path) not in caplog.text
+    assert 'error_type=PdfEncryptionError' in caplog.text
+    assert 'error_type=MemoryError' in caplog.text
+    assert 'error_type=RuntimeError' in caplog.text
+    assert 'error_type=TypeError' in caplog.text
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_bounds_text_parser_failures(
+    client, document_store, job_queue, monkeypatch, caplog
+):
+    leaked_paths: list[Path] = []
+
+    def register_with(error_factory):
+        def parse(_file_name, path, *, document_id):
+            del document_id
+            leaked_paths.append(Path(path))
+            raise error_factory(Path(path))
+
+        monkeypatch.setattr(documents_router_module, 'parse_text_document_file', parse)
+        return client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('source.txt', b'Synthetic text body.', 'text/plain')},
+        )
+
+    with caplog.at_level('WARNING'):
+        typed = await register_with(
+            lambda path: DocumentParseError(f'cannot parse {path} ' + 'x' * 400)
+        )
+        unexpected = await register_with(lambda path: RuntimeError(f'failed at {path}'))
+        exhausted = await register_with(lambda path: MemoryError(f'failed at {path}'))
+
+    typed_path = leaked_paths[0]
+    assert typed.status_code == 422
+    typed_detail = typed.json()['detail']
+    assert typed_detail == (
+        'document could not be parsed; verify the file matches its extension and is not corrupt'
+    )
+    assert len(typed_detail) <= 200
+    assert str(typed_path) not in typed_detail
+    assert typed_path.name not in typed_detail
+    assert unexpected.status_code == 422
+    assert unexpected.json() == {
+        'detail': 'document could not be parsed; '
+        'verify the file matches its extension and is not corrupt'
+    }
+    assert exhausted.status_code == 503
+    assert exhausted.json() == {'detail': 'document parsing temporarily unavailable'}
+    for path in leaked_paths:
+        assert str(path) not in caplog.text
+        assert path.name not in caplog.text
+    assert 'error_type=DocumentParseError' in caplog.text
+    assert 'error_type=RuntimeError' in caplog.text
+    assert 'error_type=MemoryError' in caplog.text
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('message', 'expected_detail'),
+    [
+        (
+            'antiword is required to extract legacy DOC files',
+            'antiword is required to extract legacy DOC files',
+        ),
+        ('DOCX package is invalid', 'DOCX package is invalid'),
+        (
+            'DOCX main document content is too large',
+            'DOCX main document content is too large',
+        ),
+        ('text cannot be decoded as utf-16-le', 'text cannot be decoded as utf-16-le'),
+        (
+            'text cannot be decoded as declared HTML charset gb18030',
+            'text cannot be decoded as declared HTML charset gb18030',
+        ),
+        (
+            'unsupported document extension: .synthetic',
+            'unsupported document extension',
+        ),
+        ('DOC extraction failed with exit code 3', 'DOC extraction failed with exit code 3'),
+    ],
+)
+async def test_document_registration_keeps_catalogued_text_parser_diagnostics(
+    client, document_store, job_queue, monkeypatch, message, expected_detail
+):
+    def parse(_file_name, _path, *, document_id):
+        del document_id
+        raise DocumentParseError(message)
+
+    monkeypatch.setattr(documents_router_module, 'parse_text_document_file', parse)
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('source.txt', b'Synthetic text body.', 'text/plain')},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {'detail': expected_detail}
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'message',
+    [
+        'synthetic adapter diagnostic at /private/synthetic/source.synthetic',
+        'Cancelled by user',
+        'job timed out after exceeding its total time limit',
+        'text cannot be decoded as synthetic-codec',
+        'Graphiti ingestion failed [INGEST_MODEL_REFUSED] '
+        '(stage=extraction; retryable=no): synthetic Guidance: synthetic',
+    ],
+)
+async def test_document_registration_never_publishes_uncatalogued_text_parser_errors(
+    client, document_store, job_queue, monkeypatch, caplog, message
+):
+    def parse(_file_name, _path, *, document_id):
+        del document_id
+        raise DocumentParseError(message)
+
+    monkeypatch.setattr(documents_router_module, 'parse_text_document_file', parse)
+    with caplog.at_level('WARNING'):
+        response = await client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={'file': ('source.txt', b'Synthetic text body.', 'text/plain')},
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {'detail': DOCUMENT_PARSE_FAILED_DETAIL}
+    assert 'synthetic' not in response.text
+    assert 'synthetic' not in caplog.text
+    assert 'error_type=DocumentParseError' in caplog.text
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
+async def test_document_registration_adapter_errors_use_only_catalogued_text(
+    client, document_store, job_queue, monkeypatch
+):
+    from business_core import document_formats as document_formats_module
+
+    marker = 'synthetic-adapter-marker'
+
+    def parse_custom(_content, _document_id):
+        raise DocumentParseError(f'{marker} at /private/synthetic/source.synthetic')
+
+    monkeypatch.setattr(
+        document_formats_module,
+        'DOCUMENT_FORMAT_ADAPTERS',
+        {'.synthetic': parse_custom},
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('source.synthetic', b'Synthetic text body.', 'text/plain')},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {'detail': DOCUMENT_PARSE_FAILED_DETAIL}
+    assert marker not in response.text
     assert _storage_files(document_store) == []
     assert document_store.list() == []
     assert _job_count(job_queue) == 0

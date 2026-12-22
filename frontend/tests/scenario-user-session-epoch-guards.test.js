@@ -69,7 +69,7 @@ test('scenario save separates the mutation settlement from its list refresh', ()
   assert.ok(guardAt < clearAt)
   assert.match(
     body,
-    /await loadScenarios\(\{ query: '', errorPrefix: '场景列表刷新失败' \}\)/,
+    /await loadScenarios\(\{ query: '', offset: 0, errorPrefix: '场景列表刷新失败' \}\)/,
   )
   // The list failure belongs to the page-level scenario state. It must not be
   // written back into a dialog that the successful mutation already closed.
@@ -93,7 +93,7 @@ test('scenario publish guards the publish settlement before refreshing the list'
   assertSessionScopedSettlement(body, {
     label: 'publishScenario',
     awaitCall: 'await scenariosApi.publish(templateId, version)',
-    followUpCall: 'await scenariosApi.list(scenarioSearch.trim())',
+    followUpCall: "await scenariosApi.list(scenarioSearch.trim(), '', {",
     staleWrites: ['setScenarios('],
     staleCatchWrites: ["notify('danger', `发布失败"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),
@@ -105,7 +105,7 @@ test('scenario submit-for-review guards the submit settlement before refreshing 
   assertSessionScopedSettlement(body, {
     label: 'submitScenarioForReview',
     awaitCall: 'await scenariosApi.submitForReview(templateId, version)',
-    followUpCall: 'await scenariosApi.list(scenarioSearch.trim())',
+    followUpCall: "await scenariosApi.list(scenarioSearch.trim(), '', {",
     staleWrites: ['setScenarios('],
     staleCatchWrites: ["notify('danger', `提交审核失败"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),

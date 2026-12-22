@@ -18,6 +18,7 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -913,7 +914,9 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     queue.fail(failed_claim.job_id, _token(failed_claim), 'invalid source', retryable=False)
     failed_response = await jobs_api.client.get(f'/api/v1/jobs/{failed.job_id}', headers=headers)
     assert failed_response.json()['status'] == 'failed'
-    assert failed_response.json()['error'] == 'invalid source'
+    # Uncatalogued stored text is never published; the row itself is unchanged.
+    assert failed_response.json()['error'] == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert queue.get(failed.job_id).error == 'invalid source'
     failed_cancel = await jobs_api.client.post(
         f'/api/v1/jobs/{failed.job_id}/cancel', headers=headers
     )

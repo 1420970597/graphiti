@@ -25,6 +25,7 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -481,7 +482,7 @@ def test_terminal_reconciliation_updates_task_owned_by_the_job(tmp_path):
     cancelled = repository.get_task(task.task_id)
     assert cancelled is not None
     assert cancelled.status is TaskStatus.CANCELLED
-    assert cancelled.error == 'fixed synthetic reason'
+    assert cancelled.error == 'Cancelled by user'
     assert queue.list_events(job.job_id)[0].event_type == 'enqueued'
     queue.close()
     repository.close()
@@ -605,7 +606,8 @@ def test_terminal_reconciliation_fails_task_with_redacted_error(tmp_path):
     assert failed is not None
     assert failed.status is TaskStatus.FAILED
     assert failed.progress == 35
-    assert failed.error == 'provider rejected [redacted]'
+    assert failed.error == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert 'ci-placeholder' not in failed.error
     queue.close()
     repository.close()
 
