@@ -38,6 +38,17 @@ export function effectiveChunkOverlapCharacters(overlap, maxCharacters) {
   return Math.min(target, Math.max(0, Math.floor((max - 1) / 3)))
 }
 
+function plausibleRecordedOverlap(recorded, overlap, maxCharacters) {
+  if (recorded === null) return null
+  if (overlap !== null && recorded > overlap) return null
+  // Older payloads defaulted a missing field to 0; that cannot be a real cap
+  // when a positive overlap was configured under a usable maximum.
+  if (recorded === 0 && overlap !== null && overlap > 0) {
+    if (maxCharacters === null || maxCharacters > 1) return null
+  }
+  return recorded
+}
+
 export function resolveChunkProfile(document = {}, chunkPreview = null) {
   const isPreview = chunkPreview !== null && chunkPreview !== undefined
   const source = isPreview ? chunkPreview : (document ?? {})
@@ -47,12 +58,18 @@ export function resolveChunkProfile(document = {}, chunkPreview = null) {
   const min = nonNegativeInteger(source?.chunk_min_characters)
   const max = positiveInteger(source?.chunk_max_characters)
   const overlap = nonNegativeInteger(source?.chunk_overlap_characters)
-  const recordedEffective = nonNegativeInteger(source?.effective_overlap_characters)
-    ?? nonNegativeInteger(source?.diagnostics?.effective_overlap_characters)
-  const effectiveOverlap = recordedEffective !== null
-    && (overlap === null || recordedEffective <= overlap)
-    ? recordedEffective
-    : effectiveChunkOverlapCharacters(overlap, max)
+  const recordedEffective = plausibleRecordedOverlap(
+    nonNegativeInteger(source?.effective_overlap_characters)
+      ?? nonNegativeInteger(source?.diagnostics?.effective_overlap_characters),
+    overlap,
+    max,
+  )
+  // A saved result only shows what the backend recorded. Deriving the cap with
+  // today's rule could display a limit below the overlap those historical
+  // chunks actually used; previews are fresh, so they may derive it.
+  const effectiveOverlap = isPreview
+    ? (recordedEffective ?? effectiveChunkOverlapCharacters(overlap, max))
+    : recordedEffective
   return {
     isPreview,
     sourceLabel: isPreview ? '临时预览（未应用）' : '已保存分块',
@@ -122,9 +139,11 @@ function summarizeEntries(entries, profile) {
   const maxThreshold = positiveInteger(profile?.chunk_max_characters)
   const targetOverlap = nonNegativeInteger(profile?.chunk_overlap_characters)
   const effectiveOverlap = nonNegativeInteger(profile?.effective_overlap_characters)
-  const overlapLimited = targetOverlap !== null
+  const overlapLimited = (maxOverlap = null) =>
+    targetOverlap !== null
     && effectiveOverlap !== null
     && effectiveOverlap < targetOverlap
+    && (maxOverlap === null || maxOverlap <= effectiveOverlap)
   const count = entries.length
   if (!count) {
     return {
@@ -138,7 +157,7 @@ function summarizeEntries(entries, profile) {
       maxThreshold,
       targetOverlap,
       effectiveOverlap,
-      overlapLimited,
+      overlapLimited: overlapLimited(),
       belowMin: minThreshold === null ? null : 0,
       overMax: maxThreshold === null ? null : 0,
       anomalyCount: 0,
@@ -176,7 +195,7 @@ function summarizeEntries(entries, profile) {
     maxThreshold,
     targetOverlap,
     effectiveOverlap,
-    overlapLimited,
+    overlapLimited: overlapLimited(maxOverlap),
     belowMin: minThreshold === null ? null : belowMin,
     overMax: maxThreshold === null ? null : overMax,
     anomalyCount,
@@ -216,6 +235,16 @@ export function describeChunkOverlapConstraint(summary = {}, profile = {}) {
   const actual = count > 0
     ? `实际重叠 ${formatOverlapRange(summary?.minOverlap, summary?.maxOverlap)}`
     : ''
+  const measuredMax = nonNegativeInteger(summary?.maxOverlap)
+  const capExceeded = effective !== null && measuredMax !== null && measuredMax > effective
+  if (capExceeded) {
+    // Do not present a cap the displayed historical chunks already exceed.
+    return [
+      `配置目标重叠 ${target}`,
+      ...(actual ? [actual] : []),
+      '未记录适用于这些片段的有效上限，不能据此推断新上限',
+    ].join('；') + '。'
+  }
   if (effective !== null && effective < target) {
     const cap = max !== null
       ? `受最大字符数 ${max} 限制，有效上限 ${effective}`
@@ -231,7 +260,7 @@ export function describeChunkOverlapConstraint(summary = {}, profile = {}) {
     ].join('；') + '。'
   }
   if (count > 0 && summary?.maxOverlap < target) {
-    return `配置目标重叠 ${target}；${actual}，短块或结构前缀会自动减少重叠，避免重复内容超过新增正文。`
+    return `配置目标重叠 ${target}；${actual}；未记录有效上限，不能据此推断新上限。`
   }
   return ''
 }
@@ -243,7 +272,7 @@ function compareChunkEntries(left, right) {
 }
 
 export function buildChunkPreviewModel({ document = {}, chunkPreview = null } = {}) {
-  const profile = resolveChunkProfile(document, chunkPreview)
+  let profile = resolveChunkProfile(document, chunkPreview)
   const sourceChunks = profile.isPreview ? chunkPreview?.chunks : document?.chunks
   const rawChunks = Array.isArray(sourceChunks) ? sourceChunks : []
   const entries = rawChunks
@@ -255,6 +284,17 @@ export function buildChunkPreviewModel({ document = {}, chunkPreview = null } = 
       sequence: Number.isInteger(chunk?.sequence) ? chunk.sequence : sortedIndex,
       ...chunkLengthStatus(chunk, profile),
     }))
+  let summary = summarizeEntries(entries, profile)
+  if (
+    summary.effectiveOverlap !== null
+    && summary.maxOverlap !== null
+    && summary.maxOverlap > summary.effectiveOverlap
+  ) {
+    // The displayed chunks already exceed the recorded cap: keep them visible
+    // but do not present the cap as applying to them.
+    profile = { ...profile, effective_overlap_characters: null }
+    summary = summarizeEntries(entries, profile)
+  }
   return {
     profile,
     entries,

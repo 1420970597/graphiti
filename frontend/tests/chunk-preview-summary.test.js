@@ -428,17 +428,19 @@ test('effective overlap caps distinguish configured target, actual overlap, and 
       { sequence: 2, text: 'c'.repeat(247), overlap_characters: 66 },
     ],
   }
+  // Historical saved chunks carry no effective field: never derive a new cap
+  // that their measured overlap could contradict.
   const model = buildChunkPreviewModel({ document: savedDocument })
-  assert.equal(model.profile.effective_overlap_characters, 85)
-  assert.equal(formatChunkTargetLabel(model.profile), '目标 0–256 字符 · 目标重叠 200（最大长度约束下有效上限 85）')
+  assert.equal(model.profile.effective_overlap_characters, null)
+  assert.equal(formatChunkTargetLabel(model.profile), '目标 0–256 字符 · 目标重叠 200')
   assert.equal(model.summary.targetOverlap, 200)
-  assert.equal(model.summary.effectiveOverlap, 85)
-  assert.equal(model.summary.overlapLimited, true)
+  assert.equal(model.summary.effectiveOverlap, null)
+  assert.equal(model.summary.overlapLimited, false)
   assert.equal(model.summary.minOverlap, 0)
   assert.equal(model.summary.maxOverlap, 79)
   assert.equal(
     describeChunkOverlapConstraint(model.summary, model.profile),
-    '配置目标重叠 200；受最大字符数 256 限制，有效上限 85；实际重叠 0–79；短块或结构前缀仍会进一步减少重叠，重复内容不超过新增正文的一半。',
+    '配置目标重叠 200；实际重叠 0–79；未记录有效上限，不能据此推断新上限。',
   )
 
   const html = renderToStaticMarkup(React.createElement(ChunkPreviewSummary, {
@@ -448,10 +450,9 @@ test('effective overlap caps distinguish configured target, actual overlap, and 
     onToggleOnlyAnomalies: () => {},
   }))
   assert.match(html, /配置目标重叠 200/)
-  assert.match(html, /受最大字符数 256 限制，有效上限 85/)
+  assert.doesNotMatch(html, /有效上限 85/)
   assert.match(html, /实际重叠 0–79/)
-  assert.match(html, /短块或结构前缀仍会进一步减少重叠/)
-  assert.match(html, /重复内容不超过新增正文的一半/)
+  assert.match(html, /未记录有效上限/)
   assert.doesNotMatch(html, /a{10}|b{10}|c{10}/)
 
   const preview = resolveChunkProfile(savedDocument, {
@@ -470,7 +471,45 @@ test('effective overlap caps distinguish configured target, actual overlap, and 
     chunk_max_characters: 256,
     chunk_overlap_characters: 40,
     effective_overlap_characters: 90,
-  }).effective_overlap_characters, 40)
+  }).effective_overlap_characters, null)
+  // A missing field that older payloads defaulted to 0 is not a real cap.
+  assert.equal(resolveChunkProfile({
+    chunk_min_characters: 0,
+    chunk_max_characters: 256,
+    chunk_overlap_characters: 200,
+    diagnostics: { effective_overlap_characters: 0 },
+  }).effective_overlap_characters, null)
+
+  // A fresh preview may derive the cap with the current rule.
+  const derivedPreview = resolveChunkProfile(savedDocument, {
+    chunk_min_characters: 0,
+    chunk_max_characters: 256,
+    chunk_overlap_characters: 200,
+    chunks: [],
+  })
+  assert.equal(derivedPreview.effective_overlap_characters, 85)
+
+  // A recorded cap the displayed chunks already exceed is not presented as
+  // applying to them.
+  const contradicted = buildChunkPreviewModel({
+    document: {
+      chunk_min_characters: 0,
+      chunk_max_characters: 256,
+      chunk_overlap_characters: 200,
+      effective_overlap_characters: 85,
+      chunks: [{ sequence: 0, text: 'x'.repeat(220), overlap_characters: 150 }],
+    },
+  })
+  assert.equal(contradicted.profile.effective_overlap_characters, null)
+  assert.equal(formatChunkTargetLabel(contradicted.profile), '目标 0–256 字符 · 目标重叠 200')
+  assert.match(
+    describeChunkOverlapConstraint(contradicted.summary, contradicted.profile),
+    /配置目标重叠 200；实际重叠 150；未记录有效上限/,
+  )
+  assert.doesNotMatch(
+    describeChunkOverlapConstraint(contradicted.summary, contradicted.profile),
+    /有效上限 85/,
+  )
 
   const reducedProfile = resolveChunkProfile({
     chunk_min_characters: 0,
@@ -490,10 +529,10 @@ test('effective overlap caps distinguish configured target, actual overlap, and 
       ],
     },
   })
-  assert.equal(reducedProfile.effective_overlap_characters, 40)
+  assert.equal(reducedProfile.effective_overlap_characters, null)
   assert.equal(reducedModel.summary.overlapLimited, false)
   assert.equal(
     describeChunkOverlapConstraint(reducedModel.summary, reducedModel.profile),
-    '配置目标重叠 40；实际重叠 0–10，短块或结构前缀会自动减少重叠，避免重复内容超过新增正文。',
+    '配置目标重叠 40；实际重叠 0–10；未记录有效上限，不能据此推断新上限。',
   )
 })

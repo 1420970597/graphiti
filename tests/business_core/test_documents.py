@@ -3,12 +3,17 @@ import pytest
 from business_core.document_formats import parse_text_document
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
+    ChunkDiagnostics,
     CorpusScope,
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
     SourceLocator,
+    _aligned_suffix_start,
+    _grapheme_boundaries,
+    _recursive_split_spans,
     _split_source_block,
+    _word_boundary_positions,
     build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_pages,
@@ -2273,6 +2278,113 @@ def test_split_source_block_aligns_words_and_grapheme_clusters() -> None:
         start = locator.char_start - 100
         end = locator.char_end - 100
         assert oversized_cluster[start:end] == fragment
+
+
+def test_grapheme_boundaries_follow_extended_cluster_rules() -> None:
+    def clusters(text: str) -> list[str]:
+        boundaries = _grapheme_boundaries(text)
+        assert boundaries[0] == 0
+        assert boundaries[-1] == len(text)
+        assert boundaries == sorted(set(boundaries))
+        return [text[start:end] for start, end in zip(boundaries, boundaries[1:], strict=False)]
+
+    # Unicode composition: marks stay with their base; Devanagari conjuncts,
+    # conjoining Hangul jamo, Thai spacing marks, and Arabic prepends join.
+    assert clusters('e\u0301') == ['e\u0301']
+    assert clusters('\u0915\u094d\u0937') == ['\u0915\u094d\u0937']
+    assert clusters('\u1100\u1161\u11a8') == ['\u1100\u1161\u11a8']
+    assert clusters('\u0e01\u0e33') == ['\u0e01\u0e33']
+    assert clusters('\u0600\u0661') == ['\u0600\u0661']
+
+    # Multi-language text: non-joining scripts stay per code point.
+    assert clusters('\ud55c\uad6d\uc5b4') == ['\ud55c', '\uad6d', '\uc5b4']
+    assert clusters('\u4f60\u597d') == ['\u4f60', '\u597d']
+
+    # Emoji: ZWJ sequences, modifiers, flags, and keycaps are single clusters.
+    family = '👨\u200d👩\u200d👧\u200d👦'
+    assert clusters(family) == [family]
+    assert clusters('👍🏽') == ['👍🏽']
+    assert clusters('🇯🇵🇰🇷') == ['🇯🇵', '🇰🇷']
+    assert clusters('1\ufe0f\u20e3') == ['1\ufe0f\u20e3']
+
+    # Negative cases: no over-joining across ordinary characters or controls.
+    assert clusters('ab') == ['a', 'b']
+    assert clusters('👨👩') == ['👨', '👩']
+    # A ZWJ only joins after an emoji base, never arbitrary letters.
+    assert clusters('a\u200db') == ['a\u200d', 'b']
+    assert clusters('\r\n') == ['\r\n']
+    assert clusters('a\r\nb') == ['a', '\r\n', 'b']
+    assert clusters('a\u2028b') == ['a', '\u2028', 'b']
+
+
+def test_word_boundaries_keep_dictionary_free_mixed_script_segmentation() -> None:
+    text = 'hello世界，안녕'
+    positions = _word_boundary_positions(text)
+    assert positions[0] == 0
+    # A Latin word run stays whole, while script changes and each CJK/Hangul
+    # cluster remain separate units without a dictionary.
+    assert all(position not in positions for position in range(1, 5))
+    assert positions == [0, 5, 6, 7, 8, 9]
+    assert positions == sorted(set(positions))
+
+
+def test_recursive_split_relaxes_minimum_before_cutting_a_cluster() -> None:
+    cluster = 'a' + '\u0301' * 6
+    text = cluster + 'qq'
+    spans = _recursive_split_spans(text, 8, 4)
+    assert [text[start:end] for start, end in spans] == [cluster, 'qq']
+
+    # Hard budget 8 can end the 7-code-point cluster even though only 3
+    # characters remain for the next piece, below the soft minimum of 4.
+    text = 'a' + '\u0301' * 6 + 'q' * 4
+    spans = _recursive_split_spans(text, 8, 4)
+    assert spans[0] == (0, 7)
+    assert all(not text[start:end].startswith('\u0301') for start, end in spans)
+
+    # One cluster longer than the whole budget still falls back deterministically:
+    # non-empty bounded spans, exact concatenation, and no split before a cut.
+    oversized = 'a' + '\u0301' * 30
+    spans = _recursive_split_spans(oversized, 8, 4)
+    assert ''.join(oversized[start:end] for start, end in spans) == oversized
+    assert all(0 < end - start <= 8 for start, end in spans)
+    assert spans == _recursive_split_spans(oversized, 8, 4)
+
+
+def test_aligned_suffix_start_never_duplicates_a_partial_cluster() -> None:
+    cluster = 'a' + '\u0301' * 8
+    content = 'x' * 10 + cluster
+    boundaries = _grapheme_boundaries(content)
+    for limit in range(1, len(cluster) + 1):
+        start = _aligned_suffix_start(content, limit)
+        assert start in boundaries
+        assert start >= 10
+    # When the only legal start is beyond the optional window, overlap is dropped.
+    assert _aligned_suffix_start(content, 5) == len(content)
+
+
+def test_chunk_diagnostics_distinguish_missing_effective_overlap_from_zero() -> None:
+    legacy = ChunkDiagnostics.model_validate(
+        {
+            'min_characters': 0,
+            'max_characters': 500,
+            'overlap_characters': 40,
+            'chunk_count': 0,
+        }
+    )
+    assert legacy.effective_overlap_characters is None
+
+    explicit = legacy.model_copy(update={'effective_overlap_characters': 40})
+    assert explicit.effective_overlap_characters == 40
+    with pytest.raises(ValueError):
+        ChunkDiagnostics.model_validate(
+            {
+                'min_characters': 0,
+                'max_characters': 500,
+                'overlap_characters': 40,
+                'effective_overlap_characters': 41,
+                'chunk_count': 0,
+            }
+        )
 
 
 def test_high_overlap_aligned_windows_preserve_overlap_boundaries_and_locators() -> None:

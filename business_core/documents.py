@@ -15,6 +15,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from typing import Annotated, Literal
 
+import regex
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -455,7 +456,7 @@ class ChunkDiagnostics(BaseModel):
     min_characters: int = Field(ge=0)
     max_characters: int = Field(ge=1)
     overlap_characters: int = Field(ge=0)
-    effective_overlap_characters: int = Field(default=0, ge=0)
+    effective_overlap_characters: int | None = Field(default=None, ge=0)
     chunk_count: int = Field(ge=0)
     below_min_chunks: list[ChunkBelowMinDiagnostic] = Field(default_factory=list)
     below_min_chunk_count: int = Field(default=0, ge=0)
@@ -464,7 +465,10 @@ class ChunkDiagnostics(BaseModel):
 
     @model_validator(mode='after')
     def validate_counts(self) -> ChunkDiagnostics:
-        if self.effective_overlap_characters > self.overlap_characters:
+        if (
+            self.effective_overlap_characters is not None
+            and self.effective_overlap_characters > self.overlap_characters
+        ):
             raise ValueError(
                 'effective_overlap_characters must not exceed configured overlap_characters'
             )
@@ -845,8 +849,7 @@ def _chunk_boundary_profile(version: str) -> tuple[tuple[re.Pattern[str], ...], 
     return profile
 
 
-def _is_regional_indicator(character: str) -> bool:
-    return 0x1F1E6 <= ord(character) <= 0x1F1FF
+_GRAPHEME_CLUSTER = regex.compile(r'\X')
 
 
 def _is_emoji_modifier(character: str) -> bool:
@@ -880,76 +883,18 @@ def _is_grapheme_extend(character: str) -> bool:
     return unicodedata.category(character) in {'Mn', 'Me', 'Mc', 'Cf'}
 
 
-def _hangul_class(character: str) -> str | None:
-    code = ord(character)
-    if 0x1100 <= code <= 0x115F or 0xA960 <= code <= 0xA97C:
-        return 'L'
-    if 0x1160 <= code <= 0x11A7 or 0xD7B0 <= code <= 0xD7C6:
-        return 'V'
-    if 0x11A8 <= code <= 0x11FF or 0xD7CB <= code <= 0xD7FB:
-        return 'T'
-    if 0xAC00 <= code <= 0xD7A3:
-        return 'LV' if (code - 0xAC00) % 28 == 0 else 'LVT'
-    return None
-
-
-def _hangul_joins(previous: str, current: str) -> bool:
-    left = _hangul_class(previous)
-    right = _hangul_class(current)
-    if left is None or right is None:
-        return False
-    if left == 'L' and right in {'L', 'V', 'LV', 'LVT'}:
-        return True
-    if left in {'LV', 'V'} and right in {'V', 'T'}:
-        return True
-    return left in {'LVT', 'T'} and right == 'T'
-
-
-def _is_virama(character: str) -> bool:
-    return 'VIRAMA' in unicodedata.name(character, '')
-
-
 def _grapheme_boundaries(text: str) -> list[int]:
-    """Return sorted code-point offsets that start/end extended grapheme clusters."""
+    """Return sorted code-point offsets that start/end extended grapheme clusters.
+
+    Boundaries come from the Unicode extended-grapheme-cluster rules (UAX #29)
+    implemented by the ``regex`` engine. Matches are streamed with ``finditer``
+    and only their end offsets are retained, so long inputs do not keep
+    per-cluster match objects or substrings alive.
+    """
     if not text:
         return [0]
     boundaries = [0]
-    regional_indicator_run = 1 if _is_regional_indicator(text[0]) else 0
-    for index in range(1, len(text)):
-        previous = text[index - 1]
-        current = text[index]
-        previous_category = unicodedata.category(previous)
-        current_category = unicodedata.category(current)
-        join = False
-        if previous == '\r' and current == '\n':
-            join = True
-        elif current_category in {'Cc', 'Zl', 'Zp'} or previous_category in {
-            'Cc',
-            'Zl',
-            'Zp',
-        }:
-            join = False
-        elif (
-            _is_grapheme_extend(current)
-            or current == '\u200d'
-            or previous == '\u200d'
-            or _is_prepend_character(previous)
-            or _hangul_joins(previous, current)
-            or (_is_virama(previous) and current.isalpha())
-        ):
-            join = True
-        elif _is_regional_indicator(current):
-            join = _is_regional_indicator(previous) and regional_indicator_run % 2 == 1
-        if not join:
-            boundaries.append(index)
-            regional_indicator_run = 1 if _is_regional_indicator(current) else 0
-        elif _is_regional_indicator(current) and _is_regional_indicator(previous):
-            regional_indicator_run += 1
-        elif not _is_grapheme_extend(current) and current != '\u200d':
-            if not _is_regional_indicator(previous):
-                regional_indicator_run = 0
-    if boundaries[-1] != len(text):
-        boundaries.append(len(text))
+    boundaries.extend(match.end() for match in _GRAPHEME_CLUSTER.finditer(text))
     return boundaries
 
 
@@ -1015,6 +960,11 @@ def _snap_grapheme_boundary(position: int, boundaries: list[int], maximum: int) 
     return snapped if snapped <= maximum else None
 
 
+def _snap_back_grapheme_boundary(position: int, boundaries: list[int]) -> int:
+    index = bisect_right(boundaries, position)
+    return boundaries[index - 1] if index else 0
+
+
 def _nearest_boundary(
     candidates: list[int],
     desired: int,
@@ -1064,7 +1014,13 @@ def _aligned_suffix_start(content: str, limit: int, *, prefer_words: bool = True
     grapheme_start = _first_visible_boundary(content, boundaries, start_limit)
     if grapheme_start is not None:
         return grapheme_start
-    return start_limit
+    # No visible cluster start inside the optional overlap window. Use any
+    # cluster start that fits, else drop the overlap: never duplicate a partial
+    # cluster just to fill the limit (that could also exceed the reserved budget).
+    index = bisect_left(boundaries, start_limit)
+    if index < len(boundaries) and boundaries[index] < len(content):
+        return boundaries[index]
+    return len(content)
 
 
 def _aligned_prefix_length(text: str, minimum: int, maximum: int) -> int | None:
@@ -1087,6 +1043,35 @@ def _aligned_prefix_length(text: str, minimum: int, maximum: int) -> int | None:
     return _nearest_boundary(boundaries, low, low, high)
 
 
+def _select_span_boundary(
+    candidates: list[int],
+    *,
+    start: int,
+    end: int,
+    minimum_piece: int,
+    preferred_start: int,
+    require_balanced: bool,
+    require_preferred: bool,
+    prefer_largest: bool,
+) -> int | None:
+    """Select a boundary, optionally enforcing the soft length preferences."""
+    window = [candidate for candidate in candidates if candidate > start]
+    if require_balanced:
+        window = [
+            candidate
+            for candidate in window
+            if candidate - start >= minimum_piece and end - candidate >= minimum_piece
+        ]
+    if require_preferred:
+        window = [candidate for candidate in window if candidate >= preferred_start]
+    if not window:
+        return None
+    if prefer_largest:
+        return max(window)
+    midpoint = (start + end) // 2
+    return min(window, key=lambda candidate: (abs(candidate - midpoint), candidate))
+
+
 def _recursive_split_spans(
     text: str,
     max_characters: int,
@@ -1094,7 +1079,14 @@ def _recursive_split_spans(
     separators: tuple[re.Pattern[str], ...] = _RECURSIVE_SPLIT_SEPARATORS,
     short_separator_count: int = 3,
 ) -> list[tuple[int, int]]:
-    """Split text by boundary priority until each range fits its character budget."""
+    """Split text by boundary priority until each range fits its character budget.
+
+    The hard character budget always wins over the soft minimum length: when no
+    boundary satisfies the minimum, any grapheme-cluster boundary inside the
+    budget is accepted before falling back to a deterministic code-point cut.
+    """
+    if max_characters < 1:
+        raise ValueError('max_characters must be positive')
     minimum = min(min_characters, max_characters // 2)
     grapheme_boundaries = _grapheme_boundaries(text)
     word_boundaries = _word_boundary_positions(text, grapheme_boundaries)
@@ -1129,40 +1121,55 @@ def _recursive_split_spans(
                 spans.append((start, end))
             continue
 
+        hard_end = start + max_characters
         minimum_piece = max(
             minimum,
             min(max_characters // 4, (end - start) // 4),
         )
-        safe_end = min(start + max_characters, end - minimum_piece)
         preferred_start = start + max(1, max_characters // 2)
-        boundary: int | None = None
+        word_window = word_boundaries[
+            bisect_right(word_boundaries, start) : bisect_right(word_boundaries, hard_end)
+        ]
+        grapheme_window = grapheme_boundaries[
+            bisect_right(grapheme_boundaries, start) : bisect_right(grapheme_boundaries, hard_end)
+        ]
+        separator_windows: list[list[int]] = []
         for separator in separators:
             candidates = []
-            for match in separator.finditer(text, start, safe_end):
+            for match in separator.finditer(text, start, hard_end):
                 raw_boundary = match.end()
-                if not (start < raw_boundary <= safe_end):
+                if not (start < raw_boundary <= hard_end):
                     continue
-                snapped = _snap_grapheme_boundary(raw_boundary, grapheme_boundaries, safe_end)
-                if snapped is not None and start < snapped <= safe_end:
+                snapped = _snap_grapheme_boundary(raw_boundary, grapheme_boundaries, hard_end)
+                if snapped is not None and start < snapped <= hard_end:
                     candidates.append(snapped)
-            preferred = [candidate for candidate in candidates if candidate >= preferred_start]
-            if preferred:
-                boundary = max(preferred)
+            separator_windows.append(candidates)
+        sources: list[tuple[list[int], bool]] = [
+            (candidates, True) for candidates in separator_windows
+        ]
+        sources.append((word_window, False))
+        sources.append((grapheme_window, False))
+        boundary: int | None = None
+        for require_balanced, require_preferred in ((True, True), (True, False), (False, False)):
+            for candidates, prefer_largest in sources:
+                boundary = _select_span_boundary(
+                    candidates,
+                    start=start,
+                    end=end,
+                    minimum_piece=minimum_piece,
+                    preferred_start=preferred_start,
+                    require_balanced=require_balanced,
+                    require_preferred=require_preferred,
+                    prefer_largest=prefer_largest,
+                )
+                if boundary is not None:
+                    break
+            if boundary is not None:
                 break
-
         if boundary is None:
-            midpoint = (start + end) // 2
-            desired = min(safe_end, max(start + minimum_piece, midpoint))
-            low = max(start + 1, start + minimum_piece)
-            high = safe_end
-            if low > high:
-                low = start + 1
-                high = max(low, safe_end)
-            boundary = _nearest_boundary(word_boundaries, desired, low, high)
-            if boundary is None:
-                boundary = _nearest_boundary(grapheme_boundaries, desired, low, high)
-            if boundary is None:
-                boundary = min(high, max(low, desired))
+            # One cluster spans the whole hard budget: cut deterministically at
+            # the budget so concatenation and source locators stay exact.
+            boundary = hard_end
         pending.append((boundary, end))
         pending.append((start, boundary))
     return spans
@@ -1529,11 +1536,22 @@ def chunk_source_blocks(
                             desired_cut,
                             len(previous_text) - 1,
                         )
-                    split_at = aligned if aligned is not None else desired_cut
-                prefix = previous_text[:split_at].rstrip()
+                    if aligned is None:
+                        # Rebalancing is optional: never cut through a cluster.
+                        break
+                    split_at = aligned
+                prefix_end = _snap_back_grapheme_boundary(
+                    len(previous_text[:split_at].rstrip()), previous_boundaries
+                )
                 suffix_raw = previous_text[split_at:]
                 suffix_leading = len(suffix_raw) - len(suffix_raw.lstrip())
-                suffix = suffix_raw[suffix_leading:]
+                suffix_start = _snap_grapheme_boundary(
+                    split_at + suffix_leading, previous_boundaries, len(previous_text)
+                )
+                if suffix_start is None:
+                    break
+                prefix = previous_text[:prefix_end]
+                suffix = previous_text[suffix_start:]
                 if not prefix or not suffix:
                     break
                 prefix_locator = previous_locator.model_copy(
@@ -1541,7 +1559,7 @@ def chunk_source_blocks(
                 )
                 moved_locator = previous_locator.model_copy(
                     update={
-                        'char_start': previous_locator.char_start + split_at + suffix_leading,
+                        'char_start': previous_locator.char_start + suffix_start,
                     }
                 )
                 candidate_previous = [*previous_parts[:-1], (prefix, prefix_locator)]
