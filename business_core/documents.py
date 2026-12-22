@@ -365,6 +365,73 @@ class DocumentChunk(BaseModel):
         return self
 
 
+ChunkBelowMinReason = Literal[
+    'source_shorter_than_min',
+    'section_boundary',
+    'structure_boundary',
+    'max_characters_budget',
+]
+DroppedHeaderOnlyReason = Literal['no_adjacent_content', 'size_limit']
+
+
+class ChunkBelowMinDiagnostic(BaseModel):
+    """Explain an observed below-minimum chunk without altering its measured length."""
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str = Field(min_length=1, max_length=200)
+    sequence: int = Field(ge=0)
+    length: int = Field(ge=0)
+    min_characters: int = Field(ge=0)
+    overlap_characters: int = Field(default=0, ge=0)
+    reason: ChunkBelowMinReason
+
+
+class DroppedHeaderOnlyDiagnostic(BaseModel):
+    """Track source heading material that could not be retained in any chunk."""
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str = Field(min_length=1, max_length=200)
+    sequence: int = Field(ge=0)
+    block_start: int = Field(ge=0)
+    block_end: int = Field(ge=0)
+    kind: Literal[
+        'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+    ]
+    char_start: int | None = Field(default=None, ge=0)
+    char_end: int | None = Field(default=None, ge=0)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    length: int = Field(ge=0)
+    reason: DroppedHeaderOnlyReason
+
+
+class ChunkDiagnostics(BaseModel):
+    """Deterministic chunk-quality report derived from the produced chunks and source blocks."""
+
+    model_config = ConfigDict(frozen=True)
+
+    min_characters: int = Field(ge=0)
+    max_characters: int = Field(ge=1)
+    overlap_characters: int = Field(ge=0)
+    chunk_count: int = Field(ge=0)
+    below_min_chunks: list[ChunkBelowMinDiagnostic] = Field(default_factory=list)
+    below_min_chunk_count: int = Field(default=0, ge=0)
+    dropped_header_only_blocks: list[DroppedHeaderOnlyDiagnostic] = Field(default_factory=list)
+    dropped_header_only_block_count: int = Field(default=0, ge=0)
+
+    @model_validator(mode='after')
+    def validate_counts(self) -> ChunkDiagnostics:
+        if self.below_min_chunk_count != len(self.below_min_chunks):
+            raise ValueError('below_min_chunk_count must match below_min_chunks')
+        if self.dropped_header_only_block_count != len(self.dropped_header_only_blocks):
+            raise ValueError(
+                'dropped_header_only_block_count must match dropped_header_only_blocks'
+            )
+        return self
+
+
 class EvidenceRef(BaseModel):
     """A source reference that can be attached to graph facts and generated data."""
 
@@ -891,6 +958,60 @@ def chunk_source_blocks(
                     if block_section[: len(path)] == path
                 )
 
+        table_header_blocks: dict[int, DocumentSourceBlock] = {}
+        for block in document_blocks:
+            if (
+                (block.block_type == 'table_row' or block.locator.kind == 'table_row')
+                and block.locator.table_index is not None
+                and block.locator.row_index == 0
+            ):
+                table_header_blocks.setdefault(block.locator.table_index, block)
+
+        def is_source_heading(
+            locator: SourceLocator,
+            heading_starts: frozenset[int] = heading_block_starts,
+        ) -> bool:
+            return locator.kind == 'heading' or locator.block_start in heading_starts
+
+        def is_header_only_group(parts: list[tuple[str, SourceLocator]]) -> bool:
+            return bool(parts) and all(is_source_heading(locator) for _, locator in parts)
+
+        def parts_start_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
+            for _, locator in parts:
+                if not is_source_heading(locator):
+                    return _structure_boundary_key(locator)
+            return _structure_boundary_key(parts[0][1]) if parts else ('prose', None)
+
+        def parts_end_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
+            for _, locator in reversed(parts):
+                if not is_source_heading(locator):
+                    return _structure_boundary_key(locator)
+            return _structure_boundary_key(parts[-1][1]) if parts else ('prose', None)
+
+        def table_header_cost(
+            block: DocumentSourceBlock,
+            core_budget: int,
+            prefix_cost: int,
+            header_blocks: dict[int, DocumentSourceBlock] = table_header_blocks,
+        ) -> int:
+            table_index = block.locator.table_index
+            if table_index is None or (
+                block.block_type != 'table_row' and block.locator.kind != 'table_row'
+            ):
+                return 0
+            header_block = header_blocks.get(table_index)
+            if header_block is None:
+                return 0
+            if block.locator.row_index == 0 or (
+                block.locator.block_start is not None
+                and block.locator.block_start == header_block.locator.block_start
+            ):
+                return 0
+            cost = len(header_block.text) + 1
+            if core_budget - cost - prefix_cost < 1:
+                return 0
+            return cost
+
         # Keep core windows small enough to prepend an exact suffix from the preceding
         # window. A long section label reduces overlap instead of overflowing the limit.
         groups: list[tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int]] = []
@@ -947,7 +1068,9 @@ def chunk_source_blocks(
             prefix_cost = len(prefix) + 1 if prefix else 0
             effective_overlap = min(overlap_characters, max(0, max_characters - prefix_cost - 2))
             core_budget = max_characters - effective_overlap - (1 if effective_overlap else 0)
-            fragment_limit = max(1, core_budget - prefix_cost)
+            reserved_header_cost = table_header_cost(block, core_budget, prefix_cost)
+            effective_block_budget = core_budget - reserved_header_cost
+            fragment_limit = max(1, effective_block_budget - prefix_cost)
             fragments = _split_source_block(
                 block,
                 fragment_limit,
@@ -958,7 +1081,7 @@ def chunk_source_blocks(
                 pending_section = section
                 pending_structure = structure
                 pending_overlap = effective_overlap
-                pending_budget = core_budget
+                pending_budget = effective_block_budget
 
             for fragment, locator in fragments:
                 if pending and len(render(pending + [(fragment, locator)])) > pending_budget:
@@ -968,7 +1091,7 @@ def chunk_source_blocks(
                     pending_section = section
                     pending_structure = structure
                     pending_overlap = effective_overlap
-                    pending_budget = core_budget
+                    pending_budget = effective_block_budget
                 pending.append((fragment, locator))
         if pending and pending_section is not None:
             groups.append((pending_section, pending, pending_overlap, pending_budget))
@@ -1150,6 +1273,47 @@ def chunk_source_blocks(
                         changed = True
                         break
 
+        # Fold orphan heading-only groups into adjacent content in the same top-level
+        # section when the rendered provenance and size still fit. Any genuinely
+        # unplaceable heading material is dropped from chunks and reported separately.
+        changed = True
+        while changed:
+            changed = False
+            for index, (orphan_section, orphan_parts, _overlap, _budget) in enumerate(groups):
+                if not is_header_only_group(orphan_parts):
+                    continue
+                if index + 1 < len(groups):
+                    next_section, next_parts, next_overlap, next_budget = groups[index + 1]
+                    if next_parts and _same_chunk_section(orphan_section, next_section):
+                        combined_parts = orphan_parts + next_parts
+                        if len(render(combined_parts)) <= next_budget:
+                            groups[index + 1] = (
+                                next_section,
+                                combined_parts,
+                                next_overlap,
+                                next_budget,
+                            )
+                            groups.pop(index)
+                            changed = True
+                            break
+                if index > 0:
+                    previous_section, previous_parts, previous_overlap, previous_budget = groups[
+                        index - 1
+                    ]
+                    if previous_parts and _same_chunk_section(previous_section, orphan_section):
+                        combined_parts = previous_parts + orphan_parts
+                        if len(render(combined_parts)) <= previous_budget:
+                            groups[index - 1] = (
+                                previous_section,
+                                combined_parts,
+                                previous_overlap,
+                                previous_budget,
+                            )
+                            groups.pop(index)
+                            changed = True
+                            break
+        groups = [group for group in groups if not is_header_only_group(group[1])]
+
         def overlap_suffix(
             parts: list[tuple[str, SourceLocator]], limit: int
         ) -> tuple[str, list[SourceLocator]]:
@@ -1181,7 +1345,7 @@ def chunk_source_blocks(
         previous_group: tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int] | None = (
             None
         )
-        for sequence, (section, parts, overlap, _budget) in enumerate(groups):
+        for sequence, (section, parts, overlap, budget) in enumerate(groups):
             prefix = section_prefix(section)
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
@@ -1191,12 +1355,31 @@ def chunk_source_blocks(
                 and _same_chunk_section(previous_group[0], section)
                 and previous_group[1]
                 and parts
-                and _structure_boundary_key(previous_group[1][-1][1])
-                == _structure_boundary_key(parts[0][1])
+                and parts_end_structure(previous_group[1]) == parts_start_structure(parts)
             ):
                 overlap_limit = min(overlap, len(core_body) // 2)
                 overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap_limit)
+            base_budget = max_characters - overlap - (1 if overlap else 0)
+            reserved_header_cost = base_budget - budget
+            table_header_block: DocumentSourceBlock | None = None
+            if reserved_header_cost > 0:
+                table_indexes = {
+                    locator.table_index
+                    for _, locator in parts
+                    if locator.kind == 'table_row' and locator.table_index is not None
+                }
+                if len(table_indexes) == 1:
+                    candidate_header = table_header_blocks.get(next(iter(table_indexes)))
+                    if (
+                        candidate_header is not None
+                        and reserved_header_cost == len(candidate_header.text) + 1
+                    ):
+                        table_header_block = candidate_header
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
+            if table_header_block is not None:
+                content = (
+                    f'{table_header_block.text}\n{content}' if content else table_header_block.text
+                )
             text = f'{prefix}\n{content}' if prefix else content
             if len(text) > max_characters:
                 raise ValueError(
@@ -1204,6 +1387,10 @@ def chunk_source_blocks(
                 )
             core_locators = [locator for _, locator in parts]
             body_locators = overlap_locators + core_locators
+            if table_header_block is not None:
+                header_locator = table_header_block.locator
+                if header_locator not in body_locators:
+                    body_locators.append(header_locator)
             heading_locators = [
                 heading_locator
                 for locator in body_locators
@@ -1246,9 +1433,192 @@ def chunk_source_blocks(
                     ),
                 )
             )
-            previous_group = (section, parts, overlap, _budget)
+            previous_group = (section, parts, overlap, budget)
 
     return chunks
+
+
+def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
+    table_indexes = sorted(
+        {
+            locator.table_index
+            for locator in chunk.source_locators
+            if locator.kind == 'table_row' and locator.table_index is not None
+        }
+    )
+    if table_indexes:
+        return ('table', tuple(table_indexes))
+    code_starts = sorted(
+        {
+            locator.block_start
+            for locator in chunk.source_locators
+            if locator.kind == 'code_block' and locator.block_start is not None
+        }
+    )
+    if code_starts:
+        return ('code', tuple(code_starts))
+    return ('prose', None)
+
+
+def build_chunk_diagnostics(
+    source_blocks: list[DocumentSourceBlock],
+    chunks: list[DocumentChunk],
+    *,
+    min_characters: int,
+    max_characters: int,
+    overlap_characters: int,
+) -> ChunkDiagnostics:
+    """Report observed below-min causes and source heading material missing from chunks."""
+
+    if min_characters < 0:
+        raise ValueError('min_characters must be non-negative')
+    if max_characters < 1:
+        raise ValueError('max_characters must be positive')
+    if overlap_characters < 0:
+        raise ValueError('overlap_characters must be non-negative')
+
+    chunks_by_document: dict[str, list[DocumentChunk]] = {}
+    for chunk in chunks:
+        chunks_by_document.setdefault(chunk.document_id, []).append(chunk)
+    for document_chunks in chunks_by_document.values():
+        document_chunks.sort(key=lambda item: (item.sequence, item.chunk_id))
+
+    blocks_by_document: dict[str, list[DocumentSourceBlock]] = {}
+    for block in sorted(source_blocks, key=lambda item: (item.document_id, item.sequence)):
+        if block.block_type == 'boilerplate':
+            continue
+        blocks_by_document.setdefault(block.document_id, []).append(block)
+
+    below_min_chunks: list[ChunkBelowMinDiagnostic] = []
+    if min_characters > 0:
+        for document_id in sorted(chunks_by_document):
+            ordered_chunks = chunks_by_document[document_id]
+            for index, chunk in enumerate(ordered_chunks):
+                length = len(chunk.text)
+                if length >= min_characters:
+                    continue
+                section = chunk.section_path[:1]
+                structure = _diagnostic_chunk_structure_key(chunk)
+                same_section_neighbors = [
+                    ordered_chunks[neighbor_index]
+                    for neighbor_index in (index - 1, index + 1)
+                    if 0 <= neighbor_index < len(ordered_chunks)
+                    and ordered_chunks[neighbor_index].section_path[:1] == section
+                ]
+                if same_section_neighbors:
+                    if any(
+                        _diagnostic_chunk_structure_key(neighbor) == structure
+                        for neighbor in same_section_neighbors
+                    ):
+                        reason: ChunkBelowMinReason = 'max_characters_budget'
+                    else:
+                        reason = 'structure_boundary'
+                elif any(
+                    other_index != index and other_chunk.section_path[:1] == section
+                    for other_index, other_chunk in enumerate(ordered_chunks)
+                ):
+                    reason = 'section_boundary'
+                elif len(ordered_chunks) == 1:
+                    reason = 'source_shorter_than_min'
+                else:
+                    reason = 'section_boundary'
+                below_min_chunks.append(
+                    ChunkBelowMinDiagnostic(
+                        document_id=document_id,
+                        sequence=chunk.sequence,
+                        length=length,
+                        min_characters=min_characters,
+                        overlap_characters=chunk.overlap_characters,
+                        reason=reason,
+                    )
+                )
+
+    dropped_header_only_blocks: list[DroppedHeaderOnlyDiagnostic] = []
+    for document_id in sorted(blocks_by_document):
+        document_blocks = blocks_by_document[document_id]
+        document_chunks = chunks_by_document.get(document_id, [])
+        chunk_sections = {chunk.section_path[:1] for chunk in document_chunks}
+        for block in document_blocks:
+            if block.block_type != 'heading' and block.locator.kind != 'heading':
+                continue
+            block_start = block.locator.block_start
+            if block_start is None:
+                continue
+            block_end = (
+                block.locator.block_end if block.locator.block_end is not None else block_start
+            )
+            text_length = len(block.text)
+            covered = bytearray(text_length)
+            for chunk in document_chunks:
+                for locator in chunk.source_locators:
+                    if locator.block_start != block_start:
+                        continue
+                    if locator.char_start is None or locator.char_end is None:
+                        covered = bytearray(b'\x01' * text_length)
+                        break
+                    origin = block.locator.char_start if block.locator.char_start is not None else 0
+                    relative_start = max(0, locator.char_start - origin)
+                    relative_end = min(text_length, locator.char_end - origin)
+                    if relative_start < relative_end:
+                        covered[relative_start:relative_end] = b'\x01' * (
+                            relative_end - relative_start
+                        )
+                if all(covered):
+                    break
+            heading_section = (block.section_path or block.locator.section_path)[:1]
+            drop_reason: DroppedHeaderOnlyReason = (
+                'size_limit' if heading_section in chunk_sections else 'no_adjacent_content'
+            )
+            origin = block.locator.char_start if block.locator.char_start is not None else 0
+            cursor = 0
+            while cursor < text_length:
+                if covered[cursor]:
+                    cursor += 1
+                    continue
+                run_start = cursor
+                while cursor < text_length and not covered[cursor]:
+                    cursor += 1
+                run_end = cursor
+                fragment = block.text[run_start:run_end]
+                if not fragment.strip():
+                    continue
+                char_start = origin + run_start if block.locator.char_start is not None else None
+                char_end = origin + run_end if block.locator.char_start is not None else None
+                dropped_header_only_blocks.append(
+                    DroppedHeaderOnlyDiagnostic(
+                        document_id=document_id,
+                        sequence=block.sequence,
+                        block_start=block_start,
+                        block_end=block_end,
+                        kind=block.locator.kind,
+                        char_start=char_start,
+                        char_end=char_end,
+                        page_start=block.locator.page_start,
+                        page_end=block.locator.page_end,
+                        length=len(fragment),
+                        reason=drop_reason,
+                    )
+                )
+
+    dropped_header_only_blocks.sort(
+        key=lambda item: (
+            item.document_id,
+            item.sequence,
+            item.char_start if item.char_start is not None else -1,
+            item.char_end if item.char_end is not None else -1,
+        )
+    )
+
+    return ChunkDiagnostics(
+        min_characters=min_characters,
+        max_characters=max_characters,
+        overlap_characters=overlap_characters,
+        chunk_count=len(chunks),
+        below_min_chunks=below_min_chunks,
+        below_min_chunk_count=len(below_min_chunks),
+        dropped_header_only_blocks=dropped_header_only_blocks,
+        dropped_header_only_block_count=len(dropped_header_only_blocks),
+    )
 
 
 def chunk_pages(

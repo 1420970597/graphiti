@@ -23,6 +23,7 @@ from business_core.document_formats import (
     supported_document_extensions,
 )
 from business_core.documents import (
+    ChunkDiagnostics,
     ChunkingStrategyVersion,
     CorpusScope,
     DocumentChunk,
@@ -31,6 +32,7 @@ from business_core.documents import (
     DocumentSourceBlock,
     PageContent,
     SourceFormat,
+    build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
@@ -363,6 +365,7 @@ class ChunkProfilePreview(BaseModel):
     chunk_overlap_characters: int
     chunking_strategy_version: str
     chunks: list[DocumentChunk]
+    diagnostics: ChunkDiagnostics
 
 
 @lru_cache
@@ -785,6 +788,13 @@ async def preview_document_chunks(
         min_characters=request.chunk_min_characters,
         chunking_strategy_version=resolved_strategy_version,
     )
+    diagnostics = build_chunk_diagnostics(
+        document.source_blocks,
+        chunks,
+        min_characters=request.chunk_min_characters,
+        max_characters=request.chunk_max_characters,
+        overlap_characters=request.chunk_overlap_characters,
+    )
     source_digest = source_blocks_sha256(document.source_blocks)
     return ChunkProfilePreview(
         source_blocks_sha256=source_digest,
@@ -804,6 +814,7 @@ async def preview_document_chunks(
         chunk_overlap_characters=request.chunk_overlap_characters,
         chunking_strategy_version=resolved_strategy_version,
         chunks=chunks,
+        diagnostics=diagnostics,
     )
 
 
