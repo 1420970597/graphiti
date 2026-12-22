@@ -220,7 +220,9 @@ async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
   }
   try {
     controller.signal.throwIfAborted()
-    return await readResponse(await fetch(url, { ...options, signal: controller.signal }))
+    const response = await fetch(url, { ...options, signal: controller.signal })
+    controller.signal.throwIfAborted()
+    return await readResponse(response)
   } catch (error) {
     // Fetch may reject an interrupted body read with its own error.
     controller.signal.throwIfAborted()

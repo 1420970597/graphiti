@@ -204,6 +204,21 @@ test('an aborted request still rejects as aborted without ending the session', a
   assert.deepEqual(events, [])
 })
 
+test('aborting after headers arrive prevents a 401 from ending the session', async () => {
+  const events = registerHandler()
+  const controller = new AbortController()
+  const headers = deferred()
+  const transport = installFetch(() => headers.promise)
+
+  const pending = datasetsApi.downloadExport('export-1', { signal: controller.signal })
+  headers.resolve(jsonResponse(401))
+  controller.abort()
+
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(transport.storage.getItem(SESSION_KEY), TOKEN)
+  assert.deepEqual(events, [])
+})
+
 test('a blob download 401 ends the session like an ordinary request', async () => {
   const events = registerHandler()
   const transport = installFetch(() => Promise.resolve(jsonResponse(401)))
