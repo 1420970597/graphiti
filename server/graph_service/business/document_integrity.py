@@ -221,6 +221,19 @@ def _validate_chunk_source_attribution(
     for locator in chunk.source_locators:
         blocks = _resolve_block_locator_range(locator, source_blocks_by_sequence)
         block = blocks[0] if blocks else None
+        locator_part = (
+            getattr(locator, 'part_path', None),
+            getattr(locator, 'part_role', None),
+        )
+        if locator_part != (None, None) and not blocks:
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        for resolved_block in blocks:
+            block_part = (
+                getattr(resolved_block.locator, 'part_path', None),
+                getattr(resolved_block.locator, 'part_role', None),
+            )
+            if block_part != locator_part:
+                raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if (locator.char_start is None) != (locator.char_end is None):
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if locator.char_start is not None and locator.char_end is not None:

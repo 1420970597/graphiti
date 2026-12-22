@@ -373,7 +373,11 @@ or accuracy acceptance, and none supplies human approval, verified gold labels, 
 Multi-turn Q&A generation and aggregate dataset quality evaluation are future-phase work, not first-phase acceptance
 failures.
 
-- **Parsing and enrichment:** DOC conversion depends on `antiword`; DOCX omits images, headers, footers, and footnotes;
+- **Parsing and enrichment:** DOC conversion depends on `antiword`; DOCX extracts body text plus canonical
+  `word/headerN.xml`, `word/footerN.xml`, `word/footnotes.xml` and `word/endnotes.xml` paragraph/table text with
+  explicit `part_path`/`part_role` metadata (images, drawing/shape modeling, comments, tracked changes, equations,
+  block-level content controls, non-canonical or external targets, and section-to-page header/footer mapping remain
+  unsupported);
   complex PDF layouts remain partial; real-file DOC/DOCX/HTML and chunk-boundary acceptance are incomplete. The offline
   comparison of the two chunk strategies measures structural boundaries, lengths, and coverage only, not semantic
   quality or strategy preference. Full-corpus OCR/visual enrichment and graph ingestion are not complete; many scanned
