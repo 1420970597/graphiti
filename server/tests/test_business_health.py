@@ -709,7 +709,7 @@ async def test_worker_loop_heartbeats_keep_idle_and_long_running_slots_ready(tmp
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def dispatch(_job: Any, _cancelled: Any) -> dict[str, bool]:
+    async def dispatch(_job: Any, _cancelled: Any, _watch: Any) -> dict[str, bool]:
         started.set()
         await release.wait()
         return {'ok': True}

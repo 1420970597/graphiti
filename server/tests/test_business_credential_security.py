@@ -393,7 +393,7 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
         worker_id='credential-test-worker',
     )
 
-    async def fail_with_provider_detail(_job, _cancelled):
+    async def fail_with_provider_detail(_job, _cancelled, _watch):
         raise RuntimeError(
             f'provider echoed {GENERATION_SECRET}, {EMBEDDING_SECRET}, '
             f'{NEO4J_SECRET}, and {BOOTSTRAP_SECRET}'
@@ -436,7 +436,7 @@ async def test_worker_redacts_credentials_from_public_passthrough_errors(
         worker_id='credential-test-worker',
     )
 
-    async def fail_with_provider_detail(_job, _cancelled):
+    async def fail_with_provider_detail(_job, _cancelled, _watch):
         detail = (
             f'provider echoed {GENERATION_SECRET}, {EMBEDDING_SECRET}, '
             f'{NEO4J_SECRET}, and {BOOTSTRAP_SECRET}'

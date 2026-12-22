@@ -65,7 +65,11 @@ async def test_worker_ingest_enables_require_entity_context_for_job_client(tmp_p
     inside_ingest = []
     queue, worker, claimed = _make_worker(tmp_path, monkeypatch, graph, inside_ingest)
     try:
-        result = await worker._ingest(claimed, Event())
+        result = await worker._ingest(
+            claimed,
+            Event(),
+            worker_module._JobProgressWatch(worker_module.DEFAULT_JOB_TIME_LIMIT),
+        )
 
         assert result == {'document_id': 'doc-1'}
         assert inside_ingest == [graph]
@@ -85,7 +89,11 @@ async def test_worker_ingest_accepts_client_double_without_clients_attribute(tmp
     inside_ingest = []
     queue, worker, claimed = _make_worker(tmp_path, monkeypatch, graph, inside_ingest)
     try:
-        result = await worker._ingest(claimed, Event())
+        result = await worker._ingest(
+            claimed,
+            Event(),
+            worker_module._JobProgressWatch(worker_module.DEFAULT_JOB_TIME_LIMIT),
+        )
 
         assert result == {'document_id': 'doc-1'}
         assert inside_ingest == [graph]

@@ -1417,6 +1417,9 @@ async def enrich_document_pages_work(
         except BaseException:
             for task in tasks:
                 task.cancel()
+            # This drain is intentionally unbounded: run_in_threadpool cannot stop an
+            # already-running native render or SDK call, so the enclosing worker applies
+            # the bounded deadline and retains this whole task subtree if it cannot drain.
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 

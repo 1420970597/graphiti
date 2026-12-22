@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import isfinite
@@ -98,6 +100,91 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
+CANCEL_DRAIN_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class JobTimeLimit:
+    """Monotonic wall-clock budget for one claimed job attempt."""
+
+    total_seconds: float
+    idle_seconds: float
+
+    def __post_init__(self) -> None:
+        if self.total_seconds <= 0 or self.idle_seconds <= 0:
+            raise ValueError('job time limits must be positive')
+
+
+DEFAULT_JOB_TIME_LIMIT = JobTimeLimit(total_seconds=3600.0, idle_seconds=300.0)
+# The total budget bounds one attempt end to end; the idle budget bounds time without a
+# new stage or a higher progress value. Lease heartbeats intentionally do not count.
+JOB_TIME_LIMITS: dict[str, JobTimeLimit] = {
+    'dataset_generation': JobTimeLimit(total_seconds=3600.0, idle_seconds=300.0),
+    'document_ingest': JobTimeLimit(total_seconds=14400.0, idle_seconds=900.0),
+    'page_enrichment': JobTimeLimit(total_seconds=7200.0, idle_seconds=900.0),
+}
+JOB_TIMEOUT_ERRORS = {
+    'total': 'job timed out after exceeding its total time limit',
+    'idle': 'job timed out after exceeding its no-progress time limit',
+}
+
+
+class _JobProgressWatch:
+    """Track monotonic total and no-progress deadlines for one job attempt.
+
+    Only a new stage or a higher progress value counts as progress; lease
+    heartbeats never touch this clock.
+    """
+
+    def __init__(
+        self,
+        limit: JobTimeLimit,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._clock = clock
+        self._limit = limit
+        started = clock()
+        self._total_deadline = started + limit.total_seconds
+        self._last_progress_at = started
+        self._stage: str | None = None
+        self._progress = -1
+        self._progress_event = asyncio.Event()
+
+    def note_progress(self, stage: str | None, progress: int) -> bool:
+        if stage == self._stage and progress <= self._progress:
+            return False
+        self._stage = stage
+        self._progress = progress
+        self._last_progress_at = self._clock()
+        self._progress_event.set()
+        return True
+
+    def expired_reason(self) -> str | None:
+        now = self._clock()
+        if now >= self._total_deadline:
+            return 'total'
+        if now >= self._last_progress_at + self._limit.idle_seconds:
+            return 'idle'
+        return None
+
+    def _remaining(self) -> float:
+        now = self._clock()
+        return max(
+            0.0,
+            min(self._total_deadline, self._last_progress_at + self._limit.idle_seconds) - now,
+        )
+
+    async def wait(self) -> str:
+        while True:
+            self._progress_event.clear()
+            reason = self.expired_reason()
+            if reason is not None:
+                return reason
+            try:
+                await asyncio.wait_for(self._progress_event.wait(), timeout=self._remaining())
+            except TimeoutError:
+                continue
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -247,6 +334,7 @@ class BusinessJobWorker:
                 f'business_worker_concurrency must be between 1 and {MAX_WORKER_CONCURRENCY}'
             )
         self.concurrency = concurrency
+        self._undrained_tasks: set[asyncio.Task[Any]] = set()
         self.health_tracker = WorkerHeartbeatTracker(
             f'{self.worker_id}-{slot + 1}' for slot in range(self.concurrency)
         )
@@ -276,16 +364,19 @@ class BusinessJobWorker:
         stage: str,
         progress: int,
         detail: dict[str, Any] | None,
+        watch: _JobProgressWatch | None = None,
     ) -> None:
         self.health_tracker.record_heartbeat(job.lease_owner)
         current_progress = self.queue.get(job.job_id).progress
-        self.queue.update_progress(
+        updated = self.queue.update_progress(
             job.job_id,
             self._token(job),
             stage=stage,
             progress=max(current_progress, progress),
             detail=detail,
         )
+        if watch is not None:
+            watch.note_progress(updated.stage or stage, updated.progress)
 
     def _check_job(self, job: Job, stop_requested: Event) -> None:
         self.health_tracker.record_heartbeat(job.lease_owner)
@@ -311,6 +402,7 @@ class BusinessJobWorker:
         consecutive_queue_errors = 0
         while True:
             self.health_tracker.record_heartbeat(worker_id)
+            await self._reserve_undrained_capacity()
             try:
                 processed = await self.run_once(worker_id=worker_id)
             except sqlite3.OperationalError as error:
@@ -333,6 +425,10 @@ class BusinessJobWorker:
             if not processed:
                 await self._sleep_with_heartbeat(worker_id, POLL_SECONDS)
 
+    @staticmethod
+    def _job_time_limit(job_type: str) -> JobTimeLimit:
+        return JOB_TIME_LIMITS.get(job_type, DEFAULT_JOB_TIME_LIMIT)
+
     async def run_once(self, *, worker_id: str | None = None) -> bool:
         self._reconcile_terminal_jobs()
         job = self.queue.claim_next(worker_id or self.worker_id, lease_seconds=LEASE_SECONDS)
@@ -340,88 +436,226 @@ class BusinessJobWorker:
             return False
         self.health_tracker.record_heartbeat(job.lease_owner)
         cancelled = Event()
-        heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled))
+        watch = _JobProgressWatch(self._job_time_limit(job.job_type))
+        dispatch = asyncio.create_task(self._dispatch(job, cancelled, watch))
+
+        def stop_dispatch() -> None:
+            if not dispatch.done():
+                dispatch.cancel()
+
+        heartbeat = asyncio.create_task(self._maintain_lease(job, cancelled, on_stop=stop_dispatch))
+        watchdog = asyncio.create_task(watch.wait())
         try:
-            result = await self._dispatch(job, cancelled)
-            completed = self.queue.complete(job.job_id, self._token(job), result=result)
-            if completed.status is JobStatus.CANCELLED:
-                self._record_cancellation(completed)
-            self.queue.mark_domain_reconciled(job.job_id)
-        except JobAuthorizationError as error:
-            self._cancel_revoked_authorization(job, error)
-        except JobCancelledError:
-            with suppress(JobCancelledError, LeaseLostError):
-                self.queue.check_cancelled(job.job_id, self._token(job))
-            latest = self.queue.get(job.job_id)
-            if latest.status is JobStatus.CANCELLED:
-                self._record_cancellation(latest)
-                self.queue.mark_domain_reconciled(job.job_id)
-            elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
-                self._reconcile_terminal_jobs()
-        except LeaseLostError:
-            latest = self.queue.get(job.job_id)
-            if latest.status is JobStatus.CANCELLED:
-                self._record_cancellation(latest)
-                self.queue.mark_domain_reconciled(job.job_id)
-            elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
-                self._reconcile_terminal_jobs()
-        except Exception as error:
-            latest = self.queue.get(job.job_id)
-            if latest.status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED, JobStatus.FAILED}:
-                self._reconcile_terminal_jobs()
-            else:
-                credentials = _configured_model_credentials(self.settings)
-                public_error = _public_error(error, credentials)
-                retryable = _is_retryable(error)
-                retry_delay_seconds = _retry_delay_seconds(
-                    error,
-                    job.attempt,
-                    now=jobs_module._utc_now(),
-                )
+            done, _ = await asyncio.wait({dispatch, watchdog}, return_when=asyncio.FIRST_COMPLETED)
+            if dispatch in done:
+                watchdog.cancel()
+                await asyncio.gather(watchdog, return_exceptions=True)
                 try:
-                    failed = self.queue.fail(
-                        job.job_id,
-                        self._token(job),
-                        public_error,
-                        retryable=retryable,
-                        retry_delay_seconds=retry_delay_seconds,
-                        detail=_failure_event_detail(error),
-                    )
-                except LeaseLostError:
-                    self._reconcile_terminal_jobs()
+                    result = dispatch.result()
+                except JobAuthorizationError as error:
+                    self._cancel_revoked_authorization(job, error)
+                except (JobCancelledError, LeaseLostError, asyncio.CancelledError):
+                    self._settle_cancelled_attempt(job)
+                except Exception as error:
+                    self._handle_attempt_error(job, error)
                 else:
-                    self._sync_task_failure(job, failed)
-                    if failed.status in {
-                        JobStatus.SUCCEEDED,
-                        JobStatus.FAILED,
-                        JobStatus.CANCELLED,
-                    }:
-                        self._reconcile_terminal_jobs()
-                logger.warning(
-                    'business job %s failed on attempt %s with %s',
-                    job.job_id,
-                    job.attempt,
-                    type(error).__name__,
-                )
+                    self._commit_attempt_result(job, result)
+            else:
+                heartbeat.cancel()
+                await self._handle_attempt_timeout(job, dispatch, watchdog.result())
+        except asyncio.CancelledError:
+            # Normal service shutdown: stop the downstream, keep the durable job running
+            # so its lease can expire and another worker can reclaim it after restart.
+            dispatch.cancel()
+            try:
+                drained = await self._drain_task(dispatch, CANCEL_DRAIN_SECONDS)
+            except asyncio.CancelledError:
+                drained = dispatch.done()
+            if not drained:
+                self._retain_undrained(dispatch)
+            raise
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
         return True
 
-    async def _dispatch(self, job: Job, cancelled: Event) -> dict[str, Any]:
+    async def _handle_attempt_timeout(
+        self, job: Job, dispatch: asyncio.Task[Any], reason: str
+    ) -> None:
+        logger.warning('business job %s exceeded its %s time limit', job.job_id, reason)
+        dispatch.cancel()
+        drained = await self._drain_task(dispatch, CANCEL_DRAIN_SECONDS)
+        if dispatch.done() and not dispatch.cancelled():
+            # Late completion wins: never turn an already committed result into a failure.
+            try:
+                result = dispatch.result()
+            except JobAuthorizationError as error:
+                self._cancel_revoked_authorization(job, error)
+            except (JobCancelledError, LeaseLostError, asyncio.CancelledError):
+                self._settle_cancelled_attempt(job)
+            except Exception as error:
+                self._handle_attempt_error(job, error)
+            else:
+                self._commit_attempt_result(job, result)
+            return
+        if not drained:
+            self._retain_undrained(dispatch)
+            logger.warning(
+                'business job %s did not stop after cancellation; keeping it fenced and '
+                'terminal instead of retrying in parallel',
+                job.job_id,
+            )
+        self._settle_timed_out_attempt(job, reason, retryable=drained)
+
+    def _settle_timed_out_attempt(self, job: Job, reason: str, *, retryable: bool) -> None:
+        latest = self.queue.get(job.job_id)
+        if latest.status is JobStatus.CANCELLED:
+            self._record_cancellation(latest)
+            self.queue.mark_domain_reconciled(job.job_id)
+            return
+        if latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
+            self._reconcile_terminal_jobs()
+            return
+        if latest.result is not None:
+            # A previous attempt already persisted a result; the queue's recovery
+            # path adjudicates it instead of a timeout turning it into a failure.
+            logger.warning(
+                'business job %s timed out after a result was persisted; '
+                'leaving recovery to the queue',
+                job.job_id,
+            )
+            return
+        retry_delay_seconds = min(
+            MAX_RETRY_DELAY_SECONDS,
+            BASE_RETRY_DELAY_SECONDS * max(latest.attempt, 1),
+        )
+        try:
+            failed = self.queue.fail(
+                job.job_id,
+                self._token(job),
+                JOB_TIMEOUT_ERRORS[reason],
+                retryable=retryable,
+                retry_delay_seconds=retry_delay_seconds,
+            )
+        except LeaseLostError:
+            self._reconcile_terminal_jobs()
+            return
+        self._sync_task_failure(job, failed)
+        if failed.status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
+            self._reconcile_terminal_jobs()
+
+    def _settle_cancelled_attempt(self, job: Job) -> None:
+        with suppress(JobCancelledError, LeaseLostError):
+            self.queue.check_cancelled(job.job_id, self._token(job))
+        latest = self.queue.get(job.job_id)
+        if latest.status is JobStatus.CANCELLED:
+            self._record_cancellation(latest)
+            self.queue.mark_domain_reconciled(job.job_id)
+        elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
+            self._reconcile_terminal_jobs()
+
+    def _commit_attempt_result(self, job: Job, result: dict[str, Any]) -> None:
+        try:
+            completed = self.queue.complete(job.job_id, self._token(job), result=result)
+        except LeaseLostError:
+            self._reconcile_terminal_jobs()
+            return
+        if completed.status is JobStatus.CANCELLED:
+            self._record_cancellation(completed)
+        self.queue.mark_domain_reconciled(job.job_id)
+
+    def _handle_attempt_error(self, job: Job, error: Exception) -> None:
+        latest = self.queue.get(job.job_id)
+        if latest.status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED, JobStatus.FAILED}:
+            self._reconcile_terminal_jobs()
+        else:
+            credentials = _configured_model_credentials(self.settings)
+            public_error = _public_error(error, credentials)
+            retryable = _is_retryable(error)
+            retry_delay_seconds = _retry_delay_seconds(
+                error,
+                job.attempt,
+                now=jobs_module._utc_now(),
+            )
+            try:
+                failed = self.queue.fail(
+                    job.job_id,
+                    self._token(job),
+                    public_error,
+                    retryable=retryable,
+                    retry_delay_seconds=retry_delay_seconds,
+                    detail=_failure_event_detail(error),
+                )
+            except LeaseLostError:
+                self._reconcile_terminal_jobs()
+            else:
+                self._sync_task_failure(job, failed)
+                if failed.status in {
+                    JobStatus.SUCCEEDED,
+                    JobStatus.FAILED,
+                    JobStatus.CANCELLED,
+                }:
+                    self._reconcile_terminal_jobs()
+        logger.warning(
+            'business job %s failed on attempt %s with %s',
+            job.job_id,
+            job.attempt,
+            type(error).__name__,
+        )
+
+    @staticmethod
+    async def _drain_task(task: asyncio.Task[Any], timeout: float) -> bool:
+        if task.done():
+            return True
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return task in done
+
+    def _retain_undrained(self, task: asyncio.Task[Any]) -> None:
+        self._undrained_tasks.add(task)
+        task.add_done_callback(self._release_undrained)
+
+    def _release_undrained(self, task: asyncio.Task[Any]) -> None:
+        self._undrained_tasks.discard(task)
+        if task.cancelled():
+            return
+        with suppress(Exception):
+            task.exception()
+
+    async def _reserve_undrained_capacity(self) -> None:
+        while True:
+            for task in list(self._undrained_tasks):
+                if task.done():
+                    self._undrained_tasks.discard(task)
+            if len(self._undrained_tasks) < self.concurrency:
+                return
+            logger.warning(
+                'waiting for %s uncancellable job task(s) to drain before claiming more work',
+                len(self._undrained_tasks),
+            )
+            await asyncio.wait(set(self._undrained_tasks), return_when=asyncio.FIRST_COMPLETED)
+
+    async def _dispatch(
+        self, job: Job, cancelled: Event, watch: _JobProgressWatch
+    ) -> dict[str, Any]:
         # Re-resolve the persisted account for every claim and retry, before any
         # provider client is constructed or domain state is changed.
         authorization = authorize_job(job, self.user_store)
         if job.job_type == 'dataset_generation':
-            return await self._generate(job, cancelled, authorization)
+            return await self._generate(job, cancelled, authorization, watch)
         if job.job_type == 'document_ingest':
-            return await self._ingest(job, cancelled)
+            return await self._ingest(job, cancelled, watch)
         if job.job_type == 'page_enrichment':
-            return await self._enrich_pages(job, cancelled)
+            return await self._enrich_pages(job, cancelled, watch)
         raise ValueError('unsupported business job type')
 
     async def _generate(
-        self, job: Job, cancelled: Event, authorization: JobAuthorization
+        self,
+        job: Job,
+        cancelled: Event,
+        authorization: JobAuthorization,
+        watch: _JobProgressWatch,
     ) -> dict[str, Any]:
         payload = job.payload
         task_id = UUID(payload['task_id'])
@@ -503,6 +737,7 @@ class BusinessJobWorker:
                     stage=stage,
                     progress=value,
                     detail=detail,
+                    watch=watch,
                 )
 
             service = GenerationService(
@@ -525,7 +760,7 @@ class BusinessJobWorker:
         finally:
             await graphiti.close()
 
-    async def _ingest(self, job: Job, cancelled: Event) -> dict[str, Any]:
+    async def _ingest(self, job: Job, cancelled: Event, watch: _JobProgressWatch) -> dict[str, Any]:
         payload = job.payload
         requested_document_id = payload['document_id']
         document = self.document_store.get(requested_document_id)
@@ -580,6 +815,7 @@ class BusinessJobWorker:
                     stage=stage,
                     progress=value,
                     detail=detail,
+                    watch=watch,
                 )
 
             work_kwargs: dict[str, Any] = {
@@ -603,7 +839,9 @@ class BusinessJobWorker:
         finally:
             await graphiti.close()
 
-    async def _enrich_pages(self, job: Job, cancelled: Event) -> dict[str, Any]:
+    async def _enrich_pages(
+        self, job: Job, cancelled: Event, watch: _JobProgressWatch
+    ) -> dict[str, Any]:
         payload = job.payload
         requested_document_id = payload['document_id']
         document = self.document_store.get(requested_document_id)
@@ -625,6 +863,7 @@ class BusinessJobWorker:
                 stage=stage,
                 progress=value,
                 detail=detail,
+                watch=watch,
             )
 
         return await enrich_document_pages_work(
@@ -641,8 +880,20 @@ class BusinessJobWorker:
             on_progress=progress,
         )
 
-    async def _maintain_lease(self, job: Job, cancelled: Event) -> None:
+    async def _maintain_lease(
+        self,
+        job: Job,
+        cancelled: Event,
+        *,
+        on_stop: Callable[[], None] | None = None,
+    ) -> None:
         worker_id = job.lease_owner
+
+        def stop() -> None:
+            cancelled.set()
+            if on_stop is not None:
+                on_stop()
+
         while True:
             await self._sleep_with_heartbeat(worker_id, LEASE_SECONDS / 3)
             self.health_tracker.record_heartbeat(worker_id)
@@ -658,14 +909,14 @@ class BusinessJobWorker:
                     self.health_tracker.record_heartbeat(worker_id)
                     break
                 except JobCancelledError:
-                    cancelled.set()
+                    stop()
                     return
                 except LeaseLostError:
-                    cancelled.set()
+                    stop()
                     return
                 except sqlite3.OperationalError as error:
                     if not _is_retryable_sqlite_error(error):
-                        cancelled.set()
+                        stop()
                         raise
                     consecutive_queue_errors += 1
                     delay = _queue_error_backoff(consecutive_queue_errors)
@@ -677,7 +928,7 @@ class BusinessJobWorker:
                     )
                     await self._sleep_with_heartbeat(worker_id, delay)
                 except Exception:
-                    cancelled.set()
+                    stop()
                     raise
 
     def _cancel_revoked_authorization(self, job: Job, error: JobAuthorizationError) -> None:
