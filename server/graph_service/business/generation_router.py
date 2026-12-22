@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from collections.abc import Mapping
-from typing import Annotated, Literal, TypeGuard
+from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
 from business_core.datasets import (
@@ -46,6 +47,9 @@ from graph_service.business.exports import (
 from graph_service.business.generation import (
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
+    SCENARIO_EVIDENCE_VERSION_V1,
+    SCENARIO_EVIDENCE_VERSION_V2,
+    SCENARIO_EVIDENCE_VERSIONS,
     STAGE_SOURCES_VERSION,
     BoundedGenerationRequest,
     DatasetSampleConflictError,
@@ -60,11 +64,14 @@ from graph_service.business.generation import (
     _source_key,
     document_sources_share_sqlite,
     has_unverifiable_generation_stop_reason,
+    iter_legacy_scenario_field_values,
     pinned_correction_dependency_errors,
     pinned_correction_document_ids,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
     scenario_field_evidence,
+    scenario_field_excerpt_matches,
+    scenario_field_source_id,
     score_candidates,
     validate_generation_enqueue_request,
 )
@@ -79,14 +86,19 @@ from graph_service.business.graph_review import (
     relation_evidence_hash,
     relation_review_blocks_evidence,
 )
-from graph_service.business.jobs import ActiveResourceConflictError, IdempotencyConflictError
+from graph_service.business.jobs import (
+    ActiveResourceConflictError,
+    ActorQuotaExceededError,
+    IdempotencyConflictError,
+    QueueCapacityExceededError,
+)
 from graph_service.business.jobs_router import (
     JobQueueDep,
     JobResponse,
     job_response,
     validate_idempotency_key_header,
 )
-from graph_service.business.models import utc_now
+from graph_service.business.models import ScenarioSnapshot, utc_now
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
     verified_stored_episode_reference,
@@ -362,8 +374,11 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
     stage_sources = dict(stage_sources_payload)
 
     errors: list[str] = []
-    if metadata.get('scenario_evidence_version') != 'snapshot-fields.v1':
-        errors.append('stage source sample must bind snapshot-fields.v1 scenario evidence')
+    scenario_evidence_version = metadata.get('scenario_evidence_version')
+    if not isinstance(scenario_evidence_version, str) or (
+        scenario_evidence_version not in SCENARIO_EVIDENCE_VERSIONS
+    ):
+        errors.append('stage source sample must bind supported scenario evidence')
     include_think = metadata.get('include_think')
     include_think_valid = isinstance(include_think, bool)
     if not include_think_valid:
@@ -576,6 +591,86 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
     return errors[:20]
 
 
+def _scenario_evidence_version(sample: DatasetSample) -> str | None:
+    version = sample.metadata.get('scenario_evidence_version')
+    return version if isinstance(version, str) else None
+
+
+def _scenario_evidence_version_errors(sample: DatasetSample) -> list[str]:
+    version = sample.metadata.get('scenario_evidence_version')
+    if version is None:
+        return []
+    if not isinstance(version, str) or version not in SCENARIO_EVIDENCE_VERSIONS:
+        return ['sample scenario evidence version is unknown or unsupported']
+    return []
+
+
+def _scenario_reference_matches_legacy(
+    reference: EvidenceRef, *, source_id: str, field_path: str, value: Any
+) -> bool:
+    expected = EvidenceRef(kind='scenario_field', source_id=source_id, field_path=field_path)
+    if reference.model_dump(exclude={'excerpt'}) != expected.model_dump(exclude={'excerpt'}):
+        return False
+    return scenario_field_excerpt_matches(value, reference.excerpt)
+
+
+def _scenario_field_errors(sample: DatasetSample, snapshot: ScenarioSnapshot) -> list[str]:
+    """Validate scenario-field evidence under the sample's own version contract.
+
+    ``snapshot-fields.v2`` samples are compared with the bounded writer. Version
+    ``snapshot-fields.v1`` and unmarked legacy samples are compared with the
+    original exact, unbounded walk: v1 still requires the complete reference
+    set, while unmarked samples keep the historical subset allowance. Unknown
+    marked versions and unverifiable legacy expectations become ordinary
+    validation errors instead of escaping as exceptions.
+    """
+
+    version_errors = _scenario_evidence_version_errors(sample)
+    if version_errors:
+        return version_errors
+    version = _scenario_evidence_version(sample)
+    references = [reference for reference in sample.evidence if reference.kind == 'scenario_field']
+    if version is None and not references:
+        return []
+    try:
+        if version == SCENARIO_EVIDENCE_VERSION_V2:
+            expected_by_path = {
+                reference.field_path: reference for reference in scenario_field_evidence(snapshot)
+            }
+            if any(
+                expected_by_path.get(reference.field_path) != reference for reference in references
+            ):
+                return ['sample scenario field provenance is invalid']
+            if len(references) != len(expected_by_path) or {
+                reference.field_path for reference in references
+            } != set(expected_by_path):
+                return ['sample scenario field provenance is incomplete']
+            return []
+        expected_by_path = {
+            field_path: (scenario_field_source_id(snapshot, field_path), value)
+            for field_path, value in iter_legacy_scenario_field_values(snapshot.data)
+        }
+        if any(
+            reference.field_path not in expected_by_path
+            or not _scenario_reference_matches_legacy(
+                reference,
+                source_id=expected_by_path[reference.field_path][0],
+                field_path=reference.field_path,
+                value=expected_by_path[reference.field_path][1],
+            )
+            for reference in references
+        ):
+            return ['sample scenario field provenance is invalid']
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return ['sample scenario field provenance could not be verified']
+    if version == SCENARIO_EVIDENCE_VERSION_V1 and (
+        len(references) != len(expected_by_path)
+        or {reference.field_path for reference in references} != set(expected_by_path)
+    ):
+        return ['sample scenario field provenance is incomplete']
+    return []
+
+
 def _export_sample_binding_errors(
     sample: DatasetSample,
     business_repository: BusinessRepository,
@@ -615,21 +710,7 @@ def _export_sample_binding_errors(
     if sample.scenario_context != expected_context:
         errors.append('sample scenario context does not match its snapshot')
 
-    scenario_references = [
-        reference for reference in sample.evidence if reference.kind == 'scenario_field'
-    ]
-    expected_by_path = {
-        reference.field_path: reference for reference in scenario_field_evidence(snapshot)
-    }
-    if any(
-        expected_by_path.get(reference.field_path) != reference for reference in scenario_references
-    ):
-        errors.append('sample scenario field provenance is invalid')
-    if sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1' and (
-        len(scenario_references) != len(expected_by_path)
-        or {reference.field_path for reference in scenario_references} != set(expected_by_path)
-    ):
-        errors.append('sample scenario field provenance is incomplete')
+    errors.extend(_scenario_field_errors(sample, snapshot))
     document_ids = {
         reference.document_id for reference in sample.evidence if reference.document_id is not None
     }
@@ -1128,7 +1209,7 @@ async def generate_task_samples(
         'base_url': settings.openai_base_url,
     }
 
-    def validate_request_state(request_hash: str) -> None:
+    def validate_request_state(connection: sqlite3.Connection, request_hash: str) -> None:
         validate_generation_enqueue_request(
             business_repository=business_repository,
             sample_repository=DatasetSampleRepository(business_repository),
@@ -1143,6 +1224,7 @@ async def generate_task_samples(
             payload,
             idempotency_key=idempotency_key,
             resource_key=f'dataset-generation:{task_id}',
+            quota_actor=principal.subject,
             request_identity_payload=request_identity_payload,
             pre_insert_guard=validate_request_state,
         )
@@ -1158,6 +1240,10 @@ async def generate_task_samples(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except QueueCapacityExceededError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ActorQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     # Legacy exact-request replays can lack generation result metadata.
     if (
         job.result is not None
@@ -1860,7 +1946,7 @@ def _require_sample_scope(
     if verify_scenario and (
         scenario_references
         or sample.scenario_context
-        or sample.metadata.get('scenario_evidence_version')
+        or 'scenario_evidence_version' in sample.metadata
     ):
         try:
             scenario_id = UUID(sample.scenario_id)
@@ -1879,19 +1965,9 @@ def _require_sample_scope(
         expected_context = json.dumps(snapshot.data, ensure_ascii=False, sort_keys=True)
         if sample.scenario_context and sample.scenario_context != expected_context:
             raise HTTPException(status_code=403, detail='sample scenario context is invalid')
-        expected = scenario_field_evidence(snapshot)
-        expected_by_path = {reference.field_path: reference for reference in expected}
-        for reference in scenario_references:
-            if expected_by_path.get(reference.field_path) != reference:
-                raise HTTPException(
-                    status_code=403, detail='sample scenario field provenance is invalid'
-                )
-        if sample.metadata.get('scenario_evidence_version') == 'snapshot-fields.v1' and {
-            reference.field_path for reference in scenario_references
-        } != set(expected_by_path):
-            raise HTTPException(
-                status_code=403, detail='sample scenario field provenance is incomplete'
-            )
+        scenario_errors = _scenario_field_errors(sample, snapshot)
+        if scenario_errors:
+            raise HTTPException(status_code=403, detail=scenario_errors[0])
     source_references: dict[str, EvidenceRef] = {}
     graph_edges = []
     for evidence in sample.evidence:

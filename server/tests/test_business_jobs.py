@@ -197,12 +197,12 @@ def test_resource_key_migration_handles_existing_unique_index_and_runs_once(tmp_
         assert retired.status is JobStatus.FAILED
         assert retired.domain_reconciled is True
         assert migrated.list_events(existing.job_id)[-1].event_type == ('legacy_duplicate_retired')
-        assert (
-            migrated._connection.execute(
+        assert 'resource_key_backfill_v1' in {
+            row['migration']
+            for row in migrated._connection.execute(
                 'SELECT migration FROM business_job_queue_migrations'
-            ).fetchall()[0]['migration']
-            == 'resource_key_backfill_v1'
-        )
+            ).fetchall()
+        }
         event_count = len(migrated.list_events(existing.job_id))
     finally:
         migrated.close()
@@ -265,7 +265,7 @@ def test_concurrent_queue_initialization_serializes_schema_migrations(tmp_path):
             row['name'] for row in queues[0]._connection.execute('PRAGMA table_info(business_jobs)')
         ]
         assert len(columns) == len(set(columns))
-        assert {'result', 'domain_reconciled', 'resource_key'} <= set(columns)
+        assert {'result', 'domain_reconciled', 'resource_key', 'resource_identity'} <= set(columns)
         jobs = {str(job.job_id): job for job in queues[1].list_jobs()}
         canonical = jobs['11111111-1111-1111-1111-111111111111']
         duplicate = jobs['22222222-2222-2222-2222-222222222222']

@@ -55,6 +55,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 `.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须同时提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。只设置其中一项会启动失败；即使提供了用户名，已公开的示例 bootstrap 密码也会被拒绝。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
 
 - `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。
+- `BUSINESS_JOB_ACTIVE_LIMIT`（默认 200）与 `BUSINESS_JOB_ACTOR_ACTIVE_LIMIT`（默认 50）由 `business-api` 读取，在同一入队写事务内分别限制全局活动任务积压和单个已认证账号的活动任务数；精确幂等/活动资源重放不受上限影响，超限分别返回固定脱敏 503 与 429。旧任务没有可信账号归属时只计入全局积压。`system_admin`/`data_admin` 可通过 `GET /api/v1/jobs/queue-depth` 查看聚合深度和配置上限。
 - `BUSINESS_GRAPH_INGESTION_WINDOW`（1-64，默认 4）限制每个 API/worker 进程内单图谱并发摄取单元数。
 - `BUSINESS_GRAPH_INGESTION_STATE_PATH` 留空时在持久 `business_data` 卷内派生 `/data/business.db.graphiti-ingestion.sqlite3`，与 `/data/business.db` 位于同一目录且文件名不同；如显式配置，必须使用持久 SQLite 路径并与 `BUSINESS_DATABASE_PATH` 分离。
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION`（默认 `false`）由 `business-api` 读取。设为 `true` 后，场景模板版本的提交人不能审核自己提交的同一版本（批准和拒绝都会被拒绝并返回可操作的错误），其他具备审核权限的账户仍按现有状态机审核；提交人身份取自服务端会话关联的稳定用户 ID，而不是客户端字段或用户名。发布、停用、复制和任务快照行为不变。升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人，重新送审后可继续正常审核；已发布的历史模板不受影响。
