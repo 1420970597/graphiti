@@ -27,6 +27,7 @@ import {
   usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
+import { formatDisplayDate, formatDisplayDateTime } from './date-format.js'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
 import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
 import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
@@ -598,6 +599,14 @@ function StatusTag({ status, label }) {
   return <Tag size="sm" variant={variant} text={label ?? text} />
 }
 
+export function TopbarDate({ now = new Date() } = {}) {
+  return <span className="topbar-date">{formatDisplayDate(now)}</span>
+}
+
+export function ScenarioUpdatedTime({ value } = {}) {
+  return formatDisplayDateTime(value)
+}
+
 function describeJobEvent(event) {
   const detail = event.detail ?? {}
   const statusLabels = {
@@ -680,7 +689,7 @@ function JobEventDetails({ job }) {
     {!loading && !error && events.length === 0 && <div className="job-event-state">暂无记录</div>}
     {events.length > 0 && <ol className="job-event-list">
       {events.map((event) => <li key={event.event_id}>
-        <time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+        <time dateTime={event.occurred_at}>{formatDisplayDateTime(event.occurred_at)}</time>
         <span>{describeJobEvent(event)}</span>
       </li>)}
     </ol>}
@@ -3000,7 +3009,7 @@ function App() {
                 <TableCell><strong>{scenario.name}</strong><div className="secondary-text">{scenario.description || '未填写说明'}</div></TableCell>
                 <TableCell>v{scenario.version}</TableCell>
                 <TableCell>{configCount} 项</TableCell>
-                <TableCell>{new Date(scenario.updated_at).toLocaleDateString('zh-CN')}</TableCell>
+                <TableCell><ScenarioUpdatedTime value={scenario.updated_at} /></TableCell>
                 <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
                 <TableCell className="row-actions">
                   {canManageScenarios && scenario.status === 'draft' && <Button
@@ -3231,7 +3240,7 @@ function App() {
                       <div className="graph-review-row">
                         <div className="graph-review-status">
                           <CorrectionStatusTag relation={selectedGraphRelation} showOriginal />
-                          {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {new Date(selectedGraphRelation.evidence_review.updated_at).toLocaleString('zh-CN')}</span></>}
+                          {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {formatDisplayDateTime(selectedGraphRelation.evidence_review.updated_at)}</span></>}
                           {selectedGraphCorrectionState.revision > 0 && !selectedGraphCorrectionStale && (!selectedGraphRelation.evidence_review || selectedGraphRelation.evidence_review.stale) && <span className="graph-correction-review-hint">实体端点已修订，需重新复核</span>}
                         </div>
                         {canReviewGraph && selectedGraphCorrectionStale && <span className="graph-correction-review-blocked" role="status">修订已过期，暂不可复核</span>}
@@ -3245,7 +3254,7 @@ function App() {
                           : '当前关系修订已过期，禁止复核。请联系数据管理员或系统管理员还原原始识别。'}
                       />}
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
-                      {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {new Date(item.updated_at).toLocaleString('zh-CN')}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
+                      {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
                       {canCorrectEndpoints && <GraphEndpointCorrection
                         key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
                         relation={selectedGraphRelation}
@@ -3735,8 +3744,8 @@ function App() {
               <TableCell><strong>{manifest.export_id}</strong><div className="secondary-text">{manifest.actor}</div></TableCell>
               <TableCell>{manifest.format}<div className="secondary-text">{manifest.schema_version}</div></TableCell>
               <TableCell>{manifest.sample_count}</TableCell>
-              <TableCell>{new Date(manifest.created_at).toLocaleString('zh-CN')}</TableCell>
-              <TableCell><Tag size="sm" variant={available ? 'success' : 'neutral'} text={revoked ? '已撤销' : expired ? '已过期' : new Date(manifest.expires_at).toLocaleDateString('zh-CN')} /></TableCell>
+              <TableCell>{formatDisplayDateTime(manifest.created_at)}</TableCell>
+              <TableCell><Tag size="sm" variant={available ? 'success' : 'neutral'} text={revoked ? '已撤销' : expired ? '已过期' : formatDisplayDateTime(manifest.expires_at)} /></TableCell>
               <TableCell><span className="export-file-hash">{manifest.file_sha256}</span></TableCell>
               <TableCell><div className="export-history-actions">
                 <IconButton icon={<FileText size={14} />} aria-label="查看导出清单" title="查看导出清单" variant="tertiary" onClick={() => setSelectedExportManifest(manifest)} />
@@ -3894,7 +3903,7 @@ function App() {
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}</span></div></header>
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><TopbarDate /></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
             <WorkspacePageContent renderPage={renderCurrentPage} />
