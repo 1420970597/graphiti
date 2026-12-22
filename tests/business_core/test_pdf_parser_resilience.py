@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -354,3 +355,225 @@ def test_mismatched_table_rows_are_not_silently_truncated() -> None:
     visible_text = [*text_blocks, *(item.text for item in layout_items)]
     assert any('Row one text' in value for value in visible_text)
     assert any('Row two text' in value for value in visible_text)
+
+
+class _CountingLock:
+    """Minimal RLock stand-in that records how often the parser enters it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.entries = 0
+
+    def __enter__(self) -> _CountingLock:
+        self._lock.acquire()
+        self.entries += 1
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._lock.release()
+
+
+class _PageOrderProbe:
+    """Enricher that fails if more than one rendered page image is alive."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.live_images = 0
+
+    def record_render(self, page_number: int) -> None:
+        assert self.live_images == 0, f'page {page_number} rendered while an earlier image was live'
+        self.live_images += 1
+        self.events.append(f'render-{page_number}')
+
+    def enrich(
+        self,
+        *,
+        document_id: str,
+        page_number: int,
+        extracted_text: str,
+        page_png: bytes,
+        has_embedded_images: bool,
+    ) -> PageContent:
+        del has_embedded_images
+        assert page_png, 'the probe requires every page to be rendered'
+        assert self.live_images == 1, f'page {page_number} consumed without one live image'
+        self.live_images -= 1
+        self.events.append(f'consume-{page_number}')
+        return PageContent(document_id=document_id, page_number=page_number, text=extracted_text)
+
+
+def _visual_synthetic_pdf(page_count: int) -> bytes:
+    document = pymupdf.open()
+    for index in range(page_count):
+        page = document.new_page()
+        page.insert_text((72, 72), f'Page {index + 1} text.')
+        page.draw_line((72, 120), (220, 120))
+    content = document.tobytes()
+    document.close()
+    return content
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_custom_enricher_consumes_each_page_before_the_next_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _visual_synthetic_pdf(3)
+    probe = _PageOrderProbe()
+    parser = PyMuPdfPageParser(enricher=probe)
+    render = parser._render_page
+    renders = 0
+
+    def probing_render(page: object) -> bytes:
+        nonlocal renders
+        renders += 1
+        probe.record_render(renders)
+        return render(page)
+
+    monkeypatch.setattr(parser, '_render_page', probing_render)
+    counting_lock = _CountingLock()
+    monkeypatch.setattr(parsers_module, '_PYMUPDF_LOCK', counting_lock)
+
+    if file_backed:
+        path = tmp_path / 'ordered.pdf'
+        path.write_bytes(content)
+        pages = parser.parse_file(path, document_id='ordered')
+    else:
+        pages = parser.parse(content, document_id='ordered')
+
+    assert [page.page_number for page in pages] == [1, 2, 3]
+    assert probe.events == [
+        'render-1',
+        'consume-1',
+        'render-2',
+        'consume-2',
+        'render-3',
+        'consume-3',
+    ]
+    # #105 keeps every PyMuPDF operation inside one lock entry per entrypoint.
+    assert counting_lock.entries == 1
+
+
+class _InaccessiblePagesReader:
+    """pypdf reader whose lazy page collection cannot be read at all."""
+
+    is_encrypted = False
+
+    @property
+    def pages(self) -> object:
+        raise RuntimeError('synthetic pypdf page container failure')
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_mixed_parse_keeps_pymupdf_results_when_pypdf_container_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _synthetic_pdf('Alpha page.', 'Beta page.')
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _PageFailingFitz(pymupdf, {0}))
+
+    import pypdf
+
+    monkeypatch.setattr(pypdf, 'PdfReader', lambda *_args, **_kwargs: _InaccessiblePagesReader())
+
+    if file_backed:
+        path = tmp_path / 'synthetic.pdf'
+        path.write_bytes(content)
+        pages = parser.parse_file(path, document_id='broken-container')
+    else:
+        pages = parser.parse(content, document_id='broken-container')
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert pages[0].text == ''
+    assert pages[0].ocr_status == 'failed'
+    assert pages[0].image_status == 'unresolved'
+    assert 'Beta page' in pages[1].text
+
+
+class _FixedTextPage:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def extract_text(self) -> str:
+        return self._text
+
+
+class _IndexFailingPages:
+    def __init__(self, page_count: int, failing_index: int) -> None:
+        self._page_count = page_count
+        self._failing_index = failing_index
+
+    def __len__(self) -> int:
+        return self._page_count
+
+    def __getitem__(self, index: int) -> object:
+        if index == self._failing_index:
+            raise RuntimeError(f'synthetic page {index + 1} access failure')
+        return _FixedTextPage(f'Page {index + 1} text.')
+
+
+class _IndexFailingReader:
+    is_encrypted = False
+    pages = _IndexFailingPages(page_count=3, failing_index=1)
+
+
+class _FailingFitz:
+    def open(self, *_args: object, **_kwargs: object) -> object:
+        raise RuntimeError('forced PyMuPDF failure')
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_whole_document_fallback_keeps_later_pages_when_one_index_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _synthetic_pdf('Alpha page.', 'Beta page.', 'Gamma page.')
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _FailingFitz())
+
+    import pypdf
+
+    monkeypatch.setattr(pypdf, 'PdfReader', lambda *_args, **_kwargs: _IndexFailingReader())
+
+    if file_backed:
+        path = tmp_path / 'synthetic.pdf'
+        path.write_bytes(content)
+        pages = parser.parse_file(path, document_id='index-failure')
+    else:
+        pages = parser.parse(content, document_id='index-failure')
+
+    assert [page.page_number for page in pages] == [1, 2, 3]
+    assert pages[0].text == 'Page 1 text.'
+    assert pages[1].text == ''
+    assert pages[1].ocr_status == 'failed'
+    assert pages[1].image_status == 'unresolved'
+    assert pages[2].text == 'Page 3 text.'
+
+
+class _MemoryExhaustedPages:
+    def __getitem__(self, index: int) -> object:
+        raise MemoryError(f'synthetic exhaustion at page {index + 1}')
+
+
+class _MemoryExhaustedReader:
+    is_encrypted = False
+    pages = _MemoryExhaustedPages()
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_resource_exhaustion_is_not_masked_as_a_page_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _synthetic_pdf('Alpha page.')
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _PageFailingFitz(pymupdf, {0}))
+
+    import pypdf
+
+    monkeypatch.setattr(pypdf, 'PdfReader', lambda *_args, **_kwargs: _MemoryExhaustedReader())
+
+    with pytest.raises(MemoryError):
+        if file_backed:
+            path = tmp_path / 'synthetic.pdf'
+            path.write_bytes(content)
+            parser.parse_file(path, document_id='exhausted')
+        else:
+            parser.parse(content, document_id='exhausted')

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -191,7 +192,7 @@ class PyMuPdfPageParser:
     def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
         _require_pdf_header(pdf_bytes)
         failure: Exception | None = None
-        records: list[_PageRecord] | None = None
+        pages: list[PageContent] | None = None
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
@@ -201,16 +202,17 @@ class PyMuPdfPageParser:
                 try:
                     self._reject_encrypted(document)
                     if len(document):
-                        records = self._extract_page_records(document)
+                        pages = self._extract_pages(
+                            document,
+                            document_id=document_id,
+                            pypdf_reader_source=lambda: _pypdf_reader_from_bytes(pdf_bytes),
+                        )
                     else:
                         failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
                 finally:
                     document.close()
-        if records is not None:
-            self._apply_pypdf_page_fallbacks(
-                records, lambda: _open_pypdf_reader(BytesIO(pdf_bytes))
-            )
-            return self._pages_from_records(records, document_id=document_id)
+        if pages is not None:
+            return pages
         assert failure is not None
         return self._parse_with_pypdf(pdf_bytes, document_id=document_id, cause=failure)
 
@@ -219,7 +221,7 @@ class PyMuPdfPageParser:
         path = Path(pdf_path)
         self._validate_pdf_file_header(path)
         failure: Exception | None = None
-        records: list[_PageRecord] | None = None
+        pages: list[PageContent] | None = None
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(str(path), filetype='pdf')
@@ -229,14 +231,17 @@ class PyMuPdfPageParser:
                 try:
                     self._reject_encrypted(document)
                     if len(document):
-                        records = self._extract_page_records(document)
+                        pages = self._extract_pages(
+                            document,
+                            document_id=document_id,
+                            pypdf_reader_source=lambda: _pypdf_reader_from_path(path),
+                        )
                     else:
                         failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
                 finally:
                     document.close()
-        if records is not None:
-            self._apply_pypdf_page_fallbacks_from_path(records, path)
-            return self._pages_from_records(records, document_id=document_id)
+        if pages is not None:
+            return pages
         assert failure is not None
         return self._parse_file_with_pypdf(path, document_id=document_id, cause=failure)
 
@@ -292,92 +297,87 @@ class PyMuPdfPageParser:
         if getattr(document, 'needs_pass', False):
             raise PdfEncryptionError(PDF_ENCRYPTED_ERROR)
 
-    def _extract_page_records(self, document: Any) -> list[_PageRecord]:
-        """Read each page independently so one unreadable page cannot truncate the rest."""
-        records: list[_PageRecord] = []
-        for page_index in range(len(document)):
-            record = _PageRecord(page_number=page_index + 1)
-            try:
-                page = document[page_index]
-            except Exception as error:
-                record.text_error = error
-                records.append(record)
-                continue
-            try:
-                record.text = _extract_page_text(page)
-            except Exception as error:
-                record.text_error = error
-            try:
-                record.visual_content = _has_visual_content(page)
-            except Exception:
-                record.visual_content = None
-            if self._needs_render(record.text, record.visual_content):
-                try:
-                    record.page_png = self._render_page(page)
-                except Exception:
-                    record.page_png = b''
-            try:
-                record.text_blocks, record.layout_items = _extract_pdf_layout(page, record.text)
-            except Exception:
-                record.text_blocks, record.layout_items = _text_only_layout(record.text)
-            records.append(record)
-        return records
-
-    def _apply_pypdf_page_fallbacks(
+    def _extract_pages(
         self,
-        records: list[_PageRecord],
-        reader_factory: Callable[[], Any],
-    ) -> None:
-        failed_records = [record for record in records if record.text_error is not None]
-        if not failed_records:
-            return
-        try:
-            reader = reader_factory()
-        except Exception:
-            return
-        self._apply_pypdf_records(reader, failed_records)
+        document: Any,
+        *,
+        document_id: str,
+        pypdf_reader_source: Callable[[], AbstractContextManager[Any]],
+    ) -> list[PageContent]:
+        """Read and consume pages strictly in document order.
 
-    def _apply_pypdf_page_fallbacks_from_path(self, records: list[_PageRecord], path: Path) -> None:
-        failed_records = [record for record in records if record.text_error is not None]
-        if not failed_records:
-            return
+        A custom enricher can request a rendered image for every page. Building
+        each page's content before reading the next page keeps at most one
+        rendered image alive instead of retaining the whole document's renders.
+        """
+        pages: list[PageContent] = []
+        with ExitStack() as stack:
+            fallback_pages: Any = None
+            fallback_unavailable = False
+            for page_index in range(len(document)):
+                record = self._extract_page_record(document, page_index)
+                if record.text_error is not None and not fallback_unavailable:
+                    if fallback_pages is None:
+                        try:
+                            # Resolve the lazy page collection once at this boundary:
+                            # an unreadable container disables the fallback instead of
+                            # being retried as if every page had failed on its own.
+                            fallback_pages = stack.enter_context(pypdf_reader_source()).pages
+                        except Exception as error:
+                            if _is_resource_failure(error):
+                                raise
+                            fallback_unavailable = True
+                    if fallback_pages is not None:
+                        self._apply_pypdf_record(fallback_pages, record)
+                pages.append(self._page_content_from_record(record, document_id=document_id))
+                record.page_png = b''
+        return pages
+
+    def _extract_page_record(self, document: Any, page_index: int) -> _PageRecord:
+        """Read one page independently so its failure cannot truncate the rest."""
+        record = _PageRecord(page_number=page_index + 1)
         try:
-            # Keep #105's bounded live-file contract: pypdf reads through the open
-            # binary handle instead of materializing the whole PDF as bytes.
-            with path.open('rb') as stream:
-                reader = _open_pypdf_reader(stream)
-                self._apply_pypdf_records(reader, failed_records)
+            page = document[page_index]
+        except Exception as error:
+            record.text_error = error
+            return record
+        try:
+            record.text = _extract_page_text(page)
+        except Exception as error:
+            record.text_error = error
+        try:
+            record.visual_content = _has_visual_content(page)
         except Exception:
-            return
+            record.visual_content = None
+        if self._needs_render(record.text, record.visual_content):
+            try:
+                record.page_png = self._render_page(page)
+            except Exception:
+                record.page_png = b''
+        try:
+            record.text_blocks, record.layout_items = _extract_pdf_layout(page, record.text)
+        except Exception:
+            record.text_blocks, record.layout_items = _text_only_layout(record.text)
+        return record
 
     @staticmethod
-    def _apply_pypdf_records(reader: Any, records: list[_PageRecord]) -> None:
-        reader_pages = reader.pages
-        for record in records:
-            try:
-                page = reader_pages[record.page_number - 1]
-                text = page.extract_text() or ''
-            except Exception:
-                # Keep the recorded failure: the page stays present in order and is
-                # reported as unparsed instead of being dropped from the document.
-                continue
-            record.text = text
-            record.text_error = None
-            # pypdf cannot inspect embedded images or vector drawings reliably, so
-            # the visual state remains explicitly unknown rather than text-derived.
-            record.visual_content = None
-            record.page_png = b''
-            record.text_blocks, record.layout_items = _text_only_layout(text)
-
-    def _pages_from_records(
-        self, records: list[_PageRecord], *, document_id: str
-    ) -> list[PageContent]:
-        pages: list[PageContent] = []
-        for record in records:
-            pages.append(self._page_content_from_record(record, document_id=document_id))
-            # Rendered images can be large; release each one once its page is built.
-            record.page_png = b''
-        return pages
+    def _apply_pypdf_record(reader_pages: Any, record: _PageRecord) -> None:
+        try:
+            page = reader_pages[record.page_number - 1]
+            text = page.extract_text() or ''
+        except Exception as error:
+            if _is_resource_failure(error):
+                raise
+            # Keep the recorded failure: the page stays present in order and is
+            # reported as unparsed instead of being dropped from the document.
+            return
+        record.text = text
+        record.text_error = None
+        # pypdf cannot inspect embedded images or vector drawings reliably, so
+        # the visual state remains explicitly unknown rather than text-derived.
+        record.visual_content = None
+        record.page_png = b''
+        record.text_blocks, record.layout_items = _text_only_layout(text)
 
     def _page_content_from_record(self, record: _PageRecord, *, document_id: str) -> PageContent:
         visual_content = record.visual_content
@@ -451,29 +451,48 @@ class PyMuPdfPageParser:
         return page.get_pixmap(matrix=matrix, alpha=False).tobytes('png')  # type: ignore[union-attr]
 
     def _parse_pypdf_reader(self, reader: Any, *, document_id: str) -> list[PageContent]:
-        pages: list[PageContent] = []
-        for page_number, page in enumerate(reader.pages, start=1):
-            failed = False
+        # reader.pages is lazy: resolve the collection and its declared length once.
+        # A container that cannot be read is a document-level failure, not one
+        # failed page per entry, so it stays outside the per-page boundary.
+        reader_pages = reader.pages
+        page_count = len(reader_pages)
+        return [
+            self._pypdf_page_content(reader_pages, page_index, document_id=document_id)
+            for page_index in range(page_count)
+        ]
+
+    def _pypdf_page_content(
+        self, reader_pages: Any, page_index: int, *, document_id: str
+    ) -> PageContent:
+        """Turn one lazy pypdf page into content without letting it abort the rest."""
+        page_number = page_index + 1
+        text = ''
+        failed = False
+        try:
+            page = reader_pages[page_index]
+        except Exception as error:
+            if _is_resource_failure(error):
+                raise
+            failed = True
+        else:
             try:
                 text = page.extract_text() or ''
-            except Exception:
-                text = ''
+            except Exception as error:
+                if _is_resource_failure(error):
+                    raise
                 failed = True
-            text_blocks, layout_items = _text_only_layout(text)
-            pages.append(
-                PageContent(
-                    document_id=document_id,
-                    page_number=page_number,
-                    text=text,
-                    ocr_status=_pypdf_page_status(text, failed=failed),
-                    # pypdf gives no reliable visual signal; keep the state unknown
-                    # instead of inferring embedded images from extracted text.
-                    image_status='unresolved',
-                    text_blocks=text_blocks,
-                    layout_items=layout_items,
-                )
-            )
-        return pages
+        text_blocks, layout_items = _text_only_layout(text)
+        return PageContent(
+            document_id=document_id,
+            page_number=page_number,
+            text=text,
+            ocr_status=_pypdf_page_status(text, failed=failed),
+            # pypdf gives no reliable visual signal; keep the state unknown
+            # instead of inferring embedded images from extracted text.
+            image_status='unresolved',
+            text_blocks=text_blocks,
+            layout_items=layout_items,
+        )
 
     def _parse_with_pypdf(
         self, pdf_bytes: bytes, *, document_id: str, cause: Exception
@@ -488,6 +507,8 @@ class PyMuPdfPageParser:
         except PdfEncryptionError:
             raise
         except Exception as fallback_error:
+            if _is_resource_failure(fallback_error):
+                raise
             raise RuntimeError(
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
@@ -507,6 +528,8 @@ class PyMuPdfPageParser:
         except PdfEncryptionError:
             raise
         except Exception as fallback_error:
+            if _is_resource_failure(fallback_error):
+                raise
             raise RuntimeError(
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
@@ -556,9 +579,32 @@ def _open_pypdf_reader(source: Any) -> Any:
     return reader
 
 
+@contextmanager
+def _pypdf_reader_from_bytes(pdf_bytes: bytes) -> Iterator[Any]:
+    yield _open_pypdf_reader(BytesIO(pdf_bytes))
+
+
+@contextmanager
+def _pypdf_reader_from_path(path: Path) -> Iterator[Any]:
+    # Keep #105's bounded live-file contract: pypdf reads through the open
+    # binary handle instead of materializing the whole PDF as bytes.
+    with path.open('rb') as stream:
+        yield _open_pypdf_reader(stream)
+
+
 def _is_encryption_error(error: Exception) -> bool:
     detail = str(error).lower()
     return 'encrypt' in detail or 'password' in detail or 'cryptography' in detail
+
+
+def _is_resource_failure(error: BaseException) -> bool:
+    """Return whether an error describes host resources rather than the input.
+
+    A page that cannot be decoded is an input failure and may become an indexed
+    placeholder. Memory exhaustion is not a property of the page, so it must not
+    be reported as one.
+    """
+    return isinstance(error, MemoryError)
 
 
 def _pypdf_page_status(text: str, *, failed: bool) -> Literal['not_required', 'failed', 'pending']:
