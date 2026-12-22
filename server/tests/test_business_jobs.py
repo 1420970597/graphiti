@@ -103,6 +103,43 @@ def test_list_jobs_returns_recent_jobs_with_status_and_type_filters(tmp_path):
     assert queue.list_jobs(limit=1, offset=1)[0].job_id == queued.job_id
 
 
+def test_updated_at_is_the_record_version_for_every_write(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'versions.db'))
+    start = datetime(2026, 1, 1, 12, 0, 0, 100000, tzinfo=UTC)
+    job = queue.enqueue(
+        'document_ingest',
+        {'document_id': 'doc-versioned', 'graph_scope': 'books'},
+        now=start,
+    )
+    assert job.updated_at == start
+
+    # Each write advances the version with microsecond resolution, so clients
+    # can distinguish records written inside the same millisecond.
+    claimed_at = start + timedelta(microseconds=1)
+    claimed = _claim(queue, 'worker-versioned', now=claimed_at)
+    assert claimed.updated_at == claimed_at
+
+    progressed_at = start + timedelta(microseconds=2)
+    progressed = queue.update_progress(
+        claimed.job_id,
+        _token(claimed),
+        stage='ingesting',
+        progress=10,
+        now=progressed_at,
+    )
+    assert progressed.updated_at == progressed_at
+
+    completed_at = start + timedelta(microseconds=3)
+    completed = queue.complete(
+        claimed.job_id,
+        _token(claimed),
+        result={'document_id': 'doc-versioned'},
+        now=completed_at,
+    )
+    assert completed.updated_at == completed_at
+    queue.close()
+
+
 def test_resource_key_migration_handles_existing_unique_index_and_runs_once(tmp_path):
     database_path = str(tmp_path / 'jobs.db')
     queue = SQLiteJobQueue(database_path)
