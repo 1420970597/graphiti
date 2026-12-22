@@ -30,19 +30,37 @@ function positiveInteger(value) {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
 }
 
+export function effectiveChunkOverlapCharacters(overlap, maxCharacters) {
+  const target = nonNegativeInteger(overlap)
+  if (target === null) return null
+  const max = positiveInteger(maxCharacters)
+  if (max === null) return target
+  return Math.min(target, Math.max(0, Math.floor((max - 1) / 3)))
+}
+
 export function resolveChunkProfile(document = {}, chunkPreview = null) {
   const isPreview = chunkPreview !== null && chunkPreview !== undefined
   const source = isPreview ? chunkPreview : (document ?? {})
   const strategy = typeof source?.chunking_strategy_version === 'string'
     ? source.chunking_strategy_version.trim()
     : ''
+  const min = nonNegativeInteger(source?.chunk_min_characters)
+  const max = positiveInteger(source?.chunk_max_characters)
+  const overlap = nonNegativeInteger(source?.chunk_overlap_characters)
+  const recordedEffective = nonNegativeInteger(source?.effective_overlap_characters)
+    ?? nonNegativeInteger(source?.diagnostics?.effective_overlap_characters)
+  const effectiveOverlap = recordedEffective !== null
+    && (overlap === null || recordedEffective <= overlap)
+    ? recordedEffective
+    : effectiveChunkOverlapCharacters(overlap, max)
   return {
     isPreview,
     sourceLabel: isPreview ? '临时预览（未应用）' : '已保存分块',
     chunking_strategy_version: strategy,
-    chunk_min_characters: nonNegativeInteger(source?.chunk_min_characters),
-    chunk_max_characters: positiveInteger(source?.chunk_max_characters),
-    chunk_overlap_characters: nonNegativeInteger(source?.chunk_overlap_characters),
+    chunk_min_characters: min,
+    chunk_max_characters: max,
+    chunk_overlap_characters: overlap,
+    effective_overlap_characters: effectiveOverlap,
   }
 }
 
@@ -66,8 +84,16 @@ export function formatChunkTargetLabel(profile = {}) {
   } else if (max !== null) {
     target = `目标 ≤${max} 字符`
   }
-  const overlapLabel = overlap !== null ? `目标重叠 ${overlap}` : '目标重叠未记录'
-  return `${target} · ${overlapLabel}`
+  const overlapLabel = overlap !== null
+    ? `目标重叠 ${overlap}`
+    : '目标重叠未记录'
+  const effectiveOverlap = nonNegativeInteger(profile?.effective_overlap_characters)
+  const overlapLabelWithLimit = overlap !== null
+    && effectiveOverlap !== null
+    && effectiveOverlap < overlap
+    ? `目标重叠 ${overlap}（最大长度约束下有效上限 ${effectiveOverlap}）`
+    : overlapLabel
+  return `${target} · ${overlapLabelWithLimit}`
 }
 
 function formatOverlapRange(min, max) {
@@ -94,6 +120,11 @@ export function chunkLengthStatus(chunk, profile = {}) {
 function summarizeEntries(entries, profile) {
   const minThreshold = nonNegativeInteger(profile?.chunk_min_characters)
   const maxThreshold = positiveInteger(profile?.chunk_max_characters)
+  const targetOverlap = nonNegativeInteger(profile?.chunk_overlap_characters)
+  const effectiveOverlap = nonNegativeInteger(profile?.effective_overlap_characters)
+  const overlapLimited = targetOverlap !== null
+    && effectiveOverlap !== null
+    && effectiveOverlap < targetOverlap
   const count = entries.length
   if (!count) {
     return {
@@ -105,6 +136,9 @@ function summarizeEntries(entries, profile) {
       maxOverlap: null,
       minThreshold,
       maxThreshold,
+      targetOverlap,
+      effectiveOverlap,
+      overlapLimited,
       belowMin: minThreshold === null ? null : 0,
       overMax: maxThreshold === null ? null : 0,
       anomalyCount: 0,
@@ -140,6 +174,9 @@ function summarizeEntries(entries, profile) {
     maxOverlap,
     minThreshold,
     maxThreshold,
+    targetOverlap,
+    effectiveOverlap,
+    overlapLimited,
     belowMin: minThreshold === null ? null : belowMin,
     overMax: maxThreshold === null ? null : overMax,
     anomalyCount,
@@ -166,6 +203,37 @@ export function describeChunkLengthDistribution(summary = {}) {
     parts.push(summary.overMax === null ? '最大阈值未记录' : `超过最大 ${summary.overMax}`)
   }
   return parts.join(' · ')
+}
+
+export function describeChunkOverlapConstraint(summary = {}, profile = {}) {
+  const target = nonNegativeInteger(summary?.targetOverlap)
+    ?? nonNegativeInteger(profile?.chunk_overlap_characters)
+  if (target === null || target === 0) return ''
+  const effective = nonNegativeInteger(summary?.effectiveOverlap)
+    ?? nonNegativeInteger(profile?.effective_overlap_characters)
+  const max = positiveInteger(profile?.chunk_max_characters)
+  const count = nonNegativeInteger(summary?.count) ?? 0
+  const actual = count > 0
+    ? `实际重叠 ${formatOverlapRange(summary?.minOverlap, summary?.maxOverlap)}`
+    : ''
+  if (effective !== null && effective < target) {
+    const cap = max !== null
+      ? `受最大字符数 ${max} 限制，有效上限 ${effective}`
+      : `有效上限 ${effective}`
+    const impact = count > 0 && summary.maxOverlap < effective
+      ? '短块或结构前缀仍会进一步减少重叠'
+      : '短块或结构前缀会自动减少重叠'
+    return [
+      `配置目标重叠 ${target}`,
+      cap,
+      ...(actual ? [actual] : []),
+      `${impact}，重复内容不超过新增正文的一半`,
+    ].join('；') + '。'
+  }
+  if (count > 0 && summary?.maxOverlap < target) {
+    return `配置目标重叠 ${target}；${actual}，短块或结构前缀会自动减少重叠，避免重复内容超过新增正文。`
+  }
+  return ''
 }
 
 function compareChunkEntries(left, right) {
@@ -234,12 +302,14 @@ export function ChunkPreviewSummary({
 }) {
   const anomalyCount = summary.anomalyCount ?? 0
   const canFilter = anomalyCount > 0 && typeof onToggleOnlyAnomalies === 'function'
+  const overlapConstraint = describeChunkOverlapConstraint(summary, profile)
   return <div
     className={`chunk-preview-summary${profile.isPreview ? ' is-preview' : ''}`}
     role="group"
     aria-label="分块长度分布"
   >
     <p className="chunk-preview-distribution">{describeChunkLengthDistribution(summary)}</p>
+    {overlapConstraint && <p className="chunk-preview-overlap-note">{overlapConstraint}</p>}
     {canFilter && <div className="chunk-preview-summary-actions">
       <Button
         type="button"

@@ -14,6 +14,7 @@ from business_core.documents import (
     chunk_pages,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    effective_chunk_overlap,
     sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
@@ -2123,3 +2124,246 @@ def test_chunk_diagnostics_reports_measured_below_min_reasons_and_size_dropped_h
     )
     assert short_only_diagnostics.below_min_chunks[0].reason == 'source_shorter_than_min'
     assert short_only_diagnostics.below_min_chunks[0].length == len(short_only_chunks[0].text)
+
+
+def test_high_overlap_caps_effective_target_and_avoids_fragmented_chunks() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:03d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            char_start=50,
+            char_end=50 + len(text),
+        ),
+    )
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=200,
+    )
+    repeat = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=200,
+    )
+    diagnostics = build_chunk_diagnostics(
+        [block],
+        chunks,
+        min_characters=0,
+        max_characters=256,
+        overlap_characters=200,
+    )
+
+    assert effective_chunk_overlap(200, 256) == 85
+    assert effective_chunk_overlap(40, 256) == 40
+    assert effective_chunk_overlap(0, 256) == 0
+    assert [chunk.model_dump() for chunk in chunks] == [chunk.model_dump() for chunk in repeat]
+    assert len(chunks) >= 3
+    assert all(150 <= len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.overlap_characters <= 85 for chunk in chunks)
+    assert 0 < max(chunk.overlap_characters for chunk in chunks[1:]) <= 85
+    assert max(chunk.overlap_characters for chunk in chunks[1:]) >= 64
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert diagnostics.overlap_characters == 200
+    assert diagnostics.effective_overlap_characters == 85
+    assert diagnostics.chunk_count == len(chunks)
+    assert text not in diagnostics.model_dump_json()
+
+    covered = bytearray(len(text))
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            start = locator.char_start - 50
+            end = locator.char_end - 50
+            assert text[start:end] in chunk.text
+            covered[start:end] = b'\x01' * (end - start)
+    assert all(covered[index] for index, char in enumerate(text) if not char.isspace())
+
+
+def test_split_source_block_aligns_words_and_grapheme_clusters() -> None:
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text='placeholder',
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=100, char_end=111
+        ),
+    )
+
+    words = [f'word{index}' for index in range(30)]
+    word_block = block.model_copy(
+        update={
+            'text': ' '.join(words),
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(' '.join(words))}),
+        }
+    )
+    word_fragments = _split_source_block(word_block, max_characters=24)
+    assert ' '.join(fragment for fragment, _ in word_fragments).split() == words
+    assert all(len(fragment) <= 24 for fragment, _ in word_fragments)
+    for fragment, locator in word_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert word_block.text[start:end] == fragment
+
+    unicode_text = 'e\u0301' * 20 + '👨‍👩‍👧‍👦' * 5
+    unicode_block = block.model_copy(
+        update={
+            'text': unicode_text,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(unicode_text)}),
+        }
+    )
+    unicode_fragments = _split_source_block(unicode_block, max_characters=32)
+    assert ''.join(fragment for fragment, _ in unicode_fragments) == unicode_text
+    assert all(len(fragment) <= 32 for fragment, _ in unicode_fragments)
+    assert all(
+        fragment
+        and not fragment.startswith(('\u0301', '\u200d'))
+        and not fragment.endswith('\u200d')
+        for fragment, _ in unicode_fragments
+    )
+    for fragment, locator in unicode_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert unicode_text[start:end] == fragment
+
+    long_word = 'x' * 250
+    long_word_block = block.model_copy(
+        update={
+            'text': long_word,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(long_word)}),
+        }
+    )
+    long_word_fragments = _split_source_block(long_word_block, max_characters=100)
+    assert ''.join(fragment for fragment, _ in long_word_fragments) == long_word
+    assert all(len(fragment) <= 100 for fragment, _ in long_word_fragments)
+    assert long_word_fragments[0][0] == 'x' * 100
+
+    oversized_cluster = 'a' + '\u0301' * 300
+    cluster_block = block.model_copy(
+        update={
+            'text': oversized_cluster,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(oversized_cluster)}),
+        }
+    )
+    cluster_fragments = _split_source_block(cluster_block, max_characters=100)
+    cluster_repeat = _split_source_block(cluster_block, max_characters=100)
+    assert [item[0] for item in cluster_fragments] == [item[0] for item in cluster_repeat]
+    assert [item[1].model_dump() for item in cluster_fragments] == [
+        item[1].model_dump() for item in cluster_repeat
+    ]
+    assert ''.join(fragment for fragment, _ in cluster_fragments) == oversized_cluster
+    assert all(0 < len(fragment) <= 100 for fragment, _ in cluster_fragments)
+    for fragment, locator in cluster_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert oversized_cluster[start:end] == fragment
+
+
+def test_high_overlap_aligned_windows_preserve_overlap_boundaries_and_locators() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:02d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=0, char_end=len(text)
+        ),
+    )
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 2
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    for index, chunk in enumerate(chunks[1:], start=1):
+        previous = chunks[index - 1]
+        assert chunk.overlap_characters > 0
+        overlap_text = chunk.text[: chunk.overlap_characters]
+        assert previous.text.endswith(overlap_text)
+        boundary = len(previous.text) - len(overlap_text)
+        assert boundary == 0 or previous.text[boundary - 1] == ' '
+        assert not overlap_text.startswith(('\u0301', '\u200d'))
+        assert ' ' not in overlap_text[:1]
+    for chunk in chunks:
+        assert chunk.text
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            recovered = text[locator.char_start : locator.char_end]
+            assert recovered in chunk.text
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    ['recursive-boundaries-v2', 'recursive-sentence-first-v1'],
+)
+def test_high_overlap_table_chunks_keep_header_once_and_unicode_source(strategy: str) -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    source = (
+        '# Fleet\n\n'
+        '| Name | Value |\n'
+        '| --- | --- |\n'
+        + '\n'.join(f'| Row{index} | {"word " * 12} |' for index in range(5))
+        + '\n\nShort e\u0301 👨‍👩‍👧‍👦 tail.\n'
+    )
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+    blocks_by_start = {block.locator.block_start: block for block in blocks}
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=200,
+        min_characters=0,
+        chunking_strategy_version=strategy,
+    )
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert all(chunk.chunking_strategy_version == strategy for chunk in chunks)
+    table_chunks = [
+        chunk
+        for chunk in chunks
+        if any(locator.kind == 'table_row' for locator in chunk.source_locators)
+    ]
+    assert len(table_chunks) > 1
+    assert all(chunk.overlap_characters <= 85 for chunk in table_chunks)
+    for chunk in table_chunks:
+        assert chunk.text.count('Name | Value') == 1
+    for chunk in chunks:
+        assert chunk.text
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_start[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            origin = block.locator.char_start if block.locator.char_start is not None else 0
+            recovered = block.text[locator.char_start - origin : locator.char_end - origin]
+            assert recovered
+            if locator.kind == 'heading' or block.block_type == 'heading':
+                assert recovered == block.text
+            else:
+                assert recovered in chunk.text

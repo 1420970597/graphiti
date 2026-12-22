@@ -14,6 +14,8 @@ let buildChunkPreviewModel
 let chunkLengthStatus
 let chunkPageSlice
 let describeChunkLengthDistribution
+let describeChunkOverlapConstraint
+let effectiveChunkOverlapCharacters
 let filterChunkEntries
 let formatChunkStrategyLabel
 let formatChunkTargetLabel
@@ -38,6 +40,8 @@ before(async () => {
     chunkLengthStatus,
     chunkPageSlice,
     describeChunkLengthDistribution,
+    describeChunkOverlapConstraint,
+    effectiveChunkOverlapCharacters,
     filterChunkEntries,
     formatChunkStrategyLabel,
     formatChunkTargetLabel,
@@ -404,4 +408,92 @@ test('document detail memoizes the chunk model by document snapshot and preview 
   assert.match(mainSource, /分块来源 <strong/)
   assert.match(mainSource, /<span>\{formatChunkTargetLabel\(chunkView\.profile\)\}<\/span>/)
   assert.match(mainSource, /<span className="toolbar-count">\{chunkCount\} 个片段<\/span>/)
+})
+
+test('effective overlap caps distinguish configured target, actual overlap, and shortened content', () => {
+  assert.equal(effectiveChunkOverlapCharacters(200, 256), 85)
+  assert.equal(effectiveChunkOverlapCharacters(40, 500), 40)
+  assert.equal(effectiveChunkOverlapCharacters(0, 256), 0)
+  assert.equal(effectiveChunkOverlapCharacters(200, null), 200)
+  assert.equal(effectiveChunkOverlapCharacters(null, 256), null)
+
+  const savedDocument = {
+    chunk_min_characters: 0,
+    chunk_max_characters: 256,
+    chunk_overlap_characters: 200,
+    chunking_strategy_version: 'recursive-boundaries-v2',
+    chunks: [
+      { sequence: 0, text: 'a'.repeat(167), overlap_characters: 0 },
+      { sequence: 1, text: 'b'.repeat(247), overlap_characters: 79 },
+      { sequence: 2, text: 'c'.repeat(247), overlap_characters: 66 },
+    ],
+  }
+  const model = buildChunkPreviewModel({ document: savedDocument })
+  assert.equal(model.profile.effective_overlap_characters, 85)
+  assert.equal(formatChunkTargetLabel(model.profile), '目标 0–256 字符 · 目标重叠 200（最大长度约束下有效上限 85）')
+  assert.equal(model.summary.targetOverlap, 200)
+  assert.equal(model.summary.effectiveOverlap, 85)
+  assert.equal(model.summary.overlapLimited, true)
+  assert.equal(model.summary.minOverlap, 0)
+  assert.equal(model.summary.maxOverlap, 79)
+  assert.equal(
+    describeChunkOverlapConstraint(model.summary, model.profile),
+    '配置目标重叠 200；受最大字符数 256 限制，有效上限 85；实际重叠 0–79；短块或结构前缀仍会进一步减少重叠，重复内容不超过新增正文的一半。',
+  )
+
+  const html = renderToStaticMarkup(React.createElement(ChunkPreviewSummary, {
+    profile: model.profile,
+    summary: model.summary,
+    showOnlyAnomalies: false,
+    onToggleOnlyAnomalies: () => {},
+  }))
+  assert.match(html, /配置目标重叠 200/)
+  assert.match(html, /受最大字符数 256 限制，有效上限 85/)
+  assert.match(html, /实际重叠 0–79/)
+  assert.match(html, /短块或结构前缀仍会进一步减少重叠/)
+  assert.match(html, /重复内容不超过新增正文的一半/)
+  assert.doesNotMatch(html, /a{10}|b{10}|c{10}/)
+
+  const preview = resolveChunkProfile(savedDocument, {
+    chunk_min_characters: 0,
+    chunk_max_characters: 256,
+    chunk_overlap_characters: 200,
+    effective_overlap_characters: 85,
+    chunking_strategy_version: 'recursive-boundaries-v2',
+    chunks: [],
+  })
+  assert.equal(preview.isPreview, true)
+  assert.equal(preview.effective_overlap_characters, 85)
+  assert.equal(formatChunkTargetLabel(preview), '目标 0–256 字符 · 目标重叠 200（最大长度约束下有效上限 85）')
+  assert.equal(resolveChunkProfile({
+    chunk_min_characters: 0,
+    chunk_max_characters: 256,
+    chunk_overlap_characters: 40,
+    effective_overlap_characters: 90,
+  }).effective_overlap_characters, 40)
+
+  const reducedProfile = resolveChunkProfile({
+    chunk_min_characters: 0,
+    chunk_max_characters: 500,
+    chunk_overlap_characters: 40,
+    chunking_strategy_version: 'recursive-boundaries-v2',
+  })
+  const reducedModel = buildChunkPreviewModel({
+    document: {
+      chunk_min_characters: 0,
+      chunk_max_characters: 500,
+      chunk_overlap_characters: 40,
+      chunking_strategy_version: 'recursive-boundaries-v2',
+      chunks: [
+        { sequence: 0, text: 'x'.repeat(200), overlap_characters: 0 },
+        { sequence: 1, text: 'y'.repeat(210), overlap_characters: 10 },
+      ],
+    },
+  })
+  assert.equal(reducedProfile.effective_overlap_characters, 40)
+  assert.equal(reducedModel.summary.overlapLimited, false)
+  assert.equal(
+    describeChunkOverlapConstraint(reducedModel.summary, reducedModel.profile),
+    '配置目标重叠 40；实际重叠 0–10，短块或结构前缀会自动减少重叠，避免重复内容超过新增正文。',
+  )
 })
