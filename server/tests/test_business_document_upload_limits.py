@@ -233,6 +233,27 @@ async def test_document_registration_cleans_staging_on_validation_and_parser_fai
 
 
 @pytest.mark.asyncio
+async def test_document_registration_reports_pdf_resource_exhaustion_as_unavailable(
+    client, document_store, job_queue, monkeypatch
+):
+    def exhausted(path, *, document_id):
+        raise MemoryError(f'synthetic memory exhaustion in {path}')
+
+    monkeypatch.setattr(documents_router_module, '_parse_staged_pdf', exhausted)
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': ('bounded.pdf', b'%PDF-1.4 synthetic', 'application/pdf')},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {'detail': 'PDF parsing temporarily unavailable'}
+    assert _storage_files(document_store) == []
+    assert document_store.list() == []
+    assert _job_count(job_queue) == 0
+
+
+@pytest.mark.asyncio
 async def test_document_registration_accepts_pdf_header_within_leading_bytes(
     client, document_store, job_queue, monkeypatch
 ):

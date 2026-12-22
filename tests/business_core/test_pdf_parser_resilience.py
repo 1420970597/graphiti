@@ -559,6 +559,35 @@ class _MemoryExhaustedReader:
 
 
 @pytest.mark.parametrize('file_backed', [False, True])
+@pytest.mark.parametrize('operation', ['open', 'text', 'visual', 'render', 'layout'])
+def test_pymupdf_resource_exhaustion_aborts_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool, operation: str
+) -> None:
+    content = _visual_synthetic_pdf(1)
+    parser = PyMuPdfPageParser(enricher=_RecordingEnricher())
+
+    def exhausted(*_args: object, **_kwargs: object) -> None:
+        raise MemoryError('synthetic PDF resource exhaustion')
+
+    target, method = {
+        'open': (parser._fitz, 'open'),
+        'text': (parsers_module, '_extract_page_text'),
+        'visual': (parsers_module, '_has_visual_content'),
+        'render': (parser, '_render_page'),
+        'layout': (parsers_module, '_extract_pdf_layout'),
+    }[operation]
+    monkeypatch.setattr(target, method, exhausted)
+
+    with pytest.raises(MemoryError, match='synthetic PDF resource exhaustion'):
+        if file_backed:
+            path = tmp_path / 'synthetic.pdf'
+            path.write_bytes(content)
+            parser.parse_file(path, document_id='exhausted')
+        else:
+            parser.parse(content, document_id='exhausted')
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
 def test_resource_exhaustion_is_not_masked_as_a_page_placeholder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
 ) -> None:

@@ -196,6 +196,8 @@ class PyMuPdfPageParser:
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            except MemoryError:
+                raise
             except Exception as error:
                 failure = error
             else:
@@ -225,6 +227,8 @@ class PyMuPdfPageParser:
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(str(path), filetype='pdf')
+            except MemoryError:
+                raise
             except Exception as error:
                 failure = error
             else:
@@ -252,6 +256,8 @@ class PyMuPdfPageParser:
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            except MemoryError:
+                raise
             except Exception as error:
                 failure = error
             else:
@@ -273,6 +279,8 @@ class PyMuPdfPageParser:
         with _PYMUPDF_LOCK:
             try:
                 document = self._fitz.open(str(path), filetype='pdf')
+            except MemoryError:
+                raise
             except Exception as error:
                 failure = error
             else:
@@ -323,9 +331,9 @@ class PyMuPdfPageParser:
                             # an unreadable container disables the fallback instead of
                             # being retried as if every page had failed on its own.
                             fallback_pages = stack.enter_context(pypdf_reader_source()).pages
-                        except Exception as error:
-                            if _is_resource_failure(error):
-                                raise
+                        except MemoryError:
+                            raise
+                        except Exception:
                             fallback_unavailable = True
                     if fallback_pages is not None:
                         self._apply_pypdf_record(fallback_pages, record)
@@ -338,24 +346,34 @@ class PyMuPdfPageParser:
         record = _PageRecord(page_number=page_index + 1)
         try:
             page = document[page_index]
+        except MemoryError:
+            raise
         except Exception as error:
             record.text_error = error
             return record
         try:
             record.text = _extract_page_text(page)
+        except MemoryError:
+            raise
         except Exception as error:
             record.text_error = error
         try:
             record.visual_content = _has_visual_content(page)
+        except MemoryError:
+            raise
         except Exception:
             record.visual_content = None
         if self._needs_render(record.text, record.visual_content):
             try:
                 record.page_png = self._render_page(page)
+            except MemoryError:
+                raise
             except Exception:
                 record.page_png = b''
         try:
             record.text_blocks, record.layout_items = _extract_pdf_layout(page, record.text)
+        except MemoryError:
+            raise
         except Exception:
             record.text_blocks, record.layout_items = _text_only_layout(record.text)
         return record
@@ -365,9 +383,9 @@ class PyMuPdfPageParser:
         try:
             page = reader_pages[record.page_number - 1]
             text = page.extract_text() or ''
-        except Exception as error:
-            if _is_resource_failure(error):
-                raise
+        except MemoryError:
+            raise
+        except Exception:
             # Keep the recorded failure: the page stays present in order and is
             # reported as unparsed instead of being dropped from the document.
             return
@@ -427,10 +445,14 @@ class PyMuPdfPageParser:
                 page = document.load_page(page_number - 1)
                 try:
                     text = _extract_page_text(page)
+                except MemoryError:
+                    raise
                 except Exception:
                     text = ''
                 try:
                     has_visual_content = _has_visual_content(page)
+                except MemoryError:
+                    raise
                 except Exception:
                     # The image is still rendered below; keep the visual state
                     # conservative so the caller inspects the actual page image.
@@ -470,17 +492,11 @@ class PyMuPdfPageParser:
         failed = False
         try:
             page = reader_pages[page_index]
-        except Exception as error:
-            if _is_resource_failure(error):
-                raise
+            text = page.extract_text() or ''
+        except MemoryError:
+            raise
+        except Exception:
             failed = True
-        else:
-            try:
-                text = page.extract_text() or ''
-            except Exception as error:
-                if _is_resource_failure(error):
-                    raise
-                failed = True
         text_blocks, layout_items = _text_only_layout(text)
         return PageContent(
             document_id=document_id,
@@ -504,11 +520,9 @@ class PyMuPdfPageParser:
             )
             if pages:
                 return pages
-        except PdfEncryptionError:
+        except (PdfEncryptionError, MemoryError):
             raise
         except Exception as fallback_error:
-            if _is_resource_failure(fallback_error):
-                raise
             raise RuntimeError(
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
@@ -525,11 +539,9 @@ class PyMuPdfPageParser:
                 )
             if pages:
                 return pages
-        except PdfEncryptionError:
+        except (PdfEncryptionError, MemoryError):
             raise
         except Exception as fallback_error:
-            if _is_resource_failure(fallback_error):
-                raise
             raise RuntimeError(
                 f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
             ) from cause
@@ -541,7 +553,7 @@ class PyMuPdfPageParser:
             count = len(_open_pypdf_reader(BytesIO(pdf_bytes)).pages)
             if count:
                 return count
-        except PdfEncryptionError:
+        except (PdfEncryptionError, MemoryError):
             raise
         except Exception as fallback_error:
             raise RuntimeError(
@@ -556,7 +568,7 @@ class PyMuPdfPageParser:
                 count = len(_open_pypdf_reader(stream).pages)
             if count:
                 return count
-        except PdfEncryptionError:
+        except (PdfEncryptionError, MemoryError):
             raise
         except Exception as fallback_error:
             raise RuntimeError(
@@ -570,6 +582,8 @@ def _open_pypdf_reader(source: Any) -> Any:
 
     try:
         reader = PdfReader(source, strict=False)
+    except MemoryError:
+        raise
     except Exception as error:
         if _is_encryption_error(error):
             raise PdfEncryptionError(PDF_ENCRYPTED_ERROR) from None
@@ -595,16 +609,6 @@ def _pypdf_reader_from_path(path: Path) -> Iterator[Any]:
 def _is_encryption_error(error: Exception) -> bool:
     detail = str(error).lower()
     return 'encrypt' in detail or 'password' in detail or 'cryptography' in detail
-
-
-def _is_resource_failure(error: BaseException) -> bool:
-    """Return whether an error describes host resources rather than the input.
-
-    A page that cannot be decoded is an input failure and may become an indexed
-    placeholder. Memory exhaustion is not a property of the page, so it must not
-    be reported as one.
-    """
-    return isinstance(error, MemoryError)
 
 
 def _pypdf_page_status(text: str, *, failed: bool) -> Literal['not_required', 'failed', 'pending']:

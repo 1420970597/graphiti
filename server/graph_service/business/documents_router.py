@@ -618,6 +618,10 @@ async def register_document(
                             document_id=document_id,
                         )
                     )
+                except MemoryError as error:
+                    raise HTTPException(
+                        status_code=503, detail='PDF parsing temporarily unavailable'
+                    ) from error
                 except RuntimeError as error:
                     raise HTTPException(
                         status_code=503,
