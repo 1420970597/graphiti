@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.9
+# Synthetic build fixture for .github/workflows/socket-firewall-connectivity.yml.
+# Mirrors the conditional BuildKit-secret path in the repository Dockerfiles:
+# enforced builds require socket_api_key and route installs through sfw, while
+# public builds without the secret install directly and never contact Socket.
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ADD https://astral.sh/uv/install.sh /uv-installer.sh
+RUN sh /uv-installer.sh && rm /uv-installer.sh
+ENV PATH="/root/.local/bin:$PATH"
+ARG TARGETARCH
+ARG SOCKET_FIREWALL_ENABLED=false
+ARG SOCKET_SCAN_ID=
+# Fetch sfw only for enforced builds so the public no-secret path has no
+# dependency on Socket release downloads or credentials.
+RUN --mount=type=secret,id=socket_api_key \
+    set -eu; \
+    if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]; then \
+      if [ ! -s /run/secrets/socket_api_key ]; then \
+        echo "ERROR: SOCKET_FIREWALL_ENABLED=true but socket_api_key is missing" >&2; \
+        exit 1; \
+      fi; \
+      case "${TARGETARCH:-amd64}" in \
+        amd64) SFW_ARCH=x86_64 ;; \
+        arm64) SFW_ARCH=arm64 ;; \
+        *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+      esac; \
+      curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        "https://github.com/SocketDev/firewall-release/releases/latest/download/sfw-linux-${SFW_ARCH}" \
+        -o /usr/local/bin/sfw; \
+      chmod +x /usr/local/bin/sfw; \
+    fi
+# Mirrors Graphiti's conditional enforcement: sfw when secret present, direct
+# install when absent (public OSS builds). SOCKET_SCAN_ID and UV_NO_CACHE mirror
+# the release cache-bypass so sfw sees every fetch.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=secret,id=socket_api_key \
+    set -eu; \
+    export SFW_TELEMETRY_DISABLED=true; \
+    export SFW_CUSTOM_REGISTRIES="wrap:files.pythonhosted.org"; \
+    if [ "$SOCKET_FIREWALL_ENABLED" = "true" ]; then \
+      if [ ! -s /run/secrets/socket_api_key ]; then \
+        echo "ERROR: SOCKET_FIREWALL_ENABLED=true but socket_api_key is missing" >&2; \
+        exit 1; \
+      fi; \
+      export SOCKET_API_KEY="$(cat /run/secrets/socket_api_key)"; \
+      export UV_NO_CACHE=1; \
+      echo "Socket Firewall enforced (scan id: ${SOCKET_SCAN_ID})"; \
+      echo "enforced" > /socket-install-mode; \
+      sfw uv pip install --system six==1.17.0; \
+    else \
+      echo "socket_api_key absent; installing without Socket Firewall"; \
+      echo "public-fallback" > /socket-install-mode; \
+      uv pip install --system six==1.17.0; \
+    fi; \
+    date +%s%N > /socket-scan-stamp

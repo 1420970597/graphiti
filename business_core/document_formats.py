@@ -32,6 +32,21 @@ _W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 _NS = {'w': _W_NS}
 
 
+class _HeadingOutline:
+    """Track actual heading levels so section paths contain encountered ancestors only."""
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[int, str]] = []
+
+    def push(self, level: int, title: str) -> None:
+        while self._entries and self._entries[-1][0] >= level:
+            self._entries.pop()
+        self._entries.append((level, title))
+
+    def section_path(self) -> tuple[str, ...]:
+        return tuple(title for _, title in self._entries)
+
+
 class ParsedTextDocument(BaseModel):
     """Parsed non-PDF content with block-based provenance locations.
 
@@ -163,7 +178,7 @@ class _StructuredHtmlParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.document_id = document_id
         self.blocks: list[DocumentSourceBlock] = []
-        self.heading_stack: list[str] = []
+        self.heading_outline = _HeadingOutline()
         self.active_tag: str | None = None
         self.active_type: (
             Literal['paragraph', 'heading', 'list_item', 'code_block', 'text_block'] | None
@@ -190,8 +205,7 @@ class _StructuredHtmlParser(HTMLParser):
         value = ' '.join(''.join(self.active_parts).split())
         if value:
             if self.active_type == 'heading' and self.active_heading_level is not None:
-                self.heading_stack = self.heading_stack[: self.active_heading_level - 1]
-                self.heading_stack.append(value)
+                self.heading_outline.push(self.active_heading_level, value)
             self.blocks.append(
                 _block(
                     document_id=self.document_id,
@@ -201,7 +215,7 @@ class _StructuredHtmlParser(HTMLParser):
                     block_type=self.active_type,
                     char_start=0,
                     char_end=len(value),
-                    section_path=tuple(self.heading_stack),
+                    section_path=self.heading_outline.section_path(),
                 )
             )
         self.active_tag = None
@@ -272,7 +286,7 @@ class _StructuredHtmlParser(HTMLParser):
                     block_type='table_row',
                     char_start=0,
                     char_end=len(value),
-                    section_path=tuple(self.heading_stack),
+                    section_path=self.heading_outline.section_path(),
                     table_index=self.table_index,
                     row_index=self.row_index,
                 )
@@ -481,7 +495,7 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     ``row_index``.
     """
     blocks: list[DocumentSourceBlock] = []
-    heading_stack: list[str] = []
+    heading_outline = _HeadingOutline()
     paragraph_lines: list[str] = []
     code_lines: list[str] = []
     code_marker: str | None = None
@@ -489,7 +503,7 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     table_index = 0
 
     def section_path() -> tuple[str, ...]:
-        return tuple(heading_stack)
+        return heading_outline.section_path()
 
     def emit(
         value: str,
@@ -574,8 +588,7 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             flush_table()
             level = len(heading.group(1))
             title = heading.group(2).strip()
-            heading_stack = heading_stack[: level - 1]
-            heading_stack.append(title)
+            heading_outline.push(level, title)
             emit(title, 'heading')
             continue
 
@@ -660,7 +673,7 @@ def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
     if body is None:
         raise DocumentParseError('DOCX has no document body')
     blocks: list[DocumentSourceBlock] = []
-    heading_stack: list[str] = []
+    heading_outline = _HeadingOutline()
     table_index = 0
     for element in body:
         if element.tag == f'{{{_W_NS}}}p':
@@ -681,8 +694,7 @@ def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
             else:
                 level = None
             if level is not None:
-                heading_stack = heading_stack[: level - 1]
-                heading_stack.append(value)
+                heading_outline.push(level, value)
                 block_type: Literal['paragraph', 'heading', 'list_item'] = 'heading'
             elif element.find('w:pPr/w:numPr', _NS) is not None or style.lower().startswith('list'):
                 block_type = 'list_item'
@@ -697,7 +709,7 @@ def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
                     block_type=block_type,
                     char_start=0,
                     char_end=len(value),
-                    section_path=tuple(heading_stack),
+                    section_path=heading_outline.section_path(),
                 )
             )
         elif element.tag == f'{{{_W_NS}}}tbl':
@@ -725,7 +737,7 @@ def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
                         block_type='table_row',
                         char_start=0,
                         char_end=len(value),
-                        section_path=tuple(heading_stack),
+                        section_path=heading_outline.section_path(),
                         table_index=table_index,
                         row_index=row_index,
                     )

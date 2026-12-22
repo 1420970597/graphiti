@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
-from business_core.datasets import DatasetSample, DatasetStatus
+from business_core.datasets import DatasetSample, DatasetStatus, read_sharegpt_jsonl
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef
 from fastapi import HTTPException
 from test_business_generation_api import (
@@ -386,6 +386,38 @@ async def test_corpus_filter_selects_whole_samples_only_when_all_source_corpora_
             'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('instruction', 'expected_turns', 'expected_system'),
+    [
+        ('', ['human', 'gpt'], None),
+        (' \t\n ', ['human', 'gpt'], None),
+        (' 按模板回答。 ', ['system', 'human', 'gpt'], ' 按模板回答。 '),
+    ],
+    ids=['empty', 'whitespace-only', 'nonblank'],
+)
+async def test_sharegpt_export_omits_only_blank_system_instructions(
+    export_state, instruction, expected_turns, expected_system
+):
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'instruction': instruction})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='sharegpt', task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = read_sharegpt_jsonl(bytes(response.body))[0]
+    assert [message['from'] for message in record['conversations']] == expected_turns
+    if expected_system is not None:
+        assert record['conversations'][0]['value'] == expected_system
 
 
 @pytest.mark.asyncio

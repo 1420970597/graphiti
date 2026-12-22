@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
+MAX_IDEMPOTENCY_KEY_LENGTH = 200
 
 
 def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
@@ -385,8 +386,12 @@ class SQLiteJobQueue:
             raise ValueError('payload must be a JSON object')
         if max_attempts < 1:
             raise ValueError('max_attempts must be at least 1')
-        if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 200):
-            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        if idempotency_key is not None and (
+            not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
+        ):
+            raise ValueError(
+                f'idempotency_key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'
+            )
         effective_resource_key = resource_key
         if effective_resource_key is None and job_type == 'dataset_generation':
             task_id = payload.get('task_id')
