@@ -347,6 +347,50 @@ def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
         read_alpaca_jsonl(multiline)
 
 
+@pytest.mark.parametrize(
+    'export',
+    [
+        pytest.param(SftAlpacaExporter.to_records, id='alpaca-records'),
+        pytest.param(SftAlpacaExporter.to_jsonl, id='alpaca-jsonl'),
+        pytest.param(SftShareGptExporter.to_records, id='sharegpt-records'),
+        pytest.param(SftShareGptExporter.to_jsonl, id='sharegpt-jsonl'),
+        pytest.param(GrpoExporter.to_rows, id='grpo-rows'),
+        pytest.param(GrpoExporter.to_parquet_bytes, id='grpo-parquet'),
+        pytest.param(DpoExporter.to_records, id='dpo-records'),
+        pytest.param(DpoExporter.to_jsonl, id='dpo-jsonl'),
+        pytest.param(LlamaFactorySftExporter.to_zip_bytes, id='llamafactory-sft-zip'),
+        pytest.param(LlamaFactoryDpoExporter.to_zip_bytes, id='llamafactory-dpo-zip'),
+    ],
+)
+@pytest.mark.parametrize(
+    'make_empty_samples',
+    [lambda: [], lambda: iter(())],
+    ids=['empty-list', 'empty-iterator'],
+)
+def test_all_exporters_reject_empty_sample_inputs(
+    export: Callable[..., Any], make_empty_samples: Callable[[], Any]
+) -> None:
+    with pytest.raises(DatasetValidationError, match='at least one sample'):
+        export(make_empty_samples())
+
+
+def test_exporters_keep_nonempty_iterator_and_approval_contracts() -> None:
+    assert len(SftAlpacaExporter.to_records(iter([_sample()]))) == 1
+    assert len(SftShareGptExporter.to_records(iter([_sample()]))) == 1
+    assert len(GrpoExporter.to_rows(iter([_grpo_sample()]))) == 1
+    assert len(DpoExporter.to_records(iter([_dpo_sample()]))) == 1
+    assert LlamaFactorySftExporter.to_zip_bytes(iter([_sample()]))
+    assert LlamaFactoryDpoExporter.to_zip_bytes(iter([_dpo_sample()]))
+    with pytest.raises(DatasetValidationError, match='at least one sample'):
+        SftAlpacaExporter.to_jsonl(iter(()), require_approved=False)
+    pending = _sample(status=DatasetStatus.NEEDS_REVIEW)
+    with pytest.raises(DatasetValidationError, match='status must be approved'):
+        SftAlpacaExporter.to_records(iter([pending]))
+    without_evidence = _sample(evidence=[])
+    with pytest.raises(DatasetValidationError, match='evidence reference is required'):
+        SftAlpacaExporter.to_records(iter([without_evidence]))
+
+
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
     sample = _sample(status=DatasetStatus.NEEDS_REVIEW)
     with pytest.raises(DatasetValidationError, match='status must be approved'):
