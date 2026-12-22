@@ -317,6 +317,9 @@ persistent defaults:
 - `BUSINESS_GRAPH_INGESTION_STATE_PATH` left empty derives `/data/business.db.graphiti-ingestion.sqlite3` next to
   `/data/business.db` on the persistent `business_data` volume; if set, it must be a persistent SQLite path separate
   from `/data/business.db`.
+- `BUSINESS_SCENARIO_REVIEW_SEPARATION` (default `false`) enables four-eyes scenario template review in
+  `business-api`: the account that submitted a version cannot approve or reject it. Other authorized reviewers keep
+  the existing state machine, and publish, deactivate, copy, and task snapshot behavior is unchanged.
 - `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
   (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
   the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
