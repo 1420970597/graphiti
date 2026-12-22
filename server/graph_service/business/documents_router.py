@@ -90,6 +90,7 @@ from graph_service.business.document_store import (
     DocumentIdentityMismatchError,
     DocumentIngestionPreconditionError,
     DocumentResponse,
+    DocumentScopeConflictError,
     DocumentStore,
     StoredDocument,
     page_needs_enrichment,
@@ -804,7 +805,10 @@ async def register_document(
                     declared_page_count_verified=extension == '.pdf',
                 ),
             )
-            saved, created = repository.save(document)
+            try:
+                saved, created = repository.save(document)
+            except DocumentScopeConflictError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
             if not created:
                 raise HTTPException(
                     status_code=409, detail=f'duplicate document: {saved.document_id}'

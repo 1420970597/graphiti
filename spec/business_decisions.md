@@ -36,13 +36,13 @@
 
 ## 0.4 语料库映射、跨图谱授权与删除策略
 
-**状态**：登记文档显式绑定 `corpus_id` 与 `group_id`，同语料按 SHA-256 去重，唯一约束为 `(corpus_id, file_sha256)`。文档声明字段随 manifest、chunk、episode metadata、检索与导出保留。检索、生成与导出按语料和图谱范围授权过滤。场景快照固定 `graph_scope`，任务范围必须与快照一致。旧记录缺失声明保持空值，不回溯。
+**状态**：登记文档显式绑定 `corpus_id` 与 `group_id`，同一语料和图谱范围按 SHA-256 去重，唯一约束为 `(corpus_id, group_id, file_sha256)`；相同来源字节可在不同图谱范围独立登记，同一授权范围内的重复登记返回该范围内既有文档的 409 冲突。文档声明字段随 manifest、chunk、episode metadata、检索与导出保留。检索、生成与导出按语料和图谱范围授权过滤。场景快照固定 `graph_scope`，任务范围必须与快照一致。旧记录缺失声明保持空值，不回溯。
 
 **边界**：未实现显式图谱替代或退役，也未实现旧范围重解析与图谱删除。历史向量维度不兼容（记录过 384 与当前 4096）尚无迁移或重建策略。跨图谱联合查询未实现，只有管理员可按角色跨范围访问。数据保留与删除见 0.10。
 
 **待确认**：数据管理员与架构负责人确认语料与 `group_id` 映射规则、跨范围访问授权方式，以及图谱版次替换、删除和重嵌入策略。
 
-**核对**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、[documents.py](../business_core/documents.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[test_business_provenance.py](../server/tests/test_business_provenance.py)、[test_business_graph_ingestion.py](../server/tests/test_business_graph_ingestion.py)、[test_business_graph_correction_api.py](../server/tests/test_business_graph_correction_api.py)。
+**核对**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、[documents.py](../business_core/documents.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[test_business_provenance.py](../server/tests/test_business_provenance.py)、[test_business_graph_ingestion.py](../server/tests/test_business_graph_ingestion.py)、[test_business_graph_correction_api.py](../server/tests/test_business_graph_correction_api.py)、[test_business_document_scope_uniqueness.py](../server/tests/test_business_document_scope_uniqueness.py)。
 
 ## 0.5 文档声明、范围与视觉/评估边界
 
