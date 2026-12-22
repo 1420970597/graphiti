@@ -1051,6 +1051,8 @@ def _checked_samples(
     require_approved: bool,
 ) -> list[DatasetSample]:
     checked = list(samples)
+    if not checked:
+        raise DatasetValidationError('export must contain at least one sample')
     seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
