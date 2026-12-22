@@ -146,6 +146,21 @@ EOF
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   docker compose -p graphiti-business-dev-check -f "$work/dev/docker-compose.dev.yml" \
     --profile integration config --format json > "$work/dev.json"
+
+# Development exposure and dependency handling stay explicit: Vite is
+# intentionally reachable on 0.0.0.0 for authorized hosts/networks and proxies
+# authenticated /api, the API's direct port stays loopback, and npm ci installs
+# into a named volume instead of the host checkout.
+tr -d '[:space:]' < "$work/dev.json" > "$work/dev.compact.json"
+grep -F -q -- '"host_ip":"0.0.0.0","target":5173,"published":"5173"' "$work/dev.compact.json" \
+  || { printf 'web-dev must publish 0.0.0.0:5173:5173\n' >&2; exit 1; }
+grep -F -q -- '"host_ip":"127.0.0.1","target":8000,"published":"8010"' "$work/dev.compact.json" \
+  || { printf 'business-api direct port must stay loopback-only at 127.0.0.1:8010\n' >&2; exit 1; }
+count_config "$work/dev.json" 1 '"npm ci'
+count_config "$work/dev.json" 0 '"npm install'
+count_config "$work/dev.json" 1 '"source": "frontend_node_modules"'
+count_config "$work/dev.json" 1 '"target": "/workspace/frontend/node_modules"'
+count_config "$work/dev.json" 1 '"frontend_node_modules": {'
 count_config "$work/dev.json" 3 '"LLM_API_KEY": "dev-$$-key # with spaces"'
 count_config "$work/dev.json" 3 '"LLM_MODEL_ID": "dev-$$$$-model"'
 count_config "$work/dev.json" 1 '"BUSINESS_AUTH_BOOTSTRAP_USERNAME": "dev-$$-admin # spaces"'
