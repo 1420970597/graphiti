@@ -21,7 +21,12 @@ from xml.etree import ElementTree
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from business_core.documents import DocumentSourceBlock, SourceFormat, SourceLocator
+from business_core.documents import (
+    SOURCE_PART_PATH_MAX_LENGTH,
+    DocumentSourceBlock,
+    SourceFormat,
+    SourceLocator,
+)
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
 _DOCX_MAIN_DOCUMENT = 'word/document.xml'
@@ -1517,18 +1522,22 @@ def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Elemen
 def _docx_auxiliary_parts(
     members: dict[str, zipfile.ZipInfo],
 ) -> list[tuple[str, _DocxPartRole]]:
-    headers: list[tuple[int, str]] = []
-    footers: list[tuple[int, str]] = []
+    headers: list[tuple[str, str]] = []
+    footers: list[tuple[str, str]] = []
     for name in members:
+        if len(name) > SOURCE_PART_PATH_MAX_LENGTH:
+            continue
         header_match = _DOCX_HEADER_PART_RE.fullmatch(name)
         if header_match is not None:
-            headers.append((int(header_match.group(1)), name))
+            headers.append((header_match.group(1), name))
             continue
         footer_match = _DOCX_FOOTER_PART_RE.fullmatch(name)
         if footer_match is not None:
-            footers.append((int(footer_match.group(1)), name))
-    parts: list[tuple[str, _DocxPartRole]] = [(name, 'header') for _, name in sorted(headers)]
-    parts.extend((name, 'footer') for _, name in sorted(footers))
+            footers.append((footer_match.group(1), name))
+    headers.sort(key=lambda item: (len(item[0]), item[0]))
+    footers.sort(key=lambda item: (len(item[0]), item[0]))
+    parts: list[tuple[str, _DocxPartRole]] = [(name, 'header') for _, name in headers]
+    parts.extend((name, 'footer') for _, name in footers)
     if _DOCX_FOOTNOTES_PART in members:
         parts.append((_DOCX_FOOTNOTES_PART, 'footnote'))
     if _DOCX_ENDNOTES_PART in members:

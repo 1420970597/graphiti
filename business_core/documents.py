@@ -11,7 +11,7 @@ import hashlib
 import heapq
 import json
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -35,6 +35,7 @@ ChunkingStrategyVersion = Literal[
 CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
 SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
+SOURCE_PART_PATH_MAX_LENGTH = 200
 _SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
     'header': re.compile(r'word/header[1-9][0-9]*\.xml'),
     'footer': re.compile(r'word/footer[1-9][0-9]*\.xml'),
@@ -292,11 +293,15 @@ class SourceLocator(BaseModel):
     table_index: int | None = Field(default=None, ge=0)
     row_index: int | None = Field(default=None, ge=0)
     enrichment_model_ids: tuple[str, ...] = ()
-    part_path: str | None = Field(default=None, min_length=1, max_length=200)
+    part_path: str | None = Field(
+        default=None, min_length=1, max_length=SOURCE_PART_PATH_MAX_LENGTH
+    )
     part_role: Literal['header', 'footer', 'footnote', 'endnote'] | None = None
 
     @model_serializer(mode='wrap')
-    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Keep the serializer return annotation implicit: a broad `-> Any` return
+        # collapses Pydantic's serialization JSON schema and FastAPI's OpenAPI DTO.
         data = handler(self)
         if isinstance(data, dict):
             if self.part_path is None:

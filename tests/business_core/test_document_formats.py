@@ -2311,6 +2311,35 @@ def test_docx_outline_levels_map_zero_to_eight_and_ignore_body_or_invalid_values
     ]
 
 
+def test_docx_auxiliary_part_filter_matches_supported_part_path_length() -> None:
+    prefix = 'word/header'
+    suffix = '.xml'
+    max_digits = 200 - len(prefix) - len(suffix)
+    accepted_name = f'{prefix}{"1" * max_digits}{suffix}'
+    rejected_name = f'{prefix}{"2" * (max_digits + 1)}{suffix}'
+    huge_name = f'{prefix}{"9" * 5000}{suffix}'
+    assert len(accepted_name) == 200
+    assert len(rejected_name) == 201
+    content = _docx_package_with_parts(
+        _docx_paragraph('Body text.'),
+        [
+            (accepted_name, _docx_part_xml('hdr', _docx_paragraph('Accepted header.'))),
+            (rejected_name, _docx_part_xml('hdr', _docx_paragraph('Rejected header.'))),
+            (huge_name, _docx_part_xml('hdr', _docx_paragraph('Huge header.'))),
+        ],
+    )
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed.source_blocks
+    ] == [
+        ('Body text.', None, None),
+        ('Accepted header.', accepted_name, 'header'),
+    ]
+
+
 def test_docx_preserves_body_order_and_marks_canonical_auxiliary_parts() -> None:
     body_xml = ''.join(
         [
