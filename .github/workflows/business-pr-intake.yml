@@ -4,8 +4,10 @@ name: Pull request intake
 # branch with a token that can label fork pull requests. That is safe only
 # because no job checks out or executes pull request code: the job checks out
 # `base.sha`, and the intake scripts read the pull request through the API.
+# The branches filter keeps this workflow scoped to the business base branch.
 on:
   pull_request_target:
+    branches: [codex/business-container-guidance]
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions: {}

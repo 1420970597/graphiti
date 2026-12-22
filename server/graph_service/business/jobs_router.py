@@ -15,6 +15,7 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.jobs import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     Job,
     JobEvent,
     JobNotFoundError,
@@ -79,6 +80,16 @@ def get_job_queue() -> SQLiteJobQueue:
 
 
 JobQueueDep = Annotated[SQLiteJobQueue, Depends(get_job_queue)]
+
+
+def validate_idempotency_key_header(idempotency_key: str | None) -> None:
+    if idempotency_key is not None and (
+        not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(f'Idempotency-Key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'),
+        )
 
 
 def _get_document_store():
