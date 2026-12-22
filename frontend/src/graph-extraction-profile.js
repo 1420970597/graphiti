@@ -8,6 +8,33 @@ export const EMPTY_EXTRACTION_PROFILE = {
 
 export const EXTRACTION_PROFILE_HASH_PREVIEW_LENGTH = 12
 
+export function normalizeExtractionProfileScope(scope) {
+  return typeof scope === 'string' ? scope.trim() : ''
+}
+
+export function createEmptyExtractionProfileDraft(scope = '') {
+  return {
+    scope: normalizeExtractionProfileScope(scope),
+    schemaVersion: '1',
+    entities: '',
+    edges: '',
+    edgeTypeMap: '',
+    instructions: EMPTY_EXTRACTION_PROFILE.custom_extraction_instructions,
+  }
+}
+
+export function createExtractionProfileDraft(profile, scope = '') {
+  if (!profile) return createEmptyExtractionProfileDraft(scope)
+  return {
+    scope: normalizeExtractionProfileScope(scope),
+    schemaVersion: String(profile.schema_version ?? 1),
+    entities: JSON.stringify(profile.entities ?? [], null, 2),
+    edges: JSON.stringify(profile.edges ?? [], null, 2),
+    edgeTypeMap: JSON.stringify(profile.edge_type_map ?? [], null, 2),
+    instructions: profile.custom_extraction_instructions ?? '',
+  }
+}
+
 export function shortenExtractionProfileHash(
   value,
   length = EXTRACTION_PROFILE_HASH_PREVIEW_LENGTH,
@@ -52,8 +79,53 @@ export async function copyExtractionProfileHash(
   await clipboard.writeText(fullHash)
 }
 
-export function isCurrentExtractionProfileRequest(scope, currentScope, requestId, activeRequestId) {
-  return scope.trim() === currentScope.trim() && requestId === activeRequestId
+export function extractionProfileCopyContextKey({
+  scope = '',
+  version = '',
+  sha256 = '',
+  sessionKey = '',
+} = {}) {
+  return JSON.stringify([
+    normalizeExtractionProfileScope(scope),
+    version ?? '',
+    typeof sha256 === 'string' ? sha256.trim() : '',
+    typeof sessionKey === 'string' ? sessionKey : '',
+  ])
+}
+
+export function isCurrentExtractionProfileRequest(
+  scope,
+  currentScope,
+  requestId,
+  activeRequestId,
+  sessionEpoch,
+  activeSessionEpoch,
+) {
+  const requestedScope = normalizeExtractionProfileScope(scope)
+  if (!requestedScope || requestedScope !== normalizeExtractionProfileScope(currentScope)) return false
+  if (requestId !== activeRequestId) return false
+  if (sessionEpoch !== undefined && sessionEpoch !== activeSessionEpoch) return false
+  return true
+}
+
+export function isExtractionProfileMetaCurrent(meta, scope) {
+  const currentScope = normalizeExtractionProfileScope(scope)
+  return Boolean(
+    currentScope
+    && meta
+    && typeof meta === 'object'
+    && meta.scope === currentScope,
+  )
+}
+
+export function isExtractionProfileDraftCurrent(draft, scope) {
+  const currentScope = normalizeExtractionProfileScope(scope)
+  return Boolean(
+    currentScope
+    && draft
+    && typeof draft === 'object'
+    && draft.scope === currentScope,
+  )
 }
 
 export function normalizeExtractionProfileResponse(response) {
@@ -89,6 +161,53 @@ export function normalizeExtractionProfileResponse(response) {
     locked: response?.locked ?? raw?.locked ?? false,
     history: response?.history ?? raw?.history ?? [],
     created_at: response?.created_at ?? raw?.created_at ?? null,
+  }
+}
+
+export function bindExtractionProfileResponse(response, scope) {
+  const boundScope = normalizeExtractionProfileScope(scope)
+  if (!boundScope) return null
+  const normalized = normalizeExtractionProfileResponse(response)
+  if (!normalized) return null
+  return {
+    meta: { ...normalized, scope: boundScope },
+    draft: createExtractionProfileDraft(normalized.profile, boundScope),
+  }
+}
+
+export function resolveExtractionProfileView({
+  graphScope = '',
+  meta = null,
+  draft = null,
+  state = null,
+  saving = false,
+  savingScope = '',
+  error = '',
+  errorScope = '',
+} = {}) {
+  const scope = normalizeExtractionProfileScope(graphScope)
+  const currentMeta = isExtractionProfileMetaCurrent(meta, scope) ? meta : null
+  const draftCurrent = Boolean(currentMeta) && isExtractionProfileDraftCurrent(draft, scope)
+  const currentDraft = draftCurrent ? draft : createEmptyExtractionProfileDraft(scope)
+  const currentState = state && state.scope === scope
+    ? state
+    : { scope, loading: false, error: '' }
+  const currentSaving = Boolean(saving && savingScope === scope)
+  const currentError = errorScope === scope ? error : ''
+  const ready = Boolean(currentMeta) && draftCurrent
+  return {
+    scope,
+    meta: currentMeta,
+    draft: currentDraft,
+    state: currentState,
+    saving: currentSaving,
+    error: currentError,
+    ready,
+    locked: Boolean(currentMeta?.locked),
+    canSubmit: ready
+      && !currentMeta.locked
+      && !currentState.loading
+      && !currentSaving,
   }
 }
 
