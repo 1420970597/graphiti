@@ -865,10 +865,12 @@ class SQLiteJobQueue:
         *,
         retryable: bool = True,
         retry_delay_seconds: float = 0,
+        detail: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> Job:
         if retry_delay_seconds < 0:
             raise ValueError('retry_delay_seconds must be non-negative')
+        detail_json = _canonical_json(detail) if detail is not None else None
         with self._transaction() as connection:
             current_time = now or _utc_now()
             current = _iso(current_time)
@@ -892,7 +894,13 @@ class SQLiteJobQueue:
                 retrying = connection.execute(
                     'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                 ).fetchone()
-                self._append_event(connection, retrying, 'retry_scheduled', now=current)
+                self._append_event(
+                    connection,
+                    retrying,
+                    'retry_scheduled',
+                    detail_json=detail_json,
+                    now=current,
+                )
             else:
                 self._set_terminal(
                     connection,
@@ -900,6 +908,7 @@ class SQLiteJobQueue:
                     JobStatus.FAILED,
                     'failed',
                     error=error,
+                    detail_json=detail_json,
                     now=current,
                 )
         return self.get(job_id)
@@ -1095,6 +1104,7 @@ class SQLiteJobQueue:
         *,
         error: str | None = None,
         now: str,
+        detail_json: str | None = None,
     ) -> None:
         cancelled = status is JobStatus.CANCELLED
         connection.execute(
@@ -1115,7 +1125,13 @@ class SQLiteJobQueue:
         updated = connection.execute(
             'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
         ).fetchone()
-        cls._append_event(connection, updated, event_type, now=now)
+        cls._append_event(
+            connection,
+            updated,
+            event_type,
+            detail_json=detail_json,
+            now=now,
+        )
 
     @staticmethod
     def _append_event(

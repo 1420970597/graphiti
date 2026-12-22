@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Container
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from business_core.documents import DocumentChunk, DocumentManifest
@@ -19,6 +20,14 @@ from graph_service.business.graph_resolution import (
     GraphEndedEdgesRecord,
     read_business_graph_ended_edges,
     read_business_graph_resolution,
+)
+from graph_service.business.ingestion_diagnostics import (
+    PHASE_GRAPH_INGESTION,
+    PHASE_GRAPH_LOOKUP,
+    PHASE_GRAPH_VERIFICATION,
+    PHASE_GRAPH_WRITE,
+    GraphIngestionConflictError,
+    GraphIngestionStateAmbiguousError,
 )
 from graph_service.zep_graphiti import ZepGraphiti
 
@@ -61,8 +70,20 @@ _DOCUMENT_REGISTRATION_METADATA_FIELDS = (
 )
 
 
-class GraphIngestionStateAmbiguousError(RuntimeError):
-    """Raised when a prior graph write cannot be proven absent or fully committed."""
+def _tag_ingestion_phase(error: Exception, phase: str) -> Exception:
+    if getattr(error, 'ingestion_phase', None) is None:
+        try:
+            setattr(error, 'ingestion_phase', phase)
+        except Exception:
+            pass
+    return error
+
+
+async def _with_ingestion_phase(awaitable: Any, phase: str) -> Any:
+    try:
+        return await awaitable
+    except Exception as error:
+        raise _tag_ingestion_phase(error, phase) from None
 
 
 def _ambiguous_graph_state_error(
@@ -368,8 +389,8 @@ def _episode_input_changed(
     )
 
 
-def _changed_episode_error(episode_uuid: str, chunk_id: str) -> ValueError:
-    return ValueError(
+def _changed_episode_error(episode_uuid: str, chunk_id: str) -> GraphIngestionConflictError:
+    return GraphIngestionConflictError(
         f'episode {episode_uuid} for chunk {chunk_id} has different content or provenance; '
         'reingestion requires explicit supersession or retirement of the old graph facts'
     )
@@ -441,12 +462,18 @@ async def ingest_document_chunk(
         metadata['ingest_job_id'] = ingestion_job_id
 
     try:
-        episode = await graphiti.nodes.episode.get_by_uuid(episode_uuid, chunk.group_id)
+        episode = await _with_ingestion_phase(
+            graphiti.nodes.episode.get_by_uuid(episode_uuid, chunk.group_id),
+            PHASE_GRAPH_LOOKUP,
+        )
     except NodeNotFoundError:
-        previous_episodes = await graphiti.retrieve_episodes(
-            reference_time,
-            group_ids=[chunk.group_id],
-            source=EpisodeType.text,
+        previous_episodes = await _with_ingestion_phase(
+            graphiti.retrieve_episodes(
+                reference_time,
+                group_ids=[chunk.group_id],
+                source=EpisodeType.text,
+            ),
+            PHASE_GRAPH_LOOKUP,
         )
         episode = EpisodicNode(
             uuid=episode_uuid,
@@ -458,10 +485,13 @@ async def ingest_document_chunk(
             valid_at=reference_time,
             episode_metadata=metadata,
         )
-        await graphiti.nodes.episode.save(episode)
+        await _with_ingestion_phase(
+            graphiti.nodes.episode.save(episode),
+            PHASE_GRAPH_WRITE,
+        )
     else:
         if episode.group_id != chunk.group_id:
-            raise ValueError(
+            raise GraphIngestionConflictError(
                 f'episode {episode_uuid} for chunk {chunk.chunk_id} belongs to graph scope '
                 f'{episode.group_id}, not {chunk.group_id}'
             )
@@ -477,7 +507,10 @@ async def ingest_document_chunk(
             if input_changed:
                 raise _changed_episode_error(episode_uuid, chunk.chunk_id)
             return None
-        if await _has_durable_graph_facts(graphiti, episode):
+        if await _with_ingestion_phase(
+            _has_durable_graph_facts(graphiti, episode),
+            PHASE_GRAPH_VERIFICATION,
+        ):
             if input_changed:
                 raise _changed_episode_error(episode_uuid, chunk.chunk_id)
             episode.episode_metadata = {
@@ -485,7 +518,10 @@ async def ingest_document_chunk(
                 **metadata,
                 'business_ingestion_status': 'completed',
             }
-            await graphiti.nodes.episode.save(episode)
+            await _with_ingestion_phase(
+                graphiti.nodes.episode.save(episode),
+                PHASE_GRAPH_WRITE,
+            )
             return None
         if not _document_has_registration_metadata(document):
             for field in _DOCUMENT_REGISTRATION_METADATA_FIELDS:
@@ -504,31 +540,46 @@ async def ingest_document_chunk(
             episode.content = chunk.text
             episode.source_description = source_description
             episode.valid_at = reference_time
-        await graphiti.nodes.episode.save(episode)
-        previous_episodes = await graphiti.retrieve_episodes(
-            reference_time,
-            group_ids=[chunk.group_id],
-            source=EpisodeType.text,
+        await _with_ingestion_phase(
+            graphiti.nodes.episode.save(episode),
+            PHASE_GRAPH_WRITE,
+        )
+        previous_episodes = await _with_ingestion_phase(
+            graphiti.retrieve_episodes(
+                reference_time,
+                group_ids=[chunk.group_id],
+                source=EpisodeType.text,
+            ),
+            PHASE_GRAPH_LOOKUP,
         )
 
-    result = await graphiti.add_episode(
-        name=episode.name,
-        episode_body=chunk.text,
-        source_description=source_description,
-        reference_time=reference_time,
-        source=EpisodeType.text,
-        uuid=episode_uuid,
-        previous_episode_uuids=[
-            previous.uuid for previous in previous_episodes if previous.uuid != episode_uuid
-        ],
-        **profile_to_graphiti_arguments(extraction_profile),
-        group_id=chunk.group_id,
+    result = await _with_ingestion_phase(
+        graphiti.add_episode(
+            name=episode.name,
+            episode_body=chunk.text,
+            source_description=source_description,
+            reference_time=reference_time,
+            source=EpisodeType.text,
+            uuid=episode_uuid,
+            previous_episode_uuids=[
+                previous.uuid for previous in previous_episodes if previous.uuid != episode_uuid
+            ],
+            **profile_to_graphiti_arguments(extraction_profile),
+            group_id=chunk.group_id,
+        ),
+        PHASE_GRAPH_INGESTION,
     )
-    await _has_durable_graph_facts(graphiti, result.episode)
+    await _with_ingestion_phase(
+        _has_durable_graph_facts(graphiti, result.episode),
+        PHASE_GRAPH_VERIFICATION,
+    )
     result.episode.episode_metadata = {
         **(result.episode.episode_metadata or {}),
         **metadata,
         'business_ingestion_status': 'completed',
     }
-    await graphiti.nodes.episode.save(result.episode)
+    await _with_ingestion_phase(
+        graphiti.nodes.episode.save(result.episode),
+        PHASE_GRAPH_WRITE,
+    )
     return episode_uuid, len(result.nodes), len(result.edges)

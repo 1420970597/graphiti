@@ -19,6 +19,8 @@ from fastapi import HTTPException
 from graph_service.business import jobs as jobs_module
 from graph_service.business.document_integrity import (
     DocumentIntegrityError,
+    DocumentSourceSnapshotFormatError,
+    DocumentSourceSnapshotMismatchError,
     validate_document_source,
 )
 from graph_service.business.document_store import (
@@ -26,6 +28,7 @@ from graph_service.business.document_store import (
     DocumentStore,
 )
 from graph_service.business.documents_router import (
+    IngestionWorkError,
     enrich_document_pages_work,
     get_document_store,
     ingest_document_work,
@@ -37,6 +40,14 @@ from graph_service.business.generation import (
     GenerationService,
     OpenAICompatibleGenerator,
     validate_stored_generation_result,
+)
+from graph_service.business.ingestion_diagnostics import (
+    INGEST_DOCUMENT_SCOPE_MISMATCH,
+    INGEST_SOURCE_INTEGRITY_FAILED,
+    INGEST_SOURCE_SNAPSHOT_INVALID,
+    INGEST_SOURCE_SNAPSHOT_MISMATCH,
+    IngestionDiagnostic,
+    make_ingestion_diagnostic,
 )
 from graph_service.business.jobs import (
     Job,
@@ -323,6 +334,7 @@ class BusinessJobWorker:
                         public_error,
                         retryable=retryable,
                         retry_delay_seconds=retry_delay_seconds,
+                        detail=_failure_event_detail(error),
                     )
                 except LeaseLostError:
                     self._reconcile_terminal_jobs()
@@ -475,7 +487,12 @@ class BusinessJobWorker:
             or document.group_id != payload['graph_scope']
             or document.corpus_id != payload['corpus_id']
         ):
-            raise ValueError('job document or scope is invalid')
+            raise IngestionWorkError(
+                make_ingestion_diagnostic(
+                    INGEST_DOCUMENT_SCOPE_MISMATCH,
+                    document_id=requested_document_id if isinstance(requested_document_id, str) else None,
+                )
+            )
         snapshot_present = 'source_snapshot_sha256' in payload
         expected_snapshot = payload.get('source_snapshot_sha256')
         if snapshot_present:
@@ -486,7 +503,15 @@ class BusinessJobWorker:
                     expected_source_snapshot_sha256=expected_snapshot,
                 )
             except DocumentIntegrityError as error:
-                raise ValueError(str(error)) from error
+                if isinstance(error, DocumentSourceSnapshotMismatchError):
+                    code = INGEST_SOURCE_SNAPSHOT_MISMATCH
+                elif isinstance(error, DocumentSourceSnapshotFormatError):
+                    code = INGEST_SOURCE_SNAPSHOT_INVALID
+                else:
+                    code = INGEST_SOURCE_INTEGRITY_FAILED
+                raise IngestionWorkError(
+                    make_ingestion_diagnostic(code, document_id=requested_document_id)
+                ) from error
         graphiti = _create_graphiti_client(self.settings)
         clients = getattr(graphiti, 'clients', None)
         if clients is not None:
@@ -661,7 +686,17 @@ class BusinessJobWorker:
             logger.warning('could not synchronize failure for job %s', job.job_id)
 
 
+def _failure_event_detail(error: Exception) -> dict[str, Any] | None:
+    diagnostic = getattr(error, 'ingestion_diagnostic', None)
+    if isinstance(diagnostic, IngestionDiagnostic):
+        return diagnostic.event_detail()
+    return None
+
+
 def _is_retryable(error: Exception) -> bool:
+    diagnostic = getattr(error, 'ingestion_diagnostic', None)
+    if isinstance(diagnostic, IngestionDiagnostic):
+        return diagnostic.retryable
     if isinstance(error, ValueError):
         return False
     if isinstance(error, HTTPException):
@@ -674,7 +709,10 @@ def _is_retryable(error: Exception) -> bool:
 
 
 def _public_error(error: Exception, credentials: Iterable[str] = ()) -> str:
-    if isinstance(error, HTTPException) and isinstance(error.detail, str):
+    diagnostic = getattr(error, 'ingestion_diagnostic', None)
+    if isinstance(diagnostic, IngestionDiagnostic):
+        message = diagnostic.public_message()
+    elif isinstance(error, HTTPException) and isinstance(error.detail, str):
         message = error.detail
     elif isinstance(error, ValueError):
         message = str(error)
