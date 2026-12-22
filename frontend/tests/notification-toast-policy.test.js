@@ -100,10 +100,10 @@ test('successful login restores session UI without a duplicate workspace-connect
 test('in-page scenario completion relies on refreshed row status and keeps failure toasts', () => {
   const saveBody = sourceBetween('async function saveScenario(event)', 'async function publishScenario(')
   const saveDialogAt = saveBody.indexOf('setScenarioDialog(null)')
-  const saveListAt = saveBody.indexOf('const result = await scenariosApi.list()')
-  const saveRowsAt = saveBody.indexOf('setScenarios(result.items ?? [])')
-  assert.ok(saveDialogAt > 0 && saveDialogAt < saveListAt && saveListAt < saveRowsAt)
+  const saveListAt = saveBody.indexOf("await loadScenarios({ query: '', errorPrefix: '场景列表刷新失败' })")
+  assert.ok(saveDialogAt > 0 && saveDialogAt < saveListAt)
   assert.doesNotMatch(saveBody, /notify\(/)
+  assert.doesNotMatch(saveBody.slice(saveListAt), /setScenarioError/)
 
   const publishBody = sourceBetween('async function publishScenario(', 'async function submitScenarioForReview(')
   assert.match(publishBody, /await scenariosApi\.publish\(templateId, version\)/)

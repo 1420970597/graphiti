@@ -102,7 +102,7 @@ test('scenario draft form renders a localized visible field error associated wit
   assert.match(markup, /场景名称不能为空。/)
 })
 
-test('scenario draft form keeps submit errors visible and disables submit while saving', () => {
+test('scenario draft form keeps submit errors visible and disables submit and cancel while saving', () => {
   const errorMarkup = renderForm({ error: '场景模板保存失败，请重试。' })
   const savingMarkup = renderForm({ saving: true })
 
@@ -110,6 +110,9 @@ test('scenario draft form keeps submit errors visible and disables submit while 
   assert.match(errorMarkup, /场景模板保存失败，请重试。/)
   assert.match(savingMarkup, /type="submit" disabled=""/)
   assert.match(savingMarkup, /保存中…/)
+  const cancelButton = savingMarkup.match(/<button\b[^>]*>取消<\/button>/)?.[0] ?? ''
+  assert.ok(cancelButton, 'saving form should still render the cancel button')
+  assert.match(cancelButton, /\bdisabled=""/)
 })
 
 test('scenario name validation wires focus, error clearing, and blank-name guard before requests', () => {
