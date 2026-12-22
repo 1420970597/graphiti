@@ -299,11 +299,19 @@ export function resolveAuthView({
   return 'login'
 }
 
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
 export function isVerifiedSessionIdentity(identity) {
   if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
-  const userId = typeof identity.user_id === 'string' ? identity.user_id.trim() : ''
-  const subject = typeof identity.subject === 'string' ? identity.subject.trim() : ''
-  return Boolean(userId || subject)
+  if (typeof identity.subject !== 'string' || identity.subject.trim() === '') return false
+  if (identity.user_id !== null && typeof identity.user_id !== 'string') return false
+  if (!Array.isArray(identity.roles) || identity.roles.length === 0) return false
+  if (!identity.roles.every((role) => typeof role === 'string')) return false
+  if (identity.corpus_ids !== null && !isStringArray(identity.corpus_ids)) return false
+  if (identity.graph_scopes !== null && !isStringArray(identity.graph_scopes)) return false
+  return true
 }
 
 function isWorkspaceRoute(route) {

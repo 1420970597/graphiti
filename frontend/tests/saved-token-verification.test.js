@@ -226,15 +226,86 @@ test('auth view exposes a retryable verification failure without mounting the wo
   }), 'workspace')
 })
 
-test('malformed /me success payloads are not accepted as verified identities', () => {
+test('verified session identities accept complete identities and nullable or empty scopes', () => {
   assert.equal(typeof isVerifiedSessionIdentity, 'function')
-  assert.equal(isVerifiedSessionIdentity(null), false)
-  assert.equal(isVerifiedSessionIdentity('synthetic-user'), false)
-  assert.equal(isVerifiedSessionIdentity([]), false)
-  assert.equal(isVerifiedSessionIdentity({}), false)
-  assert.equal(isVerifiedSessionIdentity({ subject: '  ' }), false)
-  assert.equal(isVerifiedSessionIdentity({ subject: 'synthetic-user' }), true)
-  assert.equal(isVerifiedSessionIdentity({ user_id: 'synthetic-user-id' }), true)
+  assert.equal(isVerifiedSessionIdentity({
+    subject: 'synthetic-user',
+    user_id: 'synthetic-user-id',
+    roles: ['data_preparer', 'reviewer'],
+    corpus_ids: ['corpus-a'],
+    graph_scopes: ['graph-a'],
+  }), true)
+  assert.equal(isVerifiedSessionIdentity({
+    subject: 'synthetic-user',
+    user_id: null,
+    roles: ['read_only'],
+    corpus_ids: null,
+    graph_scopes: null,
+  }), true)
+  assert.equal(isVerifiedSessionIdentity({
+    subject: 'synthetic-user',
+    user_id: null,
+    roles: ['read_only'],
+    corpus_ids: [],
+    graph_scopes: [],
+  }), true)
+  assert.equal(isVerifiedSessionIdentity({
+    subject: 'synthetic-custom-role-user',
+    user_id: null,
+    roles: ['synthetic_custom_role'],
+    corpus_ids: [],
+    graph_scopes: ['graph-a'],
+  }), true)
+})
+
+test('verified session identities reject partial DTOs and wrong field types', () => {
+  const valid = {
+    subject: 'synthetic-user',
+    user_id: 'synthetic-user-id',
+    roles: ['data_preparer'],
+    corpus_ids: ['corpus-a'],
+    graph_scopes: ['graph-a'],
+  }
+  const invalidIdentities = [
+    null,
+    undefined,
+    'synthetic-user',
+    [],
+    {},
+    { subject: 'synthetic-user' },
+    { user_id: 'synthetic-user-id' },
+    { subject: 'synthetic-user', roles: {} },
+    { ...valid, subject: undefined },
+    { ...valid, subject: '   ' },
+    { ...valid, subject: 123 },
+    { ...valid, user_id: undefined },
+    { ...valid, user_id: 123 },
+    { ...valid, user_id: {} },
+    { ...valid, roles: undefined },
+    { ...valid, roles: [] },
+    { ...valid, roles: {} },
+    { ...valid, roles: null },
+    { ...valid, roles: 'data_preparer' },
+    { ...valid, roles: [123] },
+    { ...valid, roles: ['data_preparer', null] },
+    { ...valid, corpus_ids: undefined },
+    { ...valid, corpus_ids: 'corpus-a' },
+    { ...valid, corpus_ids: {} },
+    { ...valid, corpus_ids: [123] },
+    { ...valid, graph_scopes: undefined },
+    { ...valid, graph_scopes: 'graph-a' },
+    { ...valid, graph_scopes: {} },
+    { ...valid, graph_scopes: [null] },
+    { subject: 'synthetic-user', user_id: null, roles: ['read_only'], corpus_ids: null },
+    { subject: 'synthetic-user', user_id: null, roles: ['read_only'], graph_scopes: null },
+  ]
+  for (const identity of invalidIdentities) {
+    assert.equal(
+      isVerifiedSessionIdentity(identity),
+      false,
+      `expected malformed identity to be rejected: ${JSON.stringify(identity)}`,
+    )
+  }
 })
 
 test('saved-token startup wiring retains token on unverifiable failures and guards stale responses', () => {
@@ -257,6 +328,19 @@ test('saved-token startup wiring retains token on unverifiable failures and guar
   assert.match(authEffect, /setIdentity\(result\)/)
   assert.match(authEffect, /setTokenPresent\(true\)/)
   assert.match(authEffect, /setAuthChecking\(false\)/)
+
+  const malformedSuccess = sourceBetween(
+    'if (!isVerifiedSessionIdentity(result)) {',
+    'retrySessionVerificationRef.current = () => {}',
+  )
+  assert.doesNotMatch(malformedSuccess, /clearSessionBrowserData/)
+  assert.doesNotMatch(malformedSuccess, /resetPrivateWorkspaceState/)
+  assert.match(malformedSuccess, /setAuthChecking\(false\)/)
+  assert.match(malformedSuccess, /setTokenPresent\(false\)/)
+  assert.match(malformedSuccess, /setAuthVerificationError\(formatSessionVerificationFailure\(null\)\)/)
+  assert.match(malformedSuccess, /setLoginOpen\(false\)/)
+  assert.doesNotMatch(malformedSuccess, /setIdentity\(/)
+  assert.doesNotMatch(malformedSuccess, /setTokenPresent\(true\)/)
 
   const credentialFailure = sourceBetween(
     'if (isSessionCredentialRejection(error)) {',
