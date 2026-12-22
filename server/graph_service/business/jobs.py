@@ -383,11 +383,14 @@ class SQLiteJobQueue:
         max_attempts: int = 3,
         now: datetime | None = None,
         transaction_hook: Callable[[sqlite3.Connection], None] | None = None,
+        request_identity_payload: dict[str, Any] | None = None,
     ) -> Job:
         if not job_type or len(job_type) > 100:
             raise ValueError('job_type must contain 1 to 100 characters')
         if not isinstance(payload, dict):
             raise ValueError('payload must be a JSON object')
+        if request_identity_payload is not None and not isinstance(request_identity_payload, dict):
+            raise ValueError('request_identity_payload must be a JSON object')
         if max_attempts < 1:
             raise ValueError('max_attempts must be at least 1')
         if idempotency_key is not None and (
@@ -409,7 +412,12 @@ class SQLiteJobQueue:
             raise ValueError('resource_key must contain 1 to 200 characters')
 
         payload_json = _canonical_json(payload)
-        request_hash = hashlib.sha256(f'{job_type}\n{payload_json}'.encode()).hexdigest()
+        request_identity_json = (
+            _canonical_json(request_identity_payload)
+            if request_identity_payload is not None
+            else payload_json
+        )
+        request_hash = hashlib.sha256(f'{job_type}\n{request_identity_json}'.encode()).hexdigest()
         job_id = uuid4()
 
         with self._transaction() as connection:

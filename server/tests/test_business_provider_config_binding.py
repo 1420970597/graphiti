@@ -8,6 +8,7 @@ from typing import Any, cast
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 
 from graph_service.business import documents_router as documents_router_module
 from graph_service.business import worker as worker_module
@@ -16,9 +17,13 @@ from graph_service.business.documents_router import (
     PageEnrichmentJobsRequest,
     create_page_enrichment_job,
 )
-from graph_service.business.generation import GenerationRequest
+from graph_service.business.generation import GenerationModelParameters, GenerationRequest
 from graph_service.business.generation_router import generate_task_samples
-from graph_service.business.jobs import JobStatus, SQLiteJobQueue
+from graph_service.business.jobs import (
+    IdempotencyConflictError,
+    JobStatus,
+    SQLiteJobQueue,
+)
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioTemplateCreate,
@@ -30,8 +35,10 @@ from graph_service.business.provider_config import (
     DEFAULT_PROVIDER_BASE_URL,
     PROVIDER_CONFIG_DRIFT_ERROR,
     PROVIDER_CONFIG_FINGERPRINT_KEY,
+    PROVIDER_CONFIG_INVALID_ERROR,
     PROVIDER_CONFIG_UNVERIFIABLE_ERROR,
     ProviderConfigDriftError,
+    ProviderConfigInvalidError,
     ProviderConfigUnverifiableError,
     bind_provider_config,
     canonical_provider_base_url,
@@ -89,16 +96,47 @@ def _page_document_store() -> Any:
     return SimpleNamespace(get=lambda document_id: document if document_id == 'book-1' else None)
 
 
-async def _create_page_job(queue: SQLiteJobQueue, settings: Any) -> UUID:
+async def _create_page_job(
+    queue: SQLiteJobQueue,
+    settings: Any,
+    *,
+    idempotency_key: str | None = None,
+    page_numbers: list[int] | None = None,
+) -> UUID:
     response = await create_page_enrichment_job(
         'book-1',
-        PageEnrichmentJobsRequest(page_numbers=[1]),
+        PageEnrichmentJobsRequest(page_numbers=[1] if page_numbers is None else page_numbers),
         cast(Any, _page_document_store()),
         _principal(),
         settings,
         queue,
+        idempotency_key=idempotency_key,
     )
     return response.job_id
+
+
+def _legacy_page_payload(
+    settings: Any,
+    *,
+    page_numbers: list[int] | None = None,
+) -> dict[str, Any]:
+    return {
+        'document_id': 'book-1',
+        'graph_scope': 'books-graph',
+        'corpus_id': 'books',
+        'page_numbers': [1] if page_numbers is None else page_numbers,
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+    }
+
+
+def _complete_sole_job(queue: SQLiteJobQueue, job_id: UUID) -> None:
+    claimed = queue.claim_next('legacy-replay-worker')
+    assert claimed is not None
+    assert claimed.job_id == job_id
+    assert claimed.lease_token is not None
+    completed = queue.complete(job_id, claimed.lease_token, result={'legacy': True})
+    assert completed.status is JobStatus.SUCCEEDED
 
 
 def _create_generation_task(repository: BusinessRepository) -> tuple[Any, GenerationRequest]:
@@ -141,10 +179,34 @@ def _create_generation_task(repository: BusinessRepository) -> tuple[Any, Genera
     return task, request
 
 
+def _legacy_generation_payload(
+    task: Any,
+    request: GenerationRequest,
+    settings: Any,
+    principal: BusinessPrincipal | None = None,
+) -> dict[str, Any]:
+    effective_principal = principal or _principal()
+    return {
+        'task_id': str(task.task_id),
+        'request': request.model_dump(mode='json'),
+        'graph_scope': task.graph_scope,
+        'corpus_ids': sorted(effective_principal.corpus_ids or [])
+        if not effective_principal.can_access_all_scopes
+        else [],
+        'all_scopes': effective_principal.can_access_all_scopes,
+        'model_id': settings.model_name,
+        'generation_parameters': GenerationModelParameters().model_dump(mode='json'),
+        'base_url': settings.openai_base_url,
+        'actor': effective_principal.subject,
+    }
+
+
 async def _create_generation_job(
     repository: BusinessRepository,
     queue: SQLiteJobQueue,
     settings: Any,
+    *,
+    idempotency_key: str | None = None,
 ) -> tuple[UUID, UUID]:
     task, request = _create_generation_task(repository)
     response = await generate_task_samples(
@@ -154,6 +216,7 @@ async def _create_generation_job(
         settings,
         _principal(),
         queue,
+        idempotency_key=idempotency_key,
     )
     return task.task_id, response.job_id
 
@@ -183,6 +246,70 @@ def test_provider_binding_resolves_effective_config_without_credentials() -> Non
         'https://provider.invalid/v1'
     )
     assert canonical_provider_base_url('   ') is None
+
+
+def test_provider_config_url_validation_rejects_unsafe_or_malformed_endpoints() -> None:
+    assert canonical_provider_base_url(None) == DEFAULT_PROVIDER_BASE_URL
+    assert canonical_provider_base_url(' http://LOCALHOST:8000/v1/ ') == (
+        'http://localhost:8000/v1'
+    )
+    assert canonical_provider_base_url('HTTPS://Provider.Invalid/v1/') == (
+        'https://provider.invalid/v1'
+    )
+    assert canonical_provider_base_url('http://[2001:DB8::1]:8080/v1/') == (
+        'http://[2001:db8::1]:8080/v1'
+    )
+
+    invalid_urls = [
+        '',
+        '   ',
+        'provider.invalid/v1',
+        '/v1',
+        'https://',
+        'https:///v1',
+        'ftp://provider.invalid/v1',
+        'file:///tmp/provider',
+        'https://user:pass@provider.invalid/v1',
+        'https://provider.invalid/v1?token=secret',
+        'https://provider.invalid/v1#fragment',
+        'https://provider.invalid/v1?',
+        'https://provider.invalid/v1#',
+        'https://provider.invalid/v 1',
+        'https://provider.invalid/v1\n',
+        'https://provider.invalid/\x00v1',
+        'https://provider.invalid/v1\u200b',
+        'https://provider.invalid:0/v1',
+        'https://provider.invalid:65536/v1',
+        'https://provider.invalid:abc/v1',
+        'https://provider.invalid:/v1',
+        'https://provider.invalid:80:90/v1',
+        'https://[not-an-ipv6]/v1',
+        'https://256.256.256.256/v1',
+        'https://provider.invalid\\v1',
+    ]
+    for invalid_url in invalid_urls:
+        assert canonical_provider_base_url(invalid_url) is None, repr(invalid_url)
+
+    invalid_settings = _settings(
+        base_url=(
+            'https://synthetic-user:synthetic-password@provider.invalid/v1'
+            '?token=synthetic-query#synthetic-fragment'
+        ),
+        model_name=VISION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    with pytest.raises(ProviderConfigInvalidError) as error:
+        bind_provider_config(invalid_settings)
+    assert str(error.value) == PROVIDER_CONFIG_INVALID_ERROR
+    for sentinel in (
+        'synthetic-user',
+        'synthetic-password',
+        'provider.invalid',
+        'synthetic-query',
+        'synthetic-fragment',
+        OLD_SECRET,
+    ):
+        assert sentinel not in str(error.value)
 
 
 def test_provider_config_validation_policy_for_bound_and_legacy_payloads() -> None:
@@ -312,6 +439,492 @@ async def test_routes_persist_effective_provider_binding_without_secrets() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'invalid_base_url',
+    [
+        'not-a-url',
+        (
+            'https://synthetic-user:synthetic-password@provider.invalid/v1'
+            '?token=synthetic-query#synthetic-fragment'
+        ),
+    ],
+)
+async def test_routes_map_invalid_provider_config_to_sanitized_503_without_queue_writes(
+    invalid_base_url: str,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    try:
+        page_settings = _settings(
+            base_url=invalid_base_url,
+            model_name=VISION_MODEL,
+            api_key=OLD_SECRET,
+        )
+        with pytest.raises(HTTPException) as page_error:
+            await _create_page_job(queue, page_settings)
+        assert page_error.value.status_code == 503
+        assert page_error.value.detail == PROVIDER_CONFIG_INVALID_ERROR
+        assert queue.list_jobs() == []
+
+        generation_settings = _settings(
+            base_url=invalid_base_url,
+            model_name=GENERATION_MODEL,
+            api_key=OLD_SECRET,
+        )
+        task, request = _create_generation_task(repository)
+        with pytest.raises(HTTPException) as generation_error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                generation_settings,
+                _principal(),
+                queue,
+            )
+        assert generation_error.value.status_code == 503
+        assert generation_error.value.detail == PROVIDER_CONFIG_INVALID_ERROR
+        assert queue.list_jobs() == []
+
+        details = repr((page_error.value.detail, generation_error.value.detail))
+        for sentinel in (
+            invalid_base_url,
+            'synthetic-user',
+            'synthetic-password',
+            'provider.invalid',
+            'synthetic-query',
+            'synthetic-fragment',
+            OLD_SECRET,
+        ):
+            assert sentinel not in details
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_config_preserves_scope_and_idempotency_header_semantics() -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    invalid_base_url = (
+        'https://synthetic-user:synthetic-password@provider.invalid/v1?token=synthetic-query'
+    )
+    invalid_page_settings = _settings(
+        base_url=invalid_base_url,
+        model_name=VISION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    invalid_generation_settings = _settings(
+        base_url=invalid_base_url,
+        model_name=GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    wrong_scope = BusinessPrincipal(
+        subject='wrong-scope',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={'other-corpus'},
+        graph_scopes={'other-graph'},
+    )
+    try:
+        with pytest.raises(HTTPException) as page_scope_error:
+            await create_page_enrichment_job(
+                'book-1',
+                PageEnrichmentJobsRequest(page_numbers=[1]),
+                cast(Any, _page_document_store()),
+                wrong_scope,
+                invalid_page_settings,
+                queue,
+                idempotency_key='page-key',
+            )
+        assert page_scope_error.value.status_code == 403
+
+        with pytest.raises(HTTPException) as page_header_error:
+            await create_page_enrichment_job(
+                'book-1',
+                PageEnrichmentJobsRequest(page_numbers=[1]),
+                cast(Any, _page_document_store()),
+                _principal(),
+                invalid_page_settings,
+                queue,
+                idempotency_key='',
+            )
+        assert page_header_error.value.status_code == 422
+
+        with pytest.raises(HTTPException) as page_provider_error:
+            await _create_page_job(
+                queue,
+                invalid_page_settings,
+                idempotency_key='k' * 200,
+            )
+        assert page_provider_error.value.status_code == 503
+        assert page_provider_error.value.detail == PROVIDER_CONFIG_INVALID_ERROR
+        assert queue.list_jobs() == []
+
+        task, request = _create_generation_task(repository)
+        with pytest.raises(HTTPException) as generation_scope_error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                invalid_generation_settings,
+                wrong_scope,
+                queue,
+                idempotency_key='generation-key',
+            )
+        assert generation_scope_error.value.status_code == 403
+
+        with pytest.raises(HTTPException) as generation_header_error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                invalid_generation_settings,
+                _principal(),
+                queue,
+                idempotency_key='x' * 201,
+            )
+        assert generation_header_error.value.status_code == 422
+
+        with pytest.raises(HTTPException) as generation_provider_error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                invalid_generation_settings,
+                _principal(),
+                queue,
+                idempotency_key='g' * 200,
+            )
+        assert generation_provider_error.value.status_code == 503
+        assert generation_provider_error.value.detail == PROVIDER_CONFIG_INVALID_ERROR
+        assert queue.list_jobs() == []
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.QUEUED
+        for error in (
+            page_scope_error.value,
+            page_header_error.value,
+            page_provider_error.value,
+            generation_scope_error.value,
+            generation_header_error.value,
+            generation_provider_error.value,
+        ):
+            assert invalid_base_url not in repr(error.detail)
+            assert OLD_SECRET not in repr(error.detail)
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_page_route_replays_legacy_same_config_idempotency_key() -> None:
+    queue = SQLiteJobQueue(':memory:')
+    legacy_settings = _settings(
+        base_url='https://Legacy-Provider.invalid/v1/',
+        model_name=VISION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        legacy_job = queue.enqueue(
+            'page_enrichment',
+            _legacy_page_payload(legacy_settings),
+            idempotency_key='legacy-page-key',
+        )
+        _complete_sole_job(queue, legacy_job.job_id)
+
+        response = await create_page_enrichment_job(
+            'book-1',
+            PageEnrichmentJobsRequest(page_numbers=[1]),
+            cast(Any, _page_document_store()),
+            _principal(),
+            _settings(
+                base_url='https://Legacy-Provider.invalid/v1/',
+                model_name=VISION_MODEL,
+                api_key=NEW_SECRET,
+            ),
+            queue,
+            idempotency_key='legacy-page-key',
+        )
+
+        assert response.job_id == legacy_job.job_id
+        assert response.status == JobStatus.SUCCEEDED.value
+        assert len(queue.list_jobs(job_type='page_enrichment')) == 1
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_route_replays_legacy_same_config_idempotency_key() -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    legacy_settings = _settings(
+        base_url='https://Legacy-Provider.invalid/v1/',
+        model_name=GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        task, request = _create_generation_task(repository)
+        legacy_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_generation_payload(task, request, legacy_settings),
+            idempotency_key='legacy-generation-key',
+        )
+        _complete_sole_job(queue, legacy_job.job_id)
+
+        response = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(
+                base_url='https://Legacy-Provider.invalid/v1/',
+                model_name=GENERATION_MODEL,
+                api_key=NEW_SECRET,
+            ),
+            _principal(),
+            queue,
+            idempotency_key='legacy-generation-key',
+        )
+
+        assert response.job_id == legacy_job.job_id
+        assert response.status == JobStatus.SUCCEEDED.value
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_route_replays_legacy_active_job_without_idempotency_key() -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    legacy_settings = _settings(
+        base_url='https://legacy-provider.invalid/v1/',
+        model_name=GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        task, request = _create_generation_task(repository)
+        legacy_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_generation_payload(task, request, legacy_settings),
+        )
+
+        response = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(
+                base_url='https://legacy-provider.invalid/v1/',
+                model_name=GENERATION_MODEL,
+                api_key=NEW_SECRET,
+            ),
+            _principal(),
+            queue,
+        )
+
+        assert response.job_id == legacy_job.job_id
+        assert response.status == JobStatus.QUEUED.value
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('changed_base_url', 'changed_model', 'changed_page_numbers'),
+    [
+        (OLD_ENDPOINT, VISION_MODEL, [2]),
+        (NEW_ENDPOINT, VISION_MODEL, [1]),
+        (OLD_ENDPOINT, 'different-vision-model', [1]),
+    ],
+)
+async def test_page_route_conflicts_with_legacy_job_on_request_or_provider_drift(
+    changed_base_url: str,
+    changed_model: str,
+    changed_page_numbers: list[int],
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    legacy_settings = _settings(
+        base_url=OLD_ENDPOINT,
+        model_name=VISION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        legacy_job = queue.enqueue(
+            'page_enrichment',
+            _legacy_page_payload(legacy_settings),
+            idempotency_key='legacy-drift-key',
+        )
+        with pytest.raises(HTTPException) as error:
+            await create_page_enrichment_job(
+                'book-1',
+                PageEnrichmentJobsRequest(page_numbers=changed_page_numbers),
+                cast(Any, _page_document_store()),
+                _principal(),
+                _settings(
+                    base_url=changed_base_url,
+                    model_name=changed_model,
+                    api_key=NEW_SECRET,
+                ),
+                queue,
+                idempotency_key='legacy-drift-key',
+            )
+        assert error.value.status_code == 409
+        assert 'idempotency key' in str(error.value.detail)
+        assert len(queue.list_jobs(job_type='page_enrichment')) == 1
+        assert queue.get(legacy_job.job_id).status is JobStatus.QUEUED
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('changed_base_url', 'changed_model', 'changed_question_count'),
+    [
+        (OLD_ENDPOINT, GENERATION_MODEL, 2),
+        (NEW_ENDPOINT, GENERATION_MODEL, 1),
+        (OLD_ENDPOINT, 'different-generation-model', 1),
+    ],
+)
+async def test_generation_route_conflicts_with_legacy_job_on_request_or_provider_drift(
+    changed_base_url: str,
+    changed_model: str,
+    changed_question_count: int,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    legacy_settings = _settings(
+        base_url=OLD_ENDPOINT,
+        model_name=GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        task, request = _create_generation_task(repository)
+        legacy_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_generation_payload(task, request, legacy_settings),
+            idempotency_key='legacy-generation-drift-key',
+        )
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request.model_copy(update={'question_count': changed_question_count}),
+                repository,
+                _settings(
+                    base_url=changed_base_url,
+                    model_name=changed_model,
+                    api_key=NEW_SECRET,
+                ),
+                _principal(),
+                queue,
+                idempotency_key='legacy-generation-drift-key',
+            )
+        assert error.value.status_code == 409
+        assert 'idempotency key' in str(error.value.detail)
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
+        assert queue.get(legacy_job.job_id).status is JobStatus.QUEUED
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_route_provider_drift_conflicts_with_active_legacy_job() -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(':memory:')
+    legacy_settings = _settings(
+        base_url=OLD_ENDPOINT,
+        model_name=GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    try:
+        task, request = _create_generation_task(repository)
+        legacy_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_generation_payload(task, request, legacy_settings),
+        )
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(
+                    base_url=NEW_ENDPOINT,
+                    model_name=GENERATION_MODEL,
+                    api_key=NEW_SECRET,
+                ),
+                _principal(),
+                queue,
+            )
+        assert error.value.status_code == 409
+        assert error.value.detail == {
+            'message': 'a different generation request is already active for this task',
+            'active_job_id': str(legacy_job.job_id),
+        }
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
+    finally:
+        repository.close()
+        queue.close()
+
+
+def test_queue_request_identity_preserves_legacy_hash_without_affecting_other_jobs(
+    tmp_path,
+) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    settings = _settings(
+        base_url='https://Legacy-Provider.invalid/v1/',
+        model_name=VISION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    legacy_payload = _legacy_page_payload(settings)
+    binding = bind_provider_config(settings)
+    bound_payload = {
+        **{
+            key: value
+            for key, value in legacy_payload.items()
+            if key not in {'base_url', 'model_id'}
+        },
+        **binding.payload_fields(),
+    }
+    try:
+        first = queue.enqueue(
+            'page_enrichment',
+            bound_payload,
+            idempotency_key='identity-key',
+            request_identity_payload=legacy_payload,
+        )
+        assert first.payload == bound_payload
+        legacy_replay = queue.enqueue(
+            'page_enrichment',
+            legacy_payload,
+            idempotency_key='identity-key',
+        )
+        assert legacy_replay.job_id == first.job_id
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'page_enrichment',
+                bound_payload,
+                idempotency_key='identity-key',
+                request_identity_payload={**legacy_payload, 'page_numbers': [2]},
+            )
+
+        other = queue.enqueue('other_job', {'value': 1}, idempotency_key='other-key')
+        assert (
+            queue.enqueue('other_job', {'value': 1}, idempotency_key='other-key').job_id
+            == other.job_id
+        )
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'other_job',
+                {'value': 1},
+                idempotency_key='other-key',
+                request_identity_payload={'value': 2},
+            )
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('job_kind', ['page_enrichment', 'dataset_generation'])
 async def test_worker_rejects_provider_drift_before_constructing_clients(
     job_kind: str,
@@ -398,6 +1011,214 @@ async def test_worker_rejects_provider_drift_before_constructing_clients(
             assert task is not None
             assert task.status is TaskStatus.FAILED
             assert task.error == PROVIDER_CONFIG_DRIFT_ERROR
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('job_kind', ['page_enrichment', 'dataset_generation'])
+@pytest.mark.parametrize(
+    'invalid_base_url',
+    [
+        'not-a-url',
+        (
+            'https://synthetic-user:synthetic-url-password@provider.invalid/v1'
+            '?token=synthetic-query#synthetic-fragment'
+        ),
+    ],
+)
+async def test_worker_rejects_invalid_current_provider_url_as_unverifiable_before_clients(
+    job_kind: str,
+    invalid_base_url: str,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    task_id: UUID | None = None
+    try:
+        if job_kind == 'page_enrichment':
+            model_id = VISION_MODEL
+            job_id = await _create_page_job(
+                queue,
+                _settings(base_url=OLD_ENDPOINT, model_name=model_id, api_key=OLD_SECRET),
+            )
+
+            async def unexpected_page_work(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                raise AssertionError('page enrichment client must not run after invalid config')
+
+            def unexpected_enricher(**_kwargs: Any) -> Any:
+                raise AssertionError('page enricher must not be constructed after invalid config')
+
+            monkeypatch.setattr(worker_module, 'enrich_document_pages_work', unexpected_page_work)
+            monkeypatch.setattr(
+                documents_router_module,
+                'OpenAICompatiblePageEnricher',
+                unexpected_enricher,
+            )
+            document_store: Any = _page_document_store()
+        else:
+            model_id = GENERATION_MODEL
+            task_id, job_id = await _create_generation_job(
+                repository,
+                queue,
+                _settings(base_url=OLD_ENDPOINT, model_name=model_id, api_key=OLD_SECRET),
+            )
+
+            def unexpected_generator(**_kwargs: Any) -> Any:
+                raise AssertionError('generator must not be constructed after invalid config')
+
+            def unexpected_graphiti(_settings: Any) -> Any:
+                raise AssertionError('graph client must not be constructed after invalid config')
+
+            monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+            monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+            document_store = cast(Any, SimpleNamespace())
+
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=repository,
+            document_store=document_store,
+            settings=_settings(
+                base_url=invalid_base_url,
+                model_name=model_id,
+                api_key=NEW_SECRET,
+            ),
+            worker_id=f'{job_kind}-invalid-current-worker',
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await worker.run_once() is True
+
+        failed = queue.get(job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+        sentinels = (
+            OLD_ENDPOINT,
+            invalid_base_url,
+            'synthetic-user',
+            'synthetic-url-password',
+            'provider.invalid',
+            'synthetic-query',
+            'synthetic-fragment',
+            OLD_SECRET,
+            NEW_SECRET,
+        )
+        for sentinel in sentinels:
+            assert sentinel not in (failed.error or '')
+            assert sentinel not in caplog.text
+        if task_id is not None:
+            task = repository.get_task(task_id)
+            assert task is not None
+            assert task.status is TaskStatus.FAILED
+            assert task.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('job_kind', ['page_enrichment', 'dataset_generation'])
+@pytest.mark.parametrize('current_base_url', ['invalid', OLD_ENDPOINT])
+async def test_worker_rejects_malformed_legacy_provider_payload_as_unverifiable_before_clients(
+    job_kind: str,
+    current_base_url: str,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    task_id: UUID | None = None
+    malformed_base_url = (
+        'https://synthetic-user:synthetic-url-password@provider.invalid/v1'
+        '?token=synthetic-query#synthetic-fragment'
+    )
+    payload_settings = _settings(
+        base_url=malformed_base_url,
+        model_name=VISION_MODEL if job_kind == 'page_enrichment' else GENERATION_MODEL,
+        api_key=OLD_SECRET,
+    )
+    worker_base_url = malformed_base_url if current_base_url == 'invalid' else current_base_url
+    try:
+        if job_kind == 'page_enrichment':
+            job = queue.enqueue(
+                'page_enrichment',
+                _legacy_page_payload(payload_settings),
+            )
+
+            async def unexpected_page_work(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                raise AssertionError('page enrichment client must not run for malformed legacy')
+
+            def unexpected_enricher(**_kwargs: Any) -> Any:
+                raise AssertionError('page enricher must not be constructed for malformed legacy')
+
+            monkeypatch.setattr(worker_module, 'enrich_document_pages_work', unexpected_page_work)
+            monkeypatch.setattr(
+                documents_router_module,
+                'OpenAICompatiblePageEnricher',
+                unexpected_enricher,
+            )
+            document_store: Any = _page_document_store()
+        else:
+            task, request = _create_generation_task(repository)
+            task_id = task.task_id
+            job = queue.enqueue(
+                'dataset_generation',
+                _legacy_generation_payload(task, request, payload_settings),
+            )
+
+            def unexpected_generator(**_kwargs: Any) -> Any:
+                raise AssertionError('generator must not be constructed for malformed legacy')
+
+            def unexpected_graphiti(_settings: Any) -> Any:
+                raise AssertionError('graph client must not be constructed for malformed legacy')
+
+            monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+            monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+            document_store = cast(Any, SimpleNamespace())
+
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=repository,
+            document_store=document_store,
+            settings=_settings(
+                base_url=worker_base_url,
+                model_name=payload_settings.model_name,
+                api_key=NEW_SECRET,
+            ),
+            worker_id=f'{job_kind}-malformed-legacy-worker',
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await worker.run_once() is True
+
+        failed = queue.get(job.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+        sentinels = (
+            OLD_ENDPOINT,
+            malformed_base_url,
+            'synthetic-user',
+            'synthetic-url-password',
+            'provider.invalid',
+            'synthetic-query',
+            'synthetic-fragment',
+            OLD_SECRET,
+            NEW_SECRET,
+        )
+        for sentinel in sentinels:
+            assert sentinel not in (failed.error or '')
+            assert sentinel not in caplog.text
+        if task_id is not None:
+            task = repository.get_task(task_id)
+            assert task is not None
+            assert task.status is TaskStatus.FAILED
+            assert task.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
     finally:
         repository.close()
         queue.close()

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 DEFAULT_PROVIDER_BASE_URL = 'https://api.openai.com/v1'
 PROVIDER_CONFIG_FINGERPRINT_KEY = 'provider_config_fingerprint'
 _PROVIDER_CONFIG_FINGERPRINT_VERSION = 'provider-config.v1'
+_ALLOWED_PROVIDER_SCHEMES = frozenset({'http', 'https'})
+_FORBIDDEN_URL_CHARACTER_CATEGORIES = frozenset({'Cc', 'Cf'})
 
+PROVIDER_CONFIG_INVALID_ERROR = 'LLM provider configuration is invalid'
 PROVIDER_CONFIG_DRIFT_ERROR = (
     'queued job provider configuration differs from current settings; re-enqueue the job'
 )
@@ -22,6 +27,10 @@ PROVIDER_CONFIG_UNVERIFIABLE_ERROR = (
 
 class ProviderConfigError(ValueError):
     """A queued job cannot safely use current provider credentials."""
+
+
+class ProviderConfigInvalidError(ProviderConfigError):
+    """The current provider configuration is not a valid endpoint configuration."""
 
 
 class ProviderConfigDriftError(ProviderConfigError):
@@ -53,43 +62,91 @@ def _normalize_model_id(value: Any) -> str | None:
     return normalized or None
 
 
+def _has_forbidden_url_character(value: str) -> bool:
+    return any(
+        unicodedata.category(character) in _FORBIDDEN_URL_CHARACTER_CATEGORIES
+        for character in value
+    )
+
+
+def _canonical_host_literal(netloc: str) -> str | None:
+    if not netloc or '@' in netloc:
+        return None
+    if netloc.startswith('['):
+        closing = netloc.find(']')
+        if closing <= 1:
+            return None
+        host_text = netloc[1:closing]
+        remainder = netloc[closing + 1 :]
+        if remainder and not remainder.startswith(':'):
+            return None
+        raw_port = remainder[1:] if remainder else None
+        try:
+            ipaddress.IPv6Address(host_text)
+        except ValueError:
+            return None
+        host_literal = f'[{host_text.lower()}]'
+    else:
+        if '[' in netloc or ']' in netloc:
+            return None
+        if ':' in netloc:
+            host_text, _, raw_port = netloc.partition(':')
+            if ':' in raw_port or not raw_port:
+                return None
+        else:
+            host_text, raw_port = netloc, None
+        if not host_text or '%' in host_text:
+            return None
+        if '.' in host_text and all(
+            character.isdigit() or character == '.' for character in host_text
+        ):
+            try:
+                ipaddress.IPv4Address(host_text)
+            except ValueError:
+                return None
+        if not any(character.isalnum() for character in host_text):
+            return None
+        host_literal = host_text.lower()
+    if raw_port is not None:
+        if not raw_port.isascii() or not raw_port.isdigit():
+            return None
+        port = int(raw_port)
+        if not 1 <= port <= 65535:
+            return None
+        host_literal = f'{host_literal}:{port}'
+    return host_literal
+
+
 def canonical_provider_base_url(value: Any) -> str | None:
-    """Resolve the effective base URL, including the OpenAI-compatible default."""
+    """Resolve and validate the effective HTTP(S) base URL, including the default.
+
+    Explicit HTTP/HTTPS scheme, path, and port are preserved while scheme and host
+    casing, outer spaces, and trailing slashes normalize for endpoint equivalence.
+    Credentials, query/fragment delimiters, controls, and internal whitespace are
+    rejected instead of being copied or silently stripped.
+    """
 
     if value is None:
         return DEFAULT_PROVIDER_BASE_URL
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _has_forbidden_url_character(value):
         return None
     stripped = value.strip()
-    if not stripped:
+    if not stripped or any(character.isspace() for character in stripped):
+        return None
+    if '\\' in stripped or '?' in stripped or '#' in stripped:
         return None
     try:
         parts = urlsplit(stripped)
     except ValueError:
-        return stripped.rstrip('/')
-    if not parts.scheme or not parts.netloc:
-        return stripped.rstrip('/')
-    try:
-        hostname = parts.hostname
-        port = parts.port
-    except ValueError:
-        return stripped.rstrip('/')
-    if hostname is None:
-        return stripped.rstrip('/')
-    host_literal = f'[{hostname.lower()}]' if ':' in hostname else hostname.lower()
-    userinfo = ''
-    if '@' in parts.netloc:
-        userinfo = f'{parts.netloc.rsplit("@", 1)[0]}@'
-    netloc = f'{userinfo}{host_literal}{f":{port}" if port is not None else ""}'
-    return urlunsplit(
-        (
-            parts.scheme.lower(),
-            netloc,
-            parts.path.rstrip('/'),
-            parts.query,
-            parts.fragment,
-        )
-    )
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in _ALLOWED_PROVIDER_SCHEMES:
+        return None
+    host_literal = _canonical_host_literal(parts.netloc)
+    if host_literal is None:
+        return None
+    path = parts.path.rstrip('/')
+    return f'{scheme}://{host_literal}{path}'
 
 
 def provider_config_fingerprint(base_url: str | None, model_id: str) -> str:
@@ -116,7 +173,7 @@ def bind_provider_config(settings: Any) -> ProviderConfigBinding:
     base_url = canonical_provider_base_url(getattr(settings, 'openai_base_url', None))
     model_id = _normalize_model_id(getattr(settings, 'model_name', None))
     if base_url is None or model_id is None:
-        raise ValueError('provider configuration is incomplete')
+        raise ProviderConfigInvalidError(PROVIDER_CONFIG_INVALID_ERROR)
     return ProviderConfigBinding(
         base_url=base_url,
         model_id=model_id,
