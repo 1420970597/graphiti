@@ -93,7 +93,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
         app.dependency_overrides.update(previous)
 
 
-async def _upload_text_document(client: AsyncClient) -> str:
+async def _upload_text_document(client: AsyncClient, *, variant: str = '') -> str:
     response = await client.post(
         '/api/v1/documents',
         params={
@@ -111,7 +111,8 @@ async def _upload_text_document(client: AsyncClient) -> str:
                     b'Synthetic source describes coordinated movement across the test corridor. '
                     b'Alpha supports Beta during the simulated exercise. '
                 )
-                * 20,
+                * 20
+                + variant.encode(),
                 'text/plain',
             )
         },
@@ -120,10 +121,12 @@ async def _upload_text_document(client: AsyncClient) -> str:
     return response.json()['document_id']
 
 
-async def _upload_pdf_document(client: AsyncClient) -> str:
+async def _upload_pdf_document(client: AsyncClient, *, variant: str = '') -> str:
     pdf = fitz.open()
-    for _ in range(2):
-        pdf.new_page()
+    for index in range(2):
+        page = pdf.new_page()
+        if variant:
+            page.insert_text((72, 72), f'{variant} page {index + 1}')
     try:
         content = pdf.tobytes()
     finally:
@@ -225,14 +228,14 @@ async def test_ingest_rejects_overlength_idempotency_key_before_side_effects(
 
 @pytest.mark.asyncio
 async def test_ingest_preserves_absent_and_exact_boundary_idempotency_keys(client, job_queue):
-    document_id = await _upload_text_document(client)
-    url = f'/api/v1/documents/{document_id}/ingest'
-
-    absent = await client.post(url)
+    absent_document_id = await _upload_text_document(client)
+    absent = await client.post(f'/api/v1/documents/{absent_document_id}/ingest')
     assert absent.status_code == 202, absent.text
     absent_job = job_queue.get(absent.json()['job_id'])
     assert absent_job.idempotency_key is None
 
+    document_id = await _upload_text_document(client, variant='second')
+    url = f'/api/v1/documents/{document_id}/ingest'
     first = await client.post(url, headers={'Idempotency-Key': VALID_BOUNDARY_KEY})
     assert first.status_code == 202, first.text
     first_job = job_queue.get(first.json()['job_id'])
@@ -276,14 +279,17 @@ async def test_page_enrichment_rejects_overlength_idempotency_key_before_side_ef
 async def test_page_enrichment_preserves_absent_and_exact_boundary_idempotency_keys(
     client, job_queue
 ):
-    document_id = await _upload_pdf_document(client)
-    url = f'/api/v1/documents/{document_id}/page-enrichment-jobs'
-
-    absent = await client.post(url, json={'page_numbers': [1]})
+    absent_document_id = await _upload_pdf_document(client)
+    absent = await client.post(
+        f'/api/v1/documents/{absent_document_id}/page-enrichment-jobs',
+        json={'page_numbers': [1]},
+    )
     assert absent.status_code == 202, absent.text
     absent_job = job_queue.get(absent.json()['job_id'])
     assert absent_job.idempotency_key is None
 
+    document_id = await _upload_pdf_document(client, variant='second')
+    url = f'/api/v1/documents/{document_id}/page-enrichment-jobs'
     first = await client.post(url, json={}, headers={'Idempotency-Key': VALID_BOUNDARY_KEY})
     assert first.status_code == 202, first.text
     first_job = job_queue.get(first.json()['job_id'])

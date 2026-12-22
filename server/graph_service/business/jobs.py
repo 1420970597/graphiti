@@ -6,8 +6,9 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -21,6 +22,54 @@ _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
 _MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS = 60.0
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
+DOCUMENT_INGEST_JOB_TYPE = 'document_ingest'
+PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
+QUEUE_CAPACITY_EXCEEDED_ERROR = 'job queue is at capacity; retry later'
+ACTOR_QUOTA_EXCEEDED_ERROR = 'active job limit reached for this account; retry later'
+ACTIVE_RESOURCE_OVERLAP_ERROR = 'requested work overlaps an active job for the same resource'
+
+
+def _active_status_values() -> tuple[str, str, str]:
+    return (
+        JobStatus.QUEUED.value,
+        JobStatus.RUNNING.value,
+        JobStatus.RETRY_WAIT.value,
+    )
+
+
+def _bounded_resource_key(prefix: str, identity: str) -> str:
+    value = f'{prefix}:{identity}'
+    if len(value) <= 200:
+        return value
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    prefix_digest = hashlib.sha256(prefix.encode()).hexdigest()[:32]
+    return f'{prefix[:80]}:{prefix_digest}:sha256:{digest}'
+
+
+def document_ingest_resource_key(document_id: str) -> str:
+    """Return the stable active-resource identity shared by one document's ingestion."""
+    if not isinstance(document_id, str) or not document_id:
+        raise ValueError('document_id must be a non-empty string')
+    return _bounded_resource_key('document-ingest', document_id)
+
+
+def page_enrichment_resource_key(document_id: str, page_numbers: Iterable[int] | None) -> str:
+    """Return the stable identity for one normalized page-enrichment selection."""
+    if not isinstance(document_id, str) or not document_id:
+        raise ValueError('document_id must be a non-empty string')
+    pages = sorted(
+        {
+            page_number
+            for page_number in page_numbers or ()
+            if isinstance(page_number, int) and not isinstance(page_number, bool)
+        }
+    )
+    identity = 'all-needed' if not pages else ','.join(str(page_number) for page_number in pages)
+    return _bounded_resource_key(f'page-enrichment:{document_id}', identity)
+
+
+def _legacy_duplicate_resource_key(resource_key: str, job_id: str) -> str:
+    return _bounded_resource_key(resource_key, f'legacy-duplicate:{job_id}')
 
 
 def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
@@ -57,6 +106,7 @@ class Job(BaseModel):
     domain_reconciled: bool = False
     idempotency_key: str | None = None
     resource_key: str | None = None
+    actor_subject: str | None = None
     lease_owner: str | None = None
     lease_token: str | None = None
     lease_expires_at: datetime | None = None
@@ -90,6 +140,39 @@ class ActiveResourceConflictError(JobQueueError):
         self.job_id = job.job_id
 
 
+class ActiveResourceOverlapError(JobQueueError):
+    """Raised when new work overlaps an active job that owns part of the same resource."""
+
+    def __init__(self) -> None:
+        super().__init__(ACTIVE_RESOURCE_OVERLAP_ERROR)
+
+
+class QueueCapacityExceededError(JobQueueError):
+    """Raised when the global active-job backlog is at its configured limit."""
+
+    def __init__(self, limit: int):
+        super().__init__(QUEUE_CAPACITY_EXCEEDED_ERROR)
+        self.limit = limit
+
+
+class ActorQuotaExceededError(JobQueueError):
+    """Raised when one authenticated actor already owns the maximum active work."""
+
+    def __init__(self, limit: int):
+        super().__init__(ACTOR_QUOTA_EXCEEDED_ERROR)
+        self.limit = limit
+
+
+@dataclass(frozen=True)
+class QueueDepth:
+    """Aggregate active-work counters, without job, user or scope identifiers."""
+
+    active: int
+    queued: int
+    running: int
+    retry_wait: int
+
+
 class JobNotFoundError(JobQueueError):
     pass
 
@@ -109,10 +192,23 @@ class JobCancelledError(JobQueueError):
 class SQLiteJobQueue:
     """SQLite-backed queue for durable jobs in a single-writer deployment."""
 
-    def __init__(self, database_path: str = 'business.db', *, busy_timeout_ms: int = 10_000):
+    def __init__(
+        self,
+        database_path: str = 'business.db',
+        *,
+        busy_timeout_ms: int = 10_000,
+        active_limit: int | None = None,
+        actor_active_limit: int | None = None,
+    ):
         if busy_timeout_ms < 0:
             raise ValueError('busy_timeout_ms must be non-negative')
+        if active_limit is not None and active_limit < 1:
+            raise ValueError('active_limit must be at least 1 when configured')
+        if actor_active_limit is not None and actor_active_limit < 1:
+            raise ValueError('actor_active_limit must be at least 1 when configured')
         self.database_path = database_path
+        self.active_limit = active_limit
+        self.actor_active_limit = actor_active_limit
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -170,6 +266,7 @@ class SQLiteJobQueue:
                         domain_reconciled INTEGER NOT NULL DEFAULT 0,
                         idempotency_key TEXT UNIQUE,
                         resource_key TEXT,
+                        actor_subject TEXT,
                         lease_owner TEXT,
                         lease_token TEXT,
                         lease_expires_at TEXT,
@@ -227,6 +324,10 @@ class SQLiteJobQueue:
                     self._connection.execute(
                         'ALTER TABLE business_jobs ADD COLUMN resource_key TEXT'
                     )
+                if 'actor_subject' not in columns:
+                    self._connection.execute(
+                        'ALTER TABLE business_jobs ADD COLUMN actor_subject TEXT'
+                    )
 
                 self._migrate_resource_keys()
                 self._connection.execute(
@@ -238,12 +339,20 @@ class SQLiteJobQueue:
                     'CREATE INDEX IF NOT EXISTS business_jobs_resource '
                     'ON business_jobs(resource_key, created_at, job_id)'
                 )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_jobs_actor_active '
+                    'ON business_jobs(actor_subject, status) WHERE actor_subject IS NOT NULL'
+                )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
                 raise
 
     def _migrate_resource_keys(self) -> None:
+        self._migrate_generation_resource_keys()
+        self._migrate_document_resource_keys()
+
+    def _migrate_generation_resource_keys(self) -> None:
         migration = 'resource_key_backfill_v1'
         applied = self._connection.execute(
             'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
@@ -333,6 +442,79 @@ class SQLiteJobQueue:
             return None
         return f'dataset-generation:{task_id}'
 
+    def _migrate_document_resource_keys(self) -> None:
+        migration = 'resource_key_backfill_v2'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        self._backfill_document_resource_keys()
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
+
+    def _backfill_document_resource_keys(self) -> None:
+        """Assign document/page active identities without overwriting or retiring rows.
+
+        Pre-upgrade rows keep their status, lease, result and error. One active row per
+        natural identity keeps that identity; any other active duplicate receives a
+        deterministic legacy-duplicate identity so the partial unique index stays valid
+        and both jobs remain visible for reconciliation. No new duplicate can be
+        enqueued after the migration because enqueue looks up the natural identity.
+        """
+        active_statuses = _active_status_values()
+        legacy_rows = self._connection.execute(
+            'SELECT job_id, job_type, payload, status, resource_key, created_at '
+            'FROM business_jobs WHERE resource_key IS NULL AND job_type IN (?, ?) '
+            'ORDER BY created_at, job_id',
+            (DOCUMENT_INGEST_JOB_TYPE, PAGE_ENRICHMENT_JOB_TYPE),
+        ).fetchall()
+
+        claimed_keys = {
+            row['resource_key']
+            for row in self._connection.execute(
+                'SELECT resource_key FROM business_jobs WHERE resource_key IS NOT NULL '
+                'AND status IN (?, ?, ?)',
+                active_statuses,
+            )
+        }
+        for row in legacy_rows:
+            natural_key = self._document_resource_key(row['job_type'], row['payload'])
+            if natural_key is None:
+                continue
+            assigned_key = natural_key
+            if row['status'] in active_statuses:
+                if natural_key in claimed_keys:
+                    assigned_key = _legacy_duplicate_resource_key(natural_key, row['job_id'])
+                claimed_keys.add(assigned_key)
+            self._connection.execute(
+                'UPDATE business_jobs SET resource_key = ? WHERE job_id = ?',
+                (assigned_key, row['job_id']),
+            )
+
+    @staticmethod
+    def _document_resource_key(job_type: str, payload_text: str) -> str | None:
+        try:
+            payload = json.loads(payload_text)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        document_id = payload.get('document_id')
+        if not isinstance(document_id, str) or not document_id:
+            return None
+        if job_type == DOCUMENT_INGEST_JOB_TYPE:
+            return document_ingest_resource_key(document_id)
+        if job_type != PAGE_ENRICHMENT_JOB_TYPE:
+            return None
+        page_numbers = payload.get('page_numbers')
+        if not isinstance(page_numbers, list):
+            page_numbers = []
+        return page_enrichment_resource_key(document_id, page_numbers)
+
     def _retire_legacy_duplicate(
         self,
         job_id: str,
@@ -385,11 +567,12 @@ class SQLiteJobQueue:
         *,
         idempotency_key: str | None = None,
         resource_key: str | None = None,
+        quota_actor: str | None = None,
         max_attempts: int = 3,
         now: datetime | None = None,
         transaction_hook: Callable[[sqlite3.Connection], None] | None = None,
         request_identity_payload: dict[str, Any] | None = None,
-        pre_insert_guard: Callable[[str], None] | None = None,
+        pre_insert_guard: Callable[[sqlite3.Connection, str], None] | None = None,
     ) -> Job:
         if not job_type or len(job_type) > 100:
             raise ValueError('job_type must contain 1 to 100 characters')
@@ -399,6 +582,10 @@ class SQLiteJobQueue:
             raise ValueError('request_identity_payload must be a JSON object')
         if pre_insert_guard is not None and not callable(pre_insert_guard):
             raise ValueError('pre_insert_guard must be callable')
+        if quota_actor is not None and (
+            not isinstance(quota_actor, str) or not 1 <= len(quota_actor) <= 200
+        ):
+            raise ValueError('quota_actor must contain 1 to 200 characters')
         if max_attempts < 1:
             raise ValueError('max_attempts must be at least 1')
         if idempotency_key is not None and (
@@ -429,10 +616,9 @@ class SQLiteJobQueue:
         job_id = uuid4()
 
         with self._transaction() as connection:
-            # Hooks share the write transaction so their state rolls back with a failed enqueue.
-            if transaction_hook is not None:
-                transaction_hook(connection)
             timestamp = _iso(now or _utc_now())
+            # Exact idempotency and active-resource replays are resolved before admission
+            # limits so a retried request never fails just because its own job is active.
             if idempotency_key is not None:
                 existing = connection.execute(
                     'SELECT * FROM business_jobs WHERE idempotency_key = ?',
@@ -461,16 +647,23 @@ class SQLiteJobQueue:
                         return self._job_from_row(active)
                     raise ActiveResourceConflictError(self._job_from_row(active))
 
+            self._check_admission_limits(connection, quota_actor)
+
+            # Hooks share the write transaction so their state rolls back with a failed
+            # enqueue, and they only run for work that will really be inserted.
+            if transaction_hook is not None:
+                transaction_hook(connection)
             if pre_insert_guard is not None:
-                pre_insert_guard(request_hash)
+                pre_insert_guard(connection, request_hash)
 
             connection.execute(
                 'INSERT INTO business_jobs '
                 '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
                 'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
-                'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+                'actor_subject, lease_owner, lease_token, lease_expires_at, '
+                'cancellation_requested, available_at, '
                 'created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     str(job_id),
                     job_type,
@@ -486,6 +679,7 @@ class SQLiteJobQueue:
                     0,
                     idempotency_key,
                     effective_resource_key,
+                    quota_actor,
                     None,
                     None,
                     None,
@@ -500,6 +694,33 @@ class SQLiteJobQueue:
             ).fetchone()
             self._append_event(connection, row, 'enqueued', now=timestamp)
             return self._job_from_row(row)
+
+    def _check_admission_limits(
+        self, connection: sqlite3.Connection, quota_actor: str | None
+    ) -> None:
+        """Enforce backlog bounds inside the caller's write transaction.
+
+        Counting and insertion share one ``BEGIN IMMEDIATE`` transaction, so concurrent
+        connections cannot both pass the check for the last slot. Rows without an
+        attributed actor (pre-upgrade or internal work) count towards the global backlog
+        but never towards another user's quota.
+        """
+        active_statuses = _active_status_values()
+        if self.active_limit is not None:
+            active_count = connection.execute(
+                'SELECT COUNT(*) FROM business_jobs WHERE status IN (?, ?, ?)',
+                active_statuses,
+            ).fetchone()[0]
+            if active_count >= self.active_limit:
+                raise QueueCapacityExceededError(self.active_limit)
+        if self.actor_active_limit is not None and quota_actor is not None:
+            actor_count = connection.execute(
+                'SELECT COUNT(*) FROM business_jobs '
+                'WHERE actor_subject = ? AND status IN (?, ?, ?)',
+                (quota_actor, *active_statuses),
+            ).fetchone()[0]
+            if actor_count >= self.actor_active_limit:
+                raise ActorQuotaExceededError(self.actor_active_limit)
 
     def get(self, job_id: UUID | str) -> Job:
         with self._lock:
@@ -615,6 +836,40 @@ class SQLiteJobQueue:
                 parameters,
             ).fetchall()
         return [self._job_from_row(row) for row in rows]
+
+    def queue_depth(self) -> QueueDepth:
+        """Return aggregate active-work counters without user or scope identifiers."""
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT status, COUNT(*) AS total FROM business_jobs GROUP BY status'
+            ).fetchall()
+        counts = {row['status']: row['total'] for row in rows}
+        queued = counts.get(JobStatus.QUEUED.value, 0)
+        running = counts.get(JobStatus.RUNNING.value, 0)
+        retry_wait = counts.get(JobStatus.RETRY_WAIT.value, 0)
+        return QueueDepth(
+            active=queued + running + retry_wait,
+            queued=queued,
+            running=running,
+            retry_wait=retry_wait,
+        )
+
+    def active_job_count(self, *, actor_subject: str | None = None) -> int:
+        """Count active jobs, optionally limited to one authenticated actor."""
+        active_statuses = _active_status_values()
+        with self._lock:
+            if actor_subject is None:
+                row = self._connection.execute(
+                    'SELECT COUNT(*) FROM business_jobs WHERE status IN (?, ?, ?)',
+                    active_statuses,
+                ).fetchone()
+            else:
+                row = self._connection.execute(
+                    'SELECT COUNT(*) FROM business_jobs '
+                    'WHERE actor_subject = ? AND status IN (?, ?, ?)',
+                    (actor_subject, *active_statuses),
+                ).fetchone()
+        return int(row[0])
 
     @staticmethod
     def _stored_result_shape_error(value: Any) -> str | None:
@@ -1217,6 +1472,7 @@ class SQLiteJobQueue:
             domain_reconciled=bool(row['domain_reconciled']),
             idempotency_key=row['idempotency_key'],
             resource_key=row['resource_key'],
+            actor_subject=row['actor_subject'],
             lease_owner=row['lease_owner'],
             lease_token=row['lease_token'],
             lease_expires_at=_parse_datetime(row['lease_expires_at']),

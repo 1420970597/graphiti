@@ -42,6 +42,8 @@ BUSINESS_GRAPH_INGESTION_STATE_PATH=
 BUSINESS_GRAPH_INGESTION_WINDOW=9
 BUSINESS_WORKER_CONCURRENCY=7
 BUSINESS_PAGE_ENRICHMENT_CONCURRENCY=3
+BUSINESS_JOB_ACTIVE_LIMIT=9
+BUSINESS_JOB_ACTOR_ACTIVE_LIMIT=4
 BUSINESS_CODE_VERSION=ci-placeholder
 BUSINESS_WEB_PORT=8080
 EOF
@@ -61,6 +63,8 @@ count_config "$work/business.json" 2 '"BUSINESS_GRAPH_INGESTION_WINDOW": "9"'
 count_config "$work/business.json" 2 '"BUSINESS_GRAPH_INGESTION_STATE_PATH": ""'
 count_config "$work/business.json" 1 '"BUSINESS_WORKER_CONCURRENCY": "7"'
 count_config "$work/business.json" 1 '"BUSINESS_PAGE_ENRICHMENT_CONCURRENCY": "3"'
+count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTIVE_LIMIT": "9"'
+count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTOR_ACTIVE_LIMIT": "4"'
 count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
 count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
 

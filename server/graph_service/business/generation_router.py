@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from collections.abc import Mapping
 from typing import Annotated, Literal, TypeGuard
 from uuid import UUID
@@ -79,7 +80,12 @@ from graph_service.business.graph_review import (
     relation_evidence_hash,
     relation_review_blocks_evidence,
 )
-from graph_service.business.jobs import ActiveResourceConflictError, IdempotencyConflictError
+from graph_service.business.jobs import (
+    ActiveResourceConflictError,
+    ActorQuotaExceededError,
+    IdempotencyConflictError,
+    QueueCapacityExceededError,
+)
 from graph_service.business.jobs_router import (
     JobQueueDep,
     JobResponse,
@@ -1127,7 +1133,7 @@ async def generate_task_samples(
         'base_url': settings.openai_base_url,
     }
 
-    def validate_request_state(request_hash: str) -> None:
+    def validate_request_state(connection: sqlite3.Connection, request_hash: str) -> None:
         validate_generation_enqueue_request(
             business_repository=business_repository,
             sample_repository=DatasetSampleRepository(business_repository),
@@ -1142,6 +1148,7 @@ async def generate_task_samples(
             payload,
             idempotency_key=idempotency_key,
             resource_key=f'dataset-generation:{task_id}',
+            quota_actor=principal.subject,
             request_identity_payload=request_identity_payload,
             pre_insert_guard=validate_request_state,
         )
@@ -1157,6 +1164,10 @@ async def generate_task_samples(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except QueueCapacityExceededError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ActorQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     # Legacy exact-request replays can lack generation result metadata.
     if (
         job.result is not None
