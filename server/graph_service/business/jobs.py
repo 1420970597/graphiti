@@ -1361,6 +1361,39 @@ class SQLiteJobQueue:
                 self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
         return self.get(job_id)
 
+    def cancel_revoked_authorization(
+        self,
+        job_id: UUID | str,
+        lease_token: str,
+        *,
+        error: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> Job:
+        """Cancel one claimed job whose actor authorization no longer holds.
+
+        The caller supplies fixed, sanitized text. The reason is a bounded
+        machine code persisted in the job event, never an account name or a
+        scope value. Existing payload, result and earlier events stay readable.
+        """
+        if not isinstance(error, str) or not error or len(error) > 1000:
+            raise ValueError('error must contain 1 to 1000 characters')
+        if not isinstance(reason, str) or not reason or len(reason) > 100:
+            raise ValueError('reason must contain 1 to 100 characters')
+        with self._transaction() as connection:
+            current = _iso(now or _utc_now())
+            row = self._require_lease(connection, job_id, lease_token, current)
+            self._set_terminal(
+                connection,
+                row,
+                JobStatus.CANCELLED,
+                'authorization_revoked',
+                error=error,
+                detail_json=_canonical_json({'reason': reason}),
+                now=current,
+            )
+        return self.get(job_id)
+
     def complete(
         self,
         job_id: UUID | str,

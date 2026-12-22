@@ -18,6 +18,7 @@ import httpx
 from fastapi import HTTPException
 
 from graph_service.business import jobs as jobs_module
+from graph_service.business.auth import get_business_user_store
 from graph_service.business.document_integrity import (
     DocumentIntegrityError,
     DocumentSourceSnapshotFormatError,
@@ -56,6 +57,7 @@ from graph_service.business.health import (
     WorkerHeartbeatTracker,
     check_readiness,
 )
+from graph_service.business.identity import BusinessUserStore
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_SCOPE_MISMATCH,
     INGEST_SOURCE_INTEGRITY_FAILED,
@@ -63,6 +65,11 @@ from graph_service.business.ingestion_diagnostics import (
     INGEST_SOURCE_SNAPSHOT_MISMATCH,
     IngestionDiagnostic,
     make_ingestion_diagnostic,
+)
+from graph_service.business.job_authorization import (
+    JobAuthorization,
+    JobAuthorizationError,
+    authorize_job,
 )
 from graph_service.business.jobs import (
     Job,
@@ -90,6 +97,14 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
+_GENERATION_OWNED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.QUESTION_GENERATION,
+        TaskStatus.THINK_GENERATION,
+        TaskStatus.ANSWER_GENERATION,
+    }
+)
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -221,11 +236,13 @@ class BusinessJobWorker:
         document_store: DocumentStore,
         settings: Any,
         worker_id: str | None = None,
+        user_store: BusinessUserStore | None = None,
     ) -> None:
         self.queue = queue
         self.business_repository = business_repository
         self.document_store = document_store
         self.settings = settings
+        self.user_store = user_store
         self.worker_id = worker_id or f'business-worker-{os.getpid()}'
         concurrency = getattr(settings, 'business_worker_concurrency', DEFAULT_WORKER_CONCURRENCY)
         if (
@@ -337,6 +354,8 @@ class BusinessJobWorker:
             if completed.status is JobStatus.CANCELLED:
                 self._record_cancellation(completed)
             self.queue.mark_domain_reconciled(job.job_id)
+        except JobAuthorizationError as error:
+            self._cancel_revoked_authorization(job, error)
         except JobCancelledError:
             with suppress(JobCancelledError, LeaseLostError):
                 self.queue.check_cancelled(job.job_id, self._token(job))
@@ -397,15 +416,20 @@ class BusinessJobWorker:
         return True
 
     async def _dispatch(self, job: Job, cancelled: Event) -> dict[str, Any]:
+        # Re-resolve the persisted account for every claim and retry, before any
+        # provider client is constructed or domain state is changed.
+        authorization = authorize_job(job, self.user_store)
         if job.job_type == 'dataset_generation':
-            return await self._generate(job, cancelled)
+            return await self._generate(job, cancelled, authorization)
         if job.job_type == 'document_ingest':
             return await self._ingest(job, cancelled)
         if job.job_type == 'page_enrichment':
             return await self._enrich_pages(job, cancelled)
         raise ValueError('unsupported business job type')
 
-    async def _generate(self, job: Job, cancelled: Event) -> dict[str, Any]:
+    async def _generate(
+        self, job: Job, cancelled: Event, authorization: JobAuthorization
+    ) -> dict[str, Any]:
         payload = job.payload
         task_id = UUID(payload['task_id'])
         task = self.business_repository.get_task(task_id)
@@ -493,9 +517,7 @@ class BusinessJobWorker:
                 sample_repository=samples,
                 graphiti=graphiti,
                 document_store=self.document_store,
-                allowed_corpus_ids=(
-                    None if payload.get('all_scopes') else set(payload.get('corpus_ids', []))
-                ),
+                allowed_corpus_ids=authorization.corpus_ids,
                 llm_call=generator,
                 model_id=model_id,
                 generation_parameters=generation_parameters,
@@ -665,6 +687,30 @@ class BusinessJobWorker:
                     cancelled.set()
                     raise
 
+    def _cancel_revoked_authorization(self, job: Job, error: JobAuthorizationError) -> None:
+        try:
+            cancelled = self.queue.cancel_revoked_authorization(
+                job.job_id,
+                self._token(job),
+                error=str(error),
+                reason=error.reason.value,
+            )
+        except LeaseLostError:
+            latest = self.queue.get(job.job_id)
+            if latest.status is JobStatus.CANCELLED:
+                self._record_cancellation(latest)
+                self.queue.mark_domain_reconciled(job.job_id)
+            elif latest.status in {JobStatus.FAILED, JobStatus.SUCCEEDED}:
+                self._reconcile_terminal_jobs()
+            return
+        self._record_cancellation(cancelled)
+        self.queue.mark_domain_reconciled(job.job_id)
+        logger.info(
+            'business job %s was cancelled because its authorization no longer holds (%s)',
+            job.job_id,
+            error.reason.value,
+        )
+
     def _reconcile_terminal_jobs(self) -> None:
         for job in self.queue.list_unreconciled_terminal_jobs():
             try:
@@ -690,17 +736,38 @@ class BusinessJobWorker:
         if job.job_type == 'dataset_generation':
             try:
                 task = self.business_repository.get_task(UUID(job.payload['task_id']))
-                if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+                if (
+                    task is not None
+                    and task.status in _GENERATION_OWNED_TASK_STATUSES
+                    and self._generation_task_state_is_current(job, task.task_id)
+                ):
                     self.business_repository.update_task(
-                        task.task_id, TaskStatus.CANCELLED, task.progress, 'Cancelled by user'
+                        task.task_id,
+                        TaskStatus.CANCELLED,
+                        task.progress,
+                        job.error or 'Cancelled by user',
                     )
             except (KeyError, ValueError):
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
         elif job.job_type == 'document_ingest':
             self.document_store.reconcile_cancelled_ingestion(
                 str(job.job_id),
-                error=INGESTION_CANCELLED_ERROR,
+                error=job.error or INGESTION_CANCELLED_ERROR,
             )
+
+    def _generation_task_state_is_current(self, job: Job, task_id: UUID) -> bool:
+        """A terminal reconciliation must not overwrite a newer job's task state."""
+        try:
+            jobs_for_task = self.queue.list_generation_jobs(str(task_id))
+        except Exception:
+            logger.warning('could not inspect generation job history for job %s', job.job_id)
+            return False
+        for other in jobs_for_task:
+            if other.job_id == job.job_id:
+                continue
+            if (other.created_at, str(other.job_id)) > (job.created_at, str(job.job_id)):
+                return False
+        return True
 
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
         if job.job_type != 'dataset_generation':
@@ -709,7 +776,11 @@ class BusinessJobWorker:
             return
         try:
             task = self.business_repository.get_task(UUID(job.payload['task_id']))
-            if task is None or task.status in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+            if (
+                task is None
+                or task.status not in _GENERATION_OWNED_TASK_STATUSES
+                or not self._generation_task_state_is_current(job, task.task_id)
+            ):
                 return
             if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
                 self.business_repository.update_task(task.task_id, TaskStatus.QUEUED, 0)
@@ -779,6 +850,7 @@ async def main() -> None:
             business_repository=repository,
             document_store=document_store,
             settings=settings,
+            user_store=get_business_user_store(),
         )
         async with await _start_worker_health_server(worker, settings):
             await worker.run_forever()
