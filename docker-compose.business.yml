@@ -1,9 +1,11 @@
 services:
   business-api:
-    image: graphiti-business-api:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
@@ -50,10 +52,12 @@ services:
           memory: 2G
 
   business-worker:
-    image: graphiti-business-worker:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
