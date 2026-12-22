@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -13,6 +14,10 @@ from graph_service.business.auth import (
     get_business_principal,
     require_graph_scope,
     require_roles,
+)
+from graph_service.business.health import (
+    SQLITE_READINESS_TIMEOUT_SECONDS,
+    check_sqlite_call_readiness,
 )
 from graph_service.business.models import (
     DatasetTask,
@@ -74,7 +79,19 @@ def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | No
 
 
 @router.get('/health', response_model=dict[str, str])
-async def business_health(repository: BusinessRepositoryDep) -> dict[str, str]:
+async def business_health(repository: BusinessRepositoryDep) -> dict[str, str] | JSONResponse:
+    try:
+        ready = await check_sqlite_call_readiness(
+            repository.check_readiness,
+            timeout_seconds=SQLITE_READINESS_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        ready = False
+    if not ready:
+        return JSONResponse(
+            content={'status': 'unhealthy', 'database': 'unavailable'},
+            status_code=503,
+        )
     return {'status': 'healthy', 'database': 'ready'}
 
 
