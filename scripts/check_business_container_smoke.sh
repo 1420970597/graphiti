@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # Narrow, synthetic container smoke for the business stack:
-#  - every external image referenced by the business/dev Compose files and
-#    Dockerfiles is pinned by digest and still resolves for amd64 and arm64;
+#  - business/dev Compose image and Dockerfile base image references use
+#    digests that resolve for amd64 and arm64;
 #  - the pinned Neo4j image provides the tools its Compose healthcheck needs,
 #    and that healthcheck turns healthy against a real, throwaway container;
 #  - the pinned nginx image provides wget for the web healthcheck.
-# It uses synthetic credentials, no published ports, a unique Compose project
-# and an anonymous data volume. It never reads repository .env files.
+# It uses synthetic credentials, a project-local internal network, no published
+# ports and an anonymous data volume. It never reads repository .env files.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -27,10 +27,6 @@ EOF
 cat > "$work/override.yml" <<'EOF'
 services:
   neo4j:
-    # The probe only talks to container-localhost. Skip project networks so the
-    # smoke cannot join a real deployment network, and publish no ports.
-    network_mode: "bridge"
-    networks: !reset []
     # Anonymous volume: ephemeral data, removed with the project.
     volumes: !override
       - /data
@@ -112,6 +108,11 @@ if ! compose up -d --wait --wait-timeout 180 neo4j; then
 fi
 cid="$(compose ps -q neo4j)"
 [ -n "$cid" ] || fail 'neo4j smoke container not found'
+network="${project}_graph"
+container_networks="$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$cid")"
+[ "$container_networks" = "$network" ] || fail 'neo4j smoke container joined an unexpected network'
+internal="$(docker network inspect --format '{{.Internal}}' "$network")"
+[ "$internal" = true ] || fail 'neo4j smoke network must be internal'
 status="$(docker inspect --format '{{.State.Health.Status}}' "$cid")"
 [ "$status" = healthy ] || fail "neo4j health status is '$status', expected healthy"
 if [ -n "$(docker port "$cid")" ]; then
