@@ -86,14 +86,10 @@ import {
 import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
+  createJobSession,
   isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
-  nextServerJobSeq,
-  reconcileAuthorizedJobs,
-  retainRecentJobs,
-  updateRecentJob,
-  withServerJobSeq,
 } from './job-session-state.js'
 import {
   bindExtractionProfileResponse,
@@ -203,6 +199,7 @@ import {
 } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
+export { createJobSession }
 export {
   formatExportFailure,
   formatExportPreparationFailure,
@@ -1149,8 +1146,15 @@ function AppContent({ sessionEpoch }) {
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
-  const jobsRef = React.useRef(jobs)
-  const handledJobsRef = React.useRef(new Set())
+  // Authoritative job store for this session: it applies every server response
+  // synchronously (so late list snapshots reconcile against newer poll/enqueue
+  // records) and owns the one terminal side effect per tracked job.
+  const jobSessionCallbacks = React.useRef({})
+  const jobSession = useMemo(() => createJobSession({
+    onChange: (nextJobs) => setJobs(nextJobs),
+    onTerminal: (job) => jobSessionCallbacks.current.onTerminal?.(job),
+    onGenerationJob: (job) => jobSessionCallbacks.current.onGenerationJob?.(job),
+  }), [])
   const [sampleFilter, setSampleFilter] = useState('')
   const [sampleSearch, setSampleSearch] = useState('')
   const [samples, setSamples] = useState([])
@@ -1201,8 +1205,11 @@ function AppContent({ sessionEpoch }) {
     [documents, identity],
   )
 
-  jobsRef.current = jobs
   generationResultRef.current = generationResult
+  jobSessionCallbacks.current = {
+    onTerminal: handleTerminalJob,
+    onGenerationJob: restoreGenerationResult,
+  }
 
   useEffect(() => {
     setScenarioInstanceFormState((current) => syncScenarioInstanceFormState(current, selectedGenerationTemplateKey))
@@ -1331,20 +1338,14 @@ function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     // The sequence is captured when the request is issued: any server response
     // applied while this snapshot is in flight is newer than the snapshot.
-    const snapshotSeq = nextServerJobSeq()
+    const snapshotSeq = jobSession.beginList()
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       if (!Array.isArray(remoteJobs)) return
-      const { jobs: mergedJobs, generationJob } = reconcileAuthorizedJobs(
-        jobsRef.current,
-        remoteJobs,
-        {
-          hasGenerationResult: Boolean(generationResultRef.current),
-          snapshotSeq,
-        },
-      )
-      setJobs(mergedJobs)
-      if (generationJob) restoreGenerationResult(generationJob)
+      jobSession.applyList(remoteJobs, {
+        hasGenerationResult: Boolean(generationResultRef.current),
+        snapshotSeq,
+      })
     }).catch(() => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       // In-memory tracked jobs still support polling when the recovery endpoint is unavailable.
@@ -1365,23 +1366,16 @@ function AppContent({ sessionEpoch }) {
       if (polling || !isCurrent()) return
       polling = true
       try {
-        const pending = jobsRef.current.filter(isActiveJob)
+        const pending = jobSession.getJobs().filter(isActiveJob)
         await Promise.all(pending.map(async (tracked) => {
+          const pollRequest = jobSession.beginPoll(tracked.job_id)
           try {
-            const requestSeq = nextServerJobSeq()
             const latest = await jobsApi.get(tracked.job_id)
             if (!isCurrent()) return
-            const updated = withServerJobSeq(
-              { ...tracked, ...latest, pollError: '' },
-              requestSeq,
-            )
-            setJobs((current) => updateRecentJob(current, updated))
-            if (!isActiveJob(updated)) handleTerminalJob(updated)
+            jobSession.applyPollResponse(tracked.job_id, latest, pollRequest.seq)
           } catch (error) {
             if (!isCurrent()) return
-            setJobs((current) => current.map((job) => job.job_id === tracked.job_id
-              ? { ...job, pollError: error.message }
-              : job))
+            jobSession.applyPollError(pollRequest, error.message)
           }
         }))
       } finally {
@@ -1799,8 +1793,8 @@ function AppContent({ sessionEpoch }) {
   }
 
   function handleTerminalJob(job) {
-    if (!['succeeded', 'failed', 'cancelled'].includes(job.status) || handledJobsRef.current.has(job.job_id)) return
-    handledJobsRef.current.add(job.job_id)
+    // The job session dispatches this at most once per tracked job.
+    if (!['succeeded', 'failed', 'cancelled'].includes(job.status)) return
 
     if (job.job_type === 'dataset_generation') {
       if (job.status === 'succeeded') {
@@ -1844,9 +1838,7 @@ function AppContent({ sessionEpoch }) {
   }
 
   function trackJob(job, context = {}) {
-    const tracked = withServerJobSeq({ ...job, ...context })
-    setJobs((current) => retainRecentJobs([tracked, ...current]))
-    return tracked
+    return jobSession.track(job, context)
   }
 
   async function cancelJob(job) {
@@ -1855,24 +1847,14 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
-    const requestSeq = nextServerJobSeq()
-    setJobs((current) => current.map((item) => item.job_id === job.job_id
-      ? { ...item, cancellationSaving: true, pollError: '' }
-      : item))
+    const cancelRequest = jobSession.beginCancel(job.job_id)
     try {
       const latest = await jobsApi.cancel(job.job_id)
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      const updated = withServerJobSeq(
-        { ...job, ...latest, cancellationSaving: false, pollError: '' },
-        requestSeq,
-      )
-      setJobs((current) => updateRecentJob(current, updated))
-      if (!isActiveJob(updated)) handleTerminalJob(updated)
+      jobSession.settleCancel(cancelRequest, { latest })
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      setJobs((current) => current.map((item) => item.job_id === job.job_id
-        ? { ...item, cancellationSaving: false, pollError: `取消请求失败：${error.message}` }
-        : item))
+      jobSession.settleCancel(cancelRequest, { error })
     }
   }
 
@@ -3381,8 +3363,7 @@ function AppContent({ sessionEpoch }) {
     generationTemplateRequest.current += 1
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
-    handledJobsRef.current = new Set()
-    jobsRef.current = []
+    jobSession.reset()
     generationResultRef.current = null
   }
 

@@ -3007,6 +3007,10 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert response.json()['job_id']
     assert samples.list(task_id=str(task.task_id)) == []
     queued = api_app.state.job_queue.get(response.json()['job_id'])
+    assert (
+        datetime.fromisoformat(response.json()['updated_at'].replace('Z', '+00:00'))
+        == queued.updated_at
+    )
     assert queued.payload['generation_parameters'] == {'temperature': 0.2}
 
     job_id = response.json()['job_id']
@@ -3114,7 +3118,12 @@ async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
     response = await client.get('/api/v1/jobs?status=queued&job_type=page_enrichment')
 
     assert response.status_code == 200, response.text
-    assert response.json() == [
+    body = response.json()
+    assert (
+        datetime.fromisoformat(body[0].pop('updated_at').replace('Z', '+00:00'))
+        == visible.updated_at
+    )
+    assert body == [
         {
             'job_id': str(visible.job_id),
             'job_type': 'page_enrichment',

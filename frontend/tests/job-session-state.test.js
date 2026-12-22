@@ -5,11 +5,18 @@ import {
   JOB_STORAGE_KEY,
   clearLegacyJobStorage,
   clearSessionBrowserData,
+  compareJobRecordVersions,
+  createJobSession,
   isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
+  isTerminalJob,
+  jobServerVersionMicros,
+  mergeJobServerRecord,
   reconcileAuthorizedJobs,
   retainRecentJobs,
+  serverTimestampMicros,
+  shouldAcceptServerJob,
   updateRecentJob,
   withServerJobSeq,
 } from '../src/job-session-state.js'
@@ -22,6 +29,53 @@ function jobFixture(index, overrides = {}) {
     job_type: 'document_ingest',
     status: 'succeeded',
     ...overrides,
+  }
+}
+
+// Server record times within one millisecond: only microseconds distinguish them.
+function t(microseconds) {
+  return `2026-01-02T03:04:05.${String(microseconds).padStart(6, '0')}Z`
+}
+
+function activeJob(overrides = {}) {
+  return { job_id: 'job-active', job_type: 'document_ingest', status: 'running', ...overrides }
+}
+
+function terminalJob(overrides = {}) {
+  return { job_id: 'job-terminal', job_type: 'document_ingest', status: 'succeeded', ...overrides }
+}
+
+// Synthetic UI fixture: the same callbacks main.jsx wires into React state, but
+// with a plain array and recorded side effects so interleavings are explicit.
+function createUiFixture() {
+  const states = []
+  const terminal = []
+  const restored = []
+  let generationResult = null
+  const session = createJobSession({
+    onChange: (jobs) => states.push(jobs),
+    onTerminal: (job) => {
+      terminal.push(job)
+      if (job.job_type === 'dataset_generation' && job.status === 'succeeded') {
+        const result = job.result?.result ?? job.result
+        if (result?.task_id && Array.isArray(result.sample_ids)) {
+          generationResult = result
+          restored.push(job)
+        }
+      }
+    },
+    onGenerationJob: (job) => {
+      generationResult = job.result?.result ?? job.result
+      restored.push(job)
+    },
+  })
+  return {
+    session,
+    states,
+    terminal,
+    restored,
+    get generationResult() { return generationResult },
+    jobs: () => session.getJobs(),
   }
 }
 
@@ -440,7 +494,17 @@ test('tracking a job after restoring 100 jobs retains active jobs at 41+ and out
   assert.equal(deduplicated[0].progress, 80)
   assert.deepEqual(deduplicated[0].snapshot, { scenario_id: 'newer' })
 
-  assert.match(mainSource, /setJobs\(\(current\) => retainRecentJobs\(\[tracked, \.\.\.current\]\)\)/)
+  // The real session store keeps the active overflow jobs when a new job is
+  // tracked after restoring a full window.
+  const session = createJobSession()
+  session.applyList(restoredJobs, { snapshotSeq: session.beginList() })
+  session.track(tracked)
+  assert.equal(session.getJobs().length, 101)
+  assert.equal(session.getJobs()[0].job_id, 'job-new')
+  assert.equal(session.getJobs()[46].job_id, 'job-45')
+  assert.equal(session.getJobs()[46].status, 'running')
+  assert.equal(session.getJobs()[100].job_id, 'job-99')
+  assert.equal(session.getJobs()[100].status, 'retry_wait')
   assert.doesNotMatch(mainSource, /\.slice\(0, 40\)/)
   assert.match(mainSource, /jobs\.slice\(0, 5\)\.map/)
 })
@@ -532,7 +596,7 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   const listBlock = mainSource.slice(listStart, listEnd)
   assert.match(listBlock, /isCurrentSessionRequest\(active, epoch, sessionEpoch\.current\)/)
   assert.match(listBlock, /\.catch\(\(\) => \{\s*if \(!isCurrentSessionRequest\(active, epoch, sessionEpoch\.current\)\) return/)
-  assert.match(listBlock, /reconcileAuthorizedJobs\(/)
+  assert.match(listBlock, /jobSession\.applyList\(/)
   const listEffectStart = mainSource.lastIndexOf('useEffect(', listStart)
   const listEffectLead = mainSource.slice(listEffectStart, listStart)
   assert.match(listEffectLead, /const epoch = sessionEpoch\.current/)
@@ -545,10 +609,12 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   const pollBlock = mainSource.slice(pollEffectStart, pollEnd)
   assert.match(pollBlock, /const epoch = sessionEpoch\.current/)
   assert.match(pollBlock, /isCurrentSessionRequest\(active, epoch, sessionEpoch\.current\)/)
-  assert.match(pollBlock, /if \(!isActiveJob\(updated\)\) handleTerminalJob\(updated\)/)
+  assert.match(pollBlock, /jobSession\.beginPoll\(/)
+  assert.match(pollBlock, /jobSession\.applyPollResponse\(/)
+  assert.match(pollBlock, /jobSession\.applyPollError\(/)
   assert.ok(
     pollBlock.indexOf('if (!isCurrent()) return')
-      < pollBlock.indexOf('handleTerminalJob(updated)'),
+      < pollBlock.indexOf('jobSession.applyPollResponse'),
   )
   assert.ok((pollBlock.match(/if \(!isCurrent\(\)\) return/g) ?? []).length >= 2)
 
@@ -563,9 +629,9 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   )
   const cancelAfterAwait = cancelBlock.slice(cancelBlock.indexOf('jobsApi.cancel'))
   assert.ok(
-    cancelAfterAwait.indexOf('isCurrentSessionEpoch') < cancelAfterAwait.indexOf('handleTerminalJob'),
+    cancelAfterAwait.indexOf('isCurrentSessionEpoch')
+      < cancelAfterAwait.indexOf('jobSession.settleCancel'),
   )
-  assert.ok(cancelAfterAwait.indexOf('isCurrentSessionEpoch') < cancelAfterAwait.indexOf('setJobs'))
 
   for (const [name, next] of [
     ['async function enrichPages', 'async function ingestDocument'],
@@ -586,35 +652,27 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   }
 })
 
-test('job server responses are stamped with request sequences before reconciliation', () => {
-  const listStart = mainSource.indexOf('jobsApi.list({ limit: 100 }).then((remoteJobs) => {')
-  assert.ok(listStart > 0)
-  const listEffectStart = mainSource.lastIndexOf('useEffect(', listStart)
-  const listLead = mainSource.slice(listEffectStart, listStart)
-  assert.match(listLead, /const snapshotSeq = nextServerJobSeq\(\)/)
-  const listEnd = mainSource.indexOf('}, [tokenPresent, identityKey])', listStart)
-  const listBlock = mainSource.slice(listStart, listEnd)
-  assert.match(listBlock, /snapshotSeq,/)
+test('every job request is issued a monotonically increasing sequence', () => {
+  const ui = createUiFixture()
+  const listSeq = ui.session.beginList()
+  const tracked = ui.session.track(activeJob({ updated_at: t(1) }))
+  const poll = ui.session.beginPoll(tracked.job_id)
+  const cancel = ui.session.beginCancel(tracked.job_id)
 
-  const pollStart = mainSource.indexOf('async function pollJobs()')
-  const pollEnd = mainSource.indexOf('}, [tokenPresent, activeJobKey])', pollStart)
-  assert.ok(pollStart > 0 && pollEnd > pollStart)
-  const pollBlock = mainSource.slice(pollStart, pollEnd)
-  assert.match(pollBlock, /const requestSeq = nextServerJobSeq\(\)/)
-  assert.match(
-    pollBlock,
-    /withServerJobSeq\(\s*\{ \.\.\.tracked, \.\.\.latest, pollError: '' \},\s*requestSeq,?\s*\)/,
-  )
+  assert.ok(listSeq < tracked.serverSeq)
+  assert.ok(tracked.serverSeq < poll.seq)
+  assert.ok(poll.seq < cancel.token)
 
-  const cancelStart = mainSource.indexOf('async function cancelJob(job)')
-  const cancelEnd = mainSource.indexOf('async function refreshDocumentDetails', cancelStart)
-  assert.ok(cancelStart > 0 && cancelEnd > cancelStart)
-  const cancelBlock = mainSource.slice(cancelStart, cancelEnd)
-  assert.match(cancelBlock, /const requestSeq = nextServerJobSeq\(\)/)
-  assert.match(
-    cancelBlock,
-    /withServerJobSeq\(\s*\{ \.\.\.job, \.\.\.latest, cancellationSaving: false, pollError: '' \},\s*requestSeq,?\s*\)/,
-  )
+  ui.session.applyPollResponse(tracked.job_id, terminalJob({
+    job_id: tracked.job_id,
+    updated_at: t(2),
+  }), poll.seq)
+  assert.equal(ui.session.getJobs()[0].serverSeq, poll.seq)
+  assert.equal(ui.session.getJobs()[0].cancellationSaving, true)
+  ui.session.settleCancel(cancel, {
+    latest: terminalJob({ job_id: tracked.job_id, updated_at: t(2) }),
+  })
+  assert.equal(ui.session.getJobs()[0].cancellationSaving, false)
 })
 
 test('unresolved-page ingest confirmation describes extracted-text coverage without a duplicate queue toast', () => {
@@ -644,4 +702,333 @@ test('unresolved-page ingest confirmation describes extracted-text coverage with
     /notify\([^)]*入图任务已排队|文档图谱入库任务已排队/,
   )
   assert.doesNotMatch(block, /未识别页面不会进入图谱|确认显式跳过这些页面/)
+})
+
+test('server record times parse with microsecond precision and offsets', () => {
+  assert.equal(
+    serverTimestampMicros('2026-01-02T03:04:05.123002Z')
+      - serverTimestampMicros('2026-01-02T03:04:05.123001Z'),
+    1,
+  )
+  assert.equal(
+    serverTimestampMicros('2026-01-02T03:04:05.123456+00:00'),
+    serverTimestampMicros('2026-01-02T03:04:05.123456Z'),
+  )
+  assert.equal(
+    serverTimestampMicros('2026-01-02T11:04:05.5+08:00'),
+    serverTimestampMicros('2026-01-02T03:04:05.500000Z'),
+  )
+  assert.equal(
+    serverTimestampMicros('2026-01-02 03:04:05'),
+    serverTimestampMicros('2026-01-02T03:04:05Z'),
+  )
+  for (const value of [null, undefined, '', 'not-a-time', '2026-13-02T03:04:05Z']) {
+    assert.equal(serverTimestampMicros(value), null)
+  }
+  // Explicit null is missing, never the epoch.
+  assert.equal(jobServerVersionMicros({ updated_at: null }), null)
+  assert.equal(jobServerVersionMicros({}), null)
+})
+
+test('the server record time, not the request sequence, orders responses', () => {
+  const newer = { job_id: 'job-1', status: 'succeeded', updated_at: t(2), serverSeq: 3 }
+  const older = { job_id: 'job-1', status: 'running', updated_at: t(1), serverSeq: 9 }
+  assert.equal(compareJobRecordVersions(older, newer), -1)
+  assert.equal(shouldAcceptServerJob(newer, older), false)
+  assert.equal(shouldAcceptServerJob(older, newer), true)
+
+  const [kept] = updateRecentJob([newer], older)
+  assert.equal(kept.status, 'succeeded')
+  assert.equal(kept.updated_at, t(2))
+})
+
+test('real retry and reset transitions are accepted when the record version advances', () => {
+  const running = { job_id: 'job-1', status: 'running', updated_at: t(2), serverSeq: 3 }
+  const retryWait = { job_id: 'job-1', status: 'retry_wait', updated_at: t(1), serverSeq: 8 }
+  assert.equal(shouldAcceptServerJob(retryWait, running), true)
+  assert.equal(shouldAcceptServerJob(running, retryWait), false)
+
+  const reset = { job_id: 'job-1', status: 'queued', updated_at: t(3), serverSeq: 1 }
+  assert.equal(shouldAcceptServerJob(running, reset), true)
+})
+
+test('records without a server time fall back narrowly to request order and terminal protection', () => {
+  const running = { job_id: 'job-1', status: 'running' }
+  const succeeded = { job_id: 'job-1', status: 'succeeded' }
+  // Without a version, a terminal projection may replace an active one but
+  // never the other way around.
+  assert.equal(compareJobRecordVersions(succeeded, running), 0)
+  assert.equal(shouldAcceptServerJob(running, succeeded), true)
+  assert.equal(compareJobRecordVersions(running, succeeded), -1)
+  assert.equal(shouldAcceptServerJob(succeeded, running), false)
+
+  // Request order is the documented fallback for old servers; it can describe
+  // a real retry or reset that the record itself cannot distinguish.
+  assert.equal(compareJobRecordVersions(
+    { ...running, serverSeq: 6 },
+    { ...succeeded, serverSeq: 5 },
+  ), 1)
+  assert.equal(compareJobRecordVersions(
+    { ...running, updated_at: null, serverSeq: 6 },
+    { ...succeeded, updated_at: null, serverSeq: 5 },
+  ), 1)
+})
+
+test('authorized list snapshots compare record versions with microsecond precision', () => {
+  const local = withServerJobSeq(activeJob({
+    job_id: 'job-1',
+    progress: 10,
+    updated_at: t(1002),
+  }), 9)
+  const olderRemote = activeJob({
+    job_id: 'job-1',
+    status: 'queued',
+    progress: 0,
+    updated_at: t(1001),
+  })
+
+  const rejected = reconcileAuthorizedJobs([local], [olderRemote], { snapshotSeq: 10 })
+  assert.equal(rejected.jobs[0].status, 'running')
+  assert.equal(rejected.jobs[0].progress, 10)
+  assert.equal(rejected.jobs[0].updated_at, t(1002))
+  assert.equal(rejected.appliedJobs.length, 0)
+
+  // One microsecond inside the same millisecond is enough to apply.
+  const accepted = reconcileAuthorizedJobs([local], [{
+    ...olderRemote,
+    status: 'succeeded',
+    progress: 100,
+    updated_at: t(1003),
+  }], { snapshotSeq: 10 })
+  assert.equal(accepted.jobs[0].status, 'succeeded')
+  assert.equal(accepted.jobs[0].progress, 100)
+  assert.equal(accepted.appliedJobs.length, 1)
+})
+
+test('a late enqueue replay never puts an old queued record back over succeeded', () => {
+  const ui = createUiFixture()
+  const tracked = ui.session.track(activeJob({
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    updated_at: t(2),
+  }))
+  const poll = ui.session.beginPoll(tracked.job_id)
+  ui.session.applyPollResponse(tracked.job_id, terminalJob({
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    updated_at: t(4),
+    result: { task_id: 'task-1', sample_ids: ['sample-1'] },
+  }), poll.seq)
+  assert.equal(ui.terminal.length, 1)
+
+  // The idempotent replay of the earlier enqueue returns its original queued record.
+  ui.session.track(activeJob({
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    updated_at: t(1),
+  }), { snapshot: { scenario_id: 'late-replay' } })
+
+  const [job] = ui.jobs()
+  assert.equal(job.status, 'succeeded')
+  assert.equal(job.updated_at, t(4))
+  assert.equal(job.snapshot, undefined)
+  assert.equal(ui.terminal.length, 1)
+})
+
+test('a list snapshot resolving after same-batch poll and enqueue updates keeps newer records', () => {
+  const ui = createUiFixture()
+  const snapshotSeq = ui.session.beginList()
+  const tracked = ui.session.track(activeJob({ job_id: 'job-a', updated_at: t(2) }))
+  const poll = ui.session.beginPoll(tracked.job_id)
+  ui.session.applyPollResponse(tracked.job_id, terminalJob({
+    job_id: 'job-a',
+    updated_at: t(4),
+  }), poll.seq)
+  ui.session.track(activeJob({ job_id: 'job-b', updated_at: t(3) }))
+
+  // The list was issued first and returns an older projection for job-a and no job-b.
+  ui.session.applyList([activeJob({ job_id: 'job-a', updated_at: t(1) })], { snapshotSeq })
+
+  const jobs = ui.jobs()
+  assert.deepEqual(jobs.map((job) => job.job_id), ['job-b', 'job-a'])
+  assert.equal(jobs.find((job) => job.job_id === 'job-a').status, 'succeeded')
+  assert.equal(jobs.find((job) => job.job_id === 'job-a').updated_at, t(4))
+  assert.equal(jobs.find((job) => job.job_id === 'job-b').status, 'running')
+})
+
+test('a stale list record cannot trigger a terminal handler', () => {
+  const ui = createUiFixture()
+  ui.session.track(activeJob({ job_id: 'job-stale', updated_at: t(3) }))
+
+  ui.session.applyList([terminalJob({
+    job_id: 'job-stale',
+    updated_at: t(2),
+  })], { snapshotSeq: 5 })
+
+  assert.equal(ui.terminal.length, 0)
+  assert.equal(ui.jobs()[0].status, 'running')
+  assert.equal(ui.jobs()[0].updated_at, t(3))
+})
+
+test('a list-won terminal generation runs the handler once and restores the result once', () => {
+  const ui = createUiFixture()
+  ui.session.track(activeJob({
+    job_id: 'job-gen',
+    job_type: 'dataset_generation',
+    updated_at: t(2),
+  }), { snapshot: { scenario_id: 'scenario-1' } })
+  const succeeded = terminalJob({
+    job_id: 'job-gen',
+    job_type: 'dataset_generation',
+    updated_at: t(3),
+    result: { task_id: 'task-1', sample_ids: ['sample-1'] },
+  })
+
+  // The list wins running -> succeeded; activeJobKey becomes empty and no poll runs.
+  ui.session.applyList([succeeded], { snapshotSeq: ui.session.beginList() })
+  assert.equal(ui.terminal.length, 1)
+  assert.equal(ui.restored.length, 1)
+  assert.equal(ui.generationResult.task_id, 'task-1')
+
+  // A later identical snapshot stays quiet.
+  ui.session.applyList([succeeded], {
+    snapshotSeq: ui.session.beginList(),
+    hasGenerationResult: true,
+  })
+  assert.equal(ui.terminal.length, 1)
+  assert.equal(ui.restored.length, 1)
+})
+
+test('initial history stays quiet while restoring the latest generation result once', () => {
+  const ui = createUiFixture()
+  const history = [
+    terminalJob({
+      job_id: 'job-new-gen',
+      job_type: 'dataset_generation',
+      result: { task_id: 'task-new', sample_ids: ['sample-new'] },
+    }),
+    terminalJob({
+      job_id: 'job-old-gen',
+      job_type: 'dataset_generation',
+      result: { task_id: 'task-old', sample_ids: ['sample-old'] },
+    }),
+    terminalJob({ job_id: 'job-doc', job_type: 'document_ingest' }),
+  ]
+
+  ui.session.applyList(history, { snapshotSeq: ui.session.beginList() })
+  assert.equal(ui.terminal.length, 0)
+  assert.equal(ui.restored.length, 1)
+  assert.equal(ui.generationResult.task_id, 'task-new')
+
+  // Only the initial history restore runs; an already visible result is not replaced.
+  ui.session.applyList(history, {
+    snapshotSeq: ui.session.beginList(),
+    hasGenerationResult: true,
+  })
+  assert.equal(ui.restored.length, 1)
+})
+
+test('a tracked generation owns the result view while history stays quiet', () => {
+  const ui = createUiFixture()
+  ui.session.track(activeJob({
+    job_id: 'job-live',
+    job_type: 'dataset_generation',
+    updated_at: t(5),
+  }))
+  ui.session.applyList([terminalJob({
+    job_id: 'job-history',
+    job_type: 'dataset_generation',
+    result: { task_id: 'task-history', sample_ids: ['sample-history'] },
+  })], { snapshotSeq: ui.session.beginList() })
+
+  assert.equal(ui.terminal.length, 0)
+  assert.equal(ui.restored.length, 0)
+  assert.equal(ui.generationResult, null)
+})
+
+test('cancellationSaving is cleared by its own request even when the record is discarded', () => {
+  const ui = createUiFixture()
+  const tracked = ui.session.track(activeJob({ job_id: 'job-cancel', updated_at: t(2) }))
+  const cancel = ui.session.beginCancel(tracked.job_id)
+  assert.equal(ui.jobs()[0].cancellationSaving, true)
+
+  const poll = ui.session.beginPoll(tracked.job_id)
+  ui.session.applyPollResponse(tracked.job_id, terminalJob({
+    job_id: 'job-cancel',
+    updated_at: t(4),
+  }), poll.seq)
+  assert.equal(ui.terminal.length, 1)
+
+  // The cancel response carries an older running record and loses the comparison.
+  const settlement = ui.session.settleCancel(cancel, {
+    latest: activeJob({ job_id: 'job-cancel', updated_at: t(3) }),
+  })
+  assert.equal(settlement.applied, false)
+  const [job] = ui.jobs()
+  assert.equal(job.cancellationSaving, false)
+  assert.equal(job.cancellationRequestSeq, null)
+  assert.equal(job.status, 'succeeded')
+  assert.equal(ui.terminal.length, 1)
+})
+
+test('a missing poll or cancel projection is a no-op that still settles its saving flag', () => {
+  const ui = createUiFixture()
+  const tracked = ui.session.track(activeJob({ job_id: 'job-empty', updated_at: t(1) }))
+  const poll = ui.session.beginPoll(tracked.job_id)
+  ui.session.applyPollResponse(tracked.job_id, null, poll.seq)
+  assert.equal(ui.jobs()[0].status, 'running')
+  assert.equal(ui.jobs()[0].updated_at, t(1))
+
+  const cancel = ui.session.beginCancel(tracked.job_id)
+  ui.session.settleCancel(cancel, { latest: null })
+  assert.equal(ui.jobs()[0].cancellationSaving, false)
+  assert.equal(ui.jobs()[0].cancellationRequestSeq, null)
+})
+
+test('stale poll and cancel errors never overwrite a newer record or terminal state', () => {
+  const ui = createUiFixture()
+  const tracked = ui.session.track(activeJob({ job_id: 'job-error', updated_at: t(1) }))
+  const poll = ui.session.beginPoll(tracked.job_id)
+  const cancel = ui.session.beginCancel(tracked.job_id)
+  const newerPoll = ui.session.beginPoll(tracked.job_id)
+  ui.session.applyPollResponse(tracked.job_id, terminalJob({
+    job_id: 'job-error',
+    updated_at: t(5),
+  }), newerPoll.seq)
+
+  assert.equal(ui.session.applyPollError(poll, 'stale network error'), false)
+  ui.session.settleCancel(cancel, { error: new Error('stale cancel error') })
+
+  const [job] = ui.jobs()
+  assert.equal(job.pollError, '')
+  assert.equal(job.cancellationSaving, false)
+  assert.equal(job.status, 'succeeded')
+  assert.equal(ui.terminal.length, 1)
+})
+
+test('local UI context is backfilled from the current record, not a request-time closure', () => {
+  const current = {
+    job_id: 'job-context',
+    job_type: 'document_ingest',
+    status: 'running',
+    updated_at: t(4),
+    document_title: 'Current title',
+    graphScope: 'current-scope',
+    snapshot: { scenario_id: 'current' },
+    pollError: '',
+  }
+  // A server projection explicitly clears page_numbers while omitting local-only fields.
+  const merged = mergeJobServerRecord(current, {
+    job_id: 'job-context',
+    job_type: 'document_ingest',
+    status: 'running',
+    updated_at: t(5),
+    page_numbers: null,
+  })
+  assert.equal(merged.page_numbers, null)
+  assert.equal(merged.document_title, 'Current title')
+  assert.equal(merged.graphScope, 'current-scope')
+  assert.deepEqual(merged.snapshot, { scenario_id: 'current' })
+  assert.equal(merged.pollError, '')
+  assert.equal(merged.updated_at, t(5))
 })

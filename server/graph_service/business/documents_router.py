@@ -131,6 +131,7 @@ from graph_service.business.jobs import (
 from graph_service.business.jobs_router import (
     JobQueueDep,
     JobResponse,
+    job_response,
     validate_idempotency_key_header,
 )
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
@@ -1109,16 +1110,7 @@ async def create_page_enrichment_job(
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    return JobResponse(
-        job_id=job.job_id,
-        job_type=job.job_type,
-        document_id=document.document_id,
-        status=job.status.value,
-        progress=job.progress,
-        stage=job.stage,
-        error=job.error,
-        result=job.result,
-    )
+    return job_response(job, document_id=document.document_id)
 
 
 @dataclass
@@ -1416,16 +1408,7 @@ async def ingest_document(
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    return JobResponse(
-        job_id=job.job_id,
-        job_type=job.job_type,
-        document_id=document.document_id,
-        status=job.status.value,
-        progress=job.progress,
-        stage=job.stage,
-        error=job.error,
-        result=job.result,
-    )
+    return job_response(job, document_id=document.document_id)
 
 
 async def ingest_document_work(

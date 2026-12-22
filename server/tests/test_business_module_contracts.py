@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -68,6 +69,7 @@ JOB_RESPONSE_FIELDS = {
     'result',
     'cancellation_requested',
     'page_numbers',
+    'updated_at',
 }
 JOB_EVENT_FIELDS = {
     'event_id',
@@ -93,7 +95,6 @@ INTERNAL_JOB_RESPONSE_FIELDS = {
     'lease_expires_at',
     'available_at',
     'created_at',
-    'updated_at',
 }
 INTERNAL_JOB_EVENT_FIELDS = INTERNAL_JOB_RESPONSE_FIELDS - {'attempt'}
 USER_PASSWORD = 'contract-test-password-123'
@@ -494,6 +495,9 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
         response_properties['page_numbers'],
         {'type': 'array', 'items': {'type': 'integer'}},
     )
+    # The record version is public so clients can order responses by the
+    # server state they observed, not by their own request order.
+    assert _nullable(response_properties['updated_at'], {'type': 'string', 'format': 'date-time'})
 
     event_properties = job_event['properties']
     assert event_properties['event_id']['type'] == 'integer'
@@ -666,6 +670,9 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     response = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}', headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()
+    final_record = queue.get(job.job_id)
+    updated_at = body.pop('updated_at')
+    assert datetime.fromisoformat(updated_at.replace('Z', '+00:00')) == final_record.updated_at
     assert body == {
         'job_id': str(job.job_id),
         'job_type': 'dataset_generation',
@@ -744,6 +751,8 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     assert terminal_cancel.status_code == 200
     assert terminal_cancel.json()['status'] == 'succeeded'
     assert terminal_cancel.json()['cancellation_requested'] is False
+    # The cancel projection exposes the same record version as get.
+    assert terminal_cancel.json()['updated_at'] == updated_at
     events_after = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     assert events_after.json() == events_before.json()
 
@@ -904,7 +913,7 @@ async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApi
 
     preparer = jobs_api.auth['preparer']
     listed = await jobs_api.client.get('/api/v1/jobs', headers=preparer)
-    assert listed.status_code == 200
+    assert listed.status_code == 200, listed.text
     assert [item['job_id'] for item in listed.json()] == [str(visible.job_id)]
     _assert_absent(listed.text, private_markers)
 
