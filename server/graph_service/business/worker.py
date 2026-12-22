@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
@@ -38,12 +39,14 @@ from graph_service.business.documents_router import (
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    GENERATION_TASK_NOT_READY_ERROR,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
     GenerationRequestConflictError,
     GenerationService,
     OpenAICompatibleGenerator,
+    StoredGenerationResultError,
     has_unverifiable_generation_stop_reason,
     is_generation_request_conflict_error,
     recover_existing_generation_result,
@@ -80,7 +83,12 @@ from graph_service.business.jobs import (
     generation_task_id,
 )
 from graph_service.business.models import TaskStatus
-from graph_service.business.provider_config import validate_queued_provider_config
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_DRIFT_ERROR,
+    PROVIDER_CONFIG_INVALID_ERROR,
+    PROVIDER_CONFIG_UNVERIFIABLE_ERROR,
+    validate_queued_provider_config,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
@@ -98,6 +106,30 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
+JOB_PUBLIC_FALLBACK_ERROR = 'Task failed while calling the configured graph or model service'
+JOB_PUBLIC_RATE_LIMITED_ERROR = (
+    'The model provider rate-limited the request; the task retries automatically'
+)
+JOB_PUBLIC_AUTH_ERROR = (
+    'The model provider rejected the request credentials; verify the model settings'
+)
+JOB_PUBLIC_REJECTED_ERROR = 'The task request was rejected; verify the job configuration and retry'
+# Exact fixed messages that may pass through to the public Job API error field.
+# Everything else is replaced with a bounded classification so arbitrary
+# ValueError/HTTPException text, provider bodies, paths, or document content
+# cannot reach clients.
+_PUBLIC_TRUSTED_MESSAGES = frozenset(
+    {
+        GENERATION_REQUEST_MISMATCH_ERROR,
+        GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+        GENERATION_TASK_NOT_READY_ERROR,
+        PROVIDER_CONFIG_INVALID_ERROR,
+        PROVIDER_CONFIG_UNVERIFIABLE_ERROR,
+        PROVIDER_CONFIG_DRIFT_ERROR,
+        'stored generation result exists without persisted samples',
+    }
+)
+_SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -398,10 +430,14 @@ class BusinessJobWorker:
                     }:
                         self._reconcile_terminal_jobs()
                 logger.warning(
-                    'business job %s failed on attempt %s with %s',
+                    'business job %s (%s) failed on attempt %s: '
+                    'error_type=%s status=%s retryable=%s',
                     job.job_id,
+                    job.job_type,
                     job.attempt,
-                    type(error).__name__,
+                    _bounded_error_type_name(error),
+                    _error_status_code(error),
+                    retryable,
                 )
         finally:
             heartbeat.cancel()
@@ -808,18 +844,54 @@ def _is_retryable(error: Exception) -> bool:
     return not isinstance(error, KeyError | TypeError)
 
 
+def _bounded_error_type_name(error: BaseException) -> str:
+    name = type(error).__name__
+    return name if _SAFE_ERROR_TYPE_NAME.fullmatch(name) else 'UnknownError'
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    status_code = getattr(error, 'status_code', None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code
+    response = getattr(error, 'response', None)
+    response_status = getattr(response, 'status_code', None)
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        return response_status
+    return None
+
+
+def _public_http_error_message(status_code: int) -> str:
+    if status_code == 429:
+        return JOB_PUBLIC_RATE_LIMITED_ERROR
+    if status_code in {401, 403}:
+        return JOB_PUBLIC_AUTH_ERROR
+    if 400 <= status_code < 500:
+        return JOB_PUBLIC_REJECTED_ERROR
+    return JOB_PUBLIC_FALLBACK_ERROR
+
+
 def _public_error(error: Exception, credentials: Iterable[str] = ()) -> str:
+    """Return only a fixed public message for a failed job.
+
+    A structured ingestion diagnostic and exact trusted business messages are
+    preserved. Any other exception is classified by type and status; its own
+    text is never copied into the Job API error field.
+    """
+
     diagnostic = getattr(error, 'ingestion_diagnostic', None)
     if isinstance(diagnostic, IngestionDiagnostic):
         message = diagnostic.public_message()
-    elif isinstance(error, HTTPException) and isinstance(error.detail, str):
-        message = error.detail
-    elif isinstance(error, ValueError):
+    elif isinstance(error, StoredGenerationResultError):
+        # Typed validation error whose messages are fixed text by contract.
         message = str(error)
+    elif isinstance(error, ValueError) and str(error) in _PUBLIC_TRUSTED_MESSAGES:
+        message = str(error)
+    elif isinstance(error, HTTPException):
+        message = _public_http_error_message(error.status_code)
     elif isinstance(error, httpx.HTTPStatusError):
         message = f'external provider returned HTTP {error.response.status_code}'
     else:
-        message = 'Task failed while calling the configured graph or model service'
+        message = JOB_PUBLIC_FALLBACK_ERROR
     if is_generation_request_conflict_error(message):
         return message
     return _redact_credentials(message, credentials)[:1000]

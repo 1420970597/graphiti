@@ -140,6 +140,7 @@
 - **确定性失败（不自动重试）**：模型拒绝、模型输出 JSON 结构/内容校验失败（含无效 JSON 或结构异常）、模型 4xx 认证/请求拒绝、来源快照/完整性校验失败、嵌入/抽取配置漂移、向量维度冲突、入图前置条件失败、模式范围冲突、图谱状态歧义（不重复抽取）等。
 - **临时失败（保留有界重试）**：429、5xx、连接/超时、空响应、以及通用图谱读写暂时失败，仍按队列 `max_attempts` 与退避/`Retry-After` 重试；取消、租约围栏与现有范围/来源检查不改变。
 - **展示**：文档列表/详情和入图任务进度展示失败阶段、错误码、可用的文档/分块/页码、是否可重试及处理建议，并提供复制脱敏诊断文本入口；处理记录/日志展示事件与诊断码，不展示原始错误文本。前端仅按已知错误码映射中文文案，未知码使用固定泛化文案而不回显服务端任意文本。对应回归见 `server/tests/test_business_ingest_failure_diagnostics.py` 与 `frontend/tests/ingestion-diagnostics.test.js`。
+- **公开错误映射**：文档登记解析失败只返回固定文案：加密 PDF 为 422 `PDF is encrypted and requires a password`；资源耗尽或双解析回退失败为 503 `PDF parsing temporarily unavailable`；其他 PDF 解析异常为 422 `PDF could not be parsed; the PDF may be corrupt or unsupported`；文本解析的 `DocumentParseError` 去除暂存路径并截断到 200 字符，其他文本解析异常为固定 422/503 文案。worker 写入 Job 公开 `error` 时只保留结构化 `IngestionDiagnostic`、固定生成请求冲突/模型配置前置消息和类型化存储结果校验消息；其他 `ValueError`/`HTTPException` 按异常类型与 HTTP 状态映射为固定文案。原始异常文本不进入响应或 job error，日志只记录操作、阶段、异常类型与状态等有界字段。
 
 ### 4.6 HTTP 错误、OpenAPI 与版本演进
 

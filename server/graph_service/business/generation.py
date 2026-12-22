@@ -428,6 +428,14 @@ class GenerationResult(BaseModel):
     coverage_exhaustive: Literal[False] = False
 
 
+class StoredGenerationResultError(ValueError):
+    """A persisted generation result failed fixed structural validation.
+
+    Messages are authored fixed text: never include stored payload values,
+    document text, provider responses, or paths in this error.
+    """
+
+
 def validate_stored_generation_result(
     stored_result: Any,
     *,
@@ -435,21 +443,25 @@ def validate_stored_generation_result(
     sample_ids: list[str],
 ) -> dict[str, Any]:
     if not isinstance(stored_result, dict):
-        raise ValueError('stored generation result is invalid')
+        raise StoredGenerationResultError('stored generation result is invalid')
     try:
         recovered = GenerationResult.model_validate(stored_result)
     except ValueError as error:
-        raise ValueError('stored generation result is invalid') from error
+        raise StoredGenerationResultError('stored generation result is invalid') from error
     if recovered.task_id != task_id:
-        raise ValueError('stored generation result task id does not match the job')
+        raise StoredGenerationResultError('stored generation result task id does not match the job')
     if recovered.status != TaskStatus.REVIEW:
-        raise ValueError('stored generation result status must be review')
+        raise StoredGenerationResultError('stored generation result status must be review')
     if recovered.stop_reason in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS:
-        raise ValueError('stored generation result is unavailable')
+        raise StoredGenerationResultError('stored generation result is unavailable')
     if recovered.question_count != len(recovered.sample_ids):
-        raise ValueError('stored generation result question_count does not match sample_ids')
+        raise StoredGenerationResultError(
+            'stored generation result question_count does not match sample_ids'
+        )
     if not sample_ids or sorted(recovered.sample_ids) != sorted(sample_ids):
-        raise ValueError('stored generation result sample ids do not match persisted samples')
+        raise StoredGenerationResultError(
+            'stored generation result sample ids do not match persisted samples'
+        )
     return recovered.model_dump(mode='json')
 
 
