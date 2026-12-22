@@ -27,10 +27,11 @@ standard `GITHUB_TOKEN` and the Python standard library alone.
 
 - **`.github/workflows/issue-intake.yml`** — on issue open/edit/reopen. One
   job: `decide.py --kind issue` then `apply.py --write`.
-- **`.github/workflows/pr-intake.yml`** — on PR open/sync/reopen/edit, for
-  same-repo and fork branches. It uses `pull_request_target` so the token can
-  label fork PRs, checks out the base-branch scripts (never the PR's), and
-  reads the PR through the API, so it never runs PR-authored code.
+- **`.github/workflows/business-pr-intake.yml`** — on PR open/sync/reopen/edit
+  targeting `codex/business-container-guidance`, for same-repo and fork
+  branches. It uses `pull_request_target` so the token can label fork PRs,
+  checks out the base-branch scripts (never the PR's), and reads the PR through
+  the API, so it never runs PR-authored code.
 - **`.github/workflows/ai-moderator.yml`** — spam and AI-generated-content
   detection for new issues and comments (the `github/ai-moderator` action).
 - **`.github/workflows/stale.yml`** — daily; warns then closes items that keep
