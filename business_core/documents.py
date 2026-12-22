@@ -899,10 +899,12 @@ def chunk_source_blocks(
 
         def leading_heading_omitted(
             parts: list[tuple[str, SourceLocator]],
-            section: tuple[str, ...],
             heading_starts: frozenset[int] = heading_block_starts,
         ) -> bool:
-            if not parts or not section:
+            if not parts:
+                return False
+            section = _common_section_path([locator for _, locator in parts])
+            if not section:
                 return False
             text, locator = parts[0]
             is_heading = locator.kind == 'heading' or locator.block_start in heading_starts
@@ -911,9 +913,8 @@ def chunk_source_blocks(
         def body(parts: list[tuple[str, SourceLocator]]) -> str:
             if not parts:
                 return ''
-            section = _common_section_path([locator for _, locator in parts])
             body_parts = [text for text, _ in parts]
-            if leading_heading_omitted(parts, section):
+            if leading_heading_omitted(parts):
                 body_parts = body_parts[1:]
             return '\n'.join(body_parts)
 
@@ -982,7 +983,7 @@ def chunk_source_blocks(
                 or previous_budget != budget
                 or _structure_boundary_key(previous_parts[-1][1])
                 != _structure_boundary_key(parts[0][1])
-                or (section and parts[0][0] == section[-1])
+                or leading_heading_omitted(parts)
             ):
                 return False
 
@@ -1084,7 +1085,7 @@ def chunk_source_blocks(
                         and _same_chunk_section(section, next_section)
                         and overlap == next_overlap
                         and budget == next_budget
-                        and not (section and next_parts[0][0] == section[-1])
+                        and not leading_heading_omitted(next_parts)
                         and source_offset is not None
                     ):
                         current_length = len(body(parts))
@@ -1152,8 +1153,7 @@ def chunk_source_blocks(
             remaining = len(suffix)
             selected: list[SourceLocator] = []
             eligible = parts
-            section = _common_section_path([locator for _, locator in parts])
-            if leading_heading_omitted(parts, section):
+            if leading_heading_omitted(parts):
                 eligible = eligible[1:]
             for index in range(len(eligible) - 1, -1, -1):
                 text, locator = eligible[index]

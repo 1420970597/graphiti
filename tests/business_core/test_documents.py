@@ -721,6 +721,127 @@ def test_chunk_source_blocks_keeps_true_heading_display_without_duplicating_text
     )
 
 
+def test_chunk_source_blocks_rebalances_from_previous_nonheading_matching_section_name() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('Top', 'Alpha')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text='a' * 250,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=250,
+                section_path=section_path,
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='paragraph',
+            text='Alpha',
+            sequence=1,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=0,
+                char_end=5,
+                section_path=section_path,
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-structure-v2',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 2
+    bodies = [chunk.text.split('\n', 1)[1] for chunk in chunks]
+    assert bodies == ['a' * 156, f'{"a" * 94}\nAlpha']
+    assert all(len(body) >= 100 for body in bodies)
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            recovered = block.text[locator.char_start : locator.char_end]
+            assert recovered and recovered in chunk.text
+
+
+def test_chunk_source_blocks_transfers_from_next_nonheading_matching_section_name() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_name = 'Alpha' * 36
+    section_path = ('Top', section_name)
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text='x' * 80,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=80,
+                section_path=section_path,
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:md:1',
+            document_id='book',
+            block_type='paragraph',
+            text=section_name,
+            sequence=1,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=0,
+                char_end=len(section_name),
+                section_path=section_path,
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-structure-v2',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert len(chunks) == 2
+    bodies = [chunk.text.split('\n', 1)[1] for chunk in chunks]
+    assert bodies == [f'{"x" * 80}\n{section_name[:19]}', section_name[19:]]
+    assert all(len(body) >= 100 for body in bodies)
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            recovered = block.text[locator.char_start : locator.char_end]
+            assert recovered and recovered in chunk.text
+
+
 def test_chunk_pages_keeps_pdf_heading_display_without_duplicating_text() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     pages = [
