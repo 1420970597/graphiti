@@ -126,7 +126,13 @@ import {
   syncScenarioInstanceFormState,
   updateScenarioInstanceFormDraft,
 } from './scenario-instance-state.js'
-import { countPendingReviewSamples, summarizeOverviewWork } from './overview-work-queue.js'
+import {
+  canIngestDocument,
+  countPendingReviewSamples,
+  documentDisplayStatus,
+  isActionableIngestFailure,
+  summarizeOverviewWork,
+} from './overview-work-queue.js'
 import {
   buildGenerationTaskRequest,
   describeGenerationCandidateQuestionCount,
@@ -800,11 +806,11 @@ export function DocumentListRow({
   const ingestionDiagnostic = !activeIngestJob
     ? resolveIngestionDiagnostic({ document, job: terminalIngestJob })
     : null
-  const status = document.ingest_status === 'completed' ? 'completed' : document.ingest_status === 'processing' ? 'processing' : document.ingest_status === 'failed' || document.parse_status === 'failed' ? 'failed' : document.parse_status
+  const status = documentDisplayStatus(document, jobs)
   const title = String(document.title ?? '').trim()
   const fileName = String(document.file_name ?? '')
   const showFileName = Boolean(title) && title !== fileName
-  const canIngest = canWrite && document.parse_status === 'parsed' && ['not_started', 'failed'].includes(document.ingest_status) && !activeIngestJob
+  const canIngest = canWrite && canIngestDocument(document, jobs)
   return <TableRow>
     <TableCell><div className="document-name"><FileText size={16} /><div><strong>{title || fileName}</strong><div className="secondary-text">{showFileName ? `${fileName} · ` : ''}SHA-256 {String(document.file_sha256 ?? '').slice(0, 12)}…</div></div></div></TableCell>
     <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
@@ -818,6 +824,33 @@ export function DocumentListRow({
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
     </TableCell>
   </TableRow>
+}
+
+export function OverviewRecentDocuments({
+  documents = [],
+  jobs = [],
+  canWrite = false,
+  submittingIds,
+  loading = false,
+  onRetry,
+}) {
+  const recentDocuments = (Array.isArray(documents) ? documents : []).slice(0, 4)
+  return <DataTable headers={['文档', '语料范围', '格式', '状态', '操作']}>
+    {recentDocuments.map((item) => {
+      const submitting = Boolean(submittingIds?.has?.(item.document_id))
+      const canRetry = canWrite && isActionableIngestFailure(item, jobs)
+      return <TableRow key={item.document_id}>
+        <TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell>
+        <TableCell>{item.corpus_id}</TableCell>
+        <TableCell>{String(item.source_format ?? '').toUpperCase()} · {documentContentCount(item)}</TableCell>
+        <TableCell><StatusTag status={documentDisplayStatus(item, jobs)} /></TableCell>
+        <TableCell className="row-actions">
+          {canRetry && <Button variant="primary" size="small" disabled={submitting} onClick={() => onRetry?.(item)}>{submitting ? '正在提交…' : '重试写入图谱'}</Button>}
+        </TableCell>
+      </TableRow>
+    })}
+    {!recentDocuments.length && <EmptyRow colSpan={5}>{loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
+  </DataTable>
 }
 
 export function WorkspaceIdentityMark() {
@@ -3080,20 +3113,29 @@ function App() {
   ) ?? graphResults?.relations[0]
 
   function renderOverview() {
+    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
+    const scopedDocuments = filterScopedDocuments(documents, identity)
     const queue = summarizeOverviewWork({
-      documents,
+      documents: scopedDocuments,
       jobs,
       pendingReviewCount: overviewStats.pendingReviewCount ?? 0,
     })
     return (
       <>
         <PageHeader eyebrow="工作区" title="工作台" />
-        <div className="metric-grid">
+        <div className="metric-grid overview-metrics">
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>可入图文档 <ArrowRight size={15} aria-hidden="true" /></span>
             <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.documentsReadyForIngestion}</strong>
             <small>打开文档处理</small>
           </button>
+          {!documentState.loading && !documentState.error && queue.documentsFailedIngestion > 0 && (
+            <button className="metric metric-action metric-danger" type="button" onClick={() => navigate('documents')}>
+              <span>入库失败文档 <ArrowRight size={15} aria-hidden="true" /></span>
+              <strong>{queue.documentsFailedIngestion}</strong>
+              <small>打开文档处理并重试</small>
+            </button>
+          )}
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>待识别页面 <ArrowRight size={15} aria-hidden="true" /></span>
             <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.unresolvedPageCount}</strong>
@@ -3115,10 +3157,14 @@ function App() {
         <div className="overview-grid">
           <section className="panel">
             <div className="panel-heading"><div><h2>最近文档</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
-            <DataTable headers={['文档', '语料范围', '格式', '状态']}>
-              {documents.slice(0, 4).map((item) => <TableRow key={item.document_id}><TableCell><strong>{item.title || item.file_name}</strong><div className="secondary-text">{item.file_name}</div></TableCell><TableCell>{item.corpus_id}</TableCell><TableCell>{item.source_format.toUpperCase()} · {documentContentCount(item)}</TableCell><TableCell><StatusTag status={item.ingest_status === 'completed' ? 'completed' : item.parse_status} /></TableCell></TableRow>)}
-              {!documents.length && <EmptyRow colSpan={4}>{documentState.loading ? '正在读取登记信息…' : '尚无已登记文档'}</EmptyRow>}
-            </DataTable>
+            <OverviewRecentDocuments
+              documents={scopedDocuments}
+              jobs={jobs}
+              canWrite={capabilities.documentWrites}
+              submittingIds={ingestSubmittingIds}
+              loading={documentState.loading}
+              onRetry={ingestDocument}
+            />
           </section>
           <section className="panel">
             <div className="panel-heading"><div><h2>最近任务</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button></div>
@@ -3320,7 +3366,6 @@ function App() {
           <TabsList variant="title">
             <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documents.length}</span></>} />
             <TabsTrigger value="entities" text="实体与关系" />
-            <TabsTrigger value="coverage" text="检索结果" />
             <TabsTrigger value="profile" text="抽取配置" />
           </TabsList>
           <TabsContent value="documents">
@@ -3360,8 +3405,22 @@ function App() {
               </form>
               {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
-              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索。</div>}
+              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索；结果将显示在本页，可直接修改条件重新检索。</div>}
               {graphResults && <>
+                <section className="graph-section graph-results-summary" aria-label="检索结果概览">
+                  <div className="graph-section-heading"><h2>检索结果</h2><span>修改上方图谱范围或主题可重新检索</span></div>
+                  <div className="metric-grid compact-metrics">
+                    <div className="metric"><span>命中实体</span><strong>{graphResults.entities.length}</strong><small>本次查询返回</small></div>
+                    <div className="metric"><span>命中关系</span><strong>{graphResults.relations.length}</strong><small>本次查询返回</small></div>
+                    <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
+                    <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
+                  </div>
+                  {(graphResults.candidate_limit_reached || graphResults.unverified_source_count > 0) && <div className="graph-result-notices">
+                    {graphResults.candidate_limit_reached && <Callout variant="warning" title="检索候选达到上限" description={`已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。`} />}
+                    {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
+                  </div>}
+                  <div className="graph-query-caption">检索主题：{graphResults.query}</div>
+                </section>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
                   <summary>命中实体 · {graphResults.entities.length}</summary>
@@ -3466,23 +3525,6 @@ function App() {
                     </article>}
                   </div> : <div className="empty-state">当前检索没有返回关系。</div>}
                 </section>
-              </>}
-            </section>
-          </TabsContent>
-          <TabsContent value="coverage">
-            <section className="panel">
-              <div className="panel-heading"><div><h2>检索结果</h2></div></div>
-              {!graphResults && <div className="empty-state">暂无检索结果。请先在“实体与关系”页运行检索。</div>}
-              {graphResults && <>
-                <div className="metric-grid compact-metrics">
-                  <div className="metric"><span>命中实体</span><strong>{graphResults.entities.length}</strong><small>本次查询返回</small></div>
-                  <div className="metric"><span>命中关系</span><strong>{graphResults.relations.length}</strong><small>本次查询返回</small></div>
-                  <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
-                  <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
-                </div>
-              {graphResults.candidate_limit_reached && <Callout variant="warning" title="检索候选达到上限" description={`已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。`} />}
-              {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
-                <div className="graph-query-caption">检索主题：{graphResults.query}</div>
               </>}
             </section>
           </TabsContent>

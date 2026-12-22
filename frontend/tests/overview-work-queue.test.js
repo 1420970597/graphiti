@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { countPendingReviewSamples, summarizeOverviewWork } from '../src/overview-work-queue.js'
+import {
+  canIngestDocument,
+  countPendingReviewSamples,
+  documentDisplayStatus,
+  isActionableIngestFailure,
+  summarizeOverviewWork,
+} from '../src/overview-work-queue.js'
 
 test('summarizes actionable document and background work without counting active ingestions twice', () => {
   assert.deepEqual(summarizeOverviewWork({
@@ -23,10 +29,127 @@ test('summarizes actionable document and background work without counting active
     pendingReviewCount: 3,
   }), {
     documentsReadyForIngestion: 1,
+    documentsFailedIngestion: 0,
     unresolvedPageCount: 2,
     activeJobCount: 4,
     pendingReviewCount: 3,
   })
+})
+
+test('distinguishes actionable ingest failure from ready, active, cancelled-history, and parse failures', () => {
+  const summary = summarizeOverviewWork({
+    documents: [
+      { document_id: 'ready', parse_status: 'parsed', ingest_status: 'not_started' },
+      { document_id: 'failed', parse_status: 'parsed', ingest_status: 'failed' },
+      {
+        document_id: 'failed-active',
+        parse_status: 'parsed',
+        ingest_status: 'failed',
+      },
+      {
+        document_id: 'failed-cancelled-history',
+        parse_status: 'parsed',
+        ingest_status: 'failed',
+      },
+      {
+        document_id: 'failed-unresolved',
+        parse_status: 'parsed',
+        ingest_status: 'failed',
+        unresolved_pages: [2],
+      },
+      { document_id: 'parse-failed', parse_status: 'failed', ingest_status: 'failed' },
+      { document_id: 'completed', parse_status: 'parsed', ingest_status: 'completed' },
+    ],
+    jobs: [
+      {
+        job_id: 'job-active-1',
+        job_type: 'document_ingest',
+        document_id: 'failed-active',
+        status: 'queued',
+      },
+      {
+        job_id: 'job-active-2',
+        job_type: 'document_ingest',
+        document_id: 'failed-active',
+        status: 'running',
+      },
+      {
+        job_id: 'job-cancelled',
+        job_type: 'document_ingest',
+        document_id: 'failed-cancelled-history',
+        status: 'cancelled',
+      },
+    ],
+  })
+
+  assert.equal(summary.documentsReadyForIngestion, 1)
+  assert.equal(summary.documentsFailedIngestion, 3)
+  assert.equal(summary.activeJobCount, 2)
+})
+
+test('document status follows active job, document ingest precedence, then parse status', () => {
+  const failed = { document_id: 'doc-failed', parse_status: 'parsed', ingest_status: 'failed' }
+  assert.equal(documentDisplayStatus(failed, []), 'failed')
+  assert.equal(documentDisplayStatus(failed, [
+    { job_id: 'job-cancelled', job_type: 'document_ingest', document_id: 'doc-failed', status: 'cancelled' },
+  ]), 'failed')
+  assert.equal(documentDisplayStatus(failed, [
+    { job_id: 'job-active', job_type: 'document_ingest', document_id: 'doc-failed', status: 'queued' },
+  ]), 'queued')
+  assert.equal(documentDisplayStatus({
+    document_id: 'doc-running',
+    parse_status: 'parsed',
+    ingest_status: 'processing',
+  }, []), 'processing')
+  assert.equal(documentDisplayStatus({
+    document_id: 'doc-completed',
+    parse_status: 'parsed',
+    ingest_status: 'completed',
+  }, []), 'completed')
+  assert.equal(documentDisplayStatus({
+    document_id: 'doc-parse-failed',
+    parse_status: 'failed',
+    ingest_status: 'not_started',
+  }, []), 'failed')
+  assert.equal(documentDisplayStatus({
+    document_id: 'doc-ready',
+    parse_status: 'parsed',
+    ingest_status: 'not_started',
+  }, []), 'parsed')
+})
+
+test('actionable retry excludes active ingestions, completed documents, and unparsed documents', () => {
+  const failed = { document_id: 'doc-failed', parse_status: 'parsed', ingest_status: 'failed' }
+  const activeJob = {
+    job_id: 'job-active',
+    job_type: 'document_ingest',
+    document_id: 'doc-failed',
+    status: 'retry_wait',
+  }
+  assert.equal(isActionableIngestFailure(failed, []), true)
+  assert.equal(canIngestDocument(failed, []), true)
+  assert.equal(isActionableIngestFailure(failed, [activeJob]), false)
+  assert.equal(canIngestDocument(failed, [activeJob]), false)
+  assert.equal(isActionableIngestFailure({
+    document_id: 'doc-ready',
+    parse_status: 'parsed',
+    ingest_status: 'not_started',
+  }, []), false)
+  assert.equal(canIngestDocument({
+    document_id: 'doc-ready',
+    parse_status: 'parsed',
+    ingest_status: 'not_started',
+  }, []), true)
+  assert.equal(isActionableIngestFailure({
+    document_id: 'doc-unparsed',
+    parse_status: 'failed',
+    ingest_status: 'failed',
+  }, []), false)
+  assert.equal(canIngestDocument({
+    document_id: 'doc-unparsed',
+    parse_status: 'failed',
+    ingest_status: 'failed',
+  }, []), false)
 })
 
 test('counts only samples awaiting human review', () => {

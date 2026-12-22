@@ -48,7 +48,11 @@ document list, roles with document write access can submit 写入图谱 for a pa
 `not_started` or `failed` only when no active `document_ingest` job exists for that document. Terminal failed or
 cancelled job history stays available under 处理记录, does not replace the current document status or block
 resubmission, and an active job takes precedence with its progress and cancel control (for writers) while hiding
-写入图谱.
+写入图谱. On the overview, 可入图文档 counts only eligible parsed documents without unresolved pages or an active
+ingestion, actionable ingest failures are counted separately as 入库失败文档, and recent-document status follows the
+same active-job/document precedence. Writers get a 重试写入图谱 entry on failed overview rows that reuses the
+existing confirmation, session, idempotency, and job-tracking flow; read-only roles see the failed state without a
+retry control.
 
 **Generation and zero samples.** Generation snapshots a published template, creates a server task, and reads
 authorized tasks. A generation job can end `succeeded` with a failed business result and no samples: show 处理失败
@@ -69,6 +73,11 @@ returned excerpts without full-chunk loading. Counts distinguish `1 条来源证
 registrations `N 个片段 · M 次登记 · K 份文件`; same-title documents stay separate, shared-node labels
 (`跨文档共享节点`, `N 份文档`) note that sharing is not multi-book confirmation, and imperfect legacy metadata
 degrades conservatively.
+
+**Graph search.** The graph scope/query form, result summary, graph, relation evidence, and review controls share one
+view. First use, loading, failure, empty results, and repeat searches keep the form and results feedback on the same
+page so a query can be revised and resubmitted without switching tabs; scope changes and session resets still clear
+prior results, and stale responses are ignored.
 
 **Graph and mobile controls.** Selecting a relation shows a readable 14px wrapping row below the canvas
 (`source → relation → target`) and highlights its edge without moving the graph or page. The 关联视图缩放 buttons
