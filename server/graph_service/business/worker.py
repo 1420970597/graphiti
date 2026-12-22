@@ -116,8 +116,8 @@ class JobTimeLimit:
 
 
 DEFAULT_JOB_TIME_LIMIT = JobTimeLimit(total_seconds=3600.0, idle_seconds=300.0)
-# The total budget bounds one attempt end to end; the idle budget bounds time without a
-# new stage or a higher progress value. Lease heartbeats intentionally do not count.
+# The total budget bounds one attempt end to end; the idle budget bounds time without
+# stage or work progress. Lease heartbeats intentionally do not count.
 JOB_TIME_LIMITS: dict[str, JobTimeLimit] = {
     'dataset_generation': JobTimeLimit(total_seconds=3600.0, idle_seconds=300.0),
     'document_ingest': JobTimeLimit(total_seconds=14400.0, idle_seconds=900.0),
@@ -127,16 +127,22 @@ JOB_TIMEOUT_ERRORS = {
     'total': 'job timed out after exceeding its total time limit',
     'idle': 'job timed out after exceeding its no-progress time limit',
 }
+_COMPLETED_UNITS_BY_STAGE = {
+    'ingesting': 'completed_chunks',
+    'page_enrichment': 'page_index',
+    'generating_questions': 'completed_goals',
+    'generating_answers': 'completed_samples',
+}
 
 
 class _JobProgressWatch:
     """Track monotonic total and no-progress deadlines for one job attempt.
 
     Expiration is final: once a deadline is reached, later reports cannot
-    resurrect the attempt. A stage is its own progress domain, and within one
-    stage only a higher value counts, so repeated callbacks at an unchanged
-    parser count or integer percent are not mistaken for heartbeats. Lease
-    heartbeats never touch this clock.
+    resurrect the attempt. Within each stage, track the attempt's highest
+    reported percent and completed work count so that a rounded percentage can
+    stay unchanged while work advances. Repeated reports and lease heartbeats
+    never touch this clock.
     """
 
     def __init__(
@@ -150,19 +156,22 @@ class _JobProgressWatch:
         started = clock()
         self._total_deadline = started + limit.total_seconds
         self._last_progress_at = started
-        self._stage_progress: dict[str, int] = {}
+        self._stage_progress: dict[str, tuple[int, int]] = {}
         self._progress_event = asyncio.Event()
 
-    def note_progress(self, stage: str | None, progress: int) -> bool:
+    def note_progress(self, stage: str | None, progress: int, *, completed_units: int = 0) -> bool:
         # Once a deadline has passed it is irreversible: a late report must not
         # move the no-progress clock back into the future.
         if self.expired_reason() is not None:
             return False
         key = stage or ''
-        previous = self._stage_progress.get(key)
-        if previous is not None and progress <= previous:
+        previous_progress, previous_units = self._stage_progress.get(key, (-1, -1))
+        if progress <= previous_progress and completed_units <= previous_units:
             return False
-        self._stage_progress[key] = progress
+        self._stage_progress[key] = (
+            max(progress, previous_progress),
+            max(completed_units, previous_units),
+        )
         self._last_progress_at = self._clock()
         self._progress_event.set()
         return True
@@ -376,7 +385,7 @@ class BusinessJobWorker:
     ) -> None:
         self.health_tracker.record_heartbeat(job.lease_owner)
         current_progress = self.queue.get(job.job_id).progress
-        updated = self.queue.update_progress(
+        self.queue.update_progress(
             job.job_id,
             self._token(job),
             stage=stage,
@@ -384,7 +393,15 @@ class BusinessJobWorker:
             detail=detail,
         )
         if watch is not None:
-            watch.note_progress(updated.stage or stage, updated.progress)
+            unit_key = _COMPLETED_UNITS_BY_STAGE.get(stage)
+            completed_units = detail.get(unit_key) if detail is not None and unit_key else None
+            # The public percentage can carry over from a previous attempt.
+            # The watchdog observes progress from this attempt's callbacks.
+            watch.note_progress(
+                stage,
+                progress,
+                completed_units=completed_units if type(completed_units) is int else 0,
+            )
 
     def _check_job(self, job: Job, stop_requested: Event) -> None:
         self.health_tracker.record_heartbeat(job.lease_owner)

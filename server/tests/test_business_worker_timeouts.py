@@ -737,6 +737,69 @@ def test_update_progress_records_real_progress_on_watch(worker_env):
     assert watch.expired_reason() == 'idle'
 
 
+@pytest.mark.parametrize(
+    ('stage', 'unit_key'),
+    [
+        ('ingesting', 'completed_chunks'),
+        ('page_enrichment', 'page_index'),
+        ('generating_questions', 'completed_goals'),
+        ('generating_answers', 'completed_samples'),
+    ],
+)
+def test_stage_work_extends_idle_deadline_at_the_same_percent(worker_env, stage, unit_key):
+    queue, _, _, worker = worker_env
+    queue.enqueue('test_job', {})
+    claimed = queue.claim_next('progress-worker')
+    assert claimed is not None
+    clock = [1.0]
+    watch = worker_module._JobProgressWatch(
+        worker_module.JobTimeLimit(total_seconds=20.0, idle_seconds=5.0),
+        clock=lambda: clock[0],
+    )
+
+    def report(completed_units):
+        worker._update_progress(
+            claimed, stage=stage, progress=20, detail={unit_key: completed_units}, watch=watch
+        )
+
+    report(1)
+    clock[0] = 4.0
+    report(2)
+    clock[0] = 7.0
+    assert watch.expired_reason() is None
+    report(2)
+    report(1)
+    clock[0] = 9.0
+    assert watch.expired_reason() == 'idle'
+    report(3)
+    assert watch.expired_reason() == 'idle'
+
+
+def test_retry_watch_uses_attempt_progress_while_reported_percent_stays_monotonic(worker_env):
+    queue, _, _, worker = worker_env
+    job = queue.enqueue('test_job', {}, max_attempts=2)
+    first = queue.claim_next('first-worker')
+    assert first is not None
+    token = worker._token(first)
+    queue.update_progress(job.job_id, token, stage='working', progress=80)
+    assert queue.fail(job.job_id, token, 'first attempt timed out').status is JobStatus.RETRY_WAIT
+    retry = queue.claim_next('retry-worker')
+    assert retry is not None
+    assert retry.progress == 80
+    clock = [1.0]
+    watch = worker_module._JobProgressWatch(
+        worker_module.JobTimeLimit(total_seconds=20.0, idle_seconds=5.0),
+        clock=lambda: clock[0],
+    )
+
+    worker._update_progress(retry, stage='working', progress=10, detail=None, watch=watch)
+    clock[0] = 4.0
+    worker._update_progress(retry, stage='working', progress=11, detail=None, watch=watch)
+    clock[0] = 7.0
+    assert watch.expired_reason() is None
+    assert queue.get(job.job_id).progress == 80
+
+
 @pytest.mark.asyncio
 async def test_document_ingest_progress_extends_idle_deadline(worker_env, monkeypatch):
     queue, _, store, worker = worker_env
