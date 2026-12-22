@@ -22,6 +22,7 @@ from graph_service.business.health import (
 )
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.request_body_limit import BusinessJSONBodyLimitMiddleware
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_policy import ensure_source_policy_schema
@@ -204,6 +205,8 @@ class BusinessAPIResponseHeadersMiddleware:
 
 
 # Added after the audit middleware so it wraps audit-generated failures as well.
+# The JSON body limit is added first so these header rules also cover its 413.
+app.add_middleware(BusinessJSONBodyLimitMiddleware)
 app.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
 

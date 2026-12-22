@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -26,7 +26,7 @@ from business_core.datasets import (
 from business_core.documents import EvidenceRef
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.graph_corrections import (
@@ -50,6 +50,21 @@ from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskSta
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.provider_config import PROVIDER_CONFIG_FINGERPRINT_KEY
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.request_limits import (
+    MAX_COVERAGE_GOAL_LENGTH,
+    MAX_COVERAGE_GOALS,
+    MAX_COVERAGE_GOALS_BYTES,
+    MAX_EXPORT_FILTER_BYTES,
+    MAX_EXPORT_FILTER_ENTRY_LENGTH,
+    MAX_EXPORT_TASK_ID_LENGTH,
+    MAX_RUBRIC_JSON_BYTES,
+    MAX_RUBRIC_JSON_DEPTH,
+    MAX_RUBRIC_JSON_NODES,
+    MAX_RUBRIC_VERSION_LENGTH,
+    MAX_SAMPLE_PREFERENCE_LENGTH,
+    validate_json_value,
+    validate_text_list,
+)
 from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
@@ -246,7 +261,7 @@ class GenerationRequest(BaseModel):
     scenario_id: UUID
     scenario_snapshot_version: int = Field(ge=1)
     question_count: int = Field(default=1, ge=1, le=50)
-    coverage_goals: list[str] = Field(default_factory=list, max_length=30)
+    coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
     think_template: str | None = Field(default=None, max_length=10_000)
     think_template_version: str | None = Field(default=None, max_length=100)
     answer_template: str = Field(min_length=1, max_length=10_000)
@@ -287,12 +302,30 @@ class GenerationRequest(BaseModel):
         return self
 
 
+def validate_generation_request_limits(request: GenerationRequest) -> GenerationRequest:
+    """Bound the API request without constraining stored-payload hydration."""
+
+    validate_text_list(
+        request.coverage_goals,
+        field_name='coverage_goals',
+        max_entries=MAX_COVERAGE_GOALS,
+        max_entry_length=MAX_COVERAGE_GOAL_LENGTH,
+        max_bytes=MAX_COVERAGE_GOALS_BYTES,
+    )
+    return request
+
+
+BoundedGenerationRequest = Annotated[
+    GenerationRequest, AfterValidator(validate_generation_request_limits)
+]
+
+
 class SampleReview(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     status: DatasetStatus
-    chosen: str | None = None
-    rejected: str | None = None
+    chosen: str | None = Field(default=None, max_length=MAX_SAMPLE_PREFERENCE_LENGTH)
+    rejected: str | None = Field(default=None, max_length=MAX_SAMPLE_PREFERENCE_LENGTH)
     reason: str | None = Field(default=None, max_length=2_000)
 
 
@@ -315,6 +348,21 @@ class ScoreCandidatesRequest(BaseModel):
         identifiers = [candidate.completion_id for candidate in self.candidates]
         if len(identifiers) != len(set(identifiers)):
             raise ValueError('completion_id values must be unique')
+        return self
+
+    @model_validator(mode='after')
+    def validate_payload_limits(self) -> ScoreCandidatesRequest:
+        if len(self.rubric.version) > MAX_RUBRIC_VERSION_LENGTH:
+            raise ValueError(
+                f'rubric.version must be at most {MAX_RUBRIC_VERSION_LENGTH} characters'
+            )
+        validate_json_value(
+            self.rubric.model_dump(mode='json'),
+            field_name='rubric',
+            max_bytes=MAX_RUBRIC_JSON_BYTES,
+            max_depth=MAX_RUBRIC_JSON_DEPTH,
+            max_nodes=MAX_RUBRIC_JSON_NODES,
+        )
         return self
 
 
@@ -668,6 +716,26 @@ class ExportRequest(BaseModel):
         if len(normalized) != len(set(normalized)):
             raise ValueError('export filter values must be unique')
         return normalized
+
+    @model_validator(mode='after')
+    def validate_filter_limits(self) -> ExportRequest:
+        if self.task_id is not None and len(self.task_id) > MAX_EXPORT_TASK_ID_LENGTH:
+            raise ValueError(f'task_id must be at most {MAX_EXPORT_TASK_ID_LENGTH} characters')
+        max_entries = {
+            'sample_ids': 500,
+            'coverage_units': 100,
+            'corpus_ids': 100,
+            'graph_scopes': 100,
+        }
+        for field_name, entry_limit in max_entries.items():
+            validate_text_list(
+                getattr(self, field_name),
+                field_name=field_name,
+                max_entries=entry_limit,
+                max_entry_length=MAX_EXPORT_FILTER_ENTRY_LENGTH,
+                max_bytes=MAX_EXPORT_FILTER_BYTES,
+            )
+        return self
 
 
 class OpenAICompatibleGenerator:

@@ -47,11 +47,11 @@ from graph_service.business.generation import (
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
     STAGE_SOURCES_VERSION,
+    BoundedGenerationRequest,
     DatasetSampleConflictError,
     DatasetSampleRepository,
     ExportRequest,
     GenerationModelParameters,
-    GenerationRequest,
     GenerationRequestConflictError,
     OpenAICompatibleGenerator,
     SampleReview,
@@ -1082,7 +1082,7 @@ async def preview_dataset_export(
 )
 async def generate_task_samples(
     task_id: UUID,
-    request: GenerationRequest,
+    request: BoundedGenerationRequest,
     business_repository: BusinessRepositoryDep,
     settings: ZepEnvDep,
     principal: BusinessPrincipalDep,
