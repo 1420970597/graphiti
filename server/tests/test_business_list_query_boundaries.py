@@ -786,3 +786,320 @@ async def test_task_list_remains_sql_scoped(synthetic_api: SyntheticApi) -> None
         '11111111-1111-4111-8111-111111111111',
         '22222222-2222-4222-8222-222222222222',
     ]
+
+
+def test_document_store_update_keeps_denormalized_columns_synchronized(
+    synthetic_api: SyntheticApi,
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='column-sync-document')
+    replacement_sha = sha256_bytes(b'column-sync-replacement')
+    updated = document.model_copy(
+        update={
+            'corpus_id': CORPUS_B,
+            'group_id': GRAPH_B,
+            'file_sha256': replacement_sha,
+            'title': 'Column synchronized title',
+            'chunks': [
+                chunk.model_copy(update={'corpus_id': CORPUS_B, 'group_id': GRAPH_B})
+                for chunk in document.chunks
+            ],
+        }
+    )
+    synthetic_api.documents.update(updated)
+
+    row = synthetic_api.documents._connection.execute(
+        'SELECT document_id, corpus_id, group_id, file_sha256, payload '
+        'FROM business_documents WHERE document_id = ?',
+        (document.document_id,),
+    ).fetchone()
+    assert row is not None
+    payload = json.loads(row['payload'])
+    assert row['document_id'] == document.document_id
+    assert row['corpus_id'] == payload['corpus_id'] == CORPUS_B
+    assert row['group_id'] == payload['group_id'] == GRAPH_B
+    assert row['file_sha256'] == payload['file_sha256'] == replacement_sha
+    assert payload['title'] == 'Column synchronized title'
+
+    summary = synthetic_api.documents.list_summaries()[0]
+    assert summary['document_id'] == document.document_id
+    assert summary['corpus_id'] == CORPUS_B
+    assert summary['group_id'] == GRAPH_B
+    assert summary['file_sha256'] == replacement_sha
+    assert summary['title'] == 'Column synchronized title'
+
+
+@pytest.mark.asyncio
+async def test_document_and_sample_queries_prefer_validated_payload_authority(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='legacy-payload-visible')
+    visible_payload = json.loads(
+        synthetic_api.documents._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?',
+            (visible_document.document_id,),
+        ).fetchone()['payload']
+    )
+    visible_payload_sha = sha256_bytes(b'legacy-visible-payload-file')
+    visible_payload['file_sha256'] = visible_payload_sha
+    synthetic_api.documents._connection.execute(
+        'UPDATE business_documents '
+        'SET corpus_id = ?, group_id = ?, file_sha256 = ?, payload = ? '
+        'WHERE document_id = ?',
+        (
+            CORPUS_B,
+            GRAPH_B,
+            sha256_bytes(b'legacy-visible-stale-column-file'),
+            json.dumps(visible_payload),
+            visible_document.document_id,
+        ),
+    )
+    visible_payload_document = StoredDocument.model_validate_json(json.dumps(visible_payload))
+
+    hidden_document = _save_document(
+        synthetic_api.documents,
+        document_id='legacy-payload-hidden',
+        corpus_id=CORPUS_B,
+        group_id=GRAPH_A,
+        text='HIDDEN_LEGACY_PAGE_TEXT',
+    )
+    hidden_payload = json.loads(
+        synthetic_api.documents._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?',
+            (hidden_document.document_id,),
+        ).fetchone()['payload']
+    )
+    hidden_payload.pop('integrity_report')
+    synthetic_api.documents._connection.execute(
+        'UPDATE business_documents '
+        'SET corpus_id = ?, group_id = ?, file_sha256 = ?, payload = ? '
+        'WHERE document_id = ?',
+        (
+            CORPUS_A,
+            GRAPH_A,
+            sha256_bytes(b'legacy-hidden-stale-column-file'),
+            json.dumps(hidden_payload),
+            hidden_document.document_id,
+        ),
+    )
+    hidden_payload_document = StoredDocument.model_validate_json(json.dumps(hidden_payload))
+
+    misbound_document = _save_document(synthetic_api.documents, document_id='legacy-row-key')
+    misbound_payload = json.loads(
+        synthetic_api.documents._connection.execute(
+            'SELECT payload FROM business_documents WHERE document_id = ?',
+            (misbound_document.document_id,),
+        ).fetchone()['payload']
+    )
+    misbound_payload['document_id'] = 'legacy-payload-id'
+    misbound_payload['file_sha256'] = sha256_bytes(b'legacy-payload-id-file')
+    synthetic_api.documents._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        (json.dumps(misbound_payload), misbound_document.document_id),
+    )
+    synthetic_api.documents._connection.commit()
+
+    visible_sample = _sample(
+        sample_id='legacy-visible-sample',
+        documents=[visible_payload_document],
+        graph_scope=GRAPH_A,
+    )
+    hidden_sample = _sample(
+        sample_id='legacy-hidden-sample',
+        documents=[hidden_payload_document],
+        graph_scope=GRAPH_A,
+        question='HIDDEN_LEGACY_SAMPLE_MARKER',
+    )
+    sample_repository = DatasetSampleRepository(synthetic_api.repository)
+    sample_repository.create_many([visible_sample, hidden_sample])
+
+    hydrated_documents: list[str] = []
+    original_document_validate = StoredDocument.model_validate_json
+
+    def tracking_document_validate(cls, payload, *args, **kwargs):
+        hydrated_documents.append(str(payload))
+        return original_document_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        StoredDocument, 'model_validate_json', classmethod(tracking_document_validate), raising=True
+    )
+    hydrated_pages: list[str] = []
+    original_page_validate = PageContent.model_validate
+
+    def tracking_page_validate(cls, page, *args, **kwargs):
+        if isinstance(page, dict) and isinstance(page.get('text'), str):
+            hydrated_pages.append(page['text'])
+        return original_page_validate(page, *args, **kwargs)
+
+    monkeypatch.setattr(
+        PageContent, 'model_validate', classmethod(tracking_page_validate), raising=True
+    )
+    hydrated_samples: list[str] = []
+    original_sample_validate = DatasetSample.model_validate_json
+
+    def tracking_sample_validate(cls, payload, *args, **kwargs):
+        hydrated_samples.append(str(payload))
+        return original_sample_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_sample_validate), raising=True
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    listed_documents = await synthetic_api.client.get('/api/v1/documents')
+    assert listed_documents.status_code == 200, listed_documents.text
+    documents_by_id = {item['document_id']: item for item in listed_documents.json()}
+    assert set(documents_by_id) == {'legacy-payload-visible', 'legacy-payload-id'}
+    visible_summary = documents_by_id['legacy-payload-visible']
+    assert visible_summary['corpus_id'] == CORPUS_A
+    assert visible_summary['group_id'] == GRAPH_A
+    assert visible_summary['file_sha256'] == visible_payload_sha
+    misbound_summary = documents_by_id['legacy-payload-id']
+    assert misbound_summary['document_id'] == 'legacy-payload-id'
+    assert misbound_summary['file_sha256'] == misbound_payload['file_sha256']
+    assert hydrated_documents == []
+    assert hydrated_pages == []
+    assert 'HIDDEN_LEGACY_PAGE_TEXT' not in str(hydrated_documents)
+
+    filtered_documents = await synthetic_api.client.get(
+        '/api/v1/documents', params={'corpus_id': CORPUS_A}
+    )
+    assert filtered_documents.status_code == 200, filtered_documents.text
+    assert {item['document_id'] for item in filtered_documents.json()} == {
+        'legacy-payload-visible',
+        'legacy-payload-id',
+    }
+
+    listed_samples = await synthetic_api.client.get('/api/v1/samples')
+    assert listed_samples.status_code == 200, listed_samples.text
+    assert [item['sample_id'] for item in listed_samples.json()] == ['legacy-visible-sample']
+    assert all('HIDDEN_LEGACY_SAMPLE_MARKER' not in payload for payload in hydrated_samples)
+    assert all('HIDDEN_LEGACY_PAGE_TEXT' not in payload for payload in hydrated_documents)
+    assert all('HIDDEN_LEGACY_PAGE_TEXT' not in page for page in hydrated_pages)
+
+    preview = await synthetic_api.client.post(
+        '/api/v1/datasets/export/preview',
+        json={
+            'format': 'alpaca',
+            'task_id': 'synthetic-task',
+            'sample_ids': ['legacy-visible-sample', 'legacy-hidden-sample'],
+            'scenario_id': SCENARIO_ID,
+            'scenario_snapshot_version': 1,
+            'corpus_ids': [CORPUS_A],
+            'graph_scopes': [GRAPH_A],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 1
+    assert 'legacy-visible-sample' in preview.text
+    assert 'legacy-hidden-sample' not in preview.text
+    assert all('HIDDEN_LEGACY_SAMPLE_MARKER' not in payload for payload in hydrated_samples)
+    assert all('HIDDEN_LEGACY_PAGE_TEXT' not in payload for payload in hydrated_documents)
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    corpus_a_documents = await synthetic_api.client.get(
+        '/api/v1/documents', params={'corpus_id': CORPUS_A}
+    )
+    assert corpus_a_documents.status_code == 200, corpus_a_documents.text
+    assert {item['document_id'] for item in corpus_a_documents.json()} == {
+        'legacy-payload-visible',
+        'legacy-payload-id',
+    }
+    corpus_b_documents = await synthetic_api.client.get(
+        '/api/v1/documents', params={'corpus_id': CORPUS_B}
+    )
+    assert corpus_b_documents.status_code == 200, corpus_b_documents.text
+    assert {item['document_id'] for item in corpus_b_documents.json()} == {'legacy-payload-hidden'}
+    admin_samples = await synthetic_api.client.get('/api/v1/samples')
+    assert admin_samples.status_code == 200, admin_samples.text
+    assert {item['sample_id'] for item in admin_samples.json()} == {
+        'legacy-visible-sample',
+        'legacy-hidden-sample',
+    }
+
+
+@pytest.mark.asyncio
+async def test_sample_evidence_sql_guards_non_object_json_without_failing_candidates(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='guard-visible-document')
+    visible_sample = _sample(
+        sample_id='guard-visible-sample',
+        documents=[document],
+        graph_scope=GRAPH_A,
+    )
+    sample_repository = DatasetSampleRepository(synthetic_api.repository)
+    sample_repository.create_many([visible_sample])
+    base_payload = visible_sample.model_dump(mode='json')
+
+    malformed_rows = [
+        ('guard-scalar-evidence', ['scalar-evidence', 3, None]),
+        ('guard-object-evidence', {'kind': 'scenario_field'}),
+        (
+            'guard-mixed-evidence',
+            ['scalar-evidence', {'kind': 'scenario_field', 'field_path': 'x'}],
+        ),
+        (
+            'guard-invalid-object-fields',
+            [{'kind': 5, 'document_id': ['not-text']}],
+        ),
+    ]
+    for index, (sample_id, evidence) in enumerate(malformed_rows, start=1):
+        payload = dict(base_payload)
+        payload['sample_id'] = sample_id
+        payload['question'] = f'NON_OBJECT_EVIDENCE_MARKER_{sample_id}'
+        payload['evidence'] = evidence
+        _raw_sample_insert(
+            synthetic_api.repository,
+            sample_id=sample_id,
+            payload=json.dumps(payload),
+            created_at=f'2026-01-01T00:00:{index:02d}+00:00',
+        )
+    for index, raw_payload in enumerate(('[]', '"text"', '1', 'null'), start=10):
+        _raw_sample_insert(
+            synthetic_api.repository,
+            sample_id=f'guard-non-object-root-{index}',
+            payload=raw_payload,
+            created_at=f'2026-01-01T00:00:{index:02d}+00:00',
+        )
+
+    hydrated: list[str] = []
+    original_validate = DatasetSample.model_validate_json
+
+    def tracking_validate(cls, payload, *args, **kwargs):
+        hydrated.append(str(payload))
+        return original_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_validate), raising=True
+    )
+    synthetic_api.as_principal(_restricted_principal())
+    listed = await synthetic_api.client.get('/api/v1/samples')
+    assert listed.status_code == 200, listed.text
+    assert [item['sample_id'] for item in listed.json()] == ['guard-visible-sample']
+    assert all('NON_OBJECT_EVIDENCE_MARKER' not in payload for payload in hydrated)
+
+    requested_ids = [
+        'guard-visible-sample',
+        *(sample_id for sample_id, _ in malformed_rows),
+        *(f'guard-non-object-root-{index}' for index in range(10, 14)),
+    ]
+    preview = await synthetic_api.client.post(
+        '/api/v1/datasets/export/preview',
+        json={
+            'format': 'alpaca',
+            'task_id': 'synthetic-task',
+            'sample_ids': requested_ids,
+            'scenario_id': SCENARIO_ID,
+            'scenario_snapshot_version': 1,
+            'corpus_ids': [CORPUS_A],
+            'graph_scopes': [GRAPH_A],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 1
+    assert 'guard-visible-sample' in preview.text
+    for sample_id in requested_ids[1:]:
+        assert sample_id not in preview.text
+    assert all('NON_OBJECT_EVIDENCE_MARKER' not in payload for payload in hydrated)

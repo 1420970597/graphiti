@@ -121,6 +121,26 @@ def require_matching_document_identity(
         )
 
 
+def _document_payload_text_sql(field: str) -> str:
+    return (
+        'CASE WHEN json_valid(payload) THEN '
+        "CASE WHEN json_type(payload) = 'object' "
+        f"AND json_type(payload, '$.{field}') = 'text' "
+        f"THEN json_extract(payload, '$.{field}') END END"
+    )
+
+
+_VALID_DOCUMENT_PAYLOAD_SQL = (
+    'CASE WHEN json_valid(payload) THEN CASE WHEN '
+    "json_type(payload) = 'object' "
+    "AND json_type(payload, '$.document_id') = 'text' "
+    "AND json_type(payload, '$.corpus_id') = 'text' "
+    "AND json_type(payload, '$.group_id') = 'text' "
+    "AND json_type(payload, '$.file_sha256') = 'text' "
+    'THEN 1 ELSE 0 END ELSE 0 END = 1'
+)
+
+
 class GraphExtractionProfileSnapshot(TypedDict):
     version: int | None
     sha256: str
@@ -280,14 +300,26 @@ class DocumentStore:
     def update(self, document: StoredDocument) -> StoredDocument:
         document = self._with_integrity_report(document)
         with self._lock:
-            cursor = self._connection.execute(
-                'UPDATE business_documents SET payload = ? WHERE document_id = ?',
-                (document.model_dump_json(), document.document_id),
-            )
-            if cursor.rowcount != 1:
-                raise KeyError(f'document not found: {document.document_id}')
-            self._connection.commit()
-            return document
+            try:
+                cursor = self._connection.execute(
+                    'UPDATE business_documents '
+                    'SET corpus_id = ?, group_id = ?, file_sha256 = ?, payload = ? '
+                    'WHERE document_id = ?',
+                    (
+                        document.corpus_id,
+                        document.group_id,
+                        document.file_sha256,
+                        document.model_dump_json(),
+                        document.document_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise KeyError(f'document not found: {document.document_id}')
+                self._connection.commit()
+                return document
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     def adopt_chunk_profile(
         self,
@@ -934,12 +966,12 @@ class DocumentStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    _DOCUMENT_SUMMARY_SQL = """
+    _DOCUMENT_SUMMARY_SQL = f"""
         SELECT
-            document_id,
-            corpus_id,
-            group_id,
-            file_sha256,
+            {_document_payload_text_sql('document_id')} AS document_id,
+            {_document_payload_text_sql('corpus_id')} AS corpus_id,
+            {_document_payload_text_sql('group_id')} AS group_id,
+            {_document_payload_text_sql('file_sha256')} AS file_sha256,
             json_extract(payload, '$.file_name') AS file_name,
             COALESCE(json_extract(payload, '$.source_format'), 'pdf') AS source_format,
             COALESCE(json_extract(payload, '$.content_type'), 'application/pdf')
@@ -972,14 +1004,23 @@ class DocumentStore:
             COALESCE((
                 SELECT json_group_array(page_number)
                 FROM (
-                    SELECT json_extract(page.value, '$.page_number') AS page_number
+                    SELECT CASE WHEN page.type = 'object'
+                                THEN json_extract(page.value, '$.page_number')
+                           END AS page_number
                     FROM json_each(payload, '$.pages') AS page
-                    WHERE json_extract(page.value, '$.ocr_status')
-                            IN ('pending', 'failed')
-                       OR json_extract(page.value, '$.image_status')
-                            IN ('unresolved', 'failed')
+                    WHERE (
+                        CASE WHEN page.type = 'object'
+                             THEN json_extract(page.value, '$.ocr_status')
+                        END
+                    ) IN ('pending', 'failed')
+                       OR (
+                        CASE WHEN page.type = 'object'
+                             THEN json_extract(page.value, '$.image_status')
+                        END
+                    ) IN ('unresolved', 'failed')
                     ORDER BY CAST(page.key AS INTEGER)
                 )
+                WHERE page_number IS NOT NULL
             ), '[]') AS unresolved_pages,
             CASE
                 WHEN json_type(payload, '$.integrity_report') = 'object'
@@ -1001,22 +1042,24 @@ class DocumentStore:
         corpus_ids: set[str] | None,
         group_ids: set[str] | None,
     ) -> tuple[str, list[object]] | None:
-        clauses: list[str] = []
+        clauses: list[str] = [_VALID_DOCUMENT_PAYLOAD_SQL]
         parameters: list[object] = []
+        corpus_payload = _document_payload_text_sql('corpus_id')
+        group_payload = _document_payload_text_sql('group_id')
         if corpus_id:
-            clauses.append('corpus_id = ?')
+            clauses.append(f'{corpus_payload} = ?')
             parameters.append(corpus_id)
         if corpus_ids is not None:
             if not corpus_ids:
                 return None
-            clauses.append('corpus_id IN (SELECT value FROM json_each(?))')
+            clauses.append(f'{corpus_payload} IN (SELECT value FROM json_each(?))')
             parameters.append(json.dumps(sorted(corpus_ids)))
         if group_ids is not None:
             if not group_ids:
                 return None
-            clauses.append('group_id IN (SELECT value FROM json_each(?))')
+            clauses.append(f'{group_payload} IN (SELECT value FROM json_each(?))')
             parameters.append(json.dumps(sorted(group_ids)))
-        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+        where = f' WHERE {" AND ".join(clauses)}'
         return where, parameters
 
     def list(

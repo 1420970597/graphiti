@@ -53,6 +53,27 @@ CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 
 
+def _document_payload_text_sql(expression: str, field: str) -> str:
+    return (
+        f'CASE WHEN json_valid({expression}) THEN '
+        f"CASE WHEN json_type({expression}) = 'object' "
+        f"AND json_type({expression}, '$.{field}') = 'text' "
+        f"THEN json_extract({expression}, '$.{field}') END END"
+    )
+
+
+def _valid_document_payload_sql(expression: str) -> str:
+    return (
+        f'CASE WHEN json_valid({expression}) THEN CASE WHEN '
+        f"json_type({expression}) = 'object' "
+        f"AND json_type({expression}, '$.document_id') = 'text' "
+        f"AND json_type({expression}, '$.corpus_id') = 'text' "
+        f"AND json_type({expression}, '$.group_id') = 'text' "
+        f"AND json_type({expression}, '$.file_sha256') = 'text' "
+        'THEN 1 ELSE 0 END ELSE 0 END = 1'
+    )
+
+
 @dataclass(frozen=True)
 class _AcceptedRelationSnapshot:
     graph_scope: str
@@ -566,8 +587,8 @@ class DatasetSampleRepository:
             json_values.append(json.dumps(sorted(allowed_graph_scopes)))
         if require_evidence:
             json_conditions.append(
-                "json_type(payload, '$.evidence') = 'array' "
-                "AND json_array_length(payload, '$.evidence') > 0"
+                "CASE WHEN json_type(payload, '$.evidence') = 'array' "
+                "THEN json_array_length(payload, '$.evidence') > 0 ELSE 0 END = 1"
             )
         if scenario_id is not None:
             json_conditions.append("json_type(payload, '$.scenario_id') = 'text'")
@@ -579,9 +600,11 @@ class DatasetSampleRepository:
             json_values.append(scenario_version)
         if coverage_units is not None:
             json_conditions.append(
-                "json_type(payload, '$.coverage_units') = 'array' AND EXISTS ("
+                "CASE WHEN json_type(payload, '$.coverage_units') = 'array' "
+                'THEN EXISTS ('
                 "SELECT 1 FROM json_each(payload, '$.coverage_units') AS coverage_unit "
-                'WHERE coverage_unit.value IN (SELECT value FROM json_each(?)))'
+                "WHERE coverage_unit.type = 'text' AND coverage_unit.value IN "
+                '(SELECT value FROM json_each(?))) ELSE 0 END = 1'
             )
             json_values.append(json.dumps(sorted(coverage_units)))
         if filter_document_sources:
@@ -590,34 +613,60 @@ class DatasetSampleRepository:
             ).fetchone()
             if table_exists is not None:
                 scenario_condition = (
-                    "(json_type(evidence_item.value, '$.kind') = 'text' "
-                    "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field')"
+                    "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
+                    "json_type(evidence_item.value, '$.kind') = 'text' "
+                    "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
+                    'THEN 1 ELSE 0 END ELSE 0 END = 1'
                 )
+                evidence_document_id = (
+                    "CASE WHEN evidence_item.type = 'object' "
+                    "THEN json_extract(evidence_item.value, '$.document_id') END"
+                )
+                evidence_document_id_is_text = (
+                    "CASE WHEN evidence_item.type = 'object' "
+                    "THEN json_type(evidence_item.value, '$.document_id') = 'text' "
+                    'ELSE 0 END = 1'
+                )
+                sample_graph_scope = (
+                    'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
+                    "json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
+                    "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') "
+                    'END END'
+                )
+                source_payload = 'source_document.payload'
                 document_exists = (
-                    'EXISTS (SELECT 1 FROM business_documents AS source_document '
-                    "WHERE json_type(evidence_item.value, '$.document_id') = 'text' "
-                    'AND source_document.document_id = '
-                    "json_extract(evidence_item.value, '$.document_id')"
+                    'EXISTS (SELECT 1 FROM business_documents AS source_document WHERE '
+                    + _valid_document_payload_sql(source_payload)
+                    + f' AND {evidence_document_id_is_text}'
+                    + f' AND source_document.document_id = {evidence_document_id}'
                 )
                 document_values: list[Any] = []
                 if require_document_group_match:
                     document_exists += (
-                        ' AND source_document.group_id = '
-                        "json_extract(sample_record.payload, '$.metadata.graph_scope')"
+                        ' AND '
+                        + _document_payload_text_sql(source_payload, 'group_id')
+                        + ' = '
+                        + sample_graph_scope
                     )
                 if allowed_corpus_ids is not None:
                     document_exists += (
-                        ' AND source_document.corpus_id IN (SELECT value FROM json_each(?))'
+                        ' AND '
+                        + _document_payload_text_sql(source_payload, 'corpus_id')
+                        + ' IN (SELECT value FROM json_each(?))'
                     )
                     document_values.append(json.dumps(sorted(allowed_corpus_ids)))
                 document_exists += ')'
                 json_conditions.append(
-                    "NOT EXISTS (SELECT 1 FROM json_each(payload, '$.evidence') "
+                    'CASE WHEN json_valid(sample_record.payload) THEN '
+                    "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
+                    "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
+                    'THEN CASE WHEN NOT EXISTS ('
+                    "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
                     'AS evidence_item WHERE NOT ('
                     + scenario_condition
                     + ' OR '
                     + document_exists
-                    + '))'
+                    + ')) THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
                 )
                 json_values.extend(document_values)
         if json_conditions:

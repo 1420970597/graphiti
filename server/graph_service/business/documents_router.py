@@ -678,7 +678,16 @@ async def list_documents(
         corpus_ids=corpus_ids,
         group_ids=group_ids,
     )
-    return [DocumentSummary.model_validate(summary) for summary in summaries]
+    documents = [DocumentSummary.model_validate(summary) for summary in summaries]
+    if not principal.can_access_all_scopes:
+        allowed_corpora = set(principal.corpus_ids or set())
+        allowed_graph_scopes = set(principal.graph_scopes or set())
+        documents = [
+            document
+            for document in documents
+            if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
+        ]
+    return documents
 
 
 @router.get('/documents/{document_id}', response_model=DocumentResponse)
