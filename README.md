@@ -267,7 +267,8 @@ fi
 
 Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials, the
 initial administrator account, and `BUSINESS_CODE_VERSION` (the actual release or source revision; formal export
-rejects missing or `unknown`).
+rejects missing or `unknown`). Optionally set `VCS_REF` in the same file to supply the shared backend image's build
+revision.
 
 New deployments use the explicit isolated project `-p graphiti-business` and this protected env file outside the
 repository. Business deployments must not share a project name with the development (`graphiti`) or reference stack.
@@ -280,6 +281,21 @@ set -eu
 docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.business" \
   -f docker-compose.business.yml up --build -d
 ```
+
+Production `business-api` and `business-worker` share the `graphiti-business-backend:local` image reference and the
+same explicit build contract (repository root context, `server/Dockerfile.business`, and the same `VCS_REF` build
+argument). Compose passes `VCS_REF` from the deployment env file only as a build argument; the Dockerfile bakes it
+into the image's built-in `VCS_REF` environment fallback and its `org.opencontainers.image.revision` label. That
+label reflects the supplied revision string and is not a verified attestation of the built source. At runtime a
+nonempty `BUSINESS_CODE_VERSION` takes precedence; only when it is unset or empty does the app fall back to the
+image's `VCS_REF`. Missing, empty, or `unknown` values still reject formal export with HTTP 422 while preview
+reports a warning.
+
+Changing `VCS_REF` is a build-time change: rebuild the shared backend image and recreate both `business-api` and
+`business-worker` together. Building alone does not replace running containers, and rebuilding or recreating only
+one service can leave API and worker on different revisions. The `up --build -d` command above rebuilds the shared
+image and recreates both services. Changing only runtime settings such as `BUSINESS_CODE_VERSION` does not require
+a rebuild, but recreate both services together so they load the same value.
 
 The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
 non-root with read-only root filesystems and declared writable storage/tmpfs; Neo4j is not included in the read-only

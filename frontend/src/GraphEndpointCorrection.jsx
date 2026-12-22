@@ -6,6 +6,7 @@ import { Label } from '@openuidev/react-ui/Label'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
 import { graphApi } from './api.js'
+import { formatDisplayDateTime } from './date-format.js'
 import { shortGraphId } from './graph-neighborhood-model.js'
 import './GraphEndpointCorrection.css'
 
@@ -407,11 +408,7 @@ export function correctionEndpointLabel(endpoint) {
 }
 
 export function formatCorrectionTime(value) {
-  if (value == null || value === '') return ''
-  const raw = String(value)
-  const date = new Date(raw)
-  if (Number.isNaN(date.getTime())) return raw
-  return date.toLocaleString('zh-CN')
+  return formatDisplayDateTime(value)
 }
 
 function endpointName(relation, endpoint) {
