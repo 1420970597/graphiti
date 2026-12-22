@@ -94,6 +94,16 @@ import {
 } from './document-formats.js'
 import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
 import {
+  MAX_SCORING_CANDIDATES,
+  MIN_SCORING_CANDIDATES,
+  appendScoringCandidate,
+  buildScoringCandidates,
+  createInitialScoringCandidates,
+  createScoringCandidatesFromCompletions,
+  removeScoringCandidate,
+  updateScoringCandidate,
+} from './scoring-candidates.js'
+import {
   SCENARIO_NAME_MAX_LENGTH,
   SCENARIO_NAME_REQUIRED_ERROR,
   SCENARIO_NAME_TOO_LONG_ERROR,
@@ -810,10 +820,7 @@ function App() {
   const [reviewError, setReviewError] = useState('')
   const [reviewReason, setReviewReason] = useState('')
   const [preferenceSelection, setPreferenceSelection] = useState(createEmptyPreferenceSelection)
-  const [candidateInputs, setCandidateInputs] = useState([
-    { completion_id: 'candidate-a', answer: '', think: '' },
-    { completion_id: 'candidate-b', answer: '', think: '' },
-  ])
+  const [candidateInputs, setCandidateInputs] = useState(() => createInitialScoringCandidates())
   const [exportFormat, setExportFormat] = useState('alpaca')
   const [exportTaskId, setExportTaskId] = useState('')
   const [exportSampleIds, setExportSampleIds] = useState([])
@@ -835,6 +842,8 @@ function App() {
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
   const sampleScoreRequest = React.useRef(0)
+  const candidateCompletionInputs = React.useRef(new Map())
+  const pendingCandidateFocusRowKey = React.useRef('')
   const exportPreviewRequest = React.useRef(0)
   const generationTemplateRequest = React.useRef(0)
   const generationSnapshotRequest = React.useRef(0)
@@ -1100,11 +1109,8 @@ function App() {
       if (!active || sampleDetailRequest.current !== requestId) return
       setSelectedSample(result)
       setCandidateInputs(result.completions?.length
-        ? result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
-        : [
-          { completion_id: 'candidate-a', answer: result.answer ?? '', think: result.think ?? '' },
-          { completion_id: 'candidate-b', answer: '', think: '' },
-        ])
+        ? createScoringCandidatesFromCompletions(result.completions)
+        : createInitialScoringCandidates({ answer: result.answer ?? '', think: result.think ?? '' }))
       setPreferenceSelection(createEmptyPreferenceSelection())
       setSampleDetailState({ loading: false, error: '' })
     }).catch((error) => {
@@ -1117,6 +1123,13 @@ function App() {
       sampleDetailRequest.current += 1
     }
   }, [page, selectedSampleId, sampleDetailReload, tokenPresent])
+
+  useEffect(() => {
+    const rowKey = pendingCandidateFocusRowKey.current
+    if (!rowKey) return
+    pendingCandidateFocusRowKey.current = ''
+    candidateCompletionInputs.current.get(rowKey)?.focus()
+  }, [candidateInputs])
 
   useEffect(() => {
     if (page !== 'exports' || !tokenPresent) return undefined
@@ -2299,8 +2312,15 @@ function App() {
   }
 
   function updateCandidate(index, key, value) {
-    setCandidateInputs((current) => current.map((candidate, candidateIndex) =>
-      candidateIndex === index ? { ...candidate, [key]: value } : candidate))
+    setCandidateInputs((current) => updateScoringCandidate(current, index, key, value))
+  }
+
+  function removeCandidate(index) {
+    const next = removeScoringCandidate(candidateInputs, index)
+    if (next === candidateInputs) return
+    const nextFocusRow = next[Math.min(index, next.length - 1)]
+    pendingCandidateFocusRowKey.current = nextFocusRow?.row_key ?? ''
+    setCandidateInputs(next)
   }
 
   async function scoreSelectedSample(event) {
@@ -2324,14 +2344,10 @@ function App() {
       setScoreError(`评分标准格式无效：${error.message}`)
       return
     }
-    const candidates = candidateInputs.map((candidate) => ({
-      completion_id: candidate.completion_id.trim(),
-      answer: candidate.answer.trim(),
-      ...(candidate.think.trim() ? { think: candidate.think.trim() } : {}),
-    }))
+    const candidates = buildScoringCandidates(candidateInputs)
     const minimumScoreValue = String(form.get('minimum_score') ?? '').trim()
     const minimumScore = minimumScoreValue ? Number(minimumScoreValue) : undefined
-    if (candidates.length < 2 || candidates.length > 20 || candidates.some((candidate) => !candidate.completion_id || !candidate.answer)) {
+    if (candidates.length < MIN_SCORING_CANDIDATES || candidates.length > MAX_SCORING_CANDIDATES || candidates.some((candidate) => !candidate.completion_id || !candidate.answer)) {
       setScoreError('需要 2 至 20 个候选项，且每项都要有唯一 ID 和答案。')
       return
     }
@@ -2363,7 +2379,7 @@ function App() {
       if (sessionEpoch.current !== epoch) return
       if (sampleDetailRequest.current === detailToken && sampleScoreRequest.current === requestId) {
         setSelectedSample(result)
-        setCandidateInputs(result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
+        setCandidateInputs(createScoringCandidatesFromCompletions(result.completions))
         setPreferenceSelection(createEmptyPreferenceSelection())
         await reloadSamples()
         setToast('教师评分已保存，评分版本和结果随样本保留')
@@ -2801,10 +2817,7 @@ function App() {
     setReviewError('')
     setReviewReason('')
     setPreferenceSelection(createEmptyPreferenceSelection())
-    setCandidateInputs([
-      { completion_id: 'candidate-a', answer: '', think: '' },
-      { completion_id: 'candidate-b', answer: '', think: '' },
-    ])
+    setCandidateInputs(createInitialScoringCandidates())
     setExportFormat('alpaca')
     setExportTaskId('')
     setExportSampleIds([])
@@ -3572,8 +3585,8 @@ function App() {
                   <Field label="维度权重 JSON，可留空使用等权"><TextArea name="weights" rows={3} defaultValue={JSON.stringify(selectedSample.rubric?.weights ?? {}, null, 2)} /></Field>
                 </div></details>
                 <Field label="最低通过分，可选（0–1）"><Input name="minimum_score" type="number" min="0" max="1" step="0.01" defaultValue={selectedSample.rubric?.minimum_score ?? ''} /></Field>
-                {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
-                <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: `candidate-${current.length + 1}`, answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
+                {candidateInputs.map((candidate, index) => <div className="candidate-form" key={candidate.row_key}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > MIN_SCORING_CANDIDATES && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => removeCandidate(index)} />}</div><Field label="候选 ID"><Input ref={(element) => { if (element) candidateCompletionInputs.current.set(candidate.row_key, element); else candidateCompletionInputs.current.delete(candidate.row_key) }} value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
+                <Button variant="secondary" type="button" disabled={candidateInputs.length >= MAX_SCORING_CANDIDATES} onClick={() => setCandidateInputs((current) => appendScoringCandidate(current))}><Plus size={14} /> 添加候选</Button>
                 {scoreError && <Callout variant="danger" title="评分失败" description={scoreError} />}
                 <Button variant="primary" type="submit" disabled={scoreSaving || ['approved', 'rejected'].includes(selectedSample.status)}>{scoreSaving ? '正在评分…' : '确认发送至教师模型评分'}</Button>
               </form>
