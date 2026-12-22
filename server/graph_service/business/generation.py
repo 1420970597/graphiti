@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -27,6 +28,7 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from graph_service.business.document_store import DocumentStore
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
     EndpointCorrection,
@@ -209,6 +211,23 @@ def correction_dependencies_valid(
         ):
             return False
     return True
+
+
+def document_sources_share_sqlite(
+    document_store: Any, business_repository: BusinessRepository
+) -> bool:
+    """Whether the document store reads the same SQLite file as the repository."""
+
+    if not isinstance(document_store, DocumentStore):
+        return False
+    repository_path = business_repository.database_path
+    document_path = document_store.database_path
+    if repository_path == ':memory:' or document_path == ':memory:':
+        return False
+    try:
+        return Path(repository_path).resolve() == Path(document_path).resolve()
+    except OSError:
+        return repository_path == document_path
 
 
 class GenerationModelParameters(BaseModel):
@@ -1207,6 +1226,7 @@ class GenerationService:
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
         existing_scope_questions = self._existing_scope_questions(scope)
+        question_deduplicator = _QuestionDeduplicator(existing_scope_questions)
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
@@ -1365,12 +1385,10 @@ class GenerationService:
                 )
                 questions = _parse_questions(await self.llm_call(question_prompt))
                 self._check_cancelled()
-                unique_questions, duplicate_count = _unique_questions(
-                    questions,
-                    existing_questions=[*existing_scope_questions, *accepted_questions],
-                )
+                unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
                 goal_questions[goal] = unique_questions[:budget]
                 accepted_questions.extend(goal_questions[goal])
+                question_deduplicator.remember(goal_questions[goal])
                 duplicate_counts[goal] = duplicate_count
                 self._progress(
                     'generating_questions',
@@ -1857,21 +1875,38 @@ class GenerationService:
         a persisted graph scope and evidence are considered, so legacy rows whose
         scope cannot be verified are skipped rather than compared across scopes.
 
-        When the caller is corpus-restricted, every document referenced by a
-        sample must resolve to an allowed corpus in the document store before its
-        question is used; samples whose corpus cannot be verified are skipped.
+        When the caller is corpus-restricted, the minimum authorization boundary
+        is the same one the sample list and export visibility use: every direct
+        evidence document plus every current and pinned relation correction
+        dependency must resolve to an allowed corpus in the document store before
+        its question is used. Samples whose corpus cannot be verified are skipped.
         Scenario-field evidence carries no corpus, so such samples are scoped by
         graph only. Samples from other graph scopes or corpora therefore neither
         block a generated question nor reveal that they exist.
+
+        When the document store shares the business SQLite database, the sample
+        query prefilters direct document sources so out-of-scope rows are never
+        hydrated; correction dependencies are still verified in Python. Custom
+        document stores keep the fail-closed in-memory verification path.
         """
 
+        if self.allowed_corpus_ids is None:
+            samples = self.sample_repository.list(
+                graph_scopes={graph_scope},
+                require_graph_scope=True,
+                require_evidence=True,
+            )
+            return [sample.question for sample in samples]
         samples = self.sample_repository.list(
             graph_scopes={graph_scope},
+            allowed_corpus_ids=self.allowed_corpus_ids,
+            filter_document_sources=document_sources_share_sqlite(
+                self.document_store, self.business_repository
+            ),
+            require_document_group_match=True,
             require_graph_scope=True,
             require_evidence=True,
         )
-        if self.allowed_corpus_ids is None:
-            return [sample.question for sample in samples]
         document_corpora: dict[str, tuple[str | None, str | None]] = {}
         return [
             sample.question
@@ -1887,12 +1922,21 @@ class GenerationService:
     ) -> bool:
         if self.allowed_corpus_ids is None:
             return True
+        document_ids: list[str] = []
         for reference in sample.evidence:
             if reference.kind == 'scenario_field':
                 continue
-            document_id = reference.document_id
-            if document_id is None:
+            if reference.document_id is None:
                 return False
+            document_ids.append(reference.document_id)
+        try:
+            document_ids.extend(sample_correction_document_ids(sample, self.business_repository))
+            pinned = pinned_correction_document_ids(sample)
+        except ValueError:
+            return False
+        if pinned:
+            document_ids.extend(pinned)
+        for document_id in document_ids:
             cached = document_corpora.get(document_id)
             if cached is None:
                 document = self.document_store.get(document_id)
@@ -2081,6 +2125,13 @@ class _QuestionSignature:
     bigrams: frozenset[str]
     characters: Counter[str]
     numbers: tuple[str, ...]
+    operators: tuple[str, ...]
+
+
+# Operators are only meaningful for deduplication when they join numeric
+# expressions, so normalization keeps them next to a digit and drops them from
+# ordinary hyphenated or punctuated prose as before.
+QUESTION_EXPRESSION_OPERATORS = frozenset('+-*/×÷^=<>%.')
 
 
 def _question_signature(question: str) -> _QuestionSignature:
@@ -2089,37 +2140,74 @@ def _question_signature(question: str) -> _QuestionSignature:
         text=text,
         bigrams=frozenset(text[index : index + 2] for index in range(len(text) - 1)),
         characters=Counter(text),
-        numbers=tuple(re.findall(r'\d+', text)),
+        numbers=tuple(re.findall(r'\d+(?:\.\d+)?', text)),
+        operators=tuple(re.findall(r'[+\-*/×÷^=<>%]', text)),
     )
+
+
+class _QuestionDeduplicator:
+    """Compare generated questions against a history whose signatures are kept once.
+
+    ``generate`` calls this for every coverage goal, so recomputing signatures
+    for the whole history on each goal would grow quadratically with the number
+    of existing and accepted questions.
+    """
+
+    def __init__(self, existing_questions: list[str] | None = None) -> None:
+        self._seen = [_question_signature(question) for question in existing_questions or []]
+
+    def deduplicate(self, questions: list[str]) -> tuple[list[str], int]:
+        seen = list(self._seen)
+        unique: list[str] = []
+        duplicate_count = 0
+        for question in questions:
+            signature = _question_signature(question)
+            if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
+                duplicate_count += 1
+                continue
+            seen.append(signature)
+            unique.append(question)
+        return unique, duplicate_count
+
+    def remember(self, questions: list[str]) -> None:
+        self._seen.extend(_question_signature(question) for question in questions)
 
 
 def _unique_questions(
     questions: list[str], *, existing_questions: list[str] | None = None
 ) -> tuple[list[str], int]:
-    seen = [_question_signature(question) for question in existing_questions or []]
-    unique: list[str] = []
-    duplicate_count = 0
-    for question in questions:
-        signature = _question_signature(question)
-        if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
-            duplicate_count += 1
-            continue
-        seen.append(signature)
-        unique.append(question)
-    return unique, duplicate_count
+    return _QuestionDeduplicator(existing_questions).deduplicate(questions)
 
 
 def _normalize_question(question: str) -> str:
     normalized = unicodedata.normalize('NFKC', question).casefold()
-    return ''.join(character for character in normalized if character.isalnum())
+    compact = ''.join(
+        character
+        for character in normalized
+        if character.isalnum() or character in QUESTION_EXPRESSION_OPERATORS
+    )
+    return ''.join(
+        character
+        for index, character in enumerate(compact)
+        if character.isalnum()
+        or (
+            character in QUESTION_EXPRESSION_OPERATORS
+            and (
+                (index > 0 and compact[index - 1].isdigit())
+                or (index + 1 < len(compact) and compact[index + 1].isdigit())
+            )
+        )
+    )
 
 
 def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
     """Decide whether two questions express the same request.
 
-    Normalized equality is always a duplicate. Near matches must also keep the
-    same number tokens and may only add characters to the shorter question, so a
-    shared stem with different numbers or entities is never merged.
+    This is an approximate heuristic, not semantic understanding: normalized
+    equality is always a duplicate, and near matches must keep the same number
+    tokens and numeric operators and may only add characters to the shorter
+    question. Questions that are paraphrases with different wording can be
+    missed, while filler variants above the similarity threshold are merged.
     """
 
     if not left.text or not right.text:
@@ -2127,6 +2215,8 @@ def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) ->
     if left.text == right.text:
         return True
     if left.numbers != right.numbers:
+        return False
+    if left.operators != right.operators:
         return False
     if sum(left.characters.values()) <= sum(right.characters.values()):
         shorter, longer = left.characters, right.characters
@@ -2140,10 +2230,18 @@ def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) ->
 def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
     if left.text == right.text:
         return 1.0
+    shorter_length = min(len(left.text), len(right.text))
+    longer_length = max(len(left.text), len(right.text))
+    # Both bigram Jaccard overlap and SequenceMatcher are bounded by the length
+    # ratio, so incompatible lengths never need an expensive comparison.
+    if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
+        return 0.0
     if left.bigrams and right.bigrams:
         bigram_overlap = len(left.bigrams & right.bigrams) / len(left.bigrams | right.bigrams)
     else:
         bigram_overlap = 0.0
+    if bigram_overlap >= QUESTION_DUPLICATE_THRESHOLD:
+        return bigram_overlap
     # SequenceMatcher stays meaningful for very short questions where bigram
     # overlap collapses, while the caller's guards keep distinct facts apart.
     sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()

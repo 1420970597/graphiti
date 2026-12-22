@@ -1005,7 +1005,9 @@ def test_duplicate_training_content_groups_name_samples_in_export_order() -> Non
     third = first.model_copy(update={'sample_id': 'sample-3'})
     distinct = first.model_copy(update={'sample_id': 'sample-4', 'answer': '另一个答案。'})
 
-    groups = duplicate_training_content_groups([first, distinct, second, third])
+    groups = duplicate_training_content_groups(
+        [first, distinct, second, third], format_name='alpaca', include_think=True
+    )
 
     assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2', 'sample-3']]
     message = duplicate_training_content_message(groups)
@@ -1026,9 +1028,157 @@ def test_duplicate_training_content_ignores_identity_and_generation_metadata() -
         }
     )
 
-    groups = duplicate_training_content_groups([first, second])
+    groups = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=True
+    )
 
     assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_respects_rendered_think() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'think': '另一个推理过程。'})
+
+    omitted = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=False
+    )
+    included = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in omitted] == [['sample-1', 'sample-2']]
+    assert included == []
+
+
+@pytest.mark.parametrize('format_name', ['alpaca', 'sharegpt', 'llamafactory_sft'])
+def test_duplicate_training_content_ignores_sft_scoring_only_fields(format_name: str) -> None:
+    first = _grpo_sample()
+    changed_completion = first.completions[0].model_copy(
+        update={
+            'reward': first.completions[0].reward.model_copy(
+                update={'total': 0.8, 'dimensions': {'quality': 0.8}, 'rationale': 'changed'}
+            )
+        }
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'completions': [changed_completion, *first.completions[1:]],
+            'rubric': first.rubric.model_copy(update={'version': 'rubric-v2'}),
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, second], format_name=format_name, include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+@pytest.mark.parametrize('format_name', ['dpo', 'llamafactory_dpo'])
+def test_duplicate_training_content_ignores_dpo_unused_candidates_and_trace_data(
+    format_name: str,
+) -> None:
+    first = _dpo_sample()
+    unused = CandidateCompletion(
+        completion_id='completion-c',
+        answer='not selected',
+        reward=RewardScore(
+            total=0.5,
+            dimensions={'quality': 0.5},
+            rationale='Unused candidate rationale',
+            reward_model_version='teacher-v1',
+        ),
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'metadata': {**first.metadata, 'preference_reason': 'changed'},
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': 'changed rationale'}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+                unused,
+            ],
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, second], format_name=format_name, include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_keeps_grpo_training_and_reward_inputs() -> None:
+    first = _grpo_sample()
+    trace_only = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'completion_id': 'renamed',
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': 'changed', 'reward_model_version': 'teacher-v2'}
+                        ),
+                    }
+                ),
+                *first.completions[1:],
+            ],
+        }
+    )
+    different_text = first.model_copy(
+        update={
+            'sample_id': 'sample-3',
+            'completions': [
+                first.completions[0].model_copy(update={'answer': '另一个候选答案'}),
+                *first.completions[1:],
+            ],
+        }
+    )
+    different_reward = first.model_copy(
+        update={
+            'sample_id': 'sample-4',
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'total': 0.8, 'dimensions': {'quality': 0.8}}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+            ],
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, trace_only, different_text, different_reward],
+        format_name='grpo',
+        include_think=True,
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_message_bounds_groups_and_ids() -> None:
+    groups = [
+        (f'digest-{index}', [f'sample-{index}-{item}' for item in range(15)]) for index in range(12)
+    ]
+
+    message = duplicate_training_content_message(groups)
+
+    assert message.count('sha256') == 10
+    assert "'sample-0-9'" in message
+    assert "'sample-0-10'" not in message
+    assert '5 more samples' in message
+    assert '2 more groups' in message
 
 
 def test_exporters_keep_samples_with_distinct_training_content() -> None:

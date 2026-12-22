@@ -42,6 +42,7 @@ from graph_service.business.generation import (
     ScoringCandidateInput,
     _parse_questions,
     _parse_score,
+    _QuestionDeduplicator,
     _unique_questions,
     scenario_field_evidence,
 )
@@ -710,6 +711,44 @@ def test_question_deduplication_threshold_merges_filler_variants_only():
 
     assert unique == ['甲乙之间有什么关系', '甲与乙的关系是什么', '甲与乙的关系有哪些']
     assert duplicate_count == 1
+
+
+@pytest.mark.parametrize(
+    ('left', 'right'),
+    [
+        ('1+12等于几？', '11+2等于几？'),
+        ('12.5是什么意思？', '125是什么意思？'),
+        ('1+2等于几？', '1-2等于几？'),
+        ('第12章讲了什么？', '第1章和第2章讲什么？'),
+    ],
+)
+def test_question_deduplication_keeps_numeric_boundaries_and_operators(left, right):
+    unique, duplicate_count = _unique_questions([left, right])
+
+    assert unique == [left, right]
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_still_merges_fullwidth_and_punctuation_variants():
+    unique, duplicate_count = _unique_questions(
+        ['１＋１等于几？', '1+1等于几。', '12.5是多少？', '12.5是多少']
+    )
+
+    assert unique == ['１＋１等于几？', '12.5是多少？']
+    assert duplicate_count == 2
+
+
+def test_question_deduplicator_carries_history_across_coverage_goals():
+    deduplicator = _QuestionDeduplicator(['甲乙之间有什么关系'])
+
+    first, first_duplicates = deduplicator.deduplicate(['甲乙之间有什么关系？', '甲丙之间有什么关系？'])
+    deduplicator.remember(first)
+    second, second_duplicates = deduplicator.deduplicate(['甲丙之间有什么关系', '甲丁之间有什么关系？'])
+
+    assert first == ['甲丙之间有什么关系？']
+    assert first_duplicates == 1
+    assert second == ['甲丁之间有什么关系？']
+    assert second_duplicates == 1
 
 
 def test_question_parser_requires_structured_json():
