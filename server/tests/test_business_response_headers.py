@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
@@ -19,6 +22,61 @@ from graph_service.business.identity import BusinessUserStore
 from graph_service.business.repository import BusinessRepository
 from graph_service.business_app import BusinessAPIResponseHeadersMiddleware, app
 from graph_service.main import app as reference_app
+
+AUDIT_ADMIN_USERNAME = 'synthetic-audit-admin'
+AUDIT_ADMIN_PASSWORD = 'synthetic-audit-admin-password'
+AUDIT_FAILURE_MARKER = 'SENSITIVE-AUDIT-FAILURE-MARKER-7c1d'
+DEGRADED_AUDIT_HEADER = 'x-business-audit'
+
+
+@pytest_asyncio.fixture
+async def audited_business_stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[SimpleNamespace]:
+    database_path = str(tmp_path / 'business-audit-contract.db')
+    repository = BusinessRepository(database_path)
+    users = BusinessUserStore(
+        database_path,
+        bootstrap_username=AUDIT_ADMIN_USERNAME,
+        bootstrap_password=AUDIT_ADMIN_PASSWORD,
+        audit_repository=repository,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_business_user_store, lambda: users)
+    monkeypatch.setattr(business_app_module, 'get_business_repository', lambda: repository)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url='http://business.test',
+        ) as client:
+            login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': AUDIT_ADMIN_USERNAME, 'password': AUDIT_ADMIN_PASSWORD},
+            )
+            assert login.status_code == 200
+            yield SimpleNamespace(
+                client=client,
+                repository=repository,
+                users=users,
+                headers={'Authorization': f'Bearer {login.json()["access_token"]}'},
+            )
+    finally:
+        users.close()
+        repository.close()
+
+
+def _fail_only_request_audit(
+    repository: BusinessRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_record_audit = repository.record_audit
+
+    def fail_request_audit(**kwargs):
+        if kwargs.get('action') == 'POST':
+            raise RuntimeError(AUDIT_FAILURE_MARKER)
+        original_record_audit(**kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', fail_request_audit)
 
 
 def _synthetic_business_app() -> FastAPI:
@@ -356,9 +414,99 @@ async def test_business_app_audit_generated_failure_keeps_headers_and_status(
         assert response.headers['content-type'] == 'application/json'
         assert response.headers['cache-control'] == 'no-store'
         assert response.headers['x-content-type-options'] == 'nosniff'
+        # Safe reads keep the previous fail-closed contract: no degraded marker.
+        assert DEGRADED_AUDIT_HEADER not in response.headers
     finally:
         users.close()
         repository.close()
+
+
+@pytest.mark.asyncio
+async def test_business_app_ordinary_audited_write_has_no_degraded_header(
+    audited_business_stack: SimpleNamespace,
+) -> None:
+    stack = audited_business_stack
+    response = await stack.client.post(
+        '/api/v1/users',
+        headers=stack.headers,
+        json={
+            'username': 'synthetic-audited-writer',
+            'password': 'a-strong-audited-writer-password',
+            'roles': ['read_only'],
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()['username'] == 'synthetic-audited-writer'
+    assert DEGRADED_AUDIT_HEADER not in response.headers
+    rows = stack.repository._connection.execute(
+        "SELECT action, status_code FROM audit_events WHERE action IN "
+        "('business_user_created', 'POST') ORDER BY event_id"
+    ).fetchall()
+    assert [(row['action'], row['status_code']) for row in rows] == [
+        ('business_user_created', 201),
+        ('POST', 201),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_business_app_completed_write_keeps_response_when_request_audit_fails(
+    audited_business_stack: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stack = audited_business_stack
+    _fail_only_request_audit(stack.repository, monkeypatch)
+    response = await stack.client.post(
+        '/api/v1/users',
+        headers=stack.headers,
+        json={
+            'username': 'synthetic-degraded-writer',
+            'password': 'a-strong-degraded-writer-password',
+            'roles': ['read_only'],
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()['username'] == 'synthetic-degraded-writer'
+    assert response.headers[DEGRADED_AUDIT_HEADER] == 'degraded'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    assert AUDIT_FAILURE_MARKER not in response.text
+    assert AUDIT_FAILURE_MARKER not in caplog.text
+    assert AUDIT_ADMIN_USERNAME not in caplog.text
+    assert 'business request audit could not be persisted' in caplog.text
+    # The committed write and its transactional domain audit survive.
+    assert any(user['username'] == 'synthetic-degraded-writer' for user in stack.users.list_users())
+    rows = stack.repository._connection.execute(
+        "SELECT action FROM audit_events WHERE action IN ('business_user_created', 'POST') "
+        'ORDER BY event_id'
+    ).fetchall()
+    assert [row['action'] for row in rows] == ['business_user_created']
+
+
+@pytest.mark.asyncio
+async def test_business_app_failed_write_keeps_status_when_request_audit_fails(
+    audited_business_stack: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = audited_business_stack
+    _fail_only_request_audit(stack.repository, monkeypatch)
+    response = await stack.client.post(
+        '/api/v1/users',
+        headers=stack.headers,
+        json={
+            'username': AUDIT_ADMIN_USERNAME,
+            'password': 'a-strong-duplicate-user-password',
+            'roles': ['read_only'],
+        },
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'username already exists'}
+    assert response.headers[DEGRADED_AUDIT_HEADER] == 'degraded'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
 
 
 @pytest.mark.asyncio
