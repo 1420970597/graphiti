@@ -92,11 +92,10 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 
 业务后端镜像由 `business-api` 和 `business-worker` 共用，两者以固定的非 root 身份 `10001:10001`（`app` 用户和组）运行；`web` 使用 nginx-unprivileged 镜像内置的非 root 用户（uid 101）。固定值在 `server/Dockerfile.business` 中以 `groupadd --gid` 和 `useradd --uid` 显式声明，Compose 不覆盖 `user:`，因此 API 与 worker 不会使用不同身份。不要改回 `useradd --system` 动态分配：系统 UID 取决于基础镜像和已安装的软件包，重建镜像后可能变化，导致持久卷中的 SQLite 数据库、WAL 文件和文档突然不可写。此前动态分配构建的镜像实例实测为 `999:999`（2026-12-15 构建的 `graphiti-business-api:local` 及其运行容器）。
 
-Docker 只在**新建且为空**的命名卷上，把镜像内 `/data` 的内容和属主复制到卷；已有卷、预先创建的卷、备份恢复内容以及用户指定的 bind mount 都不会被自动修正。属主不匹配时 API/worker 无法打开 SQLite 或写入文档，健康检查/就绪检查失败并反复重启。升级、恢复或改用 bind mount 前应先检查；确需修复时只在容器停止后显式执行一次：
+首次挂载空命名卷时，Docker 默认用镜像内的 `/data` 初始化该卷。已有数据的卷、恢复的备份和 bind mount 需要检查属主。属主不匹配时，API/worker 可能无法打开 SQLite 或写入文档。下面的升级步骤适用于已有 API 和 worker 容器且两者使用同一个命名卷的部署。先定位实际挂载的卷，确认有可用的备份，再离线修复属主。
 
 ```sh
 set -eu
-volume=graphiti-business_business_data   # <compose project>_business_data
 image=graphiti-business-backend:local
 compose() {
   docker compose -p graphiti-business \
@@ -104,31 +103,45 @@ compose() {
     -f docker-compose.business.yml "$@"
 }
 
-# 1. 停止两个写者（web 不写 /data）。绝不能在写入过程中改属主。
+# 1. 核对两个服务的 /data 指向同一命名卷，并准备新镜像。
+mount_name='{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}'
+volume="$(docker container inspect --format "$mount_name" "$(compose ps --all --quiet business-api)")"
+worker_volume="$(docker container inspect --format "$mount_name" "$(compose ps --all --quiet business-worker)")"
+test -n "$volume" && test "$volume" = "$worker_volume" || exit 1
+compose build business-api business-worker
+
+# 2. 停止两个写者（web 不写 /data）。绝不能在写入过程中改属主。
 compose stop business-worker business-api
 
-# 2. 先备份；备份目录由部署方选择并保护。
-mkdir -p "$HOME/backups/graphiti-business"
+# 3. 先备份。归档完整写入后才移除 .partial 后缀。
+backup_dir="$HOME/backups/graphiti-business"
+mkdir -p -m 700 "$backup_dir"
 docker run --rm --network none --user 0:0 \
-  -v "$volume":/data:ro \
-  -v "$HOME/backups/graphiti-business":/backup \
+  --mount "type=volume,src=$volume,dst=/data,readonly,volume-nocopy" \
+  --mount "type=bind,src=$backup_dir,dst=/backup" \
   --entrypoint sh "$image" -ec \
-  'tar -C /data -czf "/backup/business_data-$(date -u +%Y%m%dT%H%M%SZ).tgz" .'
+  'umask 077
+   archive="$(mktemp "/backup/business_data-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.tgz.partial")"
+   tar -C /data -czf "$archive" .
+   tar -tzf "$archive" >/dev/null
+   mv "$archive" "${archive%.partial}"'
 
-# 3. 只读检查属主（root 仅用于读取可能不是全局可读的卷）。
+# 4. 只读检查属主（root 用于读取可能受限的文件）。
 docker run --rm --network none --user 0:0 \
-  -v "$volume":/data:ro --entrypoint sh "$image" -ec '
+  --mount "type=volume,src=$volume,dst=/data,readonly,volume-nocopy" \
+  --entrypoint sh "$image" -ec '
     stat -c "%u:%g %A %n" /data /data/documents 2>/dev/null || true
     [ ! -e /data/business.db ] || stat -c "%u:%g %A %n" /data/business.db
     find /data \( ! -uid 10001 -o ! -gid 10001 \) -printf "%U:%G %p\n" | head -n 20
   '
 
-# 4. 仅在检查发现不一致且备份完成后显式修复；-R 只作用于该卷。
+# 5. 仅在检查发现不一致且备份完成后显式修复；-R 只作用于该卷。
 docker run --rm --network none --user 0:0 \
-  -v "$volume":/data --entrypoint sh "$image" -ec 'chown -R 10001:10001 /data'
+  --mount "type=volume,src=$volume,dst=/data,volume-nocopy" \
+  --entrypoint sh "$image" -ec 'chown -R 10001:10001 /data'
 
-# 5. 重新启动并确认就绪。
-compose up -d
+# 6. 使用新镜像重新创建服务并等待就绪。
+compose up -d --wait
 ```
 
 使用用户指定的 bind mount 时，把宿主目录（例如 `/srv/graphiti-data`）挂到 `/data`，停服后检查并修复该目录：`stat -c '%u:%g %n' /srv/graphiti-data`，必要时 `sudo chown -R 10001:10001 /srv/graphiti-data`。不要对共享目录、家目录或不属于本部署的路径执行递归 chown。备份恢复后同样先检查归档解出的属主（tar 可能保留旧数字 UID 或 root），再在启动前修复。
