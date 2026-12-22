@@ -12,7 +12,7 @@
 docker compose -f docker-compose.dev.yml --profile integration up -d neo4j business-api business-worker web-dev
 ```
 
-开发 Compose 保持原有默认项目名（本仓库目录下为 `graphiti`）；不要与业务部署或根目录参考 Compose 共用项目名和卷。
+开发 Compose 的 `business-api` 通过 `depends_on` 以 `service_healthy` 等待 `neo4j` 后再启动，并设置 `restart: unless-stopped`；因此上述启用 `integration` profile 的冷启动不会在 Neo4j 建库期间先建索引失败。`neo4j` 仍仅在 `integration` profile 中启用，依赖声明使用 `required: false` 以保留未启用该 profile 的 `app-dev`、测试和 `--no-deps` 调用。开发 Compose 保持原有默认项目名（本仓库目录下为 `graphiti`）；不要与业务部署或根目录参考 Compose 共用项目名和卷。
 
 开发页面绑定 `0.0.0.0:5173`，可通过 Docker 主机地址访问 `http://<host-address>:5173/`。首次启动时，在未跟踪的 `.env` 文件或部署环境中配置 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 和高强度 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，不要将真实密码提交到 Git。用户表为空且未配置 bootstrap 凭据时，API 启动失败关闭。首个管理员创建后可从部署环境移除这两个变量，已有用户数据库启动不再依赖它们。开发 API 端口仅映射到宿主机回环地址 `127.0.0.1:8010`。图谱服务使用 Graphiti 的 Neo4j 驱动。
 
