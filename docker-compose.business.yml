@@ -150,6 +150,10 @@ services:
     restart: unless-stopped
     logging: *bounded-logging
     read_only: true
+    volumes:
+      # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
+      # deployment-owned snippet to trust an outer TLS proxy.
+      - ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}:/etc/nginx/snippets/trusted-proxies.conf:ro
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
