@@ -509,19 +509,129 @@ class DatasetSampleRepository:
         return DatasetSample.model_validate_json(row['payload']), row['updated_at']
 
     def list(
-        self, *, task_id: str | None = None, status: DatasetStatus | None = None
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
     ) -> list[DatasetSample]:
+        if sample_ids is not None and not sample_ids:
+            return []
+        if coverage_units is not None and not coverage_units:
+            return []
+        if graph_scopes is not None and not graph_scopes:
+            return []
+        if allowed_graph_scopes is not None and not allowed_graph_scopes:
+            return []
+
         clauses: list[str] = []
-        values: list[str] = []
+        values: list[Any] = []
         if task_id is not None:
             clauses.append('task_id = ?')
             values.append(task_id)
         if status is not None:
             clauses.append('status = ?')
             values.append(status.value)
+        if sample_ids is not None:
+            clauses.append('sample_id IN (SELECT value FROM json_each(?))')
+            values.append(json.dumps(sample_ids))
+
+        json_conditions: list[str] = []
+        json_values: list[Any] = []
+        if require_graph_scope:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+        if graph_scopes is not None:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+            json_conditions.append(
+                "json_extract(payload, '$.metadata.graph_scope') IN "
+                '(SELECT value FROM json_each(?))'
+            )
+            json_values.append(json.dumps(sorted(graph_scopes)))
+        if allowed_graph_scopes is not None:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+            json_conditions.append(
+                "json_extract(payload, '$.metadata.graph_scope') IN "
+                '(SELECT value FROM json_each(?))'
+            )
+            json_values.append(json.dumps(sorted(allowed_graph_scopes)))
+        if require_evidence:
+            json_conditions.append(
+                "json_type(payload, '$.evidence') = 'array' "
+                "AND json_array_length(payload, '$.evidence') > 0"
+            )
+        if scenario_id is not None:
+            json_conditions.append("json_type(payload, '$.scenario_id') = 'text'")
+            json_conditions.append("json_extract(payload, '$.scenario_id') = ?")
+            json_values.append(scenario_id)
+        if scenario_version is not None:
+            json_conditions.append("json_type(payload, '$.scenario_version') = 'text'")
+            json_conditions.append("json_extract(payload, '$.scenario_version') = ?")
+            json_values.append(scenario_version)
+        if coverage_units is not None:
+            json_conditions.append(
+                "json_type(payload, '$.coverage_units') = 'array' AND EXISTS ("
+                "SELECT 1 FROM json_each(payload, '$.coverage_units') AS coverage_unit "
+                'WHERE coverage_unit.value IN (SELECT value FROM json_each(?)))'
+            )
+            json_values.append(json.dumps(sorted(coverage_units)))
+        if filter_document_sources:
+            table_exists = self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
+            ).fetchone()
+            if table_exists is not None:
+                scenario_condition = (
+                    "(json_type(evidence_item.value, '$.kind') = 'text' "
+                    "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field')"
+                )
+                document_exists = (
+                    'EXISTS (SELECT 1 FROM business_documents AS source_document '
+                    "WHERE json_type(evidence_item.value, '$.document_id') = 'text' "
+                    'AND source_document.document_id = '
+                    "json_extract(evidence_item.value, '$.document_id')"
+                )
+                document_values: list[Any] = []
+                if require_document_group_match:
+                    document_exists += (
+                        ' AND source_document.group_id = '
+                        "json_extract(sample_record.payload, '$.metadata.graph_scope')"
+                    )
+                if allowed_corpus_ids is not None:
+                    document_exists += (
+                        ' AND source_document.corpus_id IN (SELECT value FROM json_each(?))'
+                    )
+                    document_values.append(json.dumps(sorted(allowed_corpus_ids)))
+                document_exists += ')'
+                json_conditions.append(
+                    "NOT EXISTS (SELECT 1 FROM json_each(payload, '$.evidence') "
+                    'AS evidence_item WHERE NOT ('
+                    + scenario_condition
+                    + ' OR '
+                    + document_exists
+                    + '))'
+                )
+                json_values.extend(document_values)
+        if json_conditions:
+            clauses.append(
+                'CASE WHEN json_valid(payload) THEN CASE WHEN '
+                + ' AND '.join(f'({condition})' for condition in json_conditions)
+                + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
+            )
+            values.extend(json_values)
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
         rows = self.connection.execute(
-            f'SELECT payload FROM dataset_samples{where} ORDER BY created_at, sample_id', values
+            f'SELECT payload FROM dataset_samples AS sample_record{where} '
+            'ORDER BY created_at, sample_id',
+            values,
         ).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 

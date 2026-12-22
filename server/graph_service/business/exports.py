@@ -293,12 +293,65 @@ class DatasetExportRepository:
                 content = b''
             return manifest, content
 
-    def list(self) -> list[DatasetExportManifest]:
+    def list(
+        self,
+        *,
+        can_access_all_scopes: bool = True,
+        graph_scopes: set[str] | None = None,
+        corpus_ids: set[str] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DatasetExportManifest]:
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
         with self.business_repository._lock:
             self.purge_expired()
-            rows = self.connection.execute(
-                'SELECT payload FROM dataset_exports ORDER BY created_at DESC, export_id DESC'
-            ).fetchall()
+            if not can_access_all_scopes and (not graph_scopes or not corpus_ids):
+                return []
+            clauses: list[str] = []
+            parameters: list[object] = []
+            if not can_access_all_scopes:
+                clauses.append(
+                    """CASE WHEN json_valid(payload) THEN
+                    CASE WHEN json_type(payload, '$.graph_scopes') = 'array'
+                        AND json_array_length(payload, '$.graph_scopes') > 0
+                        AND json_type(payload, '$.corpus_ids') = 'array'
+                        AND json_array_length(payload, '$.corpus_ids') > 0
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM json_each(payload, '$.graph_scopes') AS graph_scope_item
+                            WHERE graph_scope_item.type != 'text'
+                               OR graph_scope_item.value NOT IN (
+                                   SELECT value FROM json_each(?)
+                               )
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM json_each(payload, '$.corpus_ids') AS corpus_item
+                            WHERE corpus_item.type != 'text'
+                               OR corpus_item.value NOT IN (
+                                   SELECT value FROM json_each(?)
+                               )
+                        )
+                    THEN 1 ELSE 0 END
+                    ELSE 0 END = 1"""
+                )
+                parameters.append(json.dumps(sorted(graph_scopes or set())))
+                parameters.append(json.dumps(sorted(corpus_ids or set())))
+            where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+            query = (
+                'SELECT payload FROM dataset_exports'
+                f'{where} ORDER BY created_at DESC, export_id DESC'
+            )
+            if limit is not None:
+                query += ' LIMIT ? OFFSET ?'
+                parameters.extend((limit, offset))
+            elif offset:
+                query += ' LIMIT -1 OFFSET ?'
+                parameters.append(offset)
+            rows = self.connection.execute(query, parameters).fetchall()
             return [DatasetExportManifest.model_validate_json(row['payload']) for row in rows]
 
     def purge_expired(self, *, now: datetime | None = None) -> int:
@@ -309,7 +362,15 @@ class DatasetExportRepository:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
                 rows = self.connection.execute(
-                    'SELECT export_id, payload FROM dataset_exports WHERE archived_at IS NULL'
+                    """SELECT export_id, payload FROM dataset_exports
+                       WHERE archived_at IS NULL
+                         AND CASE WHEN json_valid(payload) THEN
+                             CASE WHEN json_extract(payload, '$.revoked_at') IS NOT NULL
+                                     OR julianday(json_extract(payload, '$.expires_at'))
+                                        <= julianday(?)
+                                  THEN 1 ELSE 0 END
+                         ELSE 0 END = 1""",
+                    (current.isoformat(),),
                 ).fetchall()
                 removed = 0
                 for row in rows:

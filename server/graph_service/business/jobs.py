@@ -506,6 +506,10 @@ class SQLiteJobQueue:
         job_type: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        scope_visibility: bool = False,
+        can_access_all_scopes: bool = True,
+        graph_scopes: set[str] | None = None,
+        corpus_ids: set[str] | None = None,
     ) -> list[Job]:
         """Return recent jobs for service-side recovery and operational views."""
         if not 1 <= limit <= 1000:
@@ -524,6 +528,51 @@ class SQLiteJobQueue:
         if job_type is not None:
             clauses.append('job_type = ?')
             parameters.append(job_type)
+        if scope_visibility:
+            if not can_access_all_scopes and not graph_scopes:
+                return []
+            visibility_clauses = ["json_type(payload, '$.graph_scope') = 'text'"]
+            if not can_access_all_scopes:
+                visibility_clauses.append(
+                    "json_extract(payload, '$.graph_scope') IN (SELECT value FROM json_each(?))"
+                )
+                parameters.append(json.dumps(sorted(graph_scopes or set())))
+                allowed_corpora = json.dumps(sorted(corpus_ids or set()))
+                visibility_clauses.append(
+                    """(
+                    json_type(payload, '$.all_scopes') IS NOT 'true'
+                    AND (
+                        (
+                            json_type(payload, '$.corpus_ids') = 'array'
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(payload, '$.corpus_ids') AS corpus_item
+                                WHERE corpus_item.type != 'text'
+                                   OR corpus_item.value NOT IN (
+                                       SELECT value FROM json_each(?)
+                                   )
+                            )
+                        )
+                        OR (
+                            (
+                                json_type(payload, '$.corpus_ids') IS NULL
+                                OR json_type(payload, '$.corpus_ids') = 'null'
+                            )
+                            AND json_type(payload, '$.corpus_id') = 'text'
+                            AND json_extract(payload, '$.corpus_id') IN (
+                                SELECT value FROM json_each(?)
+                            )
+                        )
+                    )
+                    )"""
+                )
+                parameters.append(allowed_corpora)
+                parameters.append(allowed_corpora)
+            clauses.append(
+                'CASE WHEN json_valid(payload) THEN CASE WHEN '
+                + ' AND '.join(f'({clause})' for clause in visibility_clauses)
+                + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
+            )
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
         parameters.append(limit)
         parameters.append(offset)

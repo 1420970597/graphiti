@@ -5,7 +5,7 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TypedDict, cast, get_args
+from typing import Any, Literal, TypedDict, cast, get_args
 
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
@@ -934,19 +934,182 @@ class DocumentStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def list(self, corpus_id: str | None = None) -> list[StoredDocument]:
+    _DOCUMENT_SUMMARY_SQL = """
+        SELECT
+            document_id,
+            corpus_id,
+            group_id,
+            file_sha256,
+            json_extract(payload, '$.file_name') AS file_name,
+            COALESCE(json_extract(payload, '$.source_format'), 'pdf') AS source_format,
+            COALESCE(json_extract(payload, '$.content_type'), 'application/pdf')
+                AS content_type,
+            json_extract(payload, '$.text_encoding') AS text_encoding,
+            COALESCE(json_extract(payload, '$.title'), '') AS title,
+            COALESCE(json_extract(payload, '$.author'), '') AS author,
+            COALESCE(json_extract(payload, '$.source_url'), '') AS source_url,
+            COALESCE(json_extract(payload, '$.authorization_note'), '')
+                AS authorization_note,
+            COALESCE(json_extract(payload, '$.usage_note'), '') AS usage_note,
+            json_extract(payload, '$.page_count') AS page_count,
+            COALESCE(json_array_length(payload, '$.chunks'), 0) AS chunk_count,
+            COALESCE(json_extract(payload, '$.chunk_min_characters'), 0)
+                AS chunk_min_characters,
+            COALESCE(json_extract(payload, '$.chunk_max_characters'), 4000)
+                AS chunk_max_characters,
+            COALESCE(json_extract(payload, '$.chunk_overlap_characters'), 400)
+                AS chunk_overlap_characters,
+            COALESCE(
+                json_extract(payload, '$.chunking_strategy_version'),
+                'unversioned-legacy'
+            ) AS chunking_strategy_version,
+            COALESCE(json_array_length(payload, '$.source_blocks'), 0)
+                AS source_block_count,
+            COALESCE(json_extract(payload, '$.status'), 'registered') AS parse_status,
+            COALESCE(json_extract(payload, '$.ingest_status'), 'not_started')
+                AS ingest_status,
+            json_extract(payload, '$.ingest_error') AS ingest_error,
+            COALESCE((
+                SELECT json_group_array(page_number)
+                FROM (
+                    SELECT json_extract(page.value, '$.page_number') AS page_number
+                    FROM json_each(payload, '$.pages') AS page
+                    WHERE json_extract(page.value, '$.ocr_status')
+                            IN ('pending', 'failed')
+                       OR json_extract(page.value, '$.image_status')
+                            IN ('unresolved', 'failed')
+                    ORDER BY CAST(page.key AS INTEGER)
+                )
+            ), '[]') AS unresolved_pages,
+            CASE
+                WHEN json_type(payload, '$.integrity_report') = 'object'
+                THEN json_extract(payload, '$.integrity_report')
+                ELSE NULL
+            END AS integrity_report,
+            CASE
+                WHEN json_type(payload, '$.integrity_report') = 'object'
+                THEN NULL
+                ELSE json_extract(payload, '$.pages')
+            END AS fallback_pages
+        FROM business_documents
+    """
+
+    @staticmethod
+    def _document_scope_filter(
+        corpus_id: str | None,
+        *,
+        corpus_ids: set[str] | None,
+        group_ids: set[str] | None,
+    ) -> tuple[str, list[object]] | None:
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if corpus_id:
+            clauses.append('corpus_id = ?')
+            parameters.append(corpus_id)
+        if corpus_ids is not None:
+            if not corpus_ids:
+                return None
+            clauses.append('corpus_id IN (SELECT value FROM json_each(?))')
+            parameters.append(json.dumps(sorted(corpus_ids)))
+        if group_ids is not None:
+            if not group_ids:
+                return None
+            clauses.append('group_id IN (SELECT value FROM json_each(?))')
+            parameters.append(json.dumps(sorted(group_ids)))
+        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+        return where, parameters
+
+    def list(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> list[StoredDocument]:
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
         with self._lock:
-            if corpus_id:
-                rows = self._connection.execute(
-                    'SELECT payload FROM business_documents '
-                    'WHERE corpus_id = ? ORDER BY created_at DESC',
-                    (corpus_id,),
-                ).fetchall()
-            else:
-                rows = self._connection.execute(
-                    'SELECT payload FROM business_documents ORDER BY created_at DESC'
-                ).fetchall()
+            rows = self._connection.execute(
+                f'SELECT payload FROM business_documents{where} '
+                'ORDER BY created_at DESC, document_id DESC',
+                parameters,
+            ).fetchall()
             return [StoredDocument.model_validate_json(row['payload']) for row in rows]
+
+    def list_summaries(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Project list summaries in SQL without hydrating full document payloads."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
+        with self._lock:
+            rows = self._connection.execute(
+                f'{self._DOCUMENT_SUMMARY_SQL}{where} ORDER BY created_at DESC, document_id DESC',
+                parameters,
+            ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            report_payload = row['integrity_report']
+            if report_payload is None:
+                fallback_pages = row['fallback_pages']
+                if fallback_pages is None:
+                    raise ValueError('stored document pages are missing')
+                pages_payload = json.loads(fallback_pages)
+                if not isinstance(pages_payload, list):
+                    raise ValueError('stored document pages are invalid')
+                pages = [PageContent.model_validate(page) for page in pages_payload]
+                report = build_document_integrity_report(
+                    row['page_count'],
+                    pages,
+                    declared_page_count_verified=False,
+                ).model_dump(mode='json')
+            else:
+                report = json.loads(report_payload)
+            unresolved_payload = row['unresolved_pages']
+            unresolved_pages = json.loads(unresolved_payload) if unresolved_payload else []
+            summaries.append(
+                {
+                    'document_id': row['document_id'],
+                    'corpus_id': row['corpus_id'],
+                    'group_id': row['group_id'],
+                    'file_name': row['file_name'],
+                    'source_format': row['source_format'],
+                    'content_type': row['content_type'],
+                    'text_encoding': row['text_encoding'],
+                    'file_sha256': row['file_sha256'],
+                    'title': row['title'],
+                    'author': row['author'],
+                    'source_url': row['source_url'],
+                    'authorization_note': row['authorization_note'],
+                    'usage_note': row['usage_note'],
+                    'page_count': row['page_count'],
+                    'chunk_count': row['chunk_count'],
+                    'chunk_min_characters': row['chunk_min_characters'],
+                    'chunk_max_characters': row['chunk_max_characters'],
+                    'chunk_overlap_characters': row['chunk_overlap_characters'],
+                    'chunking_strategy_version': row['chunking_strategy_version'],
+                    'source_block_count': row['source_block_count'],
+                    'parse_status': row['parse_status'],
+                    'ingest_status': row['ingest_status'],
+                    'ingest_error': row['ingest_error'],
+                    'unresolved_pages': unresolved_pages,
+                    'integrity_report': report,
+                }
+            )
+        return summaries
 
     def set_ingest_status(
         self,
