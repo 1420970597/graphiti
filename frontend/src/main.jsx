@@ -2,7 +2,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
-  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
+  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronLeft, ChevronRight, CircleHelp,
   ClipboardCheck, Eye, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
   Upload, X,
@@ -796,6 +796,24 @@ export function DocumentListRow({
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
     </TableCell>
   </TableRow>
+}
+
+export function WorkspaceIdentityMark() {
+  return <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div></div>
+}
+
+export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
+  const label = tokenPresent ? '退出登录' : '登录'
+  return <Button
+    type="button"
+    className="topbar-session-action"
+    variant="tertiary"
+    size="small"
+    aria-label={label}
+    title={label}
+    iconLeft={tokenPresent ? <LogOut size={15} aria-hidden="true" /> : <KeyRound size={15} aria-hidden="true" />}
+    onClick={tokenPresent ? onLogout : onLogin}
+  >{label}</Button>
 }
 
 function App() {
@@ -4036,13 +4054,13 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
-        <div className="workspace-mark"><span>研</span><div><strong>业务工作区</strong><small>Graphiti Studio</small></div><ChevronDown size={14} /></div>
+        <WorkspaceIdentityMark />
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{identity?.subject?.slice(0, 1) || '访'}</span><div><strong>{identity?.subject ?? '未连接'}</strong><small>{identity?.roles?.join(' · ') ?? '未登录'}</small></div></div></div>
       </aside>
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><IconButton icon={tokenPresent ? <LogOut size={17} /> : <KeyRound size={17} />} aria-label={tokenPresent ? '退出登录' : '登录'} title={tokenPresent ? '退出登录' : '登录'} variant="tertiary" onClick={() => tokenPresent ? logout() : setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
+        <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
             <WorkspacePageContent renderPage={renderCurrentPage} />
