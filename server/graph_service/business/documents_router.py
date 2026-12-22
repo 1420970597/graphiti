@@ -16,6 +16,7 @@ from typing import Annotated, Any, BinaryIO, Literal, TypeVar
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+import anyio
 from business_core.document_formats import (
     DocumentParseError,
     parse_text_document_file,
@@ -174,13 +175,20 @@ async def _await_owned_work(work: Coroutine[Any, Any, _WorkResult]) -> _WorkResu
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                continue
-        with suppress(Exception, asyncio.CancelledError):
-            worker.result()
+        # Starlette middleware runs requests inside AnyIO cancel scopes, which keep
+        # re-delivering cancellation at every await until their scope exits. Shield the
+        # drain with AnyIO's cancel scope so waiting for the owned worker does not spin,
+        # and suppress late worker failures so request cancellation remains authoritative.
+        with anyio.CancelScope(shield=True):
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            with suppress(Exception, asyncio.CancelledError):
+                worker.result()
         raise
 
 

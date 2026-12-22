@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event, Lock
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import anyio
 import pytest
 import pytest_asyncio
 from business_core.document_formats import DocumentParseError
@@ -468,6 +469,195 @@ async def test_document_registration_cancellation_waits_for_blocked_write_before
     assert document_store.read_original(second.document_id) == second_content
     assert len(document_store.list()) == 1
     assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_document_registration_cancellation_holds_capacity_until_late_parser_failure(
+    document_store, monkeypatch
+):
+    active = 0
+    maximum_active = 0
+    parse_calls = 0
+    state_lock = Lock()
+    started = Event()
+    release = Event()
+    parser_finished = Event()
+
+    class FailingBlockingParser:
+        def parse_file(self, _path, *, document_id):
+            nonlocal active, maximum_active, parse_calls
+            with state_lock:
+                parse_calls += 1
+                call_number = parse_calls
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                if call_number == 1:
+                    started.set()
+                    assert release.wait(timeout=5)
+                    raise ValueError('synthetic late parser failure')
+                return [
+                    PageContent(
+                        document_id=document_id,
+                        page_number=1,
+                        text='Synthetic parsed page.',
+                    )
+                ]
+            finally:
+                with state_lock:
+                    active -= 1
+                if call_number == 1:
+                    parser_finished.set()
+
+        def declared_page_count_file(self, _path):
+            return 1
+
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', FailingBlockingParser)
+    monkeypatch.setattr(documents_router_module, 'MAX_CONCURRENT_DOCUMENT_REGISTRATIONS', 1)
+    first_content = b'%PDF-1.4 first cancelled registration'
+    second_content = b'%PDF-1.4 second completed registration'
+    first_upload = _RecordingUploadFile(
+        file=BytesIO(first_content), filename='first.pdf', size=None
+    )
+    second_upload = _RecordingUploadFile(
+        file=BytesIO(second_content), filename='second.pdf', size=None
+    )
+
+    async def upload(upload_file: UploadFile):
+        return await register_document(
+            upload_file,
+            corpus_id='public-books',
+            group_id='public-books-graph',
+            repository=document_store,
+            principal=_principal(),
+        )
+
+    first_task = asyncio.create_task(upload(first_upload))
+    second_task = asyncio.create_task(upload(second_upload))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        staging_paths = list(document_store.storage_path.glob('.document-upload-*'))
+        assert len(staging_paths) == 1
+        assert second_upload.requested_sizes == []
+        first_task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not first_task.done()
+        assert not parser_finished.is_set()
+        assert staging_paths[0].exists()
+        assert second_upload.requested_sizes == []
+        with state_lock:
+            assert active == 1
+            assert maximum_active == 1
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first_task, timeout=2)
+    second = await asyncio.wait_for(second_task, timeout=2)
+
+    assert parser_finished.is_set()
+    assert second.file_name == 'second.pdf'
+    assert second_upload.requested_sizes
+    assert maximum_active == 1
+    assert document_store.read_original(second.document_id) == second_content
+    assert len(document_store.list()) == 1
+    assert not list(document_store.storage_path.glob('.document-upload-*'))
+
+
+@pytest.mark.asyncio
+async def test_await_owned_work_keeps_cancellation_authoritative_when_worker_fails():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def failing_work():
+        started.set()
+        try:
+            await release.wait()
+            raise ValueError('synthetic late worker failure')
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(documents_router_module._await_owned_work(failing_work()))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.sleep(0)
+        task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done()
+        assert not finished.is_set()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_await_owned_work_preserves_uncancelled_worker_exception():
+    async def failing_work():
+        raise ValueError('synthetic worker failure')
+
+    with pytest.raises(ValueError, match='synthetic worker failure'):
+        await documents_router_module._await_owned_work(failing_work())
+
+
+@pytest.mark.asyncio
+async def test_await_owned_work_anyio_cancel_scope_drain_does_not_spin(monkeypatch):
+    worker_started = asyncio.Event()
+    release = asyncio.Event()
+    worker_finished = asyncio.Event()
+    outcomes: dict[str, object] = {}
+    cancel_scope: anyio.CancelScope | None = None
+    real_shield = asyncio.shield
+    shield_calls = 0
+
+    async def work():
+        worker_started.set()
+        try:
+            await release.wait()
+            return 'synthetic completed work'
+        finally:
+            worker_finished.set()
+
+    def counting_shield(awaitable, *args, **kwargs):
+        nonlocal shield_calls
+        shield_calls += 1
+        return real_shield(awaitable, *args, **kwargs)
+
+    monkeypatch.setattr(documents_router_module.asyncio, 'shield', counting_shield)
+
+    async def runner():
+        nonlocal cancel_scope
+        with anyio.CancelScope() as scope:
+            cancel_scope = scope
+            try:
+                outcomes['result'] = await documents_router_module._await_owned_work(work())
+            except BaseException as error:
+                outcomes['cancelled'] = error
+                raise
+
+    runner_task = asyncio.create_task(runner())
+    try:
+        await asyncio.wait_for(worker_started.wait(), timeout=2)
+        assert cancel_scope is not None
+        cancel_scope.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not runner_task.done()
+        assert not worker_finished.is_set()
+        assert shield_calls == 2
+    finally:
+        release.set()
+    await asyncio.wait_for(runner_task, timeout=2)
+
+    assert worker_finished.is_set()
+    assert 'result' not in outcomes
+    assert isinstance(outcomes.get('cancelled'), asyncio.CancelledError)
+    assert shield_calls == 2
 
 
 @pytest.mark.asyncio
