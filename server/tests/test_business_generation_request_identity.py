@@ -14,6 +14,8 @@ from fastapi import HTTPException
 from graph_service.business import worker as worker_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.generation import (
+    GENERATION_REQUEST_MISMATCH_ERROR,
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     CoverageResult,
     DatasetSampleRepository,
     GenerationModelParameters,
@@ -173,6 +175,25 @@ def _generation_result(task, samples: list[DatasetSample], request: GenerationRe
         stop_reason='question_budget_exhausted',
         coverage_note='Original generation coverage report.',
     ).model_dump(mode='json')
+
+
+def _legacy_unavailable_result(
+    task, samples: list[DatasetSample], request: GenerationRequest
+) -> dict[str, Any]:
+    return {
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id for sample in samples],
+        'status': TaskStatus.REVIEW.value,
+        'question_count': len(samples),
+        'retrieved_evidence_count': None,
+        'duplicate_question_count': None,
+        'unsupported_question_count': None,
+        'coverage_goals': request.coverage_goals,
+        'coverage': None,
+        'uncovered_goals': None,
+        'stop_reason': 'original_result_unavailable',
+        'coverage_note': 'Legacy synthesized result.',
+    }
 
 
 def _legacy_identity_payload(
@@ -681,6 +702,197 @@ def test_concurrent_same_and_different_requests_keep_consistent_enqueue_state(tm
         jobs = queue.list_jobs(job_type='dataset_generation')
         assert len(jobs) == len(before_jobs) + 1
         assert accepted_results[0][1] in {str(job.job_id) for job in jobs}
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_same_request_without_result_anchor_before_enqueue(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+        sample = _sample(task, snapshot, 'orphan-sample')
+        DatasetSampleRepository(repository).create_many([sample])
+        before_sample = sample.model_dump(mode='json')
+        old_job = queue.enqueue('dataset_generation', _legacy_identity_payload(task, request))
+        claimed = queue.claim_next('old-worker', lease_seconds=60)
+        assert claimed is not None
+        assert claimed.job_id == old_job.job_id
+        assert claimed.lease_token is not None
+        queue.complete(claimed.job_id, claimed.lease_token, result=None)
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            old_job.job_id
+        ]
+        assert _require_sample_payload(repository, sample.sample_id) == before_sample
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.REVIEW
+        assert stored_task.progress == 90
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_legacy_unavailable_result_anchor_before_enqueue(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+        sample = _sample(task, snapshot, 'legacy-sample')
+        DatasetSampleRepository(repository).create_many([sample])
+        before_sample = sample.model_dump(mode='json')
+        old_job = queue.enqueue('dataset_generation', _legacy_identity_payload(task, request))
+        claimed = queue.claim_next('old-worker', lease_seconds=60)
+        assert claimed is not None
+        assert claimed.job_id == old_job.job_id
+        assert claimed.lease_token is not None
+        queue.complete(
+            claimed.job_id,
+            claimed.lease_token,
+            result=_legacy_unavailable_result(task, [sample], request),
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            old_job.job_id
+        ]
+        assert _require_sample_payload(repository, sample.sample_id) == before_sample
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.REVIEW
+        assert stored_task.progress == 90
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_enqueues_no_sample_request_without_mutating_task_or_samples(tmp_path):
+    queue, repository, _snapshot, task, request = _setup(tmp_path)
+    try:
+        response = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='fresh-key',
+        )
+        replay = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='fresh-key',
+        )
+
+        assert response.status == JobStatus.QUEUED.value
+        assert replay.job_id == response.job_id
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            response.job_id
+        ]
+        assert DatasetSampleRepository(repository).list(task_id=str(task.task_id)) == []
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.QUEUED
+        assert stored_task.progress == 0
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_replays_historical_job_request_without_mutation(tmp_path):
+    queue, repository, _snapshot, task, request = _setup(tmp_path)
+    try:
+        legacy_job = queue.enqueue(
+            'dataset_generation',
+            _legacy_identity_payload(task, request),
+            idempotency_key='historical-key',
+        )
+
+        response = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='historical-key',
+        )
+
+        assert response.job_id == legacy_job.job_id
+        assert response.status == JobStatus.QUEUED.value
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            legacy_job.job_id
+        ]
+        assert DatasetSampleRepository(repository).list(task_id=str(task.task_id)) == []
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.QUEUED
+        assert stored_task.progress == 0
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_different_request_against_atomic_result_anchor(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        accepted, samples, _ = await _create_accepted_samples(
+            queue, repository, snapshot, task, request, idempotency_key='anchor-key'
+        )
+        before_sample = _require_sample_payload(repository, samples[0].sample_id)
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request.model_copy(update={'question_count': 2}),
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_MISMATCH_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            accepted.job_id
+        ]
+        assert _require_sample_payload(repository, samples[0].sample_id) == before_sample
+        stored_task = repository.get_task(task.task_id)
+        assert stored_task is not None
+        assert stored_task.status is TaskStatus.REVIEW
+        assert stored_task.progress == 90
     finally:
         queue.close()
         repository.close()

@@ -1118,8 +1118,6 @@ async def generate_task_samples(
     }
 
     def validate_request_state(request_hash: str) -> None:
-        if getattr(business_repository, '_connection', None) is None:
-            return
         validate_generation_enqueue_request(
             business_repository=business_repository,
             sample_repository=DatasetSampleRepository(business_repository),

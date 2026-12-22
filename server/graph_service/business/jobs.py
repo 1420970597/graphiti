@@ -234,6 +234,10 @@ class SQLiteJobQueue:
                     'ON business_jobs(resource_key) WHERE resource_key IS NOT NULL '
                     "AND status IN ('queued', 'running', 'retry_wait')"
                 )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_jobs_resource '
+                    'ON business_jobs(resource_key, created_at, job_id)'
+                )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
@@ -507,17 +511,17 @@ class SQLiteJobQueue:
         return self._job_from_row(row)
 
     def list_generation_jobs(self, task_id: str) -> list[Job]:
-        """Return generation jobs for one task in enqueue order, skipping malformed rows."""
+        """Return generation jobs for one task via its resource key in enqueue order."""
         if not isinstance(task_id, str) or not task_id:
             return []
         with self._lock:
             rows = self._connection.execute(
-                'SELECT * FROM business_jobs WHERE job_type = ? AND '
+                'SELECT * FROM business_jobs WHERE job_type = ? AND resource_key = ? AND '
                 'CASE WHEN json_valid(payload) THEN CASE WHEN '
                 "json_type(payload, '$.task_id') = 'text' THEN "
                 "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END "
                 'ORDER BY created_at, job_id',
-                ('dataset_generation', task_id),
+                ('dataset_generation', f'dataset-generation:{task_id}', task_id),
             ).fetchall()
         jobs: list[Job] = []
         for row in rows:

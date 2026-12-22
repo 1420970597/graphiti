@@ -12,6 +12,8 @@ from business_core.documents import EvidenceRef
 
 from graph_service.business import worker as worker_module
 from graph_service.business.generation import (
+    GENERATION_REQUEST_MISMATCH_ERROR,
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     CoverageResult,
     DatasetSampleRepository,
     GenerationRequest,
@@ -100,6 +102,7 @@ def _initialize_database(
             'graph_scope': 'test-graph',
             'corpus_ids': ['books'],
             'all_scopes': False,
+            'generation_parameters': {'temperature': 0.2},
             'model_id': 'test-model',
             'base_url': 'https://llm.example/v1',
             'actor': 'test-preparer',
@@ -440,9 +443,7 @@ async def test_worker_recovers_original_generation_result_after_interruption(tmp
 
 
 @pytest.mark.asyncio
-async def test_worker_reports_unavailable_coverage_for_legacy_samples_without_result(
-    tmp_path, monkeypatch
-):
+async def test_worker_rejects_reclaimed_legacy_samples_without_atomic_result(tmp_path, monkeypatch):
     queue, repository, snapshot, task, request, job = _initialize_database(
         tmp_path, coverage_goals=['goal-a', 'goal-b'], question_count=2
     )
@@ -459,9 +460,15 @@ async def test_worker_reports_unavailable_coverage_for_legacy_samples_without_re
     reopened_repository = BusinessRepository(database)
     try:
         _expire_lease(reopened_queue, claimed.job_id)
-        monkeypatch.setattr(
-            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
-        )
+
+        def unexpected_graphiti(*_args, **_kwargs):
+            raise AssertionError('missing result proof must be rejected before graph client')
+
+        def unexpected_generator(**_kwargs):
+            raise AssertionError('missing result proof must be rejected before model generator')
+
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
         worker = BusinessJobWorker(
             queue=reopened_queue,
             business_repository=reopened_repository,
@@ -472,28 +479,305 @@ async def test_worker_reports_unavailable_coverage_for_legacy_samples_without_re
 
         assert await worker.run_once() is True
 
-        completed = reopened_queue.get(claimed.job_id)
-        assert completed.status is JobStatus.SUCCEEDED
-        result = completed.result
-        assert result is not None
-        assert result['task_id'] == str(task.task_id)
-        assert result['sample_ids'] == ['legacy-sample']
-        assert result['question_count'] == 1
-        assert result['status'] == TaskStatus.REVIEW.value
-        for field in (
-            'retrieved_evidence_count',
-            'duplicate_question_count',
-            'unsupported_question_count',
-            'coverage',
-            'uncovered_goals',
-        ):
-            assert result[field] is None
-        assert result['stop_reason'] == 'original_result_unavailable'
-        assert 'unavailable' in result['stop_reason']
-        assert 'unavailable' in result['coverage_note']
-        recovered_task = reopened_repository.get_task(task.task_id)
-        assert recovered_task is not None
-        assert recovered_task.status is TaskStatus.REVIEW
+        failed = reopened_queue.get(claimed.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 2
+        assert failed.error == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert failed.result is None
+        assert failed.domain_reconciled is True
+        preserved_task = reopened_repository.get_task(task.task_id)
+        assert preserved_task is not None
+        assert preserved_task.status is TaskStatus.ANSWER_GENERATION
+        assert preserved_task.progress == 65
+        restored = DatasetSampleRepository(reopened_repository).list(task_id=str(task.task_id))
+        assert [sample.sample_id for sample in restored] == ['legacy-sample']
+
+        with reopened_queue._lock:
+            reopened_queue._connection.execute(
+                'UPDATE business_jobs SET domain_reconciled = 0 WHERE job_id = ?',
+                (str(claimed.job_id),),
+            )
+            reopened_queue._connection.commit()
+        restarted_worker = BusinessJobWorker(
+            queue=reopened_queue,
+            business_repository=reopened_repository,
+            document_store=cast(Any, None),
+            settings=_worker_settings(),
+            worker_id='restarted-recovery-worker',
+        )
+        assert await restarted_worker.run_once() is False
+        reconciled = reopened_queue.get(claimed.job_id)
+        assert reconciled.domain_reconciled is True
+        preserved_task = reopened_repository.get_task(task.task_id)
+        assert preserved_task is not None
+        assert preserved_task.status is TaskStatus.ANSWER_GENERATION
+        assert preserved_task.progress == 65
+        assert [
+            sample.sample_id
+            for sample in DatasetSampleRepository(reopened_repository).list(
+                task_id=str(task.task_id)
+            )
+        ] == ['legacy-sample']
+    finally:
+        reopened_queue.close()
+        reopened_repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_same_request_without_result_anchor_and_preserves_review_task(
+    tmp_path, monkeypatch
+):
+    queue, repository, snapshot, task, request, job = _initialize_database(
+        tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=3
+    )
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    DatasetSampleRepository(repository).create_many([_sample(task, snapshot, 'orphan-sample')])
+    old_claim = queue.claim_next('old-worker', lease_seconds=60)
+    assert old_claim is not None
+    assert old_claim.lease_token is not None
+    queue.complete(old_claim.job_id, old_claim.lease_token, result=None)
+    current = queue.enqueue('dataset_generation', dict(job.payload), max_attempts=3)
+    before_samples = [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ]
+
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('missing result proof must be rejected before graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('missing result proof must be rejected before model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=_worker_settings(),
+        worker_id='same-request-no-anchor-worker',
+    )
+
+    assert await worker.run_once() is True
+
+    failed = queue.get(current.job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.attempt == 1
+    assert failed.error == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+    assert failed.result is None
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == before_samples
+
+    with queue._lock:
+        queue._connection.execute(
+            'UPDATE business_jobs SET domain_reconciled = 0 WHERE job_id = ?',
+            (str(current.job_id),),
+        )
+        queue._connection.commit()
+    restarted_worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=_worker_settings(),
+        worker_id='same-request-no-anchor-restart-worker',
+    )
+    assert await restarted_worker.run_once() is False
+    assert queue.get(current.job_id).domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == before_samples
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_stored_legacy_unavailable_result_as_ownership_proof(
+    tmp_path, monkeypatch
+):
+    queue, repository, snapshot, task, request, job = _initialize_database(
+        tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=2
+    )
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    samples = [_sample(task, snapshot, 'legacy-sample')]
+    DatasetSampleRepository(repository).create_many(samples)
+    claimed = queue.claim_next('crashed-worker', lease_seconds=60)
+    assert claimed is not None
+    legacy_result = {
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id for sample in samples],
+        'status': TaskStatus.REVIEW.value,
+        'question_count': len(samples),
+        'retrieved_evidence_count': None,
+        'duplicate_question_count': None,
+        'unsupported_question_count': None,
+        'coverage_goals': request.coverage_goals,
+        'coverage': None,
+        'uncovered_goals': None,
+        'stop_reason': 'original_result_unavailable',
+        'coverage_note': 'Legacy synthesized result.',
+    }
+    with queue._lock:
+        queue._connection.execute(
+            'UPDATE business_jobs SET result = ? WHERE job_id = ?',
+            (json.dumps(legacy_result), str(claimed.job_id)),
+        )
+        queue._connection.commit()
+    _expire_lease(queue, claimed.job_id)
+
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('legacy result proof must be rejected before graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('legacy result proof must be rejected before model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=_worker_settings(),
+        worker_id='legacy-result-worker',
+    )
+
+    assert await worker.run_once() is True
+
+    failed = queue.get(claimed.job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.attempt == 2
+    assert failed.error == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.sample_id
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == ['legacy-sample']
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('scenario_id', str(uuid4())),
+        ('scenario_snapshot_version', 2),
+    ],
+)
+async def test_scenario_conflict_preserves_review_task_through_restart_reconciliation(
+    tmp_path, monkeypatch, field, value
+):
+    queue, repository, snapshot, task, request, job = _initialize_database(
+        tmp_path, coverage_goals=['goal-a'], question_count=1, max_attempts=3
+    )
+    claimed = queue.claim_next('crashed-worker', lease_seconds=60)
+    assert claimed is not None
+    assert claimed.lease_token is not None
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    samples = [_sample(task, snapshot, 'sample-a')]
+    original = _generation_result(task, samples, coverage_goals=request.coverage_goals)
+    DatasetSampleRepository(repository).create_many(
+        samples,
+        job_id=str(claimed.job_id),
+        lease_token=claimed.lease_token,
+        result=original,
+    )
+    tampered_payload = dict(claimed.payload)
+    tampered_payload['request'] = {**tampered_payload['request'], field: value}
+    with queue._lock:
+        queue._connection.execute(
+            'UPDATE business_jobs SET payload = ? WHERE job_id = ?',
+            (json.dumps(tampered_payload), str(claimed.job_id)),
+        )
+        queue._connection.commit()
+    _expire_lease(queue, claimed.job_id)
+    settings = _worker_settings()
+    settings.openai_api_key = 'task'
+    settings.neo4j_password = 'generated samples'
+
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('scenario conflict must be rejected before graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('scenario conflict must be rejected before model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=cast(Any, None),
+        settings=settings,
+        worker_id='scenario-conflict-worker',
+    )
+
+    assert await worker.run_once() is True
+
+    failed = queue.get(claimed.job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.attempt == 2
+    assert failed.error == GENERATION_REQUEST_MISMATCH_ERROR
+    assert failed.result == original
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.REVIEW
+    assert preserved_task.progress == 90
+    assert [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == [sample.model_dump(mode='json') for sample in samples]
+
+    with queue._lock:
+        queue._connection.execute(
+            'UPDATE business_jobs SET domain_reconciled = 0 WHERE job_id = ?',
+            (str(claimed.job_id),),
+        )
+        queue._connection.commit()
+    database = queue.database_path
+    queue.close()
+    repository.close()
+
+    reopened_queue = SQLiteJobQueue(database)
+    reopened_repository = BusinessRepository(database)
+    try:
+        restarted_worker = BusinessJobWorker(
+            queue=reopened_queue,
+            business_repository=reopened_repository,
+            document_store=cast(Any, None),
+            settings=settings,
+            worker_id='scenario-conflict-restart-worker',
+        )
+        assert await restarted_worker.run_once() is False
+        reconciled = reopened_queue.get(claimed.job_id)
+        assert reconciled.status is JobStatus.FAILED
+        assert reconciled.error == GENERATION_REQUEST_MISMATCH_ERROR
+        assert reconciled.domain_reconciled is True
+        preserved_task = reopened_repository.get_task(task.task_id)
+        assert preserved_task is not None
+        assert preserved_task.status is TaskStatus.REVIEW
+        assert preserved_task.progress == 90
+        assert [
+            sample.model_dump(mode='json')
+            for sample in DatasetSampleRepository(reopened_repository).list(
+                task_id=str(task.task_id)
+            )
+        ] == [sample.model_dump(mode='json') for sample in samples]
     finally:
         reopened_queue.close()
         reopened_repository.close()
@@ -577,7 +861,8 @@ async def test_worker_recovery_validates_task_matches_job_request(tmp_path, monk
         )
         queue._connection.commit()
     repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
-    DatasetSampleRepository(repository).create_many([_sample(task, snapshot, 'sample-a')])
+    sample = _sample(task, snapshot, 'sample-a')
+    DatasetSampleRepository(repository).create_many([sample])
     monkeypatch.setattr(
         worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: _ClosingGraph()
     )
@@ -593,10 +878,16 @@ async def test_worker_recovery_validates_task_matches_job_request(tmp_path, monk
 
     failed = queue.get(job.job_id)
     assert failed.status is JobStatus.FAILED
-    assert failed.error is not None
-    assert 'does not match the generation request' in failed.error
-    failed_task = repository.get_task(task.task_id)
-    assert failed_task is not None
-    assert failed_task.status is TaskStatus.FAILED
+    assert failed.attempt == 1
+    assert failed.error == GENERATION_REQUEST_MISMATCH_ERROR
+    assert failed.domain_reconciled is True
+    preserved_task = repository.get_task(task.task_id)
+    assert preserved_task is not None
+    assert preserved_task.status is TaskStatus.ANSWER_GENERATION
+    assert preserved_task.progress == 65
+    assert [
+        sample.sample_id
+        for sample in DatasetSampleRepository(repository).list(task_id=str(task.task_id))
+    ] == ['sample-a']
     queue.close()
     repository.close()

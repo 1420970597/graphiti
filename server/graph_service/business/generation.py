@@ -355,6 +355,8 @@ def validate_stored_generation_result(
         raise ValueError('stored generation result task id does not match the job')
     if recovered.status != TaskStatus.REVIEW:
         raise ValueError('stored generation result status must be review')
+    if recovered.stop_reason == LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON:
+        raise ValueError('stored generation result is unavailable')
     if recovered.question_count != len(recovered.sample_ids):
         raise ValueError('stored generation result question_count does not match sample_ids')
     if not sample_ids or sorted(recovered.sample_ids) != sorted(sample_ids):
@@ -373,6 +375,19 @@ GENERATION_REQUEST_UNVERIFIABLE_ERROR = (
 GENERATION_TASK_NOT_READY_ERROR = (
     'task is not in a generation-ready state; create a new task to generate samples'
 )
+LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON = 'original_result_unavailable'
+GENERATION_REQUEST_CONFLICT_ERRORS = frozenset(
+    {
+        GENERATION_REQUEST_MISMATCH_ERROR,
+        GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    }
+)
+
+
+def is_generation_request_conflict_error(message: str | None) -> bool:
+    return message in GENERATION_REQUEST_CONFLICT_ERRORS
+
+
 _GENERATION_REQUEST_PAYLOAD_FIELDS = frozenset(
     {
         'task_id',
@@ -469,21 +484,40 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     return True
 
 
-def _generation_job_sample_ids(job: Job, task_id: str) -> list[str] | None:
+def validate_generation_job_identity(job: Job, *, task_id: str) -> None:
+    if job.payload.get('task_id') != task_id or not _generation_job_identity_verifiable(job):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+
+
+def validate_generation_result_owner(job: Job, *, task_id: str) -> None:
+    if job.payload.get('task_id') != task_id or not _is_full_request_hash(job.request_hash):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+
+
+def _generation_job_result_matches_samples(
+    job: Job, *, task_id: str, sample_ids: list[str]
+) -> bool:
+    if job.payload.get('task_id') != task_id:
+        return False
     result = job.result
-    if not isinstance(result, dict) or result.get('task_id') != task_id:
-        return None
-    sample_ids = result.get('sample_ids')
-    if not isinstance(sample_ids, list) or any(
-        not isinstance(sample_id, str) for sample_id in sample_ids
+    if not isinstance(result, dict):
+        return False
+    if result.get('stop_reason') == LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON:
+        return False
+    if result.get('task_id') != task_id:
+        return False
+    result_sample_ids = result.get('sample_ids')
+    if not isinstance(result_sample_ids, list) or any(
+        not isinstance(sample_id, str) for sample_id in result_sample_ids
     ):
-        return None
-    return sorted(sample_ids)
-
-
-def _linked_generation_jobs(jobs: list[Job], *, task_id: str, sample_ids: list[str]) -> list[Job]:
-    expected_ids = sorted(sample_ids)
-    return [job for job in jobs if _generation_job_sample_ids(job, task_id) == expected_ids]
+        return False
+    if not sample_ids or sorted(result_sample_ids) != sorted(sample_ids):
+        return False
+    try:
+        validate_stored_generation_result(result, task_id=task_id, sample_ids=sample_ids)
+    except ValueError:
+        return False
+    return True
 
 
 def _matching_generation_request_jobs(
@@ -493,15 +527,18 @@ def _matching_generation_request_jobs(
     sample_ids: list[str],
     expected_request_hash: str,
 ) -> list[Job]:
-    linked = _linked_generation_jobs(jobs, task_id=task_id, sample_ids=sample_ids)
-    candidates = linked or jobs
-    if not candidates:
+    anchored = [
+        job
+        for job in jobs
+        if _generation_job_result_matches_samples(job, task_id=task_id, sample_ids=sample_ids)
+    ]
+    if not anchored:
         raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
-    if any(not _generation_job_identity_verifiable(job) for job in candidates):
+    if any(not _generation_job_identity_verifiable(job) for job in anchored):
         raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
-    if any(job.request_hash != expected_request_hash for job in candidates):
+    if any(job.request_hash != expected_request_hash for job in anchored):
         raise GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR)
-    return candidates
+    return anchored
 
 
 def validate_generation_enqueue_request(
@@ -520,8 +557,8 @@ def validate_generation_enqueue_request(
     task = business_repository.get_task(task_uuid)
     if task is None or task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
         raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR)
-    existing = sample_repository.list(task_id=task_id)
-    if not existing:
+    existing_sample_ids = sample_repository.list_sample_ids(task_id=task_id)
+    if not existing_sample_ids:
         if task.status is not TaskStatus.QUEUED:
             raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR)
         return
@@ -531,7 +568,7 @@ def validate_generation_enqueue_request(
     _matching_generation_request_jobs(
         jobs,
         task_id=task_id,
-        sample_ids=[sample.sample_id for sample in existing],
+        sample_ids=existing_sample_ids,
         expected_request_hash=expected_request_hash,
     )
 
@@ -543,27 +580,15 @@ def resolve_existing_generation_request(
     task_id: str,
     sample_ids: list[str],
 ) -> list[Job]:
-    """Return accepted jobs matching the current job's request for existing samples."""
+    """Return jobs whose atomically persisted result owns the current samples."""
+    validate_generation_job_identity(job, task_id=task_id)
     jobs = queue.list_generation_jobs(task_id)
-    linked = _linked_generation_jobs(jobs, task_id=task_id, sample_ids=sample_ids)
-    if linked:
-        if any(not _generation_job_identity_verifiable(candidate) for candidate in linked):
-            raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
-        if any(candidate.request_hash != job.request_hash for candidate in linked):
-            raise GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR)
-        return linked
-    if not jobs:
-        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
-    other_jobs = [candidate for candidate in jobs if candidate.job_id != job.job_id]
-    if other_jobs:
-        if any(not _generation_job_identity_verifiable(candidate) for candidate in other_jobs):
-            raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
-        if any(candidate.request_hash != job.request_hash for candidate in other_jobs):
-            raise GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR)
-        return other_jobs
-    if job.attempt > 1:
-        return [job]
-    raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+    return _matching_generation_request_jobs(
+        jobs,
+        task_id=task_id,
+        sample_ids=sample_ids,
+        expected_request_hash=job.request_hash,
+    )
 
 
 def recover_existing_generation_result(
@@ -754,6 +779,15 @@ class DatasetSampleRepository:
         if row is None:
             return None
         return DatasetSample.model_validate_json(row['payload']), row['updated_at']
+
+    def list_sample_ids(self, *, task_id: str) -> list[str]:
+        if not isinstance(task_id, str) or not task_id:
+            return []
+        rows = self.connection.execute(
+            'SELECT sample_id FROM dataset_samples WHERE task_id = ? ORDER BY sample_id',
+            (task_id,),
+        ).fetchall()
+        return [row['sample_id'] for row in rows]
 
     def list(
         self,
