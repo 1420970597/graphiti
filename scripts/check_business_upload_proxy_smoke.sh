@@ -38,6 +38,7 @@ docker run --rm --network none \
   --tmpfs /var/log/nginx:rw,size=8m,mode=777 \
   --tmpfs /var/cache/nginx:rw,size=8m,mode=777 \
   -v "$repo_root/frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+  -v "$repo_root/frontend/security-headers.conf:/etc/nginx/snippets/security-headers.conf:ro" \
   --entrypoint nginx "$nginx_image" -t
 
 # --- Scaled fixture ------------------------------------------------------
@@ -57,6 +58,7 @@ docker run -d --rm --name "$nginx_name" --network none \
   --tmpfs /var/log/nginx:rw,size=8m,mode=777 \
   --tmpfs /var/cache/nginx:rw,size=8m,mode=777 \
   -v "$work/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+  -v "$repo_root/frontend/security-headers.conf:/etc/nginx/snippets/security-headers.conf:ro" \
   --entrypoint nginx "$nginx_image" -g 'daemon off;' >/dev/null
 
 for _ in $(seq 1 50); do
