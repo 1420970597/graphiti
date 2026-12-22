@@ -93,6 +93,7 @@ import {
   normalizeSupportedExtensions,
 } from './document-formats.js'
 import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
+import { nextCandidateCompletionId } from './scoring-candidates.js'
 import {
   SCENARIO_NAME_MAX_LENGTH,
   SCENARIO_NAME_REQUIRED_ERROR,
@@ -3645,7 +3646,7 @@ function App() {
                 </div></details>
                 <Field label="最低通过分，可选（0–1）"><Input name="minimum_score" type="number" min="0" max="1" step="0.01" defaultValue={selectedSample.rubric?.minimum_score ?? ''} /></Field>
                 {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
-                <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: `candidate-${current.length + 1}`, answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
+                <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: nextCandidateCompletionId(current), answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
                 {scoreError && <Callout variant="danger" title="评分失败" description={scoreError} />}
                 <Button variant="primary" type="submit" disabled={scoreSaving || ['approved', 'rejected'].includes(selectedSample.status)}>{scoreSaving ? '正在评分…' : '确认发送至教师模型评分'}</Button>
               </form>
