@@ -213,6 +213,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .setting-row small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .app-footer { display: flex; justify-content: space-between; gap: 12px; padding: 0 28px 15px; color: #667477; font-size: 11px; }
 .toast-region { position: fixed; z-index: 8; right: 20px; bottom: 20px; width: min(400px, calc(100vw - 32px)); }
+.workspace-toast { display: flex; align-items: flex-start; gap: 8px; }
+.workspace-toast-message { flex: 1; min-width: 0; }
+.workspace-toast-dismiss { flex: 0 0 auto; }
 
 .modal-backdrop { position: fixed; z-index: 10; inset: 0; background: rgba(25, 38, 39, .38); }
 .modal-panel { position: fixed; z-index: 11; top: 50%; left: 50%; width: min(620px, calc(100vw - 28px)); max-height: calc(100vh - 28px); max-height: calc(100dvh - 28px); overflow-y: auto; overscroll-behavior: contain; padding: 18px; transform: translate(-50%, -50%); border: 1px solid var(--line); border-radius: 7px; background: #fff; box-shadow: 0 18px 50px rgba(21, 38, 37, .18); }
@@ -337,8 +340,20 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-empty-state { margin: 12px 14px; }
 .extraction-profile-panel { display: grid; gap: 13px; }
 .extraction-profile-panel .panel-heading { margin: 0; }
+.extraction-profile-summary { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--teal); border-radius: 5px; background: #f8faf9; }
+.extraction-profile-summary-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.extraction-profile-summary-heading h3 { margin: 0; font-size: 12px; font-weight: 650; }
+.extraction-profile-summary-heading span { color: var(--muted); font-size: 11px; }
+.extraction-profile-summary p { margin: 0; color: #4c5a5d; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.extraction-profile-summary .extraction-profile-summary-line { color: var(--ink); font-weight: 600; }
+.extraction-profile-summary .extraction-profile-guidance { color: var(--muted); }
 .extraction-profile-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; padding: 9px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: #586669; font-size: 11px; }
 .extraction-profile-meta code { color: #405053; overflow-wrap: anywhere; }
+.extraction-profile-hash { display: inline-flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px; }
+.extraction-profile-hash code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.extraction-profile-copy-feedback { flex-basis: 100%; color: #2d6b5b; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.extraction-profile-copy-feedback.is-error { color: var(--red); }
+.extraction-profile-advanced > summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 .graph-result-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 13px 15px; border-bottom: 1px solid var(--line); color: #4f5e61; font-size: 12px; }
 .graph-result-summary strong { color: var(--ink); font-size: 14px; }
 .graph-result-summary span { margin-left: auto; color: var(--muted); overflow-wrap: anywhere; }
@@ -546,6 +561,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .overview-recent-documents .ops-table .openui-table-head:first-child,
   .overview-recent-documents .ops-table .openui-table-cell:first-child { position: static; left: auto; z-index: auto; box-shadow: none; }
   .toast-region { position: static; z-index: auto; width: auto; margin: 4px 0 8px; }
+  .toast-region:not(:has(.openui-callout)) { margin: 0; }
   .ops-table { min-width: 680px; }
   .ops-table .openui-table-head:first-child,
   .ops-table .openui-table-cell:first-child { position: sticky; left: 0; }

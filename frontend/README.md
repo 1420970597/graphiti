@@ -1,9 +1,11 @@
 # Graphiti business frontend
 
 This React 19 browser application is the modular business workspace. Operational pages use pinned OpenUI React
-controls (`@openuidev/react-ui@0.20.6`, `@openuidev/react-lang@1.3.0`) in standard React pages, including generation;
-`src/openui-runtime.jsx` keeps a constrained renderer library, but the OpenUI Lang `Renderer` is not mounted or
-required (the API returns no Lang messages). Page layout, role visibility, and accessibility conventions are in the
+controls (`@openuidev/react-ui@0.20.6`) in standard React pages, including generation; the OpenUI Lang `Renderer` is
+not mounted or required (the API returns no Lang messages). `@openuidev/react-lang@1.3.0` and `zod@4.6.7` stay
+pinned as peers of `@openuidev/react-ui` (`zod` also anchors the shared override), while `@openuidev/react-headless`
+and `zustand` are installed only as peer resolutions of `@openuidev/react-ui` from the lockfile. Page layout, role
+visibility, and accessibility conventions are in the
 [UI design guide](../spec/business_ui.md). Upstream framework links
 ([repository](https://github.com/getzep/graphiti), [documentation](https://help.getzep.com/graphiti),
 [paper](https://arxiv.org/abs/2501.13956)) describe Graphiti, not this authenticated application.
@@ -78,6 +80,8 @@ degrades conservatively.
 view. First use, loading, failure, empty results, and repeat searches keep the form and results feedback on the same
 page so a query can be revised and resubmitted without switching tabs; scope changes and session resets still clear
 prior results, and stale responses are ignored.
+
+**Graph extraction profiles.** The 抽取配置 tab defaults to a concise summary of saved entity/relationship counts, custom instructions, current version, pinned/locked state, and when the scope's configuration should be changed; the advanced JSON-array and instruction editor stays collapsed. SHA-256 digests render shortened on screen, while the keyboard-accessible copy control copies the full hash and shows visible success or failure feedback tied to the active scope/version/session, so late clipboard results cannot leak across scopes or versions. Summary, hash, lock state, editable draft, and submission stay bound to the loaded current scope; changing, clearing, loading, or failing a scope hides and clears the previous scope's profile instead of allowing stale copy or save actions, while same-scope refresh keeps its existing update behavior. Administrators keep version-creation controls only on unlocked scopes, read-only and locked scopes remain non-editable, and profile version/pinning behavior is unchanged.
 
 **Graph and mobile controls.** Selecting a relation shows a readable 14px wrapping row below the canvas
 (`source → relation → target`) and highlights its edge without moving the graph or page. The 关联视图缩放 buttons

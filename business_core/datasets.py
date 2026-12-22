@@ -13,12 +13,12 @@ import zlib
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, get_args
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 
 
 class DatasetValidationError(ValueError):
@@ -345,6 +345,8 @@ def _validate_completion_reward(
 SOURCE_LOCATOR_KINDS = frozenset(
     {'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'}
 )
+# The reader accepts exactly the evidence kinds declared by EvidenceRef.kind.
+EVIDENCE_REFERENCE_KINDS = frozenset(get_args(EvidenceRef.model_fields['kind'].annotation))
 GENERATION_STAGE_SETS = (
     frozenset({'question', 'answer'}),
     frozenset({'question', 'think', 'answer'}),
@@ -369,9 +371,29 @@ def _valid_nonblank_string_list(value: Any) -> bool:
     return isinstance(value, tuple | list) and all(_is_nonblank(item) for item in value)
 
 
+def _valid_source_locator_part_fields(locator: Any) -> bool:
+    """Validate optional DOCX part descriptors with the SourceLocator contract."""
+
+    part_path = _locator_value(locator, 'part_path')
+    part_role = _locator_value(locator, 'part_role')
+    if part_path is None and part_role is None:
+        return True
+    if isinstance(locator, Mapping):
+        payload: Any = dict(locator)
+    elif isinstance(locator, BaseModel):
+        payload = locator.model_dump()
+    else:
+        return False
+    try:
+        SourceLocator.model_validate(payload)
+    except ValueError:
+        return False
+    return True
+
+
 def _valid_structural_locator(locator: Any) -> bool:
     kind = _locator_value(locator, 'kind')
-    if kind not in SOURCE_LOCATOR_KINDS:
+    if not isinstance(kind, str) or kind not in SOURCE_LOCATOR_KINDS:
         return False
     for start_field, end_field, minimum in (
         ('block_start', 'block_end', 0),
@@ -400,6 +422,8 @@ def _valid_structural_locator(locator: Any) -> bool:
         return False
     enrichment_model_ids = _locator_value(locator, 'enrichment_model_ids')
     if enrichment_model_ids is not None and not _valid_nonblank_string_list(enrichment_model_ids):
+        return False
+    if not _valid_source_locator_part_fields(locator):
         return False
     return (
         _locator_value(locator, 'block_start') is not None
@@ -444,8 +468,13 @@ def _has_evidence_provenance(
 def _validate_evidence_reference_payload(reference: Any, *, context: str) -> None:
     if not isinstance(reference, Mapping):
         raise DatasetValidationError(f'{context}: evidence reference must be an object')
-    if not _is_nonblank(reference.get('kind')) or not _is_nonblank(reference.get('source_id')):
-        raise DatasetValidationError(f'{context}: evidence reference requires kind and source_id')
+    kind = reference.get('kind')
+    if not _is_nonblank(kind) or kind not in EVIDENCE_REFERENCE_KINDS:
+        raise DatasetValidationError(
+            f'{context}: evidence reference kind must be one of {sorted(EVIDENCE_REFERENCE_KINDS)}'
+        )
+    if not _is_nonblank(reference.get('source_id')):
+        raise DatasetValidationError(f'{context}: evidence reference requires source_id')
     locators: Any = reference.get('source_locators')
     if locators is None:
         locators = []
@@ -509,7 +538,14 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
         )
 
 
-def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+def _validate_evidence_refs(evidence_refs: Any, *, context: str) -> None:
+    if not isinstance(evidence_refs, list) or not evidence_refs:
+        raise DatasetValidationError(f'{context} requires at least one evidence reference')
+    for reference in evidence_refs:
+        _validate_evidence_reference_payload(reference, context=context)
+
+
+def _validate_provenance_fields(payload: Any, *, context: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: provenance must be an object')
     for field in (
@@ -522,7 +558,36 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
     ):
         if not _is_nonblank(payload.get(field)):
             raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
-    stages_json = payload.get('generation_stages_json')
+    return payload
+
+
+def _validate_generation_stages(stages: Any, *, context: str) -> None:
+    if not isinstance(stages, Mapping):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages must encode an object'
+        )
+    if not _valid_generation_stage_names(stages):
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages must include question and answer'
+        )
+    for stage in stages.values():
+        if (
+            not isinstance(stage, Mapping)
+            or not _is_nonblank(stage.get('model_id'))
+            or not _is_nonblank(stage.get('prompt_version'))
+        ):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stages require model_id and prompt_version'
+            )
+        if 'parameters' in stage and not isinstance(stage.get('parameters'), Mapping):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stage parameters must be an object'
+            )
+
+
+def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    stages_json = provenance.get('generation_stages_json')
     if not isinstance(stages_json, str):
         raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
     try:
@@ -543,23 +608,33 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
         raise DatasetValidationError(
             f'{context}: provenance generation_stages_json is not valid JSON'
         ) from exc
-    if not isinstance(stages, dict):
-        raise DatasetValidationError(
-            f'{context}: provenance generation_stages_json must encode an object'
-        )
-    if not _valid_generation_stage_names(stages):
-        raise DatasetValidationError(
-            f'{context}: provenance generation_stages must include question and answer'
-        )
-    for stage in stages.values():
-        if (
-            not isinstance(stage, Mapping)
-            or not _is_nonblank(stage.get('model_id'))
-            or not _is_nonblank(stage.get('prompt_version'))
-        ):
-            raise DatasetValidationError(
-                f'{context}: provenance generation stages require model_id and prompt_version'
-            )
+    _validate_generation_stages(stages, context=context)
+
+
+def _validate_jsonl_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    if 'generation_stages' not in provenance:
+        raise DatasetValidationError(f'{context}: provenance generation_stages is required')
+    _validate_generation_stages(provenance.get('generation_stages'), context=context)
+
+
+def _validate_jsonl_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    context: str,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    _validate_export_status(
+        metadata.get('status'),
+        require_approved=require_approved,
+        context=context,
+    )
+    _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
+    if not isinstance(metadata.get('include_think'), bool):
+        raise DatasetValidationError(f'{context}: metadata.include_think must be a boolean')
+    _validate_evidence_refs(metadata.get('evidence_refs'), context=context)
+    _validate_jsonl_provenance_mapping(metadata.get('provenance'), context=context)
 
 
 def _validate_export_status(value: Any, *, require_approved: bool, context: str) -> DatasetStatus:
@@ -667,20 +742,22 @@ def read_alpaca_jsonl(
     for index, record in enumerate(records, start=1):
         if not required <= record.keys():
             raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'Alpaca record {index} contains unexpected fields')
         if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
+        if not record['instruction'].strip():
+            raise DatasetValidationError(f'Alpaca record {index} instruction must not be empty')
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
         metadata = _require_schema_metadata(
             record, schema_version=SftAlpacaExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'Alpaca record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'Alpaca record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -691,8 +768,13 @@ def read_sharegpt_jsonl(
     """Read and validate ShareGPT single-turn JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='ShareGPT')
+    required = {'conversations', 'metadata'}
     seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
+        if not required <= record.keys():
+            raise DatasetValidationError(f'ShareGPT record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'ShareGPT record {index} contains unexpected fields')
         conversations = record.get('conversations')
         if not isinstance(conversations, list) or len(conversations) not in (2, 3):
             raise DatasetValidationError(
@@ -713,13 +795,11 @@ def read_sharegpt_jsonl(
         metadata = _require_schema_metadata(
             record, schema_version=SftShareGptExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'ShareGPT record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'ShareGPT record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -734,6 +814,8 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         context = f'DPO record {index}'
         if not required <= record.keys():
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
+        if set(record) - required - {'system'}:
+            raise DatasetValidationError(f'DPO record {index} contains unexpected fields')
         text_fields = required - {'metadata'}
         if any(
             not isinstance(record[field], str) or not record[field].strip() for field in text_fields
@@ -741,15 +823,20 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
             raise DatasetValidationError(
                 f'DPO record {index} text fields must be non-empty strings'
             )
+        system = record.get('system')
+        if system is not None and not isinstance(system, str):
+            raise DatasetValidationError(f'{context} system must be a string or null')
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
             record, schema_version=DpoExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'), require_approved=require_approved, context=context
+        _validate_jsonl_metadata(
+            metadata,
+            context=context,
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
-        _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
         chosen_id, rejected_id = _validate_dpo_review_metadata(metadata, context=context)
         rubric_payload = metadata.get('rubric')
         if not isinstance(rubric_payload, Mapping):
@@ -840,11 +927,7 @@ def _validate_grpo_row(
             expected_weights=normalized_weights,
             context=f'{context} completion {completion_id}',
         )
-    evidence_refs = row.get('evidence_refs')
-    if not isinstance(evidence_refs, list) or not evidence_refs:
-        raise DatasetValidationError(f'{context} requires at least one evidence reference')
-    for reference in evidence_refs:
-        _validate_evidence_reference_payload(reference, context=context)
+    _validate_evidence_refs(row.get('evidence_refs'), context=context)
     _validate_provenance_mapping(row.get('provenance'), context=context)
 
 
@@ -1262,7 +1345,11 @@ class SftAlpacaExporter:
         records = _checked_samples(samples, require_approved=require_approved)
         return [
             {
-                'instruction': sample.instruction or '请依据给定证据和场景信息生成规范回答。',
+                'instruction': (
+                    sample.instruction
+                    if sample.instruction.strip()
+                    else '请依据给定证据和场景信息生成规范回答。'
+                ),
                 'input': _join_input(sample),
                 'output': _render_output(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
