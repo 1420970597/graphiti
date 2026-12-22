@@ -1713,7 +1713,6 @@ function App() {
     const scope = graphResults?.graph_scope ?? context.graphScope ?? ''
     const query = graphResults?.query ?? ''
     const preserveRelationId = context.relationUuid || selectedGraphRelationId || ''
-    setToast('实体修订已保存，须重新复核当前关系证据')
     clearGraphSearchState()
     if (!scope || !query) return
     await runGraphSearch({ scope, query, preserveRelationId })
@@ -1795,7 +1794,6 @@ function App() {
       )) return
       applyExtractionProfileResponse(result)
       setExtractionProfileState({ loading: false, error: '' })
-      setToast('抽取配置新版本已创建')
     } catch (error) {
       if (isCurrentExtractionProfileRequest(
         scope,
@@ -1917,7 +1915,6 @@ function App() {
           : relation),
       } : current)
       closeGraphReview()
-      setToast('关系证据复核已保存')
     } catch (error) {
       if (isCurrent()) setGraphReviewError(error.message)
     } finally {
@@ -2056,7 +2053,6 @@ function App() {
       setScenarioSearch('')
       const result = await scenariosApi.list()
       setScenarios(result.items ?? [])
-      setToast('场景模板已保存为草稿')
     } catch (error) {
       setScenarioError(error.message)
     } finally {
@@ -2073,7 +2069,6 @@ function App() {
       await scenariosApi.publish(templateId, version)
       const result = await scenariosApi.list(scenarioSearch.trim())
       setScenarios(result.items ?? [])
-      setToast(`v${version} 已发布`)
     } catch (error) {
       setToast(`发布失败：${error.message}`)
     } finally {
@@ -2090,7 +2085,6 @@ function App() {
       await scenariosApi.submitForReview(templateId, version)
       const result = await scenariosApi.list(scenarioSearch.trim())
       setScenarios(result.items ?? [])
-      setToast(`v${version} 已提交审核`)
     } catch (error) {
       setToast(`提交审核失败：${error.message}`)
     } finally {
@@ -2129,7 +2123,6 @@ function App() {
       )
       setScenarioReviewDialog(null)
       setScenarioReviewNote('')
-      setToast(approved ? '场景审核通过，可由管理员发布' : '场景版本已退回')
       await reloadScenarios()
     } catch (error) {
       setScenarioReviewError(error.message)
@@ -2193,7 +2186,6 @@ function App() {
       await scenariosApi.deactivate(target.templateId, target.version)
       if (sessionEpoch.current !== epoch) return
       setScenarioDeactivateTarget(null)
-      setToast(`v${target.version} 已停用`)
       if (sessionEpoch.current !== epoch) return
       try {
         const result = await scenariosApi.list(scenarioSearch.trim())
@@ -2305,7 +2297,6 @@ function App() {
       setDocumentCorpus(metadata.corpus_id)
       setDocumentCorpusInput(metadata.corpus_id)
       setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
-      setToast(`已登记 ${created.file_name}，生成 ${created.chunk_count} 个文本片段`)
     } catch (error) {
       if (sessionEpoch.current === epoch) setDocumentError(error.message)
     } finally {
@@ -2339,7 +2330,6 @@ function App() {
         trackJob(accepted, { page_numbers: batch })
         lastAccepted = accepted
       }
-      setToast(`已提交 ${orderedPages.length} 页视觉识别任务`)
       return lastAccepted
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
@@ -2373,7 +2363,6 @@ function App() {
       )
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       trackJob(accepted, { document_title: document.title || document.file_name })
-      setToast(allowUnresolved ? '入图任务已排队，仅使用已提取的文本' : '文档图谱入库任务已排队')
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setToast(`图谱入库失败：${error.message}`)
@@ -2537,7 +2526,6 @@ function App() {
       }, makeIdempotencyKey(`generation-${task.task_id}`))
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       trackJob(accepted, { snapshot, graphScope })
-      setToast('生成任务已排队，可在任务状态中查看进度')
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationError(task
@@ -2635,7 +2623,6 @@ function App() {
         setCandidateInputs(result.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
         setPreferenceSelection(createEmptyPreferenceSelection())
         await reloadSamples()
-        setToast('教师评分已保存，评分版本和结果随样本保留')
       }
     } catch (error) {
       if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
@@ -2681,7 +2668,6 @@ function App() {
         setReviewReason('')
         setPreferenceSelection(createEmptyPreferenceSelection())
         await reloadSamples()
-        setToast(status === 'approved' ? '样本已批准' : '样本已拒绝')
       }
     } catch (error) {
       if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
@@ -2847,7 +2833,6 @@ function App() {
       setExportRevokeTarget(null)
       setExportRevokeReason('')
       await reloadExportHistory()
-      setToast('导出记录已撤销')
     } catch (error) {
       if (sessionEpoch.current === epoch) {
         setExportHistoryState({ loading: false, error: error.message, actionId: '' })
@@ -2869,7 +2854,6 @@ function App() {
       setTokenPresent(true)
       setLoginOpen(false)
       setLoginError('')
-      setToast(`已连接业务工作区：${result.subject}`)
     } catch (error) {
       setLoginError(error.message)
     } finally {
@@ -2930,7 +2914,6 @@ function App() {
         })
       }
       setUserDialog(null)
-      setToast(userDialog.user_id ? '用户信息已更新' : '用户已创建')
       reloadUsers()
     } catch (error) {
       setUserError(error.message)
@@ -2947,7 +2930,6 @@ function App() {
     setUserSaving(true)
     try {
       await usersApi.update(user.user_id, { is_active: !user.is_active })
-      setToast(user.is_active ? '用户已停用' : '用户已启用')
       reloadUsers()
     } catch (error) {
       setUsersState({ loading: false, error: error.message })
@@ -3588,13 +3570,10 @@ function App() {
             onLoadPageImage={documentsApi.pageImage}
             canWrite={capabilities.documentWrites}
             canManageExportPolicy={capabilities.exportRevoke}
-            onExportPolicySaved={(policy) => {
+            onExportPolicySaved={() => {
               exportPreviewRequest.current += 1
               setExportPreview(null)
               setExportPreviewState({ loading: false, error: '' })
-              setToast(policy.export_enabled
-                ? '文档导出策略已更新：允许导出'
-                : '文档导出策略已更新：禁止导出并已撤销相关既有导出')
             }}
           />}
         </Modal>}
