@@ -293,7 +293,7 @@ def _persist_enriched_page(
         return updated, persisted, stored_page
 
     connection = repository._connection
-    try:
+    with repository._lock, connection:
         updated, persisted = repository.update_page(
             document_id=document.document_id,
             expected_page=expected_page,
@@ -307,14 +307,8 @@ def _persist_enriched_page(
             connection=connection,
         )
         if not completed:
-            connection.rollback()
             raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
-        connection.commit()
         return updated, persisted, stored_page
-    except BaseException:
-        if connection.in_transaction:
-            connection.rollback()
-        raise
 
 
 def _record_enrichment_failure(
@@ -348,7 +342,7 @@ def _record_enrichment_failure(
         return
 
     connection = repository._connection
-    try:
+    with repository._lock, connection:
         repository.update_page(
             document_id=document.document_id,
             expected_page=expected_page,
@@ -357,12 +351,6 @@ def _record_enrichment_failure(
         )
         if not admission.fail(ticket, connection=connection):
             connection.rollback()
-            return
-        connection.commit()
-    except BaseException:
-        if connection.in_transaction:
-            connection.rollback()
-        raise
 
 
 async def _stage_document_upload(

@@ -177,11 +177,11 @@ def test_failed_retry_attempts_charge_the_actor_window(repository):
     admission = _admission(repository, global_limit=4, actor_limit=4, actor_window_limit=2)
     first = _admit(admission, key='key-1', now=NOW)
     assert isinstance(first, ModelCallTicket)
-    assert admission.fail(first)
+    assert admission.fail(first, now=NOW)
     retried = _admit(admission, key='key-1', now=NOW + timedelta(seconds=1))
     assert isinstance(retried, ModelCallTicket)
     assert retried.admission_id == first.admission_id
-    assert admission.fail(retried)
+    assert admission.fail(retried, now=NOW + timedelta(seconds=1))
 
     # Two actual attempts were made even though they shared one receipt row.
     with pytest.raises(ModelCallBusyError) as rejected:
@@ -334,12 +334,23 @@ def test_expired_running_row_is_reclaimed_after_restart(repository):
     assert _status(repository, stale.admission_id) == 'running'
 
 
-def test_completion_after_expiry_cannot_become_a_replay(repository):
+@pytest.mark.parametrize('in_transaction', [False, True])
+def test_completion_after_unreaped_expiry_cannot_become_a_replay(repository, in_transaction):
     admission = _admission(repository, lease_seconds=10)
     stale = _admit(admission, key='key-1', now=NOW)
     assert isinstance(stale, ModelCallTicket)
-    _admit(admission, actor='bob', now=NOW + timedelta(seconds=20))
-    assert not admission.complete(stale, outcome='x' * 64, now=NOW + timedelta(seconds=21))
+    connection = repository._connection if in_transaction else None
+    if connection is not None:
+        connection.execute('BEGIN IMMEDIATE')
+    try:
+        assert not admission.complete(
+            stale, outcome='x' * 64, now=NOW + timedelta(seconds=10), connection=connection
+        )
+        assert not admission.fail(stale, now=NOW + timedelta(seconds=10), connection=connection)
+    finally:
+        if connection is not None:
+            connection.rollback()
+    assert _status(repository, stale.admission_id) == 'running'
 
     # The key is still bound to its request, but the lost lease left no
     # replayable outcome: the retry runs again under a new lease.

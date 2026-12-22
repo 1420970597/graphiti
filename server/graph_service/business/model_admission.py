@@ -249,12 +249,12 @@ class ModelCallAdmission:
         if idempotency_key is not None:
             _require_bounded_text('idempotency_key', idempotency_key, _MAX_IDENTITY_LENGTH)
 
-        current = _utc(now)
-        now_text = current.isoformat()
-        expires_text = (current + timedelta(seconds=self.lease_seconds)).isoformat()
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                current = _utc(now)
+                now_text = current.isoformat()
+                expires_text = (current + timedelta(seconds=self.lease_seconds)).isoformat()
                 ledger_rows = self._expire_and_trim(current, now_text)
                 existing = None
                 if idempotency_key is not None:
@@ -350,34 +350,7 @@ class ModelCallAdmission:
         """
 
         _require_bounded_text('outcome', outcome, _MAX_OUTCOME_LENGTH)
-        current = _utc(now)
-        now_text = current.isoformat()
-        expires_text = (current + timedelta(seconds=self.receipt_seconds)).isoformat()
-        statement = (
-            'UPDATE business_model_call_admissions '
-            'SET status = ?, outcome = ?, updated_at = ?, expires_at = ? '
-            'WHERE admission_id = ? AND lease_token = ? AND status = ?'
-        )
-        values = (
-            _COMPLETED,
-            outcome,
-            now_text,
-            expires_text,
-            ticket.admission_id,
-            ticket.lease_token,
-            _RUNNING,
-        )
-        if connection is not None:
-            return connection.execute(statement, values).rowcount == 1
-        with self._lock:
-            self._connection.execute('BEGIN IMMEDIATE')
-            try:
-                changed = self._connection.execute(statement, values).rowcount == 1
-                self._connection.commit()
-                return changed
-            except BaseException:
-                self._connection.rollback()
-                raise
+        return self._settle(ticket, outcome=outcome, now=now, connection=connection)
 
     def fail(
         self,
@@ -388,31 +361,47 @@ class ModelCallAdmission:
     ) -> bool:
         """Release a failed or cancelled reservation so the key can be retried."""
 
-        now_text = _utc(now).isoformat()
-        statement = (
-            'UPDATE business_model_call_admissions '
-            'SET status = ?, outcome = NULL, updated_at = ?, expires_at = ? '
-            'WHERE admission_id = ? AND lease_token = ? AND status = ?'
-        )
-        values = (
-            _FAILED,
-            now_text,
-            now_text,
-            ticket.admission_id,
-            ticket.lease_token,
-            _RUNNING,
-        )
+        return self._settle(ticket, outcome=None, now=now, connection=connection)
+
+    def _settle(
+        self,
+        ticket: ModelCallTicket,
+        *,
+        outcome: str | None,
+        now: datetime | None,
+        connection: sqlite3.Connection | None,
+    ) -> bool:
+        def update(database: sqlite3.Connection) -> bool:
+            # Read the clock after obtaining the write lock. A ticket can
+            # expire while waiting for another transaction, before reaping.
+            current = _utc(now)
+            now_text = current.isoformat()
+            status = _FAILED if outcome is None else _COMPLETED
+            expiry = (
+                current if outcome is None else current + timedelta(seconds=self.receipt_seconds)
+            )
+            cursor = database.execute(
+                'UPDATE business_model_call_admissions '
+                'SET status = ?, outcome = ?, updated_at = ?, expires_at = ? '
+                'WHERE admission_id = ? AND lease_token = ? AND status = ? AND expires_at > ?',
+                (
+                    status,
+                    outcome,
+                    now_text,
+                    expiry.isoformat(),
+                    ticket.admission_id,
+                    ticket.lease_token,
+                    _RUNNING,
+                    now_text,
+                ),
+            )
+            return cursor.rowcount == 1
+
         if connection is not None:
-            return connection.execute(statement, values).rowcount == 1
-        with self._lock:
+            return update(connection)
+        with self._lock, self._connection:
             self._connection.execute('BEGIN IMMEDIATE')
-            try:
-                changed = self._connection.execute(statement, values).rowcount == 1
-                self._connection.commit()
-                return changed
-            except BaseException:
-                self._connection.rollback()
-                raise
+            return update(self._connection)
 
     def renew(self, ticket: ModelCallTicket, *, now: datetime | None = None) -> bool:
         """Extend a running lease; returns False once the ticket lost ownership.
@@ -421,34 +410,27 @@ class ModelCallAdmission:
         not a promise that the work finishes: a crashed process cannot renew,
         and the bounded lifetime in ``hold_lease`` stops a leaked call from
         renewing forever. Late settlement is rejected by ``complete``/``fail``
-        because they check the lease token in the same write.
+        because they check the lease token and expiry in the same write.
         """
 
-        current = _utc(now)
-        now_text = current.isoformat()
-        expires_text = (current + timedelta(seconds=self.lease_seconds)).isoformat()
-        statement = (
-            'UPDATE business_model_call_admissions '
-            'SET updated_at = ?, expires_at = ? '
-            'WHERE admission_id = ? AND lease_token = ? AND status = ? AND expires_at > ?'
-        )
-        values = (
-            now_text,
-            expires_text,
-            ticket.admission_id,
-            ticket.lease_token,
-            _RUNNING,
-            now_text,
-        )
-        with self._lock:
+        with self._lock, self._connection:
             self._connection.execute('BEGIN IMMEDIATE')
-            try:
-                changed = self._connection.execute(statement, values).rowcount == 1
-                self._connection.commit()
-                return changed
-            except BaseException:
-                self._connection.rollback()
-                raise
+            current = _utc(now)
+            now_text = current.isoformat()
+            cursor = self._connection.execute(
+                'UPDATE business_model_call_admissions '
+                'SET updated_at = ?, expires_at = ? '
+                'WHERE admission_id = ? AND lease_token = ? AND status = ? AND expires_at > ?',
+                (
+                    now_text,
+                    (current + timedelta(seconds=self.lease_seconds)).isoformat(),
+                    ticket.admission_id,
+                    ticket.lease_token,
+                    _RUNNING,
+                    now_text,
+                ),
+            )
+            return cursor.rowcount == 1
 
     @asynccontextmanager
     async def hold_lease(self, ticket: ModelCallTicket) -> AsyncIterator[None]:

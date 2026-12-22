@@ -1424,8 +1424,8 @@ async def score_sample(
                 },
             }
             database = business_repository._connection
-            database.execute('BEGIN IMMEDIATE')
-            try:
+            with business_repository._lock, database:
+                database.execute('BEGIN IMMEDIATE')
                 correction_errors = _correction_endpoint_errors(
                     updated,
                     business_repository,
@@ -1466,10 +1466,6 @@ async def score_sample(
                         'evidence_sha256': evidence_sha256,
                     },
                 )
-                database.commit()
-            except BaseException:
-                database.rollback()
-                raise
             return persisted
     except DatasetSampleConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
