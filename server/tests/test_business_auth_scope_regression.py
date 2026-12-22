@@ -29,6 +29,7 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -479,7 +480,9 @@ async def test_cross_scope_job_get_events_and_cancel_hide_markers_and_preserve_s
     before_events = await harness.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     assert before_get.status_code == 200, before_get.text
     assert before_get.json()['result'] == {'secret': JOB_RESULT}
-    assert before_get.json()['error'] == JOB_ERROR
+    # The read projection never publishes an unverified stored error.
+    assert before_get.json()['error'] == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert harness.queue.get(job.job_id).error == JOB_ERROR
     assert before_events.status_code == 200
     assert before_events.json()[-1]['detail'] == {'secret': JOB_EVENT}
     job_before = harness.queue.get(job.job_id)

@@ -65,6 +65,39 @@ PHASE_GRAPH_INGESTION = 'graph_ingestion'
 PHASE_GRAPH_VERIFICATION = 'graph_verification'
 
 _SAFE_IDENTIFIER = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$')
+PUBLIC_DIAGNOSTIC_FALLBACK = (
+    'Graphiti ingestion failed; inspect the job events or contact an administrator'
+)
+# The canonical public diagnostic shape. Stored job errors are only published when
+# they match it exactly and every field agrees with the catalog entry for the code.
+_PUBLIC_DIAGNOSTIC_MESSAGE = re.compile(
+    r'Graphiti ingestion failed \[(?P<code>[A-Z][A-Z0-9_]{0,79})\] '
+    r'\(stage=(?P<stage>[a-z][a-z_]{0,39}); retryable=(?P<retryable>yes|no)'
+    r'(?:; document=(?P<document>[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}))?'
+    r'(?:; chunk=(?P<chunk>[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}))?'
+    r'(?:; pages=(?P<page_start>[1-9][0-9]{0,8})-(?P<page_end>[1-9][0-9]{0,8}))?'
+    r'\): [^\n]{0,300} Guidance: [^\n]{0,300}'
+)
+
+
+def _catalog_values(code: str) -> tuple[str, bool, str, str] | None:
+    entry = _DIAGNOSTIC_CATALOG.get(code)
+    if entry is None:
+        return None
+    stage, retryable, _status, summary, guidance = entry
+    return stage, retryable, summary, guidance
+
+
+def _public_page_range(page_start: object, page_end: object) -> tuple[int | None, int | None]:
+    if (
+        isinstance(page_start, int)
+        and not isinstance(page_start, bool)
+        and isinstance(page_end, int)
+        and not isinstance(page_end, bool)
+        and 1 <= page_start <= page_end
+    ):
+        return page_start, page_end
+    return None, None
 
 
 class GraphIngestionStateAmbiguousError(RuntimeError):
@@ -88,33 +121,45 @@ class IngestionDiagnostic(BaseModel):
     page_start: int | None = None
     page_end: int | None = None
 
-    def event_detail(self) -> dict[str, Any]:
+    def event_detail(self) -> dict[str, Any] | None:
+        values = _catalog_values(self.code)
+        if values is None:
+            return None
+        stage, retryable, summary, guidance = values
+        page_start, page_end = _public_page_range(self.page_start, self.page_end)
         return {
             'error_code': self.code,
-            'failure_stage': self.stage,
-            'retryable': self.retryable,
-            'error_summary': self.summary,
-            'guidance': self.guidance,
-            'document_id': self.document_id,
-            'chunk_id': self.chunk_id,
-            'page_start': self.page_start,
-            'page_end': self.page_end,
+            'failure_stage': stage,
+            'retryable': retryable,
+            'error_summary': summary,
+            'guidance': guidance,
+            'document_id': _safe_identifier(self.document_id),
+            'chunk_id': _safe_identifier(self.chunk_id),
+            'page_start': page_start,
+            'page_end': page_end,
         }
 
     def public_message(self) -> str:
+        values = _catalog_values(self.code)
+        if values is None:
+            return PUBLIC_DIAGNOSTIC_FALLBACK
+        stage, retryable, summary, guidance = values
         metadata = [
-            f'stage={self.stage}',
-            f'retryable={"yes" if self.retryable else "no"}',
+            f'stage={stage}',
+            f'retryable={"yes" if retryable else "no"}',
         ]
-        if self.document_id:
-            metadata.append(f'document={self.document_id}')
-        if self.chunk_id:
-            metadata.append(f'chunk={self.chunk_id}')
-        if self.page_start is not None and self.page_end is not None:
-            metadata.append(f'pages={self.page_start}-{self.page_end}')
+        document_id = _safe_identifier(self.document_id)
+        if document_id:
+            metadata.append(f'document={document_id}')
+        chunk_id = _safe_identifier(self.chunk_id)
+        if chunk_id:
+            metadata.append(f'chunk={chunk_id}')
+        page_start, page_end = _public_page_range(self.page_start, self.page_end)
+        if page_start is not None and page_end is not None:
+            metadata.append(f'pages={page_start}-{page_end}')
         message = (
             f'Graphiti ingestion failed [{self.code}] ({"; ".join(metadata)}): '
-            f'{self.summary} Guidance: {self.guidance}'
+            f'{summary} Guidance: {guidance}'
         )
         return message[:1000]
 
@@ -518,3 +563,48 @@ def _safe_identifier(value: object) -> str | None:
 
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def public_diagnostic_message(message: str) -> str | None:
+    """Rebuild a stored diagnostic message from the catalog, or reject it.
+
+    The stored string is only used to recover the code and bounded metadata.
+    Summary, guidance, stage and retryability always come from the catalog, so
+    an edited or injected message can never publish its own text.
+    """
+    if not isinstance(message, str) or len(message) > 1000:
+        return None
+    match = _PUBLIC_DIAGNOSTIC_MESSAGE.fullmatch(message)
+    if match is None:
+        return None
+    code = match.group('code')
+    values = _catalog_values(code)
+    if values is None:
+        return None
+    stage, retryable, summary, guidance = values
+    if match.group('stage') != stage:
+        return None
+    if (match.group('retryable') == 'yes') is not retryable:
+        return None
+    document_id = _safe_identifier(match.group('document'))
+    if match.group('document') is not None and document_id is None:
+        return None
+    chunk_id = _safe_identifier(match.group('chunk'))
+    if match.group('chunk') is not None and chunk_id is None:
+        return None
+    page_start = int(match.group('page_start')) if match.group('page_start') else None
+    page_end = int(match.group('page_end')) if match.group('page_end') else None
+    if page_start is not None and (page_end is None or page_end < page_start):
+        return None
+    diagnostic = IngestionDiagnostic(
+        code=code,
+        stage=stage,
+        retryable=retryable,
+        summary=summary,
+        guidance=guidance,
+        document_id=document_id,
+        chunk_id=chunk_id,
+        page_start=page_start,
+        page_end=page_end,
+    )
+    return diagnostic.public_message()

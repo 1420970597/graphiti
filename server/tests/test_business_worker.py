@@ -38,6 +38,7 @@ from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
 )
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -255,7 +256,7 @@ async def test_generation_progress_extends_worker_idle_deadline(tmp_path, monkey
     monkeypatch.setitem(
         worker_module.JOB_TIME_LIMITS,
         'dataset_generation',
-        worker_module.JobTimeLimit(total_seconds=2.0, idle_seconds=0.05),
+        worker_module.JobTimeLimit(total_seconds=2.0, idle_seconds=0.1),
     )
     monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: graph)
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: object())
@@ -1027,7 +1028,7 @@ def _mapping_worker(tmp_path):
 
 
 async def _fail_dispatched_job(worker, queue, error, *, job_type='page_enrichment'):
-    async def fail(_job, _cancelled):
+    async def fail(_job, _cancelled, _watch):
         raise error
 
     worker._dispatch = fail  # type: ignore[method-assign]
@@ -1066,7 +1067,8 @@ async def _fail_dispatched_job(worker, queue, error, *, job_type='page_enrichmen
         ),
         (
             HTTPException(status_code=429, detail='synthetic-marker'),
-            'The model provider rate-limited the request; the task retries automatically',
+            'The model provider rate-limited the request; wait for the retry delay '
+            'or check the provider quota',
         ),
         (
             HTTPException(status_code=401, detail='synthetic-marker'),
@@ -1102,6 +1104,49 @@ async def test_worker_maps_untrusted_job_errors_to_fixed_public_messages(
         assert 'synthetic-marker' not in caplog.text
         assert 'error_type=' in caplog.text
         assert f'error_type={type(error).__name__}' in caplog.text
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('stored_error', 'expected_error'),
+    [
+        (
+            'synthetic-marker at /private/synthetic/model.bin',
+            JOB_PUBLIC_UNVERIFIED_ERROR,
+        ),
+        (
+            'job timed out after exceeding its total time limit',
+            'job timed out after exceeding its total time limit',
+        ),
+        (
+            'Job authorization is no longer valid; submit a new request',
+            'Job authorization is no longer valid; submit a new request',
+        ),
+    ],
+)
+async def test_task_failure_reconciliation_projects_stored_error(
+    tmp_path, monkeypatch, stored_error, expected_error
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
+    try:
+        claimed = queue.claim_next('crashed-worker')
+        assert claimed is not None and claimed.lease_token is not None
+        queue.fail(claimed.job_id, claimed.lease_token, stored_error, retryable=False)
+        captured: dict[str, object] = {}
+
+        def capture(task_id, **kwargs):
+            captured['task_id'] = task_id
+            captured.update(kwargs)
+            return None
+
+        monkeypatch.setattr(repository, 'reconcile_generation_task', capture)
+        worker._sync_failed_job(queue.get(job.job_id))
+
+        assert captured['error'] == expected_error
+        assert 'synthetic-marker' not in str(captured['error'])
     finally:
         repository.close()
         queue.close()

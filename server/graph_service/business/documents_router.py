@@ -164,6 +164,10 @@ from graph_service.business.provider_config import (
     ProviderConfigInvalidError,
     bind_provider_config,
 )
+from graph_service.business.public_errors import (
+    DOCUMENT_PARSE_FAILED_DETAIL,
+    public_document_parse_error,
+)
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
@@ -190,9 +194,6 @@ PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
 DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
-DOCUMENT_PARSE_FAILED_DETAIL = (
-    'document could not be parsed; verify the file matches its extension and is not corrupt'
-)
 MAX_PUBLIC_PARSE_ERROR_CHARACTERS = 200
 # Parser exception type -> (HTTP status, fixed public detail). The text of the
 # original exception is never part of the response: it can embed provider
@@ -464,7 +465,7 @@ def _text_parser_error_response(error: Exception, staged_path: Path) -> HTTPExce
     if isinstance(error, DocumentParseError):
         return HTTPException(
             status_code=422,
-            detail=_private_staged_error_detail(str(error), staged_path),
+            detail=_private_staged_error_detail(public_document_parse_error(error), staged_path),
         )
     return HTTPException(
         status_code=422,
@@ -2120,7 +2121,7 @@ async def ingest_document_work(
                         'page_start': failed_chunk.page_start,
                         'page_end': failed_chunk.page_end,
                         'failure_type': type(error).__name__,
-                        **diagnostic.event_detail(),
+                        **(diagnostic.event_detail() or {}),
                     },
                 )
             except (JobCancelledError, LeaseLostError):
