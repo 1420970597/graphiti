@@ -255,6 +255,21 @@ export function shouldLoadSettingsUsers({ page, tokenPresent, identity }) {
     && resolveSettingsAccess(identity) === 'granted'
 }
 
+export function resolveAuthView({ authChecking = false, tokenPresent = false, identity = null } = {}) {
+  if (tokenPresent && identity) return 'workspace'
+  if (authChecking || tokenPresent) return 'loading'
+  return 'login'
+}
+
+function isWorkspaceRoute(route) {
+  return navigation.some((item) => item.id === route) || route === 'settings'
+}
+
+export function workspaceRouteFromHash(hash = '') {
+  const route = String(hash ?? '').replace(/^#/, '')
+  return isWorkspaceRoute(route) ? route : 'overview'
+}
+
 export function createEmptyPreferenceSelection() {
   return { chosen: '', rejected: '' }
 }
@@ -850,10 +865,11 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
 }
 
 function App() {
-  const [page, setPage] = useState(() => window.location.hash.slice(1) || 'overview')
-  const [tokenPresent, setTokenPresent] = useState(() => Boolean(sessionStorage.getItem('graphitiBusinessToken')))
+  const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
+  const [tokenPresent, setTokenPresent] = useState(false)
+  const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
   const [identity, setIdentity] = useState(null)
-  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem('graphitiBusinessToken'))
+  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
   const [toast, setToast] = useState('')
   const [scenarios, setScenarios] = useState([])
   const [scenarioSearch, setScenarioSearch] = useState('')
@@ -932,6 +948,7 @@ function App() {
   const [documentGraphScopeIdError, setDocumentGraphScopeIdError] = useState('')
   const documentCorpusIdInput = useRef(null)
   const documentGraphScopeIdInput = useRef(null)
+  const loginUsernameInput = useRef(null)
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
@@ -1048,21 +1065,35 @@ function App() {
   const currentNav = navigation.find((item) => item.id === page)
   const visibleNavigation = getVisibleNavigation(identity?.roles ?? [])
   const settingsAccess = resolveSettingsAccess(identity)
+  const authView = resolveAuthView({ authChecking, tokenPresent, identity })
+
+  useEffect(() => {
+    if (authView !== 'login' || !loginOpen) return
+    loginUsernameInput.current?.focus()
+  }, [authView, loginOpen])
 
   useEffect(() => {
     clearLegacyJobStorage()
     const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
-    if (!savedToken) return undefined
+    if (!savedToken) {
+      setAuthChecking(false)
+      return undefined
+    }
     let active = true
     const epoch = sessionEpoch.current
     authApi.me().then((result) => {
-      if (active && sessionEpoch.current === epoch) setIdentity(result)
-    }).catch(() => {
+      if (!active || sessionEpoch.current !== epoch) return
+      setIdentity(result)
+      setTokenPresent(true)
+      setAuthChecking(false)
+    }).catch((error) => {
       if (!active || sessionEpoch.current !== epoch) return
       clearSessionBrowserData(undefined, sessionStorage)
       resetPrivateWorkspaceState()
       setTokenPresent(false)
+      setAuthChecking(false)
       setLoginOpen(true)
+      setLoginError(error?.message || '登录状态已失效，请重新登录')
     })
     return () => { active = false }
   }, [])
@@ -1130,18 +1161,17 @@ function App() {
   }, [tokenPresent, activeJobKey])
 
   useEffect(() => {
+    if (authView !== 'workspace') return undefined
     const handleHash = () => {
       const route = window.location.hash.slice(1)
-      if (navigation.some((item) => item.id === route) || route === 'settings') setPage(route)
+      if (isWorkspaceRoute(route)) setPage(route)
     }
     window.addEventListener('hashchange', handleHash)
-    if (navigation.some((item) => item.id === page) || page === 'settings') {
-      window.history.replaceState(null, '', `#${page}`)
-    } else {
-      setPage('overview')
-    }
+    const initialRoute = workspaceRouteFromHash(window.location.hash)
+    setPage(initialRoute)
+    window.history.replaceState(null, '', `#${initialRoute}`)
     return () => window.removeEventListener('hashchange', handleHash)
-  }, [])
+  }, [authView])
 
   useEffect(() => {
     if (page !== 'scenarios' || !tokenPresent) return undefined
@@ -3071,6 +3101,7 @@ function App() {
     clearSessionBrowserData(undefined, sessionStorage)
     resetPrivateWorkspaceState()
     setTokenPresent(false)
+    setAuthChecking(false)
     setLoginOpen(true)
     setLoginError('')
     setLoginSaving(false)
@@ -4092,6 +4123,22 @@ function App() {
   }
   const renderCurrentPage = () => (pageBody[page] ?? renderOverview)()
 
+  if (authView !== 'workspace') {
+    return (
+      <div className="auth-gate">
+        {authView === 'loading' && (
+          <div className="auth-loading" role="status" aria-live="polite">
+            <span className="brand-mark" aria-hidden="true">G</span>
+            <span>正在验证登录状态…</span>
+          </div>
+        )}
+        {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
+          <form className="form-grid" onSubmit={login}><Field label="用户名"><Input ref={loginUsernameInput} name="username" autoComplete="username" autoFocus required /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
+        </Modal>}
+      </div>
+    )
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -4111,9 +4158,6 @@ function App() {
         <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => { event.preventDefault(); navigate('help') }}>帮助手册</a></footer>
       </main>
       {toast && <div className="toast-region"><Callout variant={toast.includes('失败') ? 'danger' : 'success'} title={toast.includes('失败') ? '操作未完成' : '操作完成'} description={toast} /></div>}
-      {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
-        <form className="form-grid" onSubmit={login}><Field label="用户名"><Input name="username" autoComplete="username" required /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
-      </Modal>}
     </div>
   )
 }
