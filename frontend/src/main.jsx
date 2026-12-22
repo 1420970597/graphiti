@@ -111,6 +111,7 @@ import {
   validateScenarioName,
 } from './scenario-editor-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
+import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import {
   buildScenarioInstanceRequest,
@@ -800,6 +801,9 @@ function App() {
   const [scenarioNameError, setScenarioNameError] = useState('')
   const scenarioNameInput = useRef(null)
   const [scenarioAction, setScenarioAction] = useState('')
+  const [scenarioDeactivateTarget, setScenarioDeactivateTarget] = useState(null)
+  const scenarioDeactivateReturnFocus = useRef(null)
+  const scenarioDeactivateInFlight = useRef(false)
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
   const [scenarioReviewError, setScenarioReviewError] = useState('')
@@ -2064,20 +2068,55 @@ function App() {
     }
   }
 
-  async function deactivateScenario(templateId, version) {
+  function requestDeactivateScenario(scenario, triggerElement = null) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
-    if (!window.confirm(`确认停用场景版本 v${version}？已有快照和任务不会被修改，但新任务将不能再使用该版本。`)) return
-    const actionKey = `${templateId}:${version}:deactivate`
+    scenarioDeactivateReturnFocus.current = triggerElement
+    setScenarioDeactivateTarget({
+      templateId: scenario.template_id,
+      version: scenario.version,
+      name: scenario.name,
+      error: '',
+    })
+  }
+
+  async function confirmDeactivateScenario() {
+    const target = scenarioDeactivateTarget
+    if (!target) return
+    if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) {
+      setScenarioDeactivateTarget((current) => current ? { ...current, error: '当前账号无场景模板管理权限。' } : current)
+      return
+    }
+    if (scenarioAction || scenarioDeactivateInFlight.current) return
+    const epoch = sessionEpoch.current
+    const actionKey = `${target.templateId}:${target.version}:deactivate`
+    scenarioDeactivateInFlight.current = true
     setScenarioAction(actionKey)
+    setScenarioDeactivateTarget((current) => current ? { ...current, error: '' } : current)
     try {
-      await scenariosApi.deactivate(templateId, version)
-      const result = await scenariosApi.list(scenarioSearch.trim())
-      setScenarios(result.items ?? [])
-      setToast(`v${version} 已停用`)
+      if (sessionEpoch.current !== epoch) return
+      await scenariosApi.deactivate(target.templateId, target.version)
+      if (sessionEpoch.current !== epoch) return
+      setScenarioDeactivateTarget(null)
+      setToast(`v${target.version} 已停用`)
+      if (sessionEpoch.current !== epoch) return
+      try {
+        const result = await scenariosApi.list(scenarioSearch.trim())
+        if (sessionEpoch.current !== epoch) return
+        setScenarios(result.items ?? [])
+        setScenarioState({ loading: false, error: '' })
+      } catch (error) {
+        if (sessionEpoch.current !== epoch) return
+        setScenarioState({ loading: false, error: `场景列表刷新失败：${error.message}` })
+      }
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setScenarioDeactivateTarget((current) => current ? { ...current, error: error.message } : current)
       setToast(`停用失败：${error.message}`)
     } finally {
-      setScenarioAction('')
+      if (sessionEpoch.current === epoch) {
+        scenarioDeactivateInFlight.current = false
+        setScenarioAction('')
+      }
     }
   }
 
@@ -2820,6 +2859,9 @@ function App() {
     setScenarioSaving(false)
     setScenarioError('')
     setScenarioAction('')
+    setScenarioDeactivateTarget(null)
+    scenarioDeactivateReturnFocus.current = null
+    scenarioDeactivateInFlight.current = false
     setScenarioReviewDialog(null)
     setScenarioReviewNote('')
     setScenarioReviewError('')
@@ -3011,6 +3053,17 @@ function App() {
     const roles = identity?.roles ?? []
     const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
     const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
+    const scenarioDeactivatePending = Boolean(
+      scenarioDeactivateTarget
+      && scenarioAction === `${scenarioDeactivateTarget.templateId}:${scenarioDeactivateTarget.version}:deactivate`,
+    )
+    const scenarioDeactivateDetails = scenarioDeactivateTarget
+      ? scenarioDeactivateConfirmation({
+        template_id: scenarioDeactivateTarget.templateId,
+        name: scenarioDeactivateTarget.name,
+        version: scenarioDeactivateTarget.version,
+      })
+      : null
     return (
       <>
         <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
@@ -3031,44 +3084,20 @@ function App() {
                 <TableCell><time dateTime={scenario.updated_at}>{formatDisplayDateTime(scenario.updated_at)}</time></TableCell>
                 <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
                 <TableCell className="row-actions">
-                  {canManageScenarios && scenario.status === 'draft' && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => submitScenarioForReview(scenario.template_id, scenario.version)}
-                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:submit` ? '提交中…' : '提交审核'}</Button>}
-                  {canReviewScenarios && scenario.status === 'in_review' && <Button
-                    variant="primary"
-                    size="small"
-                    disabled={Boolean(scenarioAction) || scenarioReviewSaving}
-                    onClick={() => openScenarioReview(scenario)}
-                  >审核</Button>}
-                  {canManageScenarios && scenario.status === 'approved' && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => publishScenario(scenario.template_id, scenario.version)}
-                  >{scenarioAction === `${scenario.template_id}:${scenario.version}:publish` ? '发布中…' : '发布版本'}</Button>}
-                  {canManageScenarios && ['approved', 'published', 'inactive', 'rejected'].includes(scenario.status) && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={Boolean(scenarioAction)}
-                    onClick={() => openScenarioForm(scenario)}
-                  >复制为新版本</Button>}
-                  {canManageScenarios && scenario.status === 'published' && <>
-                    <Button
-                      variant="tertiary"
-                      size="small"
-                      disabled={Boolean(scenarioAction)}
-                      onClick={() => deactivateScenario(scenario.template_id, scenario.version)}
-                    >{scenarioAction === `${scenario.template_id}:${scenario.version}:deactivate` ? '停用中…' : '停用版本'}</Button>
-                  </>}
-                  {scenario.version > 1 && <Button
-                    variant="secondary"
-                    size="small"
-                    disabled={scenarioDiff?.loading}
-                    onClick={() => loadScenarioDiff(scenario.template_id, scenario.name, scenario.version - 1, scenario.version)}
-                  >查看差异</Button>}
+                  <ScenarioRowActions
+                    scenario={scenario}
+                    canManageScenarios={canManageScenarios}
+                    canReviewScenarios={canReviewScenarios}
+                    scenarioAction={scenarioAction}
+                    scenarioReviewSaving={scenarioReviewSaving}
+                    scenarioDiffLoading={Boolean(scenarioDiff?.loading)}
+                    onReview={openScenarioReview}
+                    onSubmitForReview={submitScenarioForReview}
+                    onPublish={publishScenario}
+                    onClone={openScenarioForm}
+                    onDeactivate={requestDeactivateScenario}
+                    onViewDiff={loadScenarioDiff}
+                  />
                 </TableCell>
               </TableRow>
             })}
@@ -3102,6 +3131,34 @@ function App() {
               <Button variant="secondary" type="button" onClick={() => setScenarioReviewDialog(null)} disabled={scenarioReviewSaving}>取消</Button>
               <Button variant="tertiary" type="button" onClick={() => decideScenarioReview(false)} disabled={scenarioReviewSaving || !scenarioReviewNote.trim()} iconLeft={<X size={15} />}>{scenarioReviewSaving ? '正在保存…' : '退回修改'}</Button>
               <Button variant="primary" type="button" onClick={() => decideScenarioReview(true)} disabled={scenarioReviewSaving} iconLeft={<Check size={15} />}>{scenarioReviewSaving ? '正在保存…' : '审核通过'}</Button>
+            </div>
+          </div>
+        </Modal>}
+        {scenarioDeactivateTarget && <Modal
+          title={scenarioDeactivateDetails.title}
+          description="停用前请核对目标场景与版本；停用操作不会修改已有快照和任务，但新任务将不能再使用该版本。"
+          onClose={() => setScenarioDeactivateTarget(null)}
+          closeDisabled={scenarioDeactivatePending}
+          onCloseAutoFocus={(event) => {
+            const trigger = scenarioDeactivateReturnFocus.current
+            scenarioDeactivateReturnFocus.current = null
+            if (trigger?.isConnected) {
+              event.preventDefault()
+              trigger.focus()
+            }
+          }}
+        >
+          <div className="form-grid">
+            <div className="detail-block">
+              <h3>停用目标</h3>
+              <p><strong>{scenarioDeactivateDetails.target}</strong></p>
+              {scenarioDeactivateDetails.templateLabel && <p className="muted-copy">{scenarioDeactivateDetails.templateLabel}</p>}
+            </div>
+            <Callout variant="danger" title="停用影响" description={scenarioDeactivateDetails.impact} />
+            {scenarioDeactivateTarget.error && <Callout variant="danger" title="停用未完成" description={scenarioDeactivateTarget.error} />}
+            <div className="modal-actions">
+              <Button variant="secondary" type="button" disabled={scenarioDeactivatePending} onClick={() => setScenarioDeactivateTarget(null)}>取消</Button>
+              <Button variant="primary" buttonType="destructive" type="button" disabled={scenarioDeactivatePending} onClick={() => confirmDeactivateScenario()}>{scenarioDeactivatePending ? '停用中…' : '确认停用'}</Button>
             </div>
           </div>
         </Modal>}
@@ -4356,12 +4413,13 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
   </article>
 }
 
-function Modal({ title, description, onClose, closeDisabled = false, className = '', children }) {
+function Modal({ title, description, onClose, closeDisabled = false, className = '', onCloseAutoFocus, children }) {
   return <DialogPrimitive.Root open onOpenChange={(open) => { if (!open && !closeDisabled) onClose() }}>
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="modal-backdrop" />
       <DialogPrimitive.Content
         className={`modal-panel ${className}`}
+        onCloseAutoFocus={onCloseAutoFocus}
         onEscapeKeyDown={(event) => { if (closeDisabled) event.preventDefault() }}
         onInteractOutside={(event) => { if (closeDisabled) event.preventDefault() }}
       >
