@@ -541,6 +541,43 @@ def test_chunk_source_blocks_preserves_interior_whitespace_for_offsets() -> None
     assert chunks[0].source_locators[0].char_end == 40 + len(text)
 
 
+def test_chunk_rebalance_keeps_a_grapheme_ending_in_whitespace() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    prefix = 'a' * 182 + '\u0600 '
+    suffix = 'b' * 70
+    texts = (prefix + suffix, 'c' * 29)
+    blocks = [
+        DocumentSourceBlock(
+            block_id=f'book:txt:{index}',
+            document_id='book',
+            block_type='paragraph',
+            text=source,
+            sequence=index,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=index,
+                block_end=index,
+                char_start=0,
+                char_end=len(source),
+            ),
+        )
+        for index, source in enumerate(texts)
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert [chunk.text for chunk in chunks] == [prefix, f'{suffix}\n{texts[1]}']
+    assert chunks[0].source_locators[0].char_end == len(prefix)
+    assert chunks[1].source_locators[0].char_start == len(prefix)
+
+
 def test_chunk_pages_rejects_invalid_limits() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     with pytest.raises(ValueError, match='at least 256'):

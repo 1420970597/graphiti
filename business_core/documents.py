@@ -1540,16 +1540,16 @@ def chunk_source_blocks(
                         # Rebalancing is optional: never cut through a cluster.
                         break
                     split_at = aligned
-                prefix_end = _snap_back_grapheme_boundary(
-                    len(previous_text[:split_at].rstrip()), previous_boundaries
-                )
+                # Trim complete whitespace clusters without losing code points
+                # when a cluster straddles the whitespace boundary.
+                prefix_end = previous_boundaries[
+                    bisect_left(previous_boundaries, len(previous_text[:split_at].rstrip()))
+                ]
                 suffix_raw = previous_text[split_at:]
                 suffix_leading = len(suffix_raw) - len(suffix_raw.lstrip())
-                suffix_start = _snap_grapheme_boundary(
-                    split_at + suffix_leading, previous_boundaries, len(previous_text)
+                suffix_start = _snap_back_grapheme_boundary(
+                    split_at + suffix_leading, previous_boundaries
                 )
-                if suffix_start is None:
-                    break
                 prefix = previous_text[:prefix_end]
                 suffix = previous_text[suffix_start:]
                 if not prefix or not suffix:
