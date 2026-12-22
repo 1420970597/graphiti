@@ -46,6 +46,7 @@ from graph_service.business.jobs import (
     SQLiteJobQueue,
 )
 from graph_service.business.models import TaskStatus
+from graph_service.business.provider_config import validate_queued_provider_config
 from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
@@ -411,19 +412,20 @@ class BusinessJobWorker:
             return recovered_result
         if job.result is not None:
             raise ValueError('stored generation result exists without persisted samples')
+        provider_config = validate_queued_provider_config(payload, self.settings)
         if task.status in {
             TaskStatus.QUESTION_GENERATION,
             TaskStatus.THINK_GENERATION,
             TaskStatus.ANSWER_GENERATION,
         }:
             self.business_repository.update_task(task_id, TaskStatus.QUEUED, 0)
-        model_id = payload['model_id']
+        model_id = provider_config.model_id
         generation_parameters = GenerationModelParameters.model_validate(
             payload.get('generation_parameters', {})
         )
         generator = OpenAICompatibleGenerator(
             api_key=self.settings.openai_api_key,
-            base_url=payload.get('base_url'),
+            base_url=provider_config.base_url,
             model_id=model_id,
             parameters=generation_parameters,
         )
@@ -534,9 +536,7 @@ class BusinessJobWorker:
             or document.corpus_id != payload['corpus_id']
         ):
             raise ValueError('job document or scope is invalid')
-        model_id = payload.get('model_id') or self.settings.model_name
-        if not model_id:
-            raise ValueError('LLM_MODEL_ID is required for page enrichment')
+        provider_config = validate_queued_provider_config(payload, self.settings)
 
         def check_cancelled() -> None:
             self._check_job(job, cancelled)
@@ -553,9 +553,9 @@ class BusinessJobWorker:
             requested_document_id,
             payload['page_numbers'],
             self.document_store,
-            model_id=model_id,
+            model_id=provider_config.model_id,
             api_key=self.settings.openai_api_key,
-            base_url=payload.get('base_url'),
+            base_url=provider_config.base_url,
             job_id=str(job.job_id),
             lease_token=self._token(job),
             page_concurrency=getattr(self.settings, 'business_page_enrichment_concurrency', 2),
