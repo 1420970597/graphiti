@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,7 @@ class FakeNeo4jDriver:
     def __init__(self, handler: Any) -> None:
         self._handler = handler
         self.closed = False
+        self.closed_event = asyncio.Event()
         self.queries: list[tuple[str, dict[str, Any]]] = []
 
     async def execute_query(self, query: str, **kwargs: Any) -> Any:
@@ -82,6 +84,7 @@ class FakeNeo4jDriver:
 
     async def close(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 def _install_fake_neo4j(
@@ -97,6 +100,39 @@ def _install_fake_neo4j(
 
     monkeypatch.setattr(health_module, '_create_neo4j_driver', factory)
     return drivers
+
+
+class GatedNeo4jDriver:
+    def __init__(
+        self,
+        *,
+        query_gate: asyncio.Event | None,
+        close_gate: asyncio.Event,
+        close_error: Exception | None = None,
+    ) -> None:
+        self._query_gate = query_gate
+        self._close_gate = close_gate
+        self._close_error = close_error
+        self.query_started = asyncio.Event()
+        self.close_started = asyncio.Event()
+        self.close_finished = asyncio.Event()
+        self.queries = 0
+        self.closed = False
+
+    async def execute_query(self, query: str, **kwargs: Any) -> Any:
+        self.queries += 1
+        self.query_started.set()
+        if self._query_gate is not None:
+            await self._query_gate.wait()
+        return FakeNeo4jResult([{'ok': 1}])
+
+    async def close(self) -> None:
+        self.close_started.set()
+        await self._close_gate.wait()
+        self.closed = True
+        self.close_finished.set()
+        if self._close_error is not None:
+            raise self._close_error
 
 
 @pytest.mark.asyncio
@@ -120,16 +156,60 @@ async def test_sqlite_readiness_reports_healthy_and_failed_file_transitions(tmp_
 
 @pytest.mark.asyncio
 async def test_sqlite_readiness_timeout_is_bounded(monkeypatch):
+    release = threading.Event()
+    finished = threading.Event()
+
     def slow_check(_path: str, _timeout: float) -> bool:
-        time.sleep(0.4)
+        release.wait(1)
+        finished.set()
         return True
 
     monkeypatch.setattr(health_module, '_check_sqlite_sync', slow_check)
     started = time.monotonic()
+    try:
+        assert await check_sqlite_readiness('ignored.db', timeout_seconds=0.05) is False
+        assert time.monotonic() - started < 0.3
+    finally:
+        release.set()
 
-    assert await check_sqlite_readiness('ignored.db', timeout_seconds=0.05) is False
+    await asyncio.wait_for(asyncio.to_thread(finished.wait, 1), timeout=1)
+    monkeypatch.setattr(health_module, '_check_sqlite_sync', lambda _path, _timeout: True)
+    assert await check_sqlite_readiness('ignored.db', timeout_seconds=0.5) is True
 
-    assert time.monotonic() - started < 0.3
+
+@pytest.mark.asyncio
+async def test_sqlite_readiness_bounds_outstanding_thread_probes_until_settled(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    calls: list[str] = []
+
+    def gated_check(path: str, _timeout: float) -> bool:
+        calls.append(path)
+        started.set()
+        try:
+            release.wait(1)
+        finally:
+            finished.set()
+        return True
+
+    monkeypatch.setattr(health_module, '_check_sqlite_sync', gated_check)
+    tasks = [
+        asyncio.create_task(check_sqlite_readiness('synthetic.db', timeout_seconds=0.05))
+        for _ in range(3)
+    ]
+    try:
+        await asyncio.wait_for(asyncio.to_thread(started.wait, 1), timeout=1)
+        assert await asyncio.gather(*tasks) == [False, False, False]
+        assert calls == ['synthetic.db']
+        assert finished.is_set() is False
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    await asyncio.wait_for(asyncio.to_thread(finished.wait, 1), timeout=1)
+    monkeypatch.setattr(health_module, '_check_sqlite_sync', lambda _path, _timeout: True)
+    assert await check_sqlite_readiness('synthetic.db', timeout_seconds=0.5) is True
 
 
 @pytest.mark.asyncio
@@ -160,6 +240,7 @@ async def test_neo4j_readiness_reports_healthy_failed_and_timed_out_without_deta
     started = time.monotonic()
     assert await check_neo4j_readiness(settings, timeout_seconds=0.05) is False
     assert time.monotonic() - started < 0.3
+    await asyncio.wait_for(drivers[-1].closed_event.wait(), timeout=1)
     assert drivers[-1].closed is True
 
 
@@ -182,6 +263,100 @@ async def test_neo4j_readiness_rejects_missing_settings_or_malformed_result(monk
 
     _install_fake_neo4j(monkeypatch, malformed)
     assert await check_neo4j_readiness(settings) is False
+
+
+@pytest.mark.asyncio
+async def test_neo4j_readiness_honors_deadline_bounds_cleanup_and_recovers(monkeypatch):
+    settings = HealthSettings('/tmp/synthetic-business.db')
+    state: dict[str, Any] = {'healthy': False}
+    close_gate = asyncio.Event()
+    driver_created = asyncio.Event()
+    drivers: list[GatedNeo4jDriver] = []
+
+    def create_driver(_settings: Any, _timeout_seconds: float) -> GatedNeo4jDriver:
+        driver = GatedNeo4jDriver(
+            query_gate=None if state['healthy'] else asyncio.Event(),
+            close_gate=close_gate,
+            close_error=(
+                RuntimeError('synthetic delayed cleanup failure') if not drivers else None
+            ),
+        )
+        drivers.append(driver)
+        driver_created.set()
+        return driver
+
+    monkeypatch.setattr(health_module, '_create_neo4j_driver', create_driver)
+    first = asyncio.create_task(check_neo4j_readiness(settings, timeout_seconds=0.05))
+    try:
+        await asyncio.wait_for(driver_created.wait(), timeout=1)
+        await asyncio.wait_for(drivers[0].query_started.wait(), timeout=1)
+        concurrent = await asyncio.gather(
+            *(check_neo4j_readiness(settings, timeout_seconds=0.05) for _ in range(3))
+        )
+        assert concurrent == [False, False, False]
+        assert await asyncio.wait_for(first, timeout=0.2) is False
+        await asyncio.wait_for(drivers[0].close_started.wait(), timeout=1)
+        assert drivers[0].closed is False
+        assert len(drivers) == 1
+        assert drivers[0].queries == 1
+    finally:
+        close_gate.set()
+        if not first.done():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        if drivers:
+            await asyncio.wait_for(drivers[0].close_finished.wait(), timeout=1)
+
+    assert drivers[0].closed is True
+    state['healthy'] = True
+    assert await check_neo4j_readiness(settings, timeout_seconds=0.5) is True
+    assert len(drivers) == 2
+    assert drivers[1].queries == 1
+    assert drivers[1].closed is True
+
+
+@pytest.mark.asyncio
+async def test_neo4j_readiness_propagates_caller_cancellation_and_tracks_cleanup(monkeypatch):
+    settings = HealthSettings('/tmp/synthetic-business.db')
+    state: dict[str, Any] = {'healthy': False}
+    close_gate = asyncio.Event()
+    driver_created = asyncio.Event()
+    drivers: list[GatedNeo4jDriver] = []
+
+    def create_driver(_settings: Any, _timeout_seconds: float) -> GatedNeo4jDriver:
+        driver = GatedNeo4jDriver(
+            query_gate=None if state['healthy'] else asyncio.Event(),
+            close_gate=close_gate,
+        )
+        drivers.append(driver)
+        driver_created.set()
+        return driver
+
+    monkeypatch.setattr(health_module, '_create_neo4j_driver', create_driver)
+    cancelled_check = asyncio.create_task(check_neo4j_readiness(settings, timeout_seconds=5))
+    try:
+        await asyncio.wait_for(driver_created.wait(), timeout=1)
+        await asyncio.wait_for(drivers[0].query_started.wait(), timeout=1)
+        cancelled_check.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(cancelled_check, timeout=0.2)
+        await asyncio.wait_for(drivers[0].close_started.wait(), timeout=1)
+        assert await check_neo4j_readiness(settings, timeout_seconds=0.05) is False
+        assert len(drivers) == 1
+        assert drivers[0].closed is False
+    finally:
+        close_gate.set()
+        if not cancelled_check.done():
+            cancelled_check.cancel()
+        await asyncio.gather(cancelled_check, return_exceptions=True)
+        if drivers:
+            await asyncio.wait_for(drivers[0].close_finished.wait(), timeout=1)
+
+    assert drivers[0].closed is True
+    state['healthy'] = True
+    assert await check_neo4j_readiness(settings, timeout_seconds=0.5) is True
+    assert len(drivers) == 2
+    assert drivers[1].closed is True
 
 
 @pytest.mark.asyncio

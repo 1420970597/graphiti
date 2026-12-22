@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+import weakref
+from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ SQLITE_READINESS_TIMEOUT_SECONDS = 1.0
 NEO4J_READINESS_TIMEOUT_SECONDS = 2.0
 WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 WORKER_HEARTBEAT_STALE_SECONDS = 30.0
+MAX_OUTSTANDING_PROBES_PER_DEPENDENCY = 1
 
 CHECK_READY = 'ready'
 CHECK_UNAVAILABLE = 'unavailable'
@@ -90,6 +92,97 @@ class WorkerHeartbeatTracker:
         return True
 
 
+class _ProbeGate:
+    """Run bounded dependency probes without holding callers past their deadline."""
+
+    def __init__(self) -> None:
+        self._slots = asyncio.Semaphore(MAX_OUTSTANDING_PROBES_PER_DEPENDENCY)
+        self._tasks: set[asyncio.Task[bool]] = set()
+
+    async def run(
+        self,
+        probe: Callable[[], Coroutine[Any, Any, bool]],
+        *,
+        timeout_seconds: float,
+        cancel_probe: bool,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        acquired = False
+
+        async def acquire_slot() -> None:
+            nonlocal acquired
+            await self._slots.acquire()
+            acquired = True
+
+        try:
+            await asyncio.wait_for(acquire_slot(), timeout=remaining)
+        except TimeoutError:
+            if acquired:
+                self._slots.release()
+            return False
+        except asyncio.CancelledError:
+            if acquired:
+                self._slots.release()
+            raise
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            self._slots.release()
+            return False
+        try:
+            task = loop.create_task(probe())
+        except BaseException:
+            self._slots.release()
+            raise
+        self._tasks.add(task)
+
+        def _release(done_task: asyncio.Task[bool]) -> None:
+            self._tasks.discard(done_task)
+            try:
+                done_task.result()
+            except (asyncio.CancelledError, Exception):
+                pass
+            finally:
+                self._slots.release()
+
+        task.add_done_callback(_release)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            if cancel_probe:
+                task.cancel()
+            raise
+        if task not in done:
+            if cancel_probe:
+                task.cancel()
+            return False
+        try:
+            return bool(task.result())
+        except (asyncio.CancelledError, Exception):
+            return False
+
+
+_PROBE_GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _ProbeGate]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _probe_gate(name: str) -> _ProbeGate:
+    loop = asyncio.get_running_loop()
+    gates = _PROBE_GATES.get(loop)
+    if gates is None:
+        gates = {}
+        _PROBE_GATES[loop] = gates
+    gate = gates.get(name)
+    if gate is None:
+        gate = _ProbeGate()
+        gates[name] = gate
+    return gate
+
+
 def _check_sqlite_sync(database_path: str, timeout_seconds: float) -> bool:
     if not database_path:
         return False
@@ -120,22 +213,36 @@ def _check_sqlite_sync(database_path: str, timeout_seconds: float) -> bool:
                 connection.close()
 
 
-async def check_sqlite_readiness(
-    database_path: str,
+async def check_sqlite_call_readiness(
+    check: Callable[[], bool],
     *,
     timeout_seconds: float = SQLITE_READINESS_TIMEOUT_SECONDS,
 ) -> bool:
     if timeout_seconds <= 0:
         return False
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_check_sqlite_sync, database_path, timeout_seconds),
-            timeout=timeout_seconds,
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        return False
+
+    async def probe() -> bool:
+        try:
+            return bool(await asyncio.to_thread(check))
+        except Exception:
+            return False
+
+    return await _probe_gate('sqlite').run(
+        probe,
+        timeout_seconds=timeout_seconds,
+        cancel_probe=False,
+    )
+
+
+async def check_sqlite_readiness(
+    database_path: str,
+    *,
+    timeout_seconds: float = SQLITE_READINESS_TIMEOUT_SECONDS,
+) -> bool:
+    return await check_sqlite_call_readiness(
+        lambda: _check_sqlite_sync(database_path, timeout_seconds),
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def _neo4j_required(settings: Any) -> bool:
@@ -201,17 +308,11 @@ async def check_neo4j_readiness(
 ) -> bool:
     if timeout_seconds <= 0 or _neo4j_connection_args(settings) is None:
         return False
-    try:
-        return bool(
-            await asyncio.wait_for(
-                _probe_neo4j(settings, timeout_seconds),
-                timeout=timeout_seconds,
-            )
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        return False
+    return await _probe_gate('neo4j').run(
+        lambda: _probe_neo4j(settings, timeout_seconds),
+        timeout_seconds=timeout_seconds,
+        cancel_probe=True,
+    )
 
 
 async def _neo4j_status(settings: Any) -> str:
