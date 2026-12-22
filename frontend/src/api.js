@@ -1,5 +1,159 @@
 const API_ROOT = '/api/v1'
 
+const SAFE_VALIDATION_LOCATION = 'request'
+const SAFE_CUSTOM_VALIDATION_MESSAGE = 'Invalid input'
+const SAFE_LOCATION_ROOTS = new Set(['body', 'query', 'path', 'header', 'cookie'])
+// Pydantic includes dictionary entry labels in loc for map value errors.
+// These request maps take caller-supplied labels, so keep only the schema path.
+const VALIDATION_MAP_CONTAINER_PATHS = [
+  ['body', 'rubric', 'dimensions'],
+  ['body', 'rubric', 'weights'],
+]
+const SAFE_LOCATION_SEGMENT = /^[A-Za-z_][A-Za-z0-9_-]{0,99}$/
+const ORDINARY_VALIDATION_ERROR_TYPES = new Set([
+  'arguments_type',
+  'bool_parsing',
+  'bool_type',
+  'bytes_too_long',
+  'bytes_too_short',
+  'bytes_type',
+  'callable_type',
+  'complex_str_parsing',
+  'complex_type',
+  'date_future',
+  'date_from_datetime_inexact',
+  'date_past',
+  'date_type',
+  'datetime_future',
+  'datetime_past',
+  'datetime_type',
+  'decimal_max_digits',
+  'decimal_max_places',
+  'decimal_multiple_of',
+  'decimal_parsing',
+  'decimal_too_big',
+  'decimal_too_small',
+  'decimal_type',
+  'decimal_whole_digits',
+  'dict_type',
+  'enum',
+  'enum_member',
+  'extra_forbidden',
+  'finite_number',
+  'float_multiple_of',
+  'float_parsing',
+  'float_too_big',
+  'float_too_small',
+  'float_type',
+  'frozen_field',
+  'frozen_instance',
+  'frozenset_type',
+  'frozen_set_type',
+  'greater_than',
+  'greater_than_equal',
+  'int_from_float',
+  'int_multiple_of',
+  'int_parsing',
+  'int_parsing_size',
+  'int_too_big',
+  'int_too_small',
+  'int_type',
+  'int_unsigned',
+  'is_instance_of',
+  'is_subclass_of',
+  'iterable_type',
+  'json_invalid',
+  'less_than',
+  'less_than_equal',
+  'list_type',
+  'literal_error',
+  'missing',
+  'missing_sentinel_error',
+  'multiple_of',
+  'none_required',
+  'set_item_not_hashable',
+  'set_type',
+  'string_pattern_mismatch',
+  'string_sub_type',
+  'string_too_long',
+  'string_too_short',
+  'string_type',
+  'string_unicode',
+  'time_delta_type',
+  'time_type',
+  'timezone_aware',
+  'timezone_naive',
+  'too_long',
+  'too_short',
+  'tuple_type',
+  'url_scheme',
+  'url_too_long',
+  'url_type',
+  'uuid_type',
+  'uuid_version',
+])
+
+function safeValidationLocation(item) {
+  let parts = item.loc
+  if (item.type === 'extra_forbidden') {
+    parts = parts.slice(0, -1)
+  }
+  if (parts.length === 0 || typeof parts[0] !== 'string' || !SAFE_LOCATION_ROOTS.has(parts[0])) {
+    return SAFE_VALIDATION_LOCATION
+  }
+  const mapContainer = VALIDATION_MAP_CONTAINER_PATHS.find((prefix) => (
+    parts.length > prefix.length
+    && prefix.every((segment, index) => parts[index] === segment)
+  ))
+  if (mapContainer) {
+    parts = mapContainer
+  }
+  const safePath = parts.every((part, index) => {
+    if (index === 0) return true
+    if (typeof part === 'number') return Number.isInteger(part) && part >= 0
+    return typeof part === 'string' && SAFE_LOCATION_SEGMENT.test(part)
+  })
+  return safePath ? parts.join('.') : SAFE_VALIDATION_LOCATION
+}
+
+function safeValidationMessage(item) {
+  const type = typeof item.type === 'string' ? item.type : ''
+  if (!ORDINARY_VALIDATION_ERROR_TYPES.has(type)) return SAFE_CUSTOM_VALIDATION_MESSAGE
+  return item.msg.trim()
+}
+
+function formatValidationDetail(detail) {
+  if (!Array.isArray(detail) || detail.length === 0) return ''
+  const messages = []
+  for (const item of detail) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return ''
+    if (!Array.isArray(item.loc) || item.loc.length === 0) return ''
+    const validLocation = item.loc.every((part) => (
+      (typeof part === 'string' && part.trim() !== '')
+      || (typeof part === 'number' && Number.isInteger(part))
+    ))
+    if (!validLocation) return ''
+    if (typeof item.msg !== 'string' || item.msg.trim() === '') return ''
+    messages.push(`${safeValidationLocation(item)}: ${safeValidationMessage(item)}`)
+  }
+  return messages.join('; ')
+}
+
+function formatApiError(payload, fallback, status) {
+  const detail = payload?.detail
+  if (typeof detail === 'string' && detail.trim() !== '') return detail
+  if (status !== 422) return fallback
+  return formatValidationDetail(detail) || fallback
+}
+
+async function readErrorMessage(response, fallback) {
+  try {
+    return formatApiError(await response.json(), fallback, response.status)
+  } catch {
+    return fallback
+  }
+}
+
 async function request(path, options = {}) {
   const token = sessionStorage.getItem('graphitiBusinessToken')
   const response = await fetch(`${API_ROOT}${path}`, {
@@ -12,13 +166,7 @@ async function request(path, options = {}) {
   })
 
   if (!response.ok) {
-    let message = `请求失败 (${response.status})`
-    try {
-      const error = await response.json()
-      message = typeof error.detail === 'string' ? error.detail : message
-    } catch {
-      // Keep the HTTP status message when the response isn't JSON.
-    }
+    const message = await readErrorMessage(response, `请求失败 (${response.status})`)
     const requestError = new Error(message)
     requestError.status = response.status
     throw requestError
@@ -33,13 +181,7 @@ async function requestBlob(path) {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   })
   if (!response.ok) {
-    let message = `下载失败 (${response.status})`
-    try {
-      const error = await response.json()
-      if (typeof error.detail === 'string') message = error.detail
-    } catch {
-      // Keep the HTTP status message when the response isn't JSON.
-    }
+    const message = await readErrorMessage(response, `下载失败 (${response.status})`)
     throw new Error(message)
   }
   const disposition = response.headers.get('Content-Disposition') ?? ''
@@ -189,14 +331,7 @@ export const datasetsApi = {
       body: JSON.stringify(values),
     })
     if (!response.ok) {
-      let message = `导出失败 (${response.status})`
-      try {
-        const error = await response.json()
-        if (typeof error.detail === 'string') message = error.detail
-      } catch {
-        // Keep the HTTP status message when the response isn't JSON.
-      }
-      throw new Error(message)
+      throw new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
     }
     const disposition = response.headers.get('Content-Disposition') ?? ''
     const extension = values.format === 'grpo'
@@ -324,8 +459,7 @@ export const documentsApi = {
       })(),
     })
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.detail ?? `上传失败 (${response.status})`)
+      throw new Error(await readErrorMessage(response, `上传失败 (${response.status})`))
     }
     return response.json()
   },
