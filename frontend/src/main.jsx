@@ -94,6 +94,9 @@ import {
 } from './document-formats.js'
 import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
 import {
+  SCENARIO_NAME_MAX_LENGTH,
+  SCENARIO_NAME_REQUIRED_ERROR,
+  SCENARIO_NAME_TOO_LONG_ERROR,
   isJsonObject,
   jsonValueType,
   parseScenarioNumberDraft,
@@ -103,6 +106,7 @@ import {
   renameObjectField,
   replaceArrayItem,
   replaceObjectField,
+  validateScenarioName,
 } from './scenario-editor-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
 import { WorkspacePageContent, WorkspacePageErrorBoundary } from './WorkspaceErrorBoundary.jsx'
@@ -663,6 +667,8 @@ function App() {
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
   const [scenarioError, setScenarioError] = useState('')
+  const [scenarioNameError, setScenarioNameError] = useState('')
+  const scenarioNameInput = useRef(null)
   const [scenarioAction, setScenarioAction] = useState('')
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
@@ -1694,6 +1700,7 @@ function App() {
 
   function openScenarioForm(template = null) {
     setScenarioError('')
+    setScenarioNameError('')
     setScenarioDialog(template ? {
       templateId: template.template_id,
       expectedVersion: template.version,
@@ -1720,6 +1727,22 @@ function App() {
     })
   }
 
+  function handleScenarioNameInvalid(event) {
+    event.preventDefault()
+    const error = event.currentTarget.validity.valueMissing
+      ? SCENARIO_NAME_REQUIRED_ERROR
+      : SCENARIO_NAME_TOO_LONG_ERROR
+    setScenarioError('')
+    setScenarioNameError(error)
+    scenarioNameInput.current?.focus()
+  }
+
+  function handleScenarioNameChange(event) {
+    if (scenarioNameError && validateScenarioName(event.target.value).valid) {
+      setScenarioNameError('')
+    }
+  }
+
   async function saveScenario(event) {
     event.preventDefault()
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) {
@@ -1727,6 +1750,14 @@ function App() {
       return
     }
     const form = new FormData(event.currentTarget)
+    const scenarioName = validateScenarioName(form.get('name'))
+    if (!scenarioName.valid) {
+      setScenarioError('')
+      setScenarioNameError(scenarioName.error)
+      scenarioNameInput.current?.focus()
+      return
+    }
+    setScenarioNameError('')
     const readJson = (key, fallback) => {
       const value = String(form.get(key) ?? '').trim()
       return value ? JSON.parse(value) : fallback
@@ -1754,7 +1785,7 @@ function App() {
         throw new Error('参数必须是 JSON 对象')
       }
       values = {
-        name: String(form.get('name') ?? '').trim(),
+        name: scenarioName.value,
         description: String(form.get('description') ?? '').trim(),
         initial_situation: initialSituation,
         forces,
@@ -2903,45 +2934,17 @@ function App() {
           <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>任务引用已发布版本及固定快照</span></div>
         </section>
         {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)}>
-          <form className="form-grid" onSubmit={saveScenario}>
-            <Field label="场景名称"><Input name="name" defaultValue={scenarioDialog.name} required maxLength={200} /></Field>
-            <Field label="场景说明"><TextArea name="description" defaultValue={scenarioDialog.description} rows={2} maxLength={2000} /></Field>
-            <ScenarioJsonField
-              key={`situation-${scenarioDialog.templateId || 'new'}`}
-              name="initial_situation"
-              label="初始态势"
-              initialJson={scenarioDialog.initial_situation}
-              shape="object"
-            />
-            <ScenarioJsonField
-              key={`forces-${scenarioDialog.templateId || 'new'}`}
-              name="forces"
-              label="兵力配置"
-              initialJson={scenarioDialog.forces}
-              shape="forces"
-            />
-            <ScenarioJsonField
-              key={`objectives-${scenarioDialog.templateId || 'new'}`}
-              name="objectives"
-              label="任务目标"
-              initialJson={scenarioDialog.objectives}
-              shape="strings"
-            />
-            <ScenarioJsonField
-              key={`constraints-${scenarioDialog.templateId || 'new'}`}
-              name="constraints"
-              label="约束条件"
-              initialJson={scenarioDialog.constraints}
-              shape="strings"
-            />
-            <details className="advanced-fields scenario-advanced-parameters">
-              <summary>扩展参数 JSON</summary>
-              <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={scenarioDialog.parameters} rows={4} required /></Field>
-            </details>
-            <Field label="来源说明"><Input name="source_reference" defaultValue={scenarioDialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
-            {scenarioError && <Callout variant="danger" title="保存失败" description={scenarioError} />}
-            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setScenarioDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={scenarioSaving}>{scenarioSaving ? '保存中…' : '保存草稿'}</Button></div>
-          </form>
+          <ScenarioDraftForm
+            dialog={scenarioDialog}
+            saving={scenarioSaving}
+            error={scenarioError}
+            nameError={scenarioNameError}
+            nameInputRef={scenarioNameInput}
+            onNameChange={handleScenarioNameChange}
+            onNameInvalid={handleScenarioNameInvalid}
+            onSubmit={saveScenario}
+            onCancel={() => setScenarioDialog(null)}
+          />
         </Modal>}
         {scenarioReviewDialog && <Modal
           title={`审核「${scenarioReviewDialog.name}」v${scenarioReviewDialog.version}`}
@@ -3789,10 +3792,86 @@ function App() {
   )
 }
 
-function Field({ label, children }) {
-  const inputId = useId()
-  const control = React.isValidElement(children) ? React.cloneElement(children, { id: children.props.id ?? inputId }) : children
-  return <FormControl className="field-control"><Label htmlFor={inputId}>{label}</Label>{control}</FormControl>
+function Field({ label, children, error = '' }) {
+  const generatedId = useId()
+  const inputId = React.isValidElement(children) ? children.props.id ?? generatedId : generatedId
+  const errorId = `${inputId}-error`
+  const control = React.isValidElement(children)
+    ? React.cloneElement(children, {
+        id: inputId,
+        ...(error ? {
+          'aria-invalid': true,
+          'aria-describedby': [children.props['aria-describedby'], errorId].filter(Boolean).join(' '),
+        } : {}),
+      })
+    : children
+  return <FormControl className="field-control" hasError={Boolean(error)}>
+    <Label htmlFor={inputId}>{label}</Label>
+    {control}
+    {error && <span id={errorId} className="field-error" role="alert">{error}</span>}
+  </FormControl>
+}
+
+export function ScenarioDraftForm({
+  dialog,
+  saving = false,
+  error = '',
+  nameError = '',
+  nameInputRef,
+  onNameChange,
+  onNameInvalid,
+  onSubmit,
+  onCancel,
+}) {
+  return <form className="form-grid" onSubmit={onSubmit}>
+    <Field label="场景名称" error={nameError}>
+      <Input
+        ref={nameInputRef}
+        name="name"
+        defaultValue={dialog.name}
+        required
+        maxLength={SCENARIO_NAME_MAX_LENGTH}
+        onChange={onNameChange}
+        onInvalid={onNameInvalid}
+      />
+    </Field>
+    <Field label="场景说明"><TextArea name="description" defaultValue={dialog.description} rows={2} maxLength={2000} /></Field>
+    <ScenarioJsonField
+      key={`situation-${dialog.templateId || 'new'}`}
+      name="initial_situation"
+      label="初始态势"
+      initialJson={dialog.initial_situation}
+      shape="object"
+    />
+    <ScenarioJsonField
+      key={`forces-${dialog.templateId || 'new'}`}
+      name="forces"
+      label="兵力配置"
+      initialJson={dialog.forces}
+      shape="forces"
+    />
+    <ScenarioJsonField
+      key={`objectives-${dialog.templateId || 'new'}`}
+      name="objectives"
+      label="任务目标"
+      initialJson={dialog.objectives}
+      shape="strings"
+    />
+    <ScenarioJsonField
+      key={`constraints-${dialog.templateId || 'new'}`}
+      name="constraints"
+      label="约束条件"
+      initialJson={dialog.constraints}
+      shape="strings"
+    />
+    <details className="advanced-fields scenario-advanced-parameters">
+      <summary>扩展参数 JSON</summary>
+      <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={dialog.parameters} rows={4} required /></Field>
+    </details>
+    <Field label="来源说明"><Input name="source_reference" defaultValue={dialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
+    {error && <Callout variant="danger" title="保存失败" description={error} />}
+    <div className="modal-actions"><Button variant="secondary" type="button" onClick={onCancel}>取消</Button><Button variant="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存草稿'}</Button></div>
+  </form>
 }
 
 function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
