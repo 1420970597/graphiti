@@ -371,6 +371,10 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .graph-review-page-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #4f5e61; font-size: 11px; }
 .graph-review-page-controls span { flex: 1; text-align: center; }
 .graph-note { padding: 9px 15px; color: #586669; font-size: 11px; line-height: 1.5; }
+.graph-results-summary .metric-grid { margin: 0 0 10px; }
+.graph-results-summary .metric { min-width: 0; }
+.graph-result-notices { display: grid; gap: 8px; margin-bottom: 10px; }
+.graph-results-summary .graph-query-caption { margin-top: 0; }
 .graph-query-caption { margin-top: 12px; color: #5d6a6c; font-size: 11px; overflow-wrap: anywhere; }
 .selected-row .openui-table-cell { background: #eef5f1 !important; }
 .review-workspace { display: grid; grid-template-columns: minmax(270px, .34fr) minmax(0, .66fr); align-items: start; gap: 14px; }
