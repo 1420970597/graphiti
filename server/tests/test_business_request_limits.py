@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import ExitStack
+from tempfile import SpooledTemporaryFile
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ from business_core.datasets import DatasetStatus, Rubric
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
+from starlette import formparsers
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Message, Scope
 
@@ -29,6 +32,8 @@ from graph_service.business.generation import (
     ScoringCandidateInput,
 )
 from graph_service.business.models import (
+    BoundedScenarioInstanceCreate,
+    BoundedScenarioTemplateCreate,
     ScenarioInstanceCreate,
     ScenarioSnapshot,
     ScenarioTemplate,
@@ -175,57 +180,65 @@ def test_json_bounds_reject_non_json_values() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _bounded_template(**values: Any) -> ScenarioTemplateCreate:
+    return TypeAdapter(BoundedScenarioTemplateCreate).validate_python(values)
+
+
+def _bounded_instance(**values: Any) -> ScenarioInstanceCreate:
+    return TypeAdapter(BoundedScenarioInstanceCreate).validate_python(values)
+
+
 def test_scenario_template_request_bounds_text_entries() -> None:
-    ScenarioTemplateCreate(
+    _bounded_template(
         name='scenario',
         objectives=['x' * MAX_SCENARIO_TEXT_LENGTH],
     )
     with pytest.raises(ValidationError, match=r'objectives\[0\] must be at most'):
-        ScenarioTemplateCreate(name='scenario', objectives=['x' * (MAX_SCENARIO_TEXT_LENGTH + 1)])
+        _bounded_template(name='scenario', objectives=['x' * (MAX_SCENARIO_TEXT_LENGTH + 1)])
     with pytest.raises(ValidationError, match='objectives must contain at most'):
-        ScenarioTemplateCreate(name='scenario', objectives=['x'] * (MAX_SCENARIO_TEXT_ENTRIES + 1))
+        _bounded_template(name='scenario', objectives=['x'] * (MAX_SCENARIO_TEXT_ENTRIES + 1))
     with pytest.raises(ValidationError, match='constraints must serialize to at most'):
-        ScenarioTemplateCreate(
+        _bounded_template(
             name='scenario',
             constraints=['中' * MAX_SCENARIO_TEXT_LENGTH] * 40,
         )
     with pytest.raises(ValidationError, match=r'objectives\[0\] must contain only valid Unicode'):
-        ScenarioTemplateCreate(name='scenario', objectives=['\ud800'])
+        _bounded_template(name='scenario', objectives=['\ud800'])
 
 
 def test_scenario_template_request_bounds_aggregate_json() -> None:
-    ScenarioTemplateCreate(
+    _bounded_template(
         name='scenario',
         initial_situation={'text': '中' * 80_000},
     )
     with pytest.raises(ValidationError, match='initial_situation must serialize to at most'):
-        ScenarioTemplateCreate(
+        _bounded_template(
             name='scenario',
             initial_situation={'text': '中' * 100_000},
         )
     with pytest.raises(ValidationError, match='parameters must be nested at most'):
-        ScenarioTemplateCreate(name='scenario', parameters=_nested(MAX_SCENARIO_JSON_DEPTH + 1))
+        _bounded_template(name='scenario', parameters=_nested(MAX_SCENARIO_JSON_DEPTH + 1))
 
 
 def test_scenario_template_request_bounds_forces() -> None:
-    ScenarioTemplateCreate(
+    _bounded_template(
         name='scenario',
         forces=[{'id': f'force-{index}'} for index in range(MAX_SCENARIO_FORCE_COUNT)],
     )
     with pytest.raises(ValidationError, match='forces must contain at most'):
-        ScenarioTemplateCreate(
+        _bounded_template(
             name='scenario',
             forces=[{'id': f'force-{index}'} for index in range(MAX_SCENARIO_FORCE_COUNT + 1)],
         )
     with pytest.raises(ValidationError, match=r'forces\[0\] must serialize to at most'):
-        ScenarioTemplateCreate(
+        _bounded_template(
             name='scenario',
             forces=[{'text': '中' * 100_000}],
         )
 
 
 def test_scenario_instance_request_bounds_json_maps() -> None:
-    valid = ScenarioInstanceCreate(
+    valid = _bounded_instance(
         template_id=uuid4(),
         template_version=1,
         graph_scope='scope',
@@ -235,14 +248,14 @@ def test_scenario_instance_request_bounds_json_maps() -> None:
     assert valid.input_parameters == {'a': [1, {'b': None}]}
 
     with pytest.raises(ValidationError, match='input_parameters must serialize to at most'):
-        ScenarioInstanceCreate(
+        _bounded_instance(
             template_id=uuid4(),
             template_version=1,
             graph_scope='scope',
             input_parameters={'text': '中' * 100_000},
         )
     with pytest.raises(ValidationError, match='overrides must be nested at most'):
-        ScenarioInstanceCreate(
+        _bounded_instance(
             template_id=uuid4(),
             template_version=1,
             graph_scope='scope',
@@ -251,6 +264,10 @@ def test_scenario_instance_request_bounds_json_maps() -> None:
 
 
 def test_stored_scenario_models_keep_accepting_legacy_large_values() -> None:
+    historical = _nested(MAX_SCENARIO_JSON_DEPTH + 1)
+    assert ScenarioTemplateCreate(
+        name='legacy', initial_situation=historical
+    ).initial_situation == (historical)
     # ScenarioTemplateInput is the hydration model used when an instance is
     # created from an already persisted template.
     hydrated = ScenarioTemplateInput(
@@ -822,6 +839,30 @@ async def test_body_limit_accepts_registration_multipart_at_upload_bound() -> No
     assert at.status == 200
     assert above.status == 413
     assert above.detail == REQUEST_BODY_TOO_LARGE_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_registration_releases_spooled_file_when_body_exceeds_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spools: list[SpooledTemporaryFile[bytes]] = []
+    with ExitStack() as cleanup:
+
+        def tracking_spool(**kwargs: Any) -> SpooledTemporaryFile[bytes]:
+            spool = cleanup.enter_context(SpooledTemporaryFile(**kwargs))
+            spools.append(spool)
+            return spool
+
+        monkeypatch.setattr(formparsers, 'SpooledTemporaryFile', tracking_spool)
+        response = await _raw_request(
+            _limited_app(),
+            path=DOCUMENT_REGISTRATION_PATH,
+            headers=[(b'content-type', MULTIPART_CONTENT_TYPE)],
+            messages=_body_messages(_multipart_body_of_size(UPLOAD_LIMIT + 1), chunk_size=11),
+        )
+        assert response.status == 413
+        assert len(spools) == 1
+        assert spools[0].closed
 
 
 @pytest.mark.asyncio

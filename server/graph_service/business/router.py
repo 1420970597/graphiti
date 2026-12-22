@@ -20,12 +20,12 @@ from graph_service.business.health import (
     check_sqlite_call_readiness,
 )
 from graph_service.business.models import (
+    BoundedScenarioInstanceCreate,
+    BoundedScenarioTemplateCreate,
     DatasetTask,
     ScenarioInstance,
-    ScenarioInstanceCreate,
     ScenarioSnapshot,
     ScenarioTemplate,
-    ScenarioTemplateCreate,
     ScenarioTemplateDiff,
     ScenarioTemplateList,
     ScenarioTemplateReviewDecision,
@@ -119,7 +119,7 @@ async def get_current_identity(principal: BusinessPrincipalDep) -> dict[str, obj
     dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
 )
 async def create_template(
-    request: ScenarioTemplateCreate, repository: BusinessRepositoryDep
+    request: BoundedScenarioTemplateCreate, repository: BusinessRepositoryDep
 ) -> ScenarioTemplate:
     try:
         return repository.create_template(request)
@@ -239,7 +239,7 @@ async def diff_template_versions(
 )
 async def create_template_version(
     template_id: UUID,
-    request: ScenarioTemplateCreate,
+    request: BoundedScenarioTemplateCreate,
     repository: BusinessRepositoryDep,
     expected_version: Annotated[int, Query(ge=1)],
 ) -> ScenarioTemplate:
@@ -365,7 +365,7 @@ async def deactivate_template(
 async def instantiate_scenario_template(
     template_id: UUID,
     version: int,
-    request: ScenarioInstanceCreate,
+    request: BoundedScenarioInstanceCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> ScenarioInstance:
@@ -403,7 +403,7 @@ async def get_scenario_instance(
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def create_scenario_instance(
-    request: ScenarioInstanceCreate,
+    request: BoundedScenarioInstanceCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> ScenarioSnapshot:

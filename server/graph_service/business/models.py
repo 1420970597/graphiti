@@ -3,10 +3,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from graph_service.business.request_limits import (
     MAX_SCENARIO_FORCE_COUNT,
@@ -258,50 +258,55 @@ class ScenarioTemplateInput(ScenarioTemplateFields):
 class ScenarioTemplateCreate(ScenarioTemplateInput):
     template_id: UUID | None = None
 
-    @model_validator(mode='after')
-    def validate_request_limits(self) -> ScenarioTemplateCreate:
-        validate_text_list(
-            self.objectives,
-            field_name='objectives',
-            max_entries=MAX_SCENARIO_TEXT_ENTRIES,
-            max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
-            max_bytes=MAX_SCENARIO_TEXT_BYTES,
-        )
-        validate_text_list(
-            self.constraints,
-            field_name='constraints',
-            max_entries=MAX_SCENARIO_TEXT_ENTRIES,
-            max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
-            max_bytes=MAX_SCENARIO_TEXT_BYTES,
-        )
-        if len(self.forces) > MAX_SCENARIO_FORCE_COUNT:
-            raise request_limit_error(
-                f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries'
-            )
-        for index, force in enumerate(self.forces):
-            validate_json_value(
-                force,
-                field_name=f'forces[{index}]',
-                max_bytes=MAX_SCENARIO_JSON_BYTES,
-                max_depth=MAX_SCENARIO_JSON_DEPTH,
-                max_nodes=MAX_SCENARIO_JSON_NODES,
-            )
+
+def _validate_scenario_template_request_limits(
+    request: ScenarioTemplateCreate,
+) -> ScenarioTemplateCreate:
+    validate_text_list(
+        request.objectives,
+        field_name='objectives',
+        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
+        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
+        max_bytes=MAX_SCENARIO_TEXT_BYTES,
+    )
+    validate_text_list(
+        request.constraints,
+        field_name='constraints',
+        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
+        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
+        max_bytes=MAX_SCENARIO_TEXT_BYTES,
+    )
+    if len(request.forces) > MAX_SCENARIO_FORCE_COUNT:
+        raise request_limit_error(f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries')
+    for index, force in enumerate(request.forces):
         validate_json_value(
-            self.forces,
-            field_name='forces',
-            max_bytes=MAX_SCENARIO_FORCES_BYTES,
+            force,
+            field_name=f'forces[{index}]',
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
             max_depth=MAX_SCENARIO_JSON_DEPTH,
             max_nodes=MAX_SCENARIO_JSON_NODES,
         )
-        for field_name in ('initial_situation', 'parameters'):
-            validate_json_value(
-                getattr(self, field_name),
-                field_name=field_name,
-                max_bytes=MAX_SCENARIO_JSON_BYTES,
-                max_depth=MAX_SCENARIO_JSON_DEPTH,
-                max_nodes=MAX_SCENARIO_JSON_NODES,
-            )
-        return self
+    validate_json_value(
+        request.forces,
+        field_name='forces',
+        max_bytes=MAX_SCENARIO_FORCES_BYTES,
+        max_depth=MAX_SCENARIO_JSON_DEPTH,
+        max_nodes=MAX_SCENARIO_JSON_NODES,
+    )
+    for field_name in ('initial_situation', 'parameters'):
+        validate_json_value(
+            getattr(request, field_name),
+            field_name=field_name,
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    return request
+
+
+BoundedScenarioTemplateCreate = Annotated[
+    ScenarioTemplateCreate, AfterValidator(_validate_scenario_template_request_limits)
+]
 
 
 class ScenarioTemplate(ScenarioTemplateFields):
@@ -356,17 +361,24 @@ class ScenarioInstanceCreate(BusinessModel):
     overrides: dict[str, Any] = Field(default_factory=dict)
     scenario_id: UUID | None = None
 
-    @model_validator(mode='after')
-    def validate_request_limits(self) -> ScenarioInstanceCreate:
-        for field_name in ('input_parameters', 'overrides'):
-            validate_json_value(
-                getattr(self, field_name),
-                field_name=field_name,
-                max_bytes=MAX_SCENARIO_JSON_BYTES,
-                max_depth=MAX_SCENARIO_JSON_DEPTH,
-                max_nodes=MAX_SCENARIO_JSON_NODES,
-            )
-        return self
+
+def _validate_scenario_instance_request_limits(
+    request: ScenarioInstanceCreate,
+) -> ScenarioInstanceCreate:
+    for field_name in ('input_parameters', 'overrides'):
+        validate_json_value(
+            getattr(request, field_name),
+            field_name=field_name,
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    return request
+
+
+BoundedScenarioInstanceCreate = Annotated[
+    ScenarioInstanceCreate, AfterValidator(_validate_scenario_instance_request_limits)
+]
 
 
 class ScenarioSnapshot(BusinessModel):

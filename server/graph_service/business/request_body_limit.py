@@ -40,13 +40,14 @@ _INVALID_CONTENT_LENGTH_STATUS = 400
 _MULTIPART_MEDIA_TYPE = b'multipart/form-data'
 
 
-class _RequestBodyTooLarge(HTTPException):
+class _RequestBodyTooLarge(HTTPException, OSError):
     """Signal from the counting receive for an oversized body.
 
     It is an ``HTTPException`` so framework body parsing re-raises it instead
-    of wrapping it in a generic 400, and the framework's own handler can return
-    the fixed 413. The middleware only sends the response itself when nothing
-    else handled the exception.
+    of wrapping it in a generic 400. It also signals a stream read failure
+    through ``OSError``, which makes Starlette's multipart parser close any
+    files it already opened. The middleware only sends the response itself
+    when the framework did not handle the exception.
     """
 
     def __init__(self) -> None:
