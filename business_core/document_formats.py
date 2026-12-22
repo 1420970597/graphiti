@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import lzma
 import os
 import re
 import selectors
@@ -945,14 +946,14 @@ def _read_docx_document_xml(archive: zipfile.ZipFile) -> bytes:
         return archive.read(_DOCX_MAIN_DOCUMENT)
     except KeyError as error:
         raise DocumentParseError('DOCX package has no main document content') from error
-    except zipfile.BadZipFile as error:
+    except (UnicodeDecodeError, zipfile.BadZipFile) as error:
         raise DocumentParseError('DOCX package member is corrupted') from error
     except NotImplementedError as error:
         detail = str(error).lower()
         if 'encrypt' in detail or 'password' in detail:
             raise DocumentParseError('DOCX package contains encrypted content') from error
         raise DocumentParseError('DOCX package member uses unsupported compression') from error
-    except (EOFError, zlib.error) as error:
+    except (EOFError, lzma.LZMAError, zlib.error) as error:
         raise DocumentParseError('DOCX package member is corrupted') from error
     except RuntimeError as error:
         detail = str(error).lower()

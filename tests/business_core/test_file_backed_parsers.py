@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import lzma
 import threading
 import warnings
 from io import BytesIO
@@ -156,15 +157,25 @@ def test_file_backed_docx_rejects_invalid_duplicate_corrupt_and_encrypted_packag
     with pytest.raises(DocumentParseError, match='corrupted'):
         parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
 
-    def fail_read(self, name):
-        raise RuntimeError(
-            "File 'word/document.xml' is encrypted, password required for extraction"
-        )
-
-    monkeypatch.setattr(ZipFile, 'read', fail_read)
     path.write_bytes(_synthetic_docx())
-    with pytest.raises(DocumentParseError, match='encrypted'):
-        parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
+    for failure, detail in (
+        (
+            RuntimeError("File 'word/document.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+        (
+            UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+            'corrupted',
+        ),
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
+    ):
+
+        def fail_read(self, name, failure=failure):
+            raise failure
+
+        monkeypatch.setattr(ZipFile, 'read', fail_read)
+        with pytest.raises(DocumentParseError, match=detail):
+            parse_text_document_file('synthetic.docx', path, document_id='synthetic-doc')
 
 
 def test_file_backed_doc_parser_passes_staged_path_directly(

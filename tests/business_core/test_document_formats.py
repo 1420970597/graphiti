@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import lzma
 import warnings
 import zlib
 from io import BytesIO
@@ -1401,7 +1402,12 @@ def test_docx_rejects_duplicate_member_names() -> None:
     ('failure', 'detail'),
     [
         (BadZipFile('Bad CRC-32 for file'), 'corrupted'),
+        (
+            UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+            'corrupted',
+        ),
         (zlib.error('Error -3 while decompressing data'), 'corrupted'),
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
         (EOFError(), 'corrupted'),
         (NotImplementedError('compression type 99'), 'unsupported compression'),
         (
