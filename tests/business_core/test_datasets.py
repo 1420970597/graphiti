@@ -3,8 +3,10 @@ import json
 import warnings
 import zipfile
 from collections.abc import Callable
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any
+from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
@@ -153,6 +155,25 @@ def _dpo_sample(**overrides: object) -> DatasetSample:
 
 def _jsonl(record: dict[str, object]) -> bytes:
     return json.dumps(record, ensure_ascii=False).encode('utf-8')
+
+
+def _dpo_with_metadata(metadata: dict[str, Any]) -> DatasetSample:
+    return _dpo_sample(metadata={**_dpo_sample().metadata, **metadata})
+
+
+def _with_provenance_parameters(sample: DatasetSample, parameters: dict[str, Any]) -> DatasetSample:
+    question = sample.provenance.generation_stages['question'].model_copy(
+        update={'parameters': parameters}
+    )
+    provenance = sample.provenance.model_copy(
+        update={
+            'generation_stages': {
+                **sample.provenance.generation_stages,
+                'question': question,
+            }
+        }
+    )
+    return sample.model_copy(update={'provenance': provenance})
 
 
 def _llamafactory_payloads(
@@ -386,6 +407,71 @@ def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
 
 
 @pytest.mark.parametrize(
+    ('reader', 'content', 'match'),
+    [
+        (
+            read_alpaca_jsonl,
+            '{"instruction":"a","instruction":"b"}',
+            'duplicate JSON key',
+        ),
+        (
+            read_sharegpt_jsonl,
+            '{"conversations":[],"metadata":{"a":1,"a":2}}',
+            'duplicate JSON key',
+        ),
+        (read_dpo_jsonl, '{"prompt":"a","metadata":{"a":1,"a":2}}', 'duplicate JSON key'),
+        (read_alpaca_jsonl, '{"metadata":{"value":NaN}}', 'non-finite JSON number'),
+        (
+            read_sharegpt_jsonl,
+            '{"metadata":{"value":Infinity}}',
+            'non-finite JSON number',
+        ),
+        (read_dpo_jsonl, '{"metadata":{"value":-Infinity}}', 'non-finite JSON number'),
+        (read_alpaca_jsonl, '{"metadata":{"value":1e999}}', 'non-finite JSON number'),
+        (read_dpo_jsonl, '{"metadata":{"value":-1e999}}', 'non-finite JSON number'),
+    ],
+)
+def test_jsonl_readers_share_strict_json_decoding(
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    content: str,
+    match: str,
+) -> None:
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+
+
+@pytest.mark.parametrize('line_ending', ['\n', '\r\n'])
+@pytest.mark.parametrize(
+    ('bad_line', 'match'),
+    [
+        ('{"instruction":', 'line 4 is not valid JSON'),
+        (
+            '{"instruction":"a","instruction":"b"}',
+            'line 4 has duplicate JSON keys',
+        ),
+        (
+            '{"metadata":{"value":NaN}}',
+            'line 4 contains a non-finite JSON number',
+        ),
+        ('[]', 'line 4 must be a JSON object'),
+    ],
+)
+def test_jsonl_readers_report_physical_line_numbers(
+    line_ending: str, bad_line: str, match: str
+) -> None:
+    content = line_ending.join(
+        ['{"instruction":"a","input":"b","output":"c","metadata":{}}', '', '   ', bad_line]
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match=match):
+        read_alpaca_jsonl(content)
+
+
+def test_jsonl_readers_reject_invalid_utf8_with_dataset_error() -> None:
+    with pytest.raises(DatasetValidationError, match='UTF-8'):
+        read_alpaca_jsonl(b'\xff')
+
+
+@pytest.mark.parametrize(
     'export',
     [
         pytest.param(SftAlpacaExporter.to_records, id='alpaca-records'),
@@ -427,6 +513,58 @@ def test_exporters_keep_nonempty_iterator_and_approval_contracts() -> None:
     without_evidence = _sample(evidence=[])
     with pytest.raises(DatasetValidationError, match='evidence reference is required'):
         SftAlpacaExporter.to_records(iter([without_evidence]))
+
+
+def _non_finite_dpo_sample(value: float) -> DatasetSample:
+    metadata = {**_dpo_sample().metadata, 'invalid': {'nested': [value]}}
+    return _dpo_sample(metadata=metadata)
+
+
+@pytest.mark.parametrize(
+    ('export', 'sample'),
+    [
+        (SftAlpacaExporter.to_jsonl, _sample(metadata={'invalid': float('nan')})),
+        (
+            SftShareGptExporter.to_jsonl,
+            _sample(metadata={'invalid': [float('inf')]}),
+        ),
+        (DpoExporter.to_jsonl, _non_finite_dpo_sample(-float('inf'))),
+        (
+            LlamaFactorySftExporter.to_zip_bytes,
+            _sample(metadata={'invalid': float('nan')}),
+        ),
+        (
+            LlamaFactoryDpoExporter.to_zip_bytes,
+            _non_finite_dpo_sample(float('inf')),
+        ),
+        (SftAlpacaExporter.to_records, _sample(metadata={'invalid': float('-inf')})),
+    ],
+)
+def test_exporters_reject_non_finite_values_with_dataset_error(
+    export: Callable[..., Any], sample: DatasetSample
+) -> None:
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        export([sample])
+
+
+def test_grpo_exporter_rejects_non_finite_provenance_parameters() -> None:
+    sample = _grpo_sample()
+    question = sample.provenance.generation_stages['question'].model_copy(
+        update={'parameters': {'temperature': float('nan')}}
+    )
+    provenance = sample.provenance.model_copy(
+        update={
+            'generation_stages': {
+                **sample.provenance.generation_stages,
+                'question': question,
+            }
+        }
+    )
+    sample = sample.model_copy(update={'provenance': provenance})
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        GrpoExporter.to_rows([sample])
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        SftAlpacaExporter.to_jsonl([sample])
 
 
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
@@ -1341,6 +1479,37 @@ def test_grpo_parquet_readback_accepts_two_stage_or_empty_and_rejects_other_sets
             read_grpo_parquet(_parquet_with_rows([row]))
 
 
+@pytest.mark.parametrize(
+    ('stages_json', 'match'),
+    [
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1"},'
+            '"question":{"model_id":"other-model","prompt_version":"question.v2"}}',
+            'duplicate JSON key',
+        ),
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1",'
+            '"parameters":{"temperature":NaN}}}',
+            'non-finite JSON number',
+        ),
+        (
+            '{"answer":{"model_id":"answer-model","prompt_version":"answer.v1",'
+            '"parameters":{"temperature":1e999}}}',
+            'non-finite JSON number',
+        ),
+    ],
+)
+def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match: str) -> None:
+    pytest.importorskip('pyarrow')
+
+    def mutate(rows: list[dict[str, Any]]) -> None:
+        rows[0]['provenance']['generation_stages_json'] = stages_json
+
+    content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
+    with pytest.raises(DatasetValidationError, match=match):
+        read_grpo_parquet(content)
+
+
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
     sft_sample = _sample()
     dpo_sample = _dpo_sample()
@@ -1593,23 +1762,17 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
         sample_id='sft-key-aliases',
         metadata={'aliases': {3: '整数别名', '3': '字符串别名'}},
     )
-    alias_sft_zip = LlamaFactorySftExporter.to_zip_bytes([alias_sft_sample])
-    alias_sft_raw = _llamafactory_jsonl_records(
-        _llamafactory_payloads(alias_sft_zip)['data.jsonl']
-    )[0]
-    assert alias_sft_raw['metadata_json'].count('"3":') == 2
-    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
-        read_llamafactory_sft_zip(alias_sft_zip)
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        LlamaFactorySftExporter.to_zip_bytes([alias_sft_sample])
 
     alias_dpo_metadata = {
         **_dpo_sample().metadata,
         'aliases': {3: '整数别名', '3': '字符串别名'},
     }
-    alias_dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes(
-        [_dpo_sample(sample_id='dpo-key-aliases', metadata=alias_dpo_metadata)]
-    )
-    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
-        read_llamafactory_dpo_zip(alias_dpo_zip)
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        LlamaFactoryDpoExporter.to_zip_bytes(
+            [_dpo_sample(sample_id='dpo-key-aliases', metadata=alias_dpo_metadata)]
+        )
 
     unsupported_key_sample = _sample(
         sample_id='sft-unsupported-key',
@@ -1617,6 +1780,270 @@ def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None
     )
     with pytest.raises(TypeError, match='keys must be str, int, float, bool or None'):
         LlamaFactorySftExporter.to_zip_bytes([unsupported_key_sample])
+
+
+@pytest.mark.parametrize(
+    ('export', 'make_sample'),
+    [
+        (SftAlpacaExporter.to_jsonl, lambda metadata: _sample(metadata=metadata)),
+        (SftShareGptExporter.to_jsonl, lambda metadata: _sample(metadata=metadata)),
+        (DpoExporter.to_jsonl, _dpo_with_metadata),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+@pytest.mark.parametrize(
+    'aliases',
+    [
+        pytest.param({3: '整数', '3': '字符串'}, id='int-string'),
+        pytest.param({True: '布尔', 'true': '字符串'}, id='bool-string'),
+        pytest.param({None: '空值', 'null': '字符串'}, id='null-string'),
+        pytest.param({1.5: '浮点', '1.5': '字符串'}, id='float-string'),
+    ],
+)
+def test_jsonl_writers_reject_ambiguous_coerced_json_keys(
+    export: Callable[..., str],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+    aliases: dict[Any, str],
+) -> None:
+    sample = make_sample({'aliases': aliases})
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        export([sample])
+
+
+@pytest.mark.parametrize(
+    ('export', 'reader', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda metadata: _sample(metadata=metadata),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda metadata: _sample(metadata=metadata),
+        ),
+        (DpoExporter.to_jsonl, read_dpo_jsonl, _dpo_with_metadata),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_writers_preserve_valid_mixed_key_coercion_unicode_and_list_order(
+    export: Callable[..., str],
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+) -> None:
+    mixed = {
+        3: '整数键',
+        '中文键': '保留值🙂',
+        1.5: '浮点键',
+        True: '布尔键',
+        None: '空键',
+        'nested': {7: '七', 'a': {'z': 1, 2: 'two'}},
+        'items': [{'right': '右', 2: 'two'}, {'left': '左', 1: 'one'}, '甲'],
+    }
+    sample = make_sample({'mixed': mixed})
+    content = export([sample])
+
+    assert '中文键' in content and '保留值🙂' in content
+    exported = reader(content.encode('utf-8'))[0]['metadata']['mixed']
+    normalized = {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': [{'2': 'two', 'right': '右'}, {'1': 'one', 'left': '左'}, '甲'],
+        'nested': {'7': '七', 'a': {'2': 'two', 'z': 1}},
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert exported == normalized
+    assert list(exported) == ['3', '中文键', '1.5', 'true', 'null', 'nested', 'items']
+    assert list(exported['nested']) == ['7', 'a']
+    assert list(exported['nested']['a']) == ['z', '2']
+    assert exported['items'][-1] == '甲'
+
+
+@pytest.mark.parametrize(
+    ('export', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            DpoExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_dpo_sample(), parameters),
+        ),
+        (
+            LlamaFactorySftExporter.to_zip_bytes,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            LlamaFactoryDpoExporter.to_zip_bytes,
+            lambda parameters: _with_provenance_parameters(_dpo_sample(), parameters),
+        ),
+    ],
+    ids=['alpaca-jsonl', 'sharegpt-jsonl', 'dpo-jsonl', 'sft-zip', 'dpo-zip'],
+)
+def test_exporters_reject_ambiguous_nested_provenance_keys(
+    export: Callable[[list[DatasetSample]], str | bytes],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+) -> None:
+    sample = make_sample({'raw_parameters': {3: '整数', '3': '字符串'}})
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        export([sample])
+
+
+def test_grpo_serialized_provenance_rejects_ambiguous_and_preserves_mixed_keys() -> None:
+    alias_sample = _with_provenance_parameters(
+        _grpo_sample(), {'raw_parameters': {3: '整数', '3': '字符串'}}
+    )
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_rows([alias_sample])
+    pytest.importorskip('pyarrow')
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_parquet_bytes([alias_sample])
+
+    mixed_parameters = {
+        'raw_parameters': {
+            3: '整数键',
+            '中文键': '保留值🙂',
+            None: '空键',
+            True: '布尔键',
+            1.5: '浮点键',
+            'items': ['甲', {'right': '右', 2: 'two'}, '乙'],
+        }
+    }
+    mixed_sample = _with_provenance_parameters(_grpo_sample(), mixed_parameters)
+    rows = GrpoExporter.to_rows([mixed_sample])
+    stages = json.loads(rows[0]['provenance']['generation_stages_json'])
+    raw = stages['question']['parameters']['raw_parameters']
+    assert raw == {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': ['甲', {'2': 'two', 'right': '右'}, '乙'],
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert list(raw) == sorted(raw)
+    sft_content = SftAlpacaExporter.to_jsonl(
+        [_with_provenance_parameters(_sample(), mixed_parameters)]
+    )
+    sft_params = read_alpaca_jsonl(sft_content.encode('utf-8'))[0]['metadata']['provenance'][
+        'generation_stages'
+    ]['question']['parameters']
+    assert sft_params['raw_parameters'] == raw
+    assert list(sft_params['raw_parameters']) == ['3', '中文键', 'null', 'true', '1.5', 'items']
+    assert sft_params['raw_parameters']['items'] == [
+        '甲',
+        {'right': '右', '2': 'two'},
+        '乙',
+    ]
+
+
+def test_provenance_parameters_convert_pydantic_json_values_across_exporters() -> None:
+    started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    request_id = UUID(int=1)
+    parameters = {
+        'started_at': started_at,
+        'request_id': request_id,
+        'nested': {
+            'started_at': started_at,
+            'request_id': request_id,
+            3: '整数键',
+            None: '空键',
+            True: '布尔键',
+        },
+        'items': [started_at, request_id, {2: 'two'}],
+    }
+    expected_parameters = {
+        'started_at': '2025-01-01T00:00:00Z',
+        'request_id': '00000000-0000-0000-0000-000000000001',
+        'nested': {
+            'started_at': '2025-01-01T00:00:00Z',
+            'request_id': '00000000-0000-0000-0000-000000000001',
+            '3': '整数键',
+            'null': '空键',
+            'true': '布尔键',
+        },
+        'items': [
+            '2025-01-01T00:00:00Z',
+            '00000000-0000-0000-0000-000000000001',
+            {'2': 'two'},
+        ],
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+
+    alpaca_record = SftAlpacaExporter.to_records([sft_sample])[0]
+    sharegpt_record = SftShareGptExporter.to_records([sft_sample])[0]
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    for record in (alpaca_record, sharegpt_record, dpo_record):
+        assert json.loads(json.dumps(record, ensure_ascii=False)) == record
+        assert (
+            record['metadata']['provenance']['generation_stages']['question']['parameters']
+            == expected_parameters
+        )
+
+    assert (
+        read_alpaca_jsonl(SftAlpacaExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == alpaca_record
+    )
+    assert (
+        read_sharegpt_jsonl(SftShareGptExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == sharegpt_record
+    )
+    assert read_dpo_jsonl(DpoExporter.to_jsonl([dpo_sample]).encode('utf-8'))[0] == dpo_record
+
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    assert LlamaFactorySftExporter.to_zip_bytes([sft_sample]) == sft_zip
+    assert read_llamafactory_sft_zip(sft_zip) == [alpaca_record]
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    assert LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]) == dpo_zip
+    assert read_llamafactory_dpo_zip(dpo_zip) == [dpo_record]
+
+    rows = GrpoExporter.to_rows([grpo_sample])
+    stages = json.loads(rows[0]['provenance']['generation_stages_json'])
+    assert stages['question']['parameters'] == expected_parameters
+    assert rows[0]['provenance']['generation_stages_json'] == json.dumps(
+        stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    pytest.importorskip('pyarrow')
+    parquet_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
+    assert json.loads(parquet_rows[0]['provenance']['generation_stages_json']) == stages
+
+
+def test_provenance_parameters_reject_ambiguous_keys_beside_serializable_values() -> None:
+    parameters = {
+        'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+        'request_id': UUID(int=1),
+        'nested': {
+            'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+            3: '整数键',
+            '3': '字符串键',
+        },
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+    for export, sample in [
+        (SftAlpacaExporter.to_jsonl, sft_sample),
+        (SftShareGptExporter.to_jsonl, sft_sample),
+        (DpoExporter.to_jsonl, dpo_sample),
+        (LlamaFactorySftExporter.to_zip_bytes, sft_sample),
+        (LlamaFactoryDpoExporter.to_zip_bytes, dpo_sample),
+        (GrpoExporter.to_rows, grpo_sample),
+    ]:
+        with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+            export([sample])
+    pytest.importorskip('pyarrow')
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_parquet_bytes([grpo_sample])
 
 
 def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_arrow_drift() -> None:
@@ -2241,6 +2668,152 @@ def test_llamafactory_v1_legacy_zip_readers_reject_tampered_packages_and_records
                     }
                 )
             )
+
+
+def test_llamafactory_archive_readers_share_strict_json_decoding() -> None:
+    sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    sft_info = sft_payloads['dataset_info.json']
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+
+    duplicate_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":{},"graphiti_sft":{}}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_info_zip)
+
+    non_finite_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":NaN}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_info_zip)
+
+    duplicate_metadata_zip = _llamafactory_v2_zip(
+        [{**sft_raw, 'metadata_json': '{"value":1,"value":2}'}],
+        json.loads(sft_info),
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_metadata_zip)
+
+    for metadata_json in ('{"value":NaN}', '{"value":-Infinity}', '{"value":1e999}'):
+        non_finite_metadata_zip = _llamafactory_v2_zip(
+            [{**sft_raw, 'metadata_json': metadata_json}],
+            json.loads(sft_info),
+        )
+        with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+            read_llamafactory_sft_zip(non_finite_metadata_zip)
+
+    duplicate_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (sft_payloads['data.jsonl'] + b'\n{"instruction":"a","instruction":"b"}'),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 has duplicate JSON keys'):
+        read_llamafactory_sft_zip(duplicate_record_zip)
+
+    non_finite_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (
+                sft_payloads['data.jsonl'] + b'\n{"instruction":"a","metadata":{"value":Infinity}}'
+            ),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 contains a non-finite'):
+        read_llamafactory_sft_zip(non_finite_record_zip)
+
+    numbered_lines = '\n'.join(
+        ['', sft_payloads['data.jsonl'].decode('utf-8'), '   ', '{"bad":']
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match='data.jsonl line 4 is not valid JSON'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip({'data.jsonl': numbered_lines, 'dataset_info.json': sft_info})
+        )
+
+    legacy_info = json.dumps(_llamafactory_v1_info(dpo=False)).encode('utf-8')
+    duplicate_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","instruction":"b"}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_legacy_zip)
+
+    non_finite_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","metadata":{"value":1e999}}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_legacy_zip)
+
+
+@pytest.mark.parametrize(
+    ('reader', 'dpo'),
+    [
+        (read_llamafactory_sft_zip, False),
+        (read_llamafactory_dpo_zip, True),
+    ],
+    ids=['sft', 'dpo'],
+)
+def test_llamafactory_zip_readers_reject_small_synthetic_duplicate_json_keys(
+    reader: Callable[[bytes], list[dict[str, Any]]], dpo: bool
+) -> None:
+    v2_info = json.dumps(
+        LlamaFactoryDpoExporter.dataset_info() if dpo else LlamaFactorySftExporter.dataset_info(),
+        ensure_ascii=False,
+    ).encode('utf-8')
+    legacy_info = json.dumps(_llamafactory_v1_info(dpo=dpo), ensure_ascii=False).encode('utf-8')
+
+    duplicate_v2_record = _llamafactory_zip(
+        {
+            'data.jsonl': b'{"prompt":"a","prompt":"b"}',
+            'dataset_info.json': v2_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_v2_record)
+
+    duplicate_legacy_record = _llamafactory_zip(
+        {
+            'data.json': b'[{"prompt":"a","prompt":"b"}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_legacy_record)
+
+    duplicate_info = _llamafactory_zip(
+        {
+            'data.jsonl': b'{"a":1}',
+            'dataset_info.json': b'{"a":1,"a":2}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_info)
+
+    synthetic_record = (
+        {'prompt': 'a', 'chosen': 'b', 'rejected': 'c', 'system': ''}
+        if dpo
+        else {'instruction': 'a', 'input': 'b', 'output': 'c'}
+    )
+    synthetic_record['metadata_json'] = '{"value":1,"value":2}'
+    duplicate_metadata = _llamafactory_zip(
+        {
+            'data.jsonl': json.dumps(synthetic_record).encode('utf-8'),
+            'dataset_info.json': v2_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_metadata)
 
 
 @pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\u0085'])
