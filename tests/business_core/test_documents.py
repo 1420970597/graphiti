@@ -1,5 +1,6 @@
 import pytest
 
+from business_core import documents as documents_module
 from business_core.document_formats import parse_text_document
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
@@ -11,8 +12,10 @@ from business_core.documents import (
     SourceLocator,
     _aligned_suffix_start,
     _grapheme_boundaries,
+    _GraphemeBoundaryCursor,
     _recursive_split_spans,
     _split_source_block,
+    _StreamingBoundaryIndex,
     _word_boundary_positions,
     build_chunk_diagnostics,
     build_document_integrity_report,
@@ -2516,3 +2519,154 @@ def test_high_overlap_table_chunks_keep_header_once_and_unicode_source(strategy:
                 assert recovered == block.text
             else:
                 assert recovered in chunk.text
+
+
+def test_chunk_overlap_skips_a_hard_cut_grapheme_continuation() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    cluster = 'a' + '\u0301' * 400
+    tail = 'b' * 150
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=cluster,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=len(cluster),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:txt:1',
+            document_id='book',
+            block_type='paragraph',
+            text=tail,
+            sequence=1,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=len(cluster),
+                char_end=len(cluster) + len(tail),
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=84,
+        min_characters=0,
+    )
+
+    # The optional overlap must not repeat the 59-character continuation of
+    # the cluster that the hard budget already split at 171 and 342.
+    assert [chunk.overlap_characters for chunk in chunks] == [0, 0, 0, 0]
+    assert chunks[-1].text == tail
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    covered = bytearray(len(cluster) + len(tail))
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            covered[locator.char_start : locator.char_end] = b'\x01' * (
+                locator.char_end - locator.char_start
+            )
+    assert all(covered)
+
+
+def test_chunk_overlap_keeps_a_normal_word_aligned_suffix() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:03d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=0, char_end=len(text)
+        ),
+    )
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=84,
+        min_characters=0,
+    )
+
+    assert len(chunks) > 2
+    for previous, chunk in zip(chunks, chunks[1:], strict=False):
+        assert chunk.overlap_characters > 0
+        overlap_text = chunk.text[: chunk.overlap_characters]
+        assert previous.text.endswith(overlap_text)
+        boundary = len(previous.text) - len(overlap_text)
+        assert boundary == 0 or previous.text[boundary - 1] == ' '
+        assert not overlap_text.startswith(('\u0301', '\u200d'))
+
+
+def test_streaming_boundary_index_matches_full_scan_windows() -> None:
+    text = (
+        'e\u0301' * 3
+        + '👨\u200d👩\u200d👧\u200d👦'
+        + 'hello 世界，안녕'
+        + 'a'
+        + '\u0301' * 20
+        + ' tail words'
+    )
+    graphemes = _grapheme_boundaries(text)
+    words = _word_boundary_positions(text, graphemes)
+    index = _StreamingBoundaryIndex(text)
+
+    for start, end in ((0, 5), (3, 12), (10, 30), (25, 40), (48, len(text))):
+        cluster_window, word_window = index.window(start, end)
+        assert cluster_window == [offset for offset in graphemes if start < offset <= end]
+        assert word_window == [offset for offset in words if start < offset <= end]
+
+
+def test_streaming_boundary_index_keeps_window_sized_buffers() -> None:
+    text = ('a\u0301' * 500 + ' ') * 10
+    index = _StreamingBoundaryIndex(text)
+    width = 64
+    peak = 0
+    for start in range(0, len(text) - width, 37):
+        index.window(start, start + width)
+        peak = max(peak, len(index._graphemes), len(index._words))
+    assert peak <= width + 2
+
+
+def test_grapheme_boundary_cursor_answers_monotonic_queries() -> None:
+    text = 'a' + '\u0301' * 8 + 'b👨\u200d👩\u200d👧\u200d👦c'
+    boundaries = set(_grapheme_boundaries(text))
+    cursor = _GraphemeBoundaryCursor(text)
+    for offset in range(1, len(text) + 1):
+        assert cursor.is_boundary(offset) is (offset in boundaries)
+    # A rewind cannot be answered without rescanning and is reported unsafe.
+    assert cursor.is_boundary(5) is False
+
+
+def test_recursive_split_streams_boundaries_without_full_length_lists(monkeypatch) -> None:
+    calls: list[int] = []
+    original = documents_module._grapheme_boundaries
+
+    def spy(text: str) -> list[int]:
+        calls.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(documents_module, '_grapheme_boundaries', spy)
+    text = ('word ' * 2000).strip()
+
+    spans = _recursive_split_spans(text, 256, 0)
+
+    assert calls == []
+    assert ''.join(text[start:end] for start, end in spans) == text
+    assert all(0 < end - start <= 256 for start, end in spans)
