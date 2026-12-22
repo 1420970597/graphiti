@@ -254,7 +254,7 @@ test('deactivate confirmation names the target and version before any request', 
   const confirmBody = mainSource.slice(confirmStart, confirmEnd)
   assert.match(confirmBody, /await scenariosApi\.deactivate\(target\.templateId, target\.version\)/)
   assert.match(confirmBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
-  assert.doesNotMatch(confirmBody, /setToast\(`v\$\{target\.version\} 已停用`\)/)
+  assert.doesNotMatch(confirmBody, /notify\('success'|已停用`\)/)
 
   const modalStart = mainSource.indexOf('{scenarioDeactivateTarget && <Modal')
   const modalEnd = mainSource.indexOf('{scenarioDiff && <Modal', modalStart)
@@ -299,7 +299,7 @@ test('deactivate flow guards each session epoch settlement and closes confirmati
   assert.ok(postGuardAt >= 0)
   assert.ok(postGuardAt < closeModalAt)
   assert.ok(closeModalAt < preListGuardAt)
-  assert.doesNotMatch(afterDeactivate.slice(closeModalAt, preListGuardAt), /setToast/)
+  assert.doesNotMatch(afterDeactivate.slice(closeModalAt, preListGuardAt), /notify\(/)
   assert.ok(preListGuardAt < listAt)
 
   const afterList = afterDeactivate.slice(listAt)
@@ -315,13 +315,13 @@ test('deactivate flow guards each session epoch settlement and closes confirmati
   const listCatchBody = body.slice(listCatchAt, outerCatchAt)
   assert.match(listCatchBody, /if \(sessionEpoch\.current !== epoch\) return/)
   assert.match(listCatchBody, /场景列表刷新失败/)
-  assert.doesNotMatch(listCatchBody, /setScenarioDeactivateTarget|停用失败|setToast/)
+  assert.doesNotMatch(listCatchBody, /setScenarioDeactivateTarget|停用失败|notify\(/)
 
   const outerCatchEnd = body.indexOf('finally', outerCatchAt)
   const outerCatchBody = body.slice(outerCatchAt, outerCatchEnd)
   assert.match(outerCatchBody, /if \(sessionEpoch\.current !== epoch\) return/)
   assert.match(outerCatchBody, /setScenarioDeactivateTarget\(\(current\) => current \? \{ \.\.\.current, error: error\.message \} : current\)/)
-  assert.match(outerCatchBody, /setToast\(`停用失败：\$\{error\.message\}`\)/)
+  assert.match(outerCatchBody, /notify\('danger', `停用失败：\$\{error\.message\}`\)/)
 
   assert.match(
     body.slice(outerCatchEnd),

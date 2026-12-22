@@ -424,7 +424,7 @@ test('unresolved-page ingest confirmation describes extracted-text coverage with
   assert.match(block, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
   assert.doesNotMatch(
     block,
-    /setToast\(allowUnresolved \? '入图任务已排队，仅使用已提取的文本' : '文档图谱入库任务已排队'\)/,
+    /notify\([^)]*入图任务已排队|文档图谱入库任务已排队/,
   )
   assert.doesNotMatch(block, /未识别页面不会进入图谱|确认显式跳过这些页面/)
 })
