@@ -64,6 +64,8 @@ import {
   formatIngestionFailureToast,
   formatIngestionSubmitFailure,
   formatLoginFailure,
+  formatSessionVerificationFailure,
+  isSessionCredentialRejection,
 } from './user-facing-errors.js'
 import {
   clearLegacyJobStorage,
@@ -173,6 +175,8 @@ export {
   formatIngestionFailureToast,
   formatIngestionSubmitFailure,
   formatLoginFailure,
+  formatSessionVerificationFailure,
+  isSessionCredentialRejection,
 }
 
 const navigation = [
@@ -283,10 +287,23 @@ export function shouldLoadSettingsUsers({ page, tokenPresent, identity }) {
     && resolveSettingsAccess(identity) === 'granted'
 }
 
-export function resolveAuthView({ authChecking = false, tokenPresent = false, identity = null } = {}) {
+export function resolveAuthView({
+  authChecking = false,
+  tokenPresent = false,
+  identity = null,
+  verificationError = '',
+} = {}) {
   if (tokenPresent && identity) return 'workspace'
   if (authChecking || tokenPresent) return 'loading'
+  if (verificationError) return 'verification-error'
   return 'login'
+}
+
+export function isVerifiedSessionIdentity(identity) {
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
+  const userId = typeof identity.user_id === 'string' ? identity.user_id.trim() : ''
+  const subject = typeof identity.subject === 'string' ? identity.subject.trim() : ''
+  return Boolean(userId || subject)
 }
 
 function isWorkspaceRoute(route) {
@@ -926,6 +943,7 @@ function App() {
   pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
   const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
+  const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
   const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
   const [toast, setToast] = useState('')
@@ -1007,6 +1025,8 @@ function App() {
   const documentCorpusIdInput = useRef(null)
   const documentGraphScopeIdInput = useRef(null)
   const loginUsernameInput = useRef(null)
+  const retrySessionVerificationButton = useRef(null)
+  const retrySessionVerificationRef = useRef(() => {})
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
@@ -1067,6 +1087,7 @@ function App() {
   const [exportRevokeReason, setExportRevokeReason] = useState('')
   const documentDetailRequest = React.useRef(0)
   const sessionEpoch = React.useRef(0)
+  const authVerificationRequest = useRef(0)
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
   const sampleScoreRequest = React.useRef(0)
@@ -1123,7 +1144,12 @@ function App() {
   const currentNav = navigation.find((item) => item.id === page)
   const visibleNavigation = getVisibleNavigation(identity?.roles ?? [])
   const settingsAccess = resolveSettingsAccess(identity)
-  const authView = resolveAuthView({ authChecking, tokenPresent, identity })
+  const authView = resolveAuthView({
+    authChecking,
+    tokenPresent,
+    identity,
+    verificationError: authVerificationError,
+  })
 
   useEffect(() => {
     if (authView !== 'login' || !loginOpen) return
@@ -1131,29 +1157,73 @@ function App() {
   }, [authView, loginOpen, loginSaving, loginError])
 
   useEffect(() => {
+    if (authView !== 'verification-error') return
+    retrySessionVerificationButton.current?.focus()
+  }, [authView, authVerificationError])
+
+  useEffect(() => {
     clearLegacyJobStorage()
     const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
     if (!savedToken) {
       setAuthChecking(false)
+      setAuthVerificationError('')
+      retrySessionVerificationRef.current = () => {}
       return undefined
     }
     let active = true
     const epoch = sessionEpoch.current
-    authApi.me().then((result) => {
+    const verify = () => {
       if (!active || sessionEpoch.current !== epoch) return
-      setIdentity(result)
-      setTokenPresent(true)
-      setAuthChecking(false)
-    }).catch(() => {
-      if (!active || sessionEpoch.current !== epoch) return
-      clearSessionBrowserData(undefined, sessionStorage)
-      resetPrivateWorkspaceState()
-      setTokenPresent(false)
-      setAuthChecking(false)
-      setLoginOpen(true)
-      setLoginError('登录状态已失效，请重新登录')
-    })
-    return () => { active = false }
+      if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+      const requestId = authVerificationRequest.current + 1
+      authVerificationRequest.current = requestId
+      setAuthChecking(true)
+      setAuthVerificationError('')
+      authApi.me().then((result) => {
+        if (!active || sessionEpoch.current !== epoch) return
+        if (authVerificationRequest.current !== requestId) return
+        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+        if (!isVerifiedSessionIdentity(result)) {
+          setAuthChecking(false)
+          setTokenPresent(false)
+          setAuthVerificationError(formatSessionVerificationFailure(null))
+          setLoginOpen(false)
+          setLoginError('')
+          return
+        }
+        retrySessionVerificationRef.current = () => {}
+        setIdentity(result)
+        setTokenPresent(true)
+        setAuthChecking(false)
+        setAuthVerificationError('')
+      }).catch((error) => {
+        if (!active || sessionEpoch.current !== epoch) return
+        if (authVerificationRequest.current !== requestId) return
+        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
+        setAuthChecking(false)
+        if (isSessionCredentialRejection(error)) {
+          clearSessionBrowserData(undefined, sessionStorage)
+          resetPrivateWorkspaceState()
+          retrySessionVerificationRef.current = () => {}
+          setTokenPresent(false)
+          setLoginOpen(true)
+          setLoginError('登录状态已失效，请重新登录')
+          setAuthVerificationError('')
+        } else {
+          setTokenPresent(false)
+          setAuthVerificationError(formatSessionVerificationFailure(error))
+          setLoginOpen(false)
+          setLoginError('')
+        }
+      })
+    }
+    retrySessionVerificationRef.current = verify
+    verify()
+    return () => {
+      active = false
+      authVerificationRequest.current += 1
+      retrySessionVerificationRef.current = () => {}
+    }
   }, [])
 
   useEffect(() => {
@@ -2942,6 +3012,7 @@ function App() {
       resetPrivateWorkspaceState()
       setIdentity(result)
       setTokenPresent(true)
+      setAuthVerificationError('')
       setLoginOpen(false)
       setLoginError('')
     } catch (error) {
@@ -3030,6 +3101,7 @@ function App() {
 
   function invalidateSessionRequests() {
     sessionEpoch.current += 1
+    authVerificationRequest.current += 1
     extractionProfileRequest.current += 1
     extractionProfileSaveRequest.current += 1
     graphSearchRequest.current += 1
@@ -3171,8 +3243,10 @@ function App() {
     authApi.logout().catch(() => {})
     clearSessionBrowserData(undefined, sessionStorage)
     resetPrivateWorkspaceState()
+    retrySessionVerificationRef.current = () => {}
     setTokenPresent(false)
     setAuthChecking(false)
+    setAuthVerificationError('')
     setLoginOpen(true)
     setLoginError('')
     setLoginSaving(false)
@@ -4215,6 +4289,36 @@ function App() {
               size="small"
               onClick={logout}
             >重新登录</Button>
+          </div>
+        )}
+        {authView === 'verification-error' && (
+          <div className="auth-loading auth-verification-error">
+            <div className="auth-loading-status">
+              <span className="brand-mark" aria-hidden="true">G</span>
+              <Callout
+                variant="danger"
+                title="无法验证登录状态"
+                description={authVerificationError}
+                role="alert"
+              />
+            </div>
+            <div className="auth-verification-actions">
+              <Button
+                ref={retrySessionVerificationButton}
+                type="button"
+                className="auth-retry-action"
+                variant="primary"
+                size="small"
+                onClick={() => retrySessionVerificationRef.current()}
+              >重试</Button>
+              <Button
+                type="button"
+                className="auth-relogin-action"
+                variant="secondary"
+                size="small"
+                onClick={logout}
+              >重新登录</Button>
+            </div>
           </div>
         )}
         {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>

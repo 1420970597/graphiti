@@ -12,6 +12,10 @@ const LOGIN_RATE_LIMIT_MESSAGE = '登录尝试过于频繁，请稍后重试。'
 const LOGIN_SERVICE_MESSAGE = '登录服务暂时不可用，请稍后重试；如持续失败，请联系管理员。'
 const LOGIN_NETWORK_MESSAGE = '无法连接登录服务，请检查网络后重试。'
 const LOGIN_FALLBACK_MESSAGE = '登录失败，请稍后重试；如仍无法登录，请联系管理员。'
+const SESSION_INVALID_MESSAGE = '登录状态已失效，请重新登录。'
+const SESSION_SERVICE_MESSAGE = '登录验证服务暂时不可用，请稍后重试，或重新登录。'
+const SESSION_NETWORK_MESSAGE = '无法连接登录验证服务，请检查网络后重试，或重新登录。'
+const SESSION_UNKNOWN_MESSAGE = '暂时无法验证登录状态，请稍后重试，或重新登录。'
 
 const EXPORT_SCOPE_WARNING_TEXT = '仅统计当前账号可访问范围内已批准的样本。'
 const EXPORT_CODE_VERSION_WARNING_TEXT =
@@ -186,6 +190,19 @@ export function formatLoginFailure(error) {
   if (status !== null && status >= 500) return LOGIN_SERVICE_MESSAGE
   if (isNetworkFailure(error)) return LOGIN_NETWORK_MESSAGE
   return LOGIN_FALLBACK_MESSAGE
+}
+
+export function isSessionCredentialRejection(error) {
+  const status = responseStatus(error)
+  return status === 401 || status === 403
+}
+
+export function formatSessionVerificationFailure(error) {
+  const status = responseStatus(error)
+  if (status === 401 || status === 403) return SESSION_INVALID_MESSAGE
+  if (status !== null && status >= 500) return SESSION_SERVICE_MESSAGE
+  if (isNetworkFailure(error)) return SESSION_NETWORK_MESSAGE
+  return SESSION_UNKNOWN_MESSAGE
 }
 
 export function formatExportPreviewWarning(value, fallbackCode = '') {
