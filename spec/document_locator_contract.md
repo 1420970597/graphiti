@@ -35,6 +35,17 @@ Markdown v2 block-local offset contract, so the parser version stays
 recorded parser version and are not rewritten; only newly parsed or re-parsed
 Markdown documents use the corrected table behavior.
 
+Markdown v2 also normalizes Setext headings, block-quote markers, link display
+text, image alt text and list continuation paragraphs, and only treats trailing
+`#` runs as ATX heading closers when preceded by whitespace (so headings such as
+`# C#` keep the literal trailing hash). Fenced code remains literal, inline code
+spans and HTML tags are not rewritten, and table escaping semantics are
+unchanged. These fidelity fixes preserve the Markdown v2 block-local offset
+contract, so the parser version stays `markdown-structure-v2`. Stored manifests
+and source-block snapshots keep their recorded parser version and are not
+rewritten; only newly parsed or re-parsed Markdown documents use the corrected
+normalization.
+
 Document position for normalized formats remains explicit through `sequence`,
 `block_start`/`block_end`, `section_path`, `table_index` and `row_index`. No page
 numbers are fabricated for non-PDF formats.
