@@ -1243,12 +1243,12 @@ class DatasetSampleRepository:
                 raise ValueError('batch_bytes cannot hold one stored sample')
             buffered_bytes = 0
             for created_at, sample_id in page:
-                remaining = batch_bytes - buffered_bytes
+                read_limit = min(batch_bytes - buffered_bytes, MAX_STORED_SAMPLE_PAYLOAD_BYTES)
                 cursor = self.connection.execute(
                     'SELECT payload, LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
                     'FROM dataset_samples WHERE sample_id = ? '
                     'AND LENGTH(CAST(payload AS BLOB)) <= ?',
-                    (sample_id, remaining),
+                    (sample_id, read_limit),
                 )
                 try:
                     row = cursor.fetchone()
@@ -1271,15 +1271,11 @@ class DatasetSampleRepository:
                             f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
                         )
                     # The payload grew past this page's remaining budget;
-                    # retry it at the start of the next page.
+                    # retry it on a new page even if the keyset read reached EOF.
+                    exhausted = False
                     break
                 payload = row['payload']
                 payload_bytes = int(row['payload_bytes'])
-                if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
-                    raise DatasetSamplePayloadTooLarge(
-                        'stored dataset sample exceeds the supported payload size of '
-                        f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
-                    )
                 buffered_bytes += payload_bytes
                 last_created_at, last_sample_id = created_at, sample_id
                 try:

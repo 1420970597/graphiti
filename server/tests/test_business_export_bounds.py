@@ -49,6 +49,8 @@ from graph_service.business.generation_router import (
 from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
 
+__all__ = ['export_state']
+
 
 @pytest.fixture(autouse=True)
 def configured_code_version(monkeypatch):
@@ -597,6 +599,44 @@ def test_iter_list_rejects_oversized_payload_before_returning_it(export_state):
 
     returned_payloads = [size for records in recorder.payload_statements for size in records]
     assert max(returned_payloads, default=0) <= MAX_STORED_SAMPLE_PAYLOAD_BYTES
+
+
+@pytest.mark.parametrize('oversized', [False, True])
+def test_iter_list_hydration_rechecks_size_after_a_sample_changes(
+    export_state, monkeypatch, oversized
+):
+    first = persist_distinct_sample(export_state, 0)
+    second = persist_distinct_sample(export_state, 1)
+    first = first.model_copy(update={'answer': 'x' * 23_000})
+    export_state.samples.update_review(first)
+    reader = export_state.samples
+    cap = 32_000 if oversized else 64_000
+    monkeypatch.setattr('graph_service.business.generation.MAX_STORED_SAMPLE_PAYLOAD_BYTES', cap)
+    recorder = _RecordingConnection(reader.connection)
+    reader.connection = recorder
+    batch_bytes = 128_000 if oversized else 64_000
+    iterator = reader.iter_list(
+        status=DatasetStatus.APPROVED, batch_rows=10, batch_bytes=batch_bytes
+    )
+    try:
+        assert next(iterator)[0].sample_id == first.sample_id
+        length = 33_000 if oversized else 44_000
+        updated = second.model_copy(update={'answer': 'y' * length})
+        recorder._connection.execute(
+            'UPDATE dataset_samples SET payload = ? WHERE sample_id = ?',
+            (updated.model_dump_json(), second.sample_id),
+        )
+        recorder._connection.commit()
+
+        if oversized:
+            with pytest.raises(DatasetSamplePayloadTooLarge):
+                next(iterator)
+            assert max(size for query in recorder.payload_statements for size in query) <= cap
+        else:
+            assert [sample for sample, _ in iterator] == [updated]
+    finally:
+        iterator.close()
+        reader.connection = recorder._connection
 
 
 def test_legacy_oversized_sample_stays_readable_and_reviewable(export_state):
