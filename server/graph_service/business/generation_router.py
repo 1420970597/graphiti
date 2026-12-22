@@ -1509,6 +1509,8 @@ def _sample_list_access(
     sample_status: DatasetStatus | None,
     task_id: str | None = None,
     search: str | None = None,
+    *,
+    require_document_authorization: bool = False,
 ) -> dict[str, Any] | None:
     """Return the shared list predicates for the caller, or None when nothing is visible."""
     if not _can_read_unapproved_samples(principal):
@@ -1529,6 +1531,7 @@ def _sample_list_access(
         'filter_document_sources': document_sources_share_sqlite(
             document_store, business_repository
         ),
+        'require_document_authorization': require_document_authorization,
         'require_graph_scope': True,
         'require_evidence': True,
         'require_document_group_match': True,
@@ -1578,7 +1581,13 @@ async def count_samples(
     search: str | None = Query(default=None, max_length=500),
 ) -> DatasetSampleCounts:
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id, search
+        principal,
+        document_store,
+        business_repository,
+        sample_status,
+        task_id,
+        search,
+        require_document_authorization=True,
     )
     if filters is None:
         return DatasetSampleCounts(total=0)
@@ -1615,10 +1624,20 @@ async def list_sample_page(
     ``total`` counts the SQL-authorized candidate set, which shares every
     predicate with the page scan. Each returned item is still fully verified
     against the live graph and stored evidence before it is returned, so a
-    candidate that fails that verification is simply not rendered.
+    candidate that fails that verification is simply not rendered. When the
+    documents table is not shared with the sample repository, direct document
+    references cannot be authorized in SQL and are excluded from the candidate
+    set; the full list endpoint still authorizes each row against the document
+    store.
     """
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id, search
+        principal,
+        document_store,
+        business_repository,
+        sample_status,
+        task_id,
+        search,
+        require_document_authorization=True,
     )
     if filters is None:
         return DatasetSamplePage(items=[], total=0, limit=limit, offset=offset)

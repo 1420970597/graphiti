@@ -948,6 +948,7 @@ class DatasetSampleRepository:
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
         filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
@@ -1041,13 +1042,13 @@ class DatasetSampleRepository:
             ).fetchone()
             is not None
         )
+        scenario_condition = (
+            "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
+            "json_type(evidence_item.value, '$.kind') = 'text' "
+            "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
+            'THEN 1 ELSE 0 END ELSE 0 END = 1'
+        )
         if filter_document_sources and documents_table_exists:
-            scenario_condition = (
-                "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
-                "json_type(evidence_item.value, '$.kind') = 'text' "
-                "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
-                'THEN 1 ELSE 0 END ELSE 0 END = 1'
-            )
             evidence_document_id = (
                 "CASE WHEN evidence_item.type = 'object' "
                 "THEN json_extract(evidence_item.value, '$.document_id') END"
@@ -1099,6 +1100,20 @@ class DatasetSampleRepository:
                 + ')) THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
             )
             json_values.extend(document_values)
+        elif require_document_authorization:
+            # The shared document table is unavailable, so a direct document
+            # reference cannot be authorized in SQL. Keep only evidence that
+            # needs no document as an aggregate candidate; /samples/list still
+            # authorizes every returned sample against the document store.
+            json_conditions.append(
+                'CASE WHEN json_valid(sample_record.payload) THEN '
+                "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
+                "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
+                'THEN CASE WHEN NOT EXISTS ('
+                "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
+                f'AS evidence_item WHERE NOT ({scenario_condition})) '
+                'THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
+            )
         if json_conditions:
             clauses.append(
                 'CASE WHEN json_valid(payload) THEN CASE WHEN '
@@ -1138,13 +1153,28 @@ class DatasetSampleRepository:
             "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') END END"
         )
         values: list[Any] = []
-        edge_filter = (
-            "edge_item.type = 'object' AND json_extract(edge_item.value, '$.kind') = 'graph_edge'"
+        # Evidence edge elements are untrusted JSON: every json_extract is
+        # guarded by the element type so a scalar element cannot raise, and a
+        # non-text source id cannot silently pass as an uncorrected legacy edge.
+        edge_kind = (
+            "CASE WHEN edge_item.type = 'object' THEN json_extract(edge_item.value, '$.kind') END"
+        )
+        edge_source_id = (
+            "CASE WHEN edge_item.type = 'object' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.source_id') = 'text' "
+            "THEN json_extract(edge_item.value, '$.source_id') END END"
+        )
+        # One row per distinct requested edge id, matching get_corrections.
+        requested_edges = (
+            'SELECT DISTINCT requested_edge.edge_uuid FROM ('
+            f'SELECT {edge_source_id} AS edge_uuid '
+            "FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f"WHERE {edge_kind} = 'graph_edge') AS requested_edge "
+            'WHERE requested_edge.edge_uuid IS NOT NULL'
         )
         latest_correction_join = (
             'JOIN graph_relation_endpoint_corrections AS correction '
-            "ON correction.edge_uuid = CASE WHEN edge_item.type = 'object' "
-            "THEN json_extract(edge_item.value, '$.source_id') END "
+            'ON correction.edge_uuid = requested_edge.edge_uuid '
             f'AND correction.graph_scope = {sample_graph_scope} '
             'AND correction.revision = ('
             'SELECT MAX(latest_correction.revision) '
@@ -1159,26 +1189,56 @@ class DatasetSampleRepository:
             'AND provenance.revision = correction.revision'
         )
         guarded_provenance_ids = (
-            'CASE WHEN json_valid(provenance.document_ids_json) '
-            "AND json_type(provenance.document_ids_json) = 'array' "
-            "THEN provenance.document_ids_json ELSE '[]' END"
+            'CASE WHEN json_valid(provenance.document_ids_json) THEN '
+            "CASE WHEN json_type(provenance.document_ids_json) = 'array' "
+            "THEN provenance.document_ids_json ELSE '[]' END ELSE '[]' END"
         )
-        # Distinct document ids of the latest correction revision on each of the
-        # sample's graph edges, exactly as get_corrections resolves them.
+        # Distinct document ids of the latest correction revision on each
+        # distinct requested edge, exactly as get_corrections resolves them.
         current_documents = (
             'SELECT DISTINCT dependency.value AS value, dependency.type AS type '
-            "FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'FROM ({requested_edges}) AS requested_edge '
             f'{latest_correction_join} {provenance_join} '
-            f'JOIN json_each({guarded_provenance_ids}) AS dependency '
-            f'WHERE {edge_filter}'
+            f'JOIN json_each({guarded_provenance_ids}) AS dependency'
+        )
+        # get_corrections rejects an edge whose latest revision has no
+        # provenance while an older revision has some.
+        latest_provenance_missing = (
+            'EXISTS ('
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
+            f'{latest_correction_join} '
+            'WHERE NOT EXISTS ('
+            'SELECT 1 FROM graph_relation_endpoint_provenance AS latest_provenance '
+            'WHERE latest_provenance.graph_scope = correction.graph_scope '
+            'AND latest_provenance.edge_uuid = correction.edge_uuid '
+            'AND latest_provenance.revision = correction.revision) '
+            'AND EXISTS ('
+            'SELECT 1 FROM graph_relation_endpoint_provenance AS prior_provenance '
+            'WHERE prior_provenance.graph_scope = correction.graph_scope '
+            'AND prior_provenance.edge_uuid = correction.edge_uuid))'
+        )
+        malformed_edge = (
+            'EXISTS ('
+            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            "WHERE CASE WHEN edge_item.type = 'object' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.kind') = 'text' "
+            "AND json_extract(edge_item.value, '$.kind') = 'graph_edge' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.source_id') = 'text' "
+            "AND json_extract(edge_item.value, '$.source_id') != '' "
+            "AND json_extract(edge_item.value, '$.source_id') = "
+            "trim(json_extract(edge_item.value, '$.source_id')) "
+            "AND instr(json_extract(edge_item.value, '$.source_id'), ' ') = 0 "
+            "AND length(json_extract(edge_item.value, '$.source_id')) <= 500 "
+            'THEN 0 ELSE 1 END ELSE 0 END ELSE 0 END = 1)'
         )
         malformed_current = (
             'EXISTS ('
-            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
             f'{latest_correction_join} {provenance_join} '
-            f'WHERE {edge_filter} AND ('
-            'NOT json_valid(provenance.document_ids_json) '
-            "OR json_type(provenance.document_ids_json) != 'array' "
+            'WHERE ('
+            'CASE WHEN json_valid(provenance.document_ids_json) '
+            "THEN json_type(provenance.document_ids_json) != 'array' "
+            'ELSE 1 END = 1 '
             'OR (SELECT COUNT(*) FROM graph_relation_endpoint_provenance AS side '
             'WHERE side.graph_scope = correction.graph_scope '
             'AND side.edge_uuid = correction.edge_uuid '
@@ -1193,13 +1253,16 @@ class DatasetSampleRepository:
             'AND side.edge_uuid = correction.edge_uuid '
             'AND side.revision = correction.revision)'
             '))'
+            f' OR {latest_provenance_missing}'
+            f' OR {malformed_edge}'
         )
+        # Requested edge ids are distinct, so a repeated document id can only
+        # come from duplicate entries inside one provenance row.
         duplicate_current = (
             'EXISTS ('
-            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
             f'{latest_correction_join} {provenance_join} '
             f'JOIN json_each({guarded_provenance_ids}) AS provenance_item '
-            f'WHERE {edge_filter} '
             'GROUP BY provenance.edge_uuid, provenance.revision, provenance.side, '
             'provenance_item.value HAVING COUNT(*) > 1)'
         )
@@ -1307,6 +1370,7 @@ class DatasetSampleRepository:
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
         filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
@@ -1330,6 +1394,7 @@ class DatasetSampleRepository:
             allowed_corpus_ids=allowed_corpus_ids,
             search=search,
             filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
             require_graph_scope=require_graph_scope,
             require_evidence=require_evidence,
             require_document_group_match=require_document_group_match,
@@ -1357,6 +1422,7 @@ class DatasetSampleRepository:
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
         filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
         require_graph_scope: bool = True,
         require_evidence: bool = True,
         require_document_group_match: bool = True,
@@ -1370,6 +1436,7 @@ class DatasetSampleRepository:
             allowed_corpus_ids=allowed_corpus_ids,
             search=search,
             filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
             require_graph_scope=require_graph_scope,
             require_evidence=require_evidence,
             require_document_group_match=require_document_group_match,

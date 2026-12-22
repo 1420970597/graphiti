@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
@@ -241,11 +243,13 @@ class SyntheticApi:
         self._state.principal = principal
 
 
-@pytest_asyncio.fixture
-async def synthetic_api(tmp_path) -> AsyncIterator[SyntheticApi]:
+@asynccontextmanager
+async def _open_synthetic_api(
+    tmp_path, *, document_database_path: str | None = None
+) -> AsyncIterator[SyntheticApi]:
     database_path = str(tmp_path / 'business.db')
     repository = BusinessRepository(database_path)
-    documents = DocumentStore(database_path, str(tmp_path / 'documents'))
+    documents = DocumentStore(document_database_path or database_path, str(tmp_path / 'documents'))
     queue = SQLiteJobQueue(database_path)
     state = SimpleNamespace(
         principal=BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
@@ -279,6 +283,20 @@ async def synthetic_api(tmp_path) -> AsyncIterator[SyntheticApi]:
         queue.close()
         documents.close()
         repository.close()
+
+
+@pytest_asyncio.fixture
+async def synthetic_api(tmp_path) -> AsyncIterator[SyntheticApi]:
+    async with _open_synthetic_api(tmp_path) as api:
+        yield api
+
+
+@pytest_asyncio.fixture
+async def separate_document_api(tmp_path) -> AsyncIterator[SyntheticApi]:
+    async with _open_synthetic_api(
+        tmp_path, document_database_path=str(tmp_path / 'documents.db')
+    ) as api:
+        yield api
 
 
 def _restricted_principal(
@@ -1523,7 +1541,7 @@ def _save_correction(
     *,
     edge_uuid: str,
     expected_revision: int,
-    action: str,
+    action: Literal['merge', 'split', 'restore'],
     document_ids: tuple[str, ...] = (),
     merged_uuid: str = 'synthetic-merged',
     source_node_uuid: str = 'synthetic-source',
@@ -2024,6 +2042,235 @@ def test_sample_counts_fail_closed_without_a_shared_document_table(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_separate_document_store_candidates_fail_closed_while_list_authorizes(
+    separate_document_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(
+        separate_document_api.documents, document_id='separate-visible-document'
+    )
+    private_document = _save_document(
+        separate_document_api.documents,
+        document_id='separate-private-document',
+        corpus_id=CORPUS_B,
+    )
+    samples = DatasetSampleRepository(separate_document_api.repository)
+    direct_visible = _sample(
+        sample_id='separate-direct-visible',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    )
+    direct_private = _sample(
+        sample_id='separate-direct-private',
+        documents=[private_document],
+        graph_scope=GRAPH_A,
+    )
+    scenario_only = _sample(
+        sample_id='separate-scenario-only',
+        documents=[],
+        graph_scope=GRAPH_A,
+    ).model_copy(
+        update={
+            'evidence': [
+                EvidenceRef(
+                    kind='scenario_field',
+                    source_id='snapshot:fields',
+                    field_path='forces',
+                    excerpt='synthetic',
+                )
+            ]
+        }
+    )
+    samples.create_many([direct_visible, direct_private, scenario_only])
+
+    separate_document_api.as_principal(_restricted_principal())
+    counts = await separate_document_api.client.get('/api/v1/samples/counts')
+    assert counts.status_code == 200, counts.text
+    # Direct document references cannot be authorized in SQL without the shared
+    # table, so only document-free evidence stays a candidate.
+    assert counts.json() == {
+        'total': 1,
+        'by_status': {'approved': 1},
+        'by_task': {'synthetic-task': 1},
+    }
+    page = await separate_document_api.client.get('/api/v1/samples/page', params={'limit': 10})
+    assert page.status_code == 200, page.text
+    assert page.json()['total'] == counts.json()['total']
+    assert page.json()['items'] == []
+    assert page.json()['next_offset'] is None
+    # The full list still authorizes each row against the separate document store.
+    listed = await separate_document_api.client.get('/api/v1/samples')
+    assert listed.status_code == 200, listed.text
+    assert [item['sample_id'] for item in listed.json()] == ['separate-direct-visible']
+
+
+def _correction_candidate_filters() -> dict:
+    return {
+        'allowed_graph_scopes': {GRAPH_A},
+        'allowed_corpus_ids': {CORPUS_A},
+        'filter_document_sources': True,
+        'require_graph_scope': True,
+        'require_evidence': True,
+        'require_document_group_match': True,
+        'require_authorized_corrections': True,
+    }
+
+
+def test_sample_counts_accept_repeated_edge_evidence_with_one_correction(
+    synthetic_api: SyntheticApi,
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='repeated-edge-document')
+    edge_uuid = f'{EDGE_PREFIX}repeated'
+    _save_correction(
+        synthetic_api.repository,
+        edge_uuid=edge_uuid,
+        expected_revision=0,
+        action='merge',
+        document_ids=(document.document_id,),
+    )
+    single = _graph_edge_sample(
+        sample_id='single-edge-sample',
+        document=document,
+        edge_uuid=edge_uuid,
+        pinned=[document.document_id],
+    )
+    repeated = single.model_copy(
+        update={
+            'sample_id': 'repeated-edge-sample',
+            'evidence': [*single.evidence, single.evidence[-1]],
+        }
+    )
+    DatasetSampleRepository(synthetic_api.repository).create_many([single, repeated])
+
+    assert _count_total(synthetic_api.repository, **_correction_candidate_filters()) == 2
+
+
+def test_sample_counts_reject_duplicate_document_ids_within_provenance(
+    synthetic_api: SyntheticApi,
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='duplicate-provenance-doc')
+    edge_uuid = f'{EDGE_PREFIX}duplicate-provenance'
+    _save_correction(
+        synthetic_api.repository,
+        edge_uuid=edge_uuid,
+        expected_revision=0,
+        action='merge',
+        document_ids=(document.document_id,),
+    )
+    sample = _graph_edge_sample(
+        sample_id='duplicate-provenance-sample',
+        document=document,
+        edge_uuid=edge_uuid,
+        pinned=[document.document_id],
+    )
+    DatasetSampleRepository(synthetic_api.repository).create_many([sample])
+    connection = synthetic_api.repository._connection
+    connection.execute('DROP TRIGGER immutable_graph_relation_endpoint_provenance_update')
+    connection.execute(
+        'UPDATE graph_relation_endpoint_provenance SET document_ids_json = ? '
+        "WHERE edge_uuid = ? AND side = 'source'",
+        (json.dumps([document.document_id, document.document_id]), edge_uuid),
+    )
+    connection.commit()
+
+    assert _count_total(synthetic_api.repository, **_correction_candidate_filters()) == 0
+
+
+def test_sample_counts_reject_latest_correction_without_provenance_after_prior(
+    synthetic_api: SyntheticApi,
+) -> None:
+    document = _save_document(synthetic_api.documents, document_id='stale-provenance-doc')
+    edge_uuid = f'{EDGE_PREFIX}stale-provenance'
+    _save_correction(
+        synthetic_api.repository,
+        edge_uuid=edge_uuid,
+        expected_revision=0,
+        action='merge',
+        document_ids=(document.document_id,),
+    )
+    synthetic_api.repository._connection.execute(
+        'INSERT INTO graph_relation_endpoint_corrections '
+        '(graph_scope, edge_uuid, revision, action, endpoint, '
+        'original_source_node_uuid, original_target_node_uuid, '
+        'source_node_uuid, target_node_uuid, raw_evidence_sha256, '
+        'actor, reason, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            GRAPH_A,
+            edge_uuid,
+            2,
+            'restore',
+            'source',
+            'synthetic-source',
+            'synthetic-target',
+            'synthetic-source',
+            'synthetic-target',
+            'b' * 64,
+            'synthetic-reviewer',
+            'Synthetic restore without provenance.',
+            '2026-01-02T00:00:00+00:00',
+        ),
+    )
+    synthetic_api.repository._connection.commit()
+    legacy = _graph_edge_sample(
+        sample_id='stale-provenance-legacy',
+        document=document,
+        edge_uuid=edge_uuid,
+        pinned=None,
+    )
+    pinned = _graph_edge_sample(
+        sample_id='stale-provenance-pinned',
+        document=document,
+        edge_uuid=edge_uuid,
+        pinned=[],
+    )
+    DatasetSampleRepository(synthetic_api.repository).create_many([legacy, pinned])
+
+    assert _count_total(synthetic_api.repository, **_correction_candidate_filters()) == 0
+
+
+@pytest.mark.asyncio
+async def test_sample_counts_guard_malformed_edge_evidence(synthetic_api: SyntheticApi) -> None:
+    document = _save_document(synthetic_api.documents, document_id='guard-edge-document')
+    base = _sample(sample_id='guard-base', documents=[document], graph_scope=GRAPH_A)
+    payload = base.model_dump(mode='json')
+    malformed_edge = dict(payload)
+    malformed_edge['sample_id'] = 'guard-malformed-edge'
+    malformed_edge['evidence'] = [
+        _episode_reference(document).model_dump(mode='json'),
+        {
+            'kind': 'graph_edge',
+            'source_id': 5,
+            'document_id': document.document_id,
+            'excerpt': 'Synthetic relation fact.',
+        },
+    ]
+    _raw_sample_insert(
+        synthetic_api.repository,
+        sample_id='guard-malformed-edge',
+        payload=json.dumps(malformed_edge),
+        created_at='2026-01-01T00:00:01+00:00',
+    )
+    scalar_evidence = dict(payload)
+    scalar_evidence['sample_id'] = 'guard-scalar-edge'
+    scalar_evidence['evidence'] = ['scalar-edge', 5, None]
+    _raw_sample_insert(
+        synthetic_api.repository,
+        sample_id='guard-scalar-edge',
+        payload=json.dumps(scalar_evidence),
+        created_at='2026-01-01T00:00:02+00:00',
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    counts = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert counts.status_code == 200, counts.text
+    assert counts.json()['total'] == 0
+    page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 10})
+    assert page.status_code == 200, page.text
+    assert page.json()['total'] == 0
+    assert page.json()['items'] == []
 
 
 @pytest.mark.asyncio
