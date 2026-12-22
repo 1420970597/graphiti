@@ -43,11 +43,10 @@ _BINARY_CONTENT_SIGNATURES: tuple[tuple[bytes, str], ...] = (
     (_DOC_OLE_MAGIC, 'binary container content cannot be parsed as a text document'),
     (b'\x89PNG\r\n\x1a\n', 'binary content cannot be parsed as a text document'),
     (b'\xff\xd8\xff', 'binary content cannot be parsed as a text document'),
-    (b'GIF87a', 'binary content cannot be parsed as a text document'),
-    (b'GIF89a', 'binary content cannot be parsed as a text document'),
     (b'\x1f\x8b', 'binary content cannot be parsed as a text document'),
     (b'\x7fELF', 'binary content cannot be parsed as a text document'),
 )
+_GIF_BINARY_SIGNATURES = (b'GIF87a', b'GIF89a')
 _TEXT_BOM_PREFIXES: tuple[tuple[bytes, str, int], ...] = (
     (b'\xff\xfe\x00\x00', 'utf-32-le', 4),
     (b'\x00\x00\xfe\xff', 'utf-32-be', 4),
@@ -71,16 +70,8 @@ _HTML_CHARSET_ALLOWLIST: dict[str, str] = {
     'gbk': 'gb18030',
     'gb2312': 'gb18030',
 }
-_HTML_META_TAG_RE = re.compile(rb'<meta\b[^>]*>', re.IGNORECASE)
-_HTML_IGNORED_REGION_RE = re.compile(
-    rb'<!--.*?(?:-->|\Z)|<(script|style|noscript|template)\b[^>]*>.*?(?:</\1\s*>|\Z)',
-    re.IGNORECASE | re.DOTALL,
-)
-_HTML_ATTRIBUTE_RE = re.compile(
-    rb"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
-)
 _HTML_CONTENT_CHARSET_RE = re.compile(
-    rb"""charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;"']+))""",
+    r"""charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;"']+))""",
     re.IGNORECASE,
 )
 
@@ -584,6 +575,26 @@ def _reject_binary_content(content: bytes) -> None:
     for prefix, message in _BINARY_CONTENT_SIGNATURES:
         if content.startswith(prefix):
             raise DocumentParseError(message)
+    if _looks_like_gif_binary(content):
+        raise DocumentParseError('binary content cannot be parsed as a text document')
+
+
+def _is_plain_text_byte(byte: int) -> bool:
+    return 0x20 <= byte <= 0x7E or byte in {0x09, 0x0A, 0x0C, 0x0D}
+
+
+def _looks_like_gif_binary(content: bytes) -> bool:
+    """Distinguish plausible GIF headers from plain text starting with the signature.
+
+    A real GIF header continues with a binary logical screen descriptor (width,
+    height, packed fields, background, aspect ratio). Ordinary prose such as
+    ``GIF89a is ...`` continues with printable ASCII text instead.
+    """
+
+    if not content.startswith(_GIF_BINARY_SIGNATURES):
+        return False
+    descriptor = content[6:13]
+    return any(not _is_plain_text_byte(byte) for byte in descriptor)
 
 
 def _plausible_decoded_text(text: str) -> bool:
@@ -604,7 +615,7 @@ def _detect_bomless_utf16(content: bytes) -> tuple[str, str] | None:
     non-ASCII BOM-less UTF-16 and short or mixed NUL patterns remain ambiguous.
     """
 
-    if len(content) < 4 or len(content) % 2 != 0:
+    if len(content) < 4 or len(content) % 2 != 0 or b'\x00' not in content:
         return None
     units = len(content) // 2
     even_zero_ratio = content[0::2].count(0) / units
@@ -624,30 +635,60 @@ def _detect_bomless_utf16(content: bytes) -> tuple[str, str] | None:
     return text, encoding
 
 
-def _resolve_html_charset(label: bytes) -> str | None:
-    normalized = label.decode('latin-1').strip().strip('"\'').rstrip('/').strip().lower()
+def _resolve_html_charset(label: str) -> str | None:
+    normalized = label.strip().strip('"\'').rstrip('/').strip().lower()
     return _HTML_CHARSET_ALLOWLIST.get(normalized)
 
 
-def _detect_html_charset(content: bytes) -> str | None:
-    """Map an early HTML charset declaration within 4096 bytes to an allowlisted codec."""
+class _HtmlCharsetSniffer(HTMLParser):
+    """Find the first allowlisted meta charset declaration in bounded HTML text.
 
-    prefix = content[:_HTML_CHARSET_SNIFF_BYTES]
-    prefix = _HTML_IGNORED_REGION_RE.sub(b' ', prefix)
-    for meta in _HTML_META_TAG_RE.finditer(prefix):
-        attributes: dict[str, bytes] = {}
-        for match in _HTML_ATTRIBUTE_RE.finditer(meta.group(0)):
-            name = match.group(1).decode('ascii').lower()
-            value = next(
-                (group for group in match.groups()[1:] if group is not None),
-                b'',
-            )
-            attributes.setdefault(name, value)
-        label: bytes | None = None
+    Standard ``HTMLParser`` tokenization keeps quoted attribute values and
+    raw-text contents from being mistaken for tags. Raw-text and RCDATA elements
+    are switched into CDATA mode explicitly for compatibility across Python
+    versions, and template contents are ignored as inert.
+    """
+
+    _RAW_TEXT_TAGS = frozenset(
+        {
+            'script',
+            'style',
+            'title',
+            'textarea',
+            'xmp',
+            'iframe',
+            'noembed',
+            'noframes',
+            'noscript',
+            'plaintext',
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.encoding: str | None = None
+        self._template_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.encoding is not None:
+            return
+        if tag in self._RAW_TEXT_TAGS:
+            self.set_cdata_mode(tag)
+            return
+        if tag == 'template':
+            self._template_depth += 1
+            return
+        if tag != 'meta' or self._template_depth:
+            return
+        attributes: dict[str, str] = {}
+        for name, value in attrs:
+            if value is not None:
+                attributes.setdefault(name, value)
+        label: str | None = None
         if 'charset' in attributes:
             label = attributes['charset']
         elif (
-            attributes.get('http-equiv', b'').strip().lower() == b'content-type'
+            attributes.get('http-equiv', '').strip().lower() == 'content-type'
             and 'content' in attributes
         ):
             content_match = _HTML_CONTENT_CHARSET_RE.search(attributes['content'])
@@ -657,11 +698,23 @@ def _detect_html_charset(content: bytes) -> str | None:
                     None,
                 )
         if label is None:
-            continue
+            return
         encoding = _resolve_html_charset(label)
         if encoding is not None:
-            return encoding
-    return None
+            self.encoding = encoding
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == 'template' and self._template_depth:
+            self._template_depth -= 1
+
+
+def _detect_html_charset(content: bytes) -> str | None:
+    """Map an early HTML charset declaration within 4096 bytes to an allowlisted codec."""
+
+    prefix = content[:_HTML_CHARSET_SNIFF_BYTES]
+    sniffer = _HtmlCharsetSniffer()
+    sniffer.feed(prefix.decode('latin-1'))
+    return sniffer.encoding
 
 
 def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[str, str]:
@@ -670,7 +723,8 @@ def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[s
     This uses an explicit precedence rather than universal encoding detection:
 
     1. Empty input and recognized binary/container signatures (PDF, ZIP, OLE,
-       PNG, JPEG, GZIP, ELF) are rejected when mislabeled as text.
+       PNG, JPEG, plausible GIF headers, GZIP, ELF) are rejected when
+       mislabeled as text.
     2. A leading UTF-32, UTF-16, or UTF-8 BOM is honored strictly in that order
        because the UTF-32 LE BOM starts with the UTF-16 LE BOM. BOM decoding
        never falls back to another codec and strips only the leading BOM.
@@ -682,8 +736,9 @@ def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[s
        through an explicit allowlist to an actual text codec. HTML
        ``iso-8859-1``/``latin1`` labels use the Windows-1252 superset and are
        recorded as ``cp1252``. A recognized declaration takes precedence and is
-       strict; unknown labels, declarations beyond the bound, and declarations
-       inside comments or scripts are ignored.
+       strict; unknown labels, declarations beyond the bound, and meta-looking
+       text inside comments, raw-text elements, inert templates, or quoted
+       attribute values are ignored.
     5. Otherwise strict UTF-8 is tried first, then strict GB18030 to preserve
        existing results, then strict CP1252. No replacement decoding is used.
 

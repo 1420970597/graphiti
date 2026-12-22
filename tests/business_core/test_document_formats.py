@@ -342,6 +342,79 @@ def test_html_charset_declaration_is_bounded_and_strict() -> None:
     assert parsed.text_encoding == 'gb18030'
     assert parsed.source_blocks[0].text == '公开资料段落。'
 
+    meta = b'<meta charset="utf-8">'
+    at_bound = b' ' * (4096 - len(meta)) + meta + b'<p>' + gb18030_text + b'</p>'
+    with pytest.raises(DocumentParseError, match='declared HTML charset utf-8'):
+        parse_text_document('source.html', at_bound, document_id='book')
+    past_bound = b' ' * (4097 - len(meta)) + meta + b'<p>' + gb18030_text + b'</p>'
+    parsed_past = parse_text_document('source.html', past_bound, document_id='book')
+    assert parsed_past.text_encoding == 'gb18030'
+    assert parsed_past.source_blocks[0].text == '公开资料段落。'
+
+
+def test_html_charset_sniffing_ignores_meta_text_in_quoted_attribute() -> None:
+    payload = b'<div title="<meta charset=\'windows-1252\'>"><p>caf\xc3\xa9</p></div>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'utf-8'
+    assert parsed.source_blocks[0].text == 'café'
+
+
+@pytest.mark.parametrize(
+    'markup',
+    [
+        b'<title><meta charset="windows-1252"></title>',
+        b'<textarea><meta charset="windows-1252"></textarea>',
+        b'<script>const sample = "<meta charset=\\"windows-1252\\">";</script>',
+        b'<style>/* <meta charset="windows-1252"> */</style>',
+        b'<iframe><meta charset="windows-1252"></iframe>',
+        b'<noscript><meta charset="windows-1252"></noscript>',
+        b'<template><meta charset="windows-1252"></template>',
+    ],
+)
+def test_html_charset_sniffing_ignores_meta_text_in_raw_and_inert_contexts(
+    markup: bytes,
+) -> None:
+    payload = markup + b'<p>caf\xc3\xa9</p>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'utf-8'
+    assert any(block.text == 'café' for block in parsed.source_blocks)
+
+
+@pytest.mark.parametrize(
+    'meta',
+    [
+        b'<meta data-note="a > b" charset="windows-1252">',
+        (
+            b"<meta data-note='a > b' http-equiv='Content-Type' "
+            b"content='text/html; charset=windows-1252'>"
+        ),
+    ],
+)
+def test_html_charset_sniffing_handles_quoted_tag_delimiters(meta: bytes) -> None:
+    parsed = parse_text_document(
+        'source.html',
+        meta + b'<p>caf\xe9A</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'caféA'
+
+
+def test_html_charset_sniffing_uses_first_duplicate_attribute() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b'<meta charset="windows-1252" charset="utf-8"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'cafÃ©'
+
 
 def test_html_charset_sniffing_ignores_disallowed_labels_comments_and_scripts() -> None:
     disallowed = parse_text_document(
@@ -397,6 +470,14 @@ def test_bom_precedes_html_charset_declaration() -> None:
         (bytes.fromhex('D0CF11E0A1B11AE1') + b'synthetic-ole', 'binary'),
         (b'\x89PNG\r\n\x1a\nsynthetic-image', 'binary'),
         (b'\xff\xd8\xffsynthetic-jpeg', 'binary'),
+        (
+            b'GIF87a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff;',
+            'binary',
+        ),
+        (
+            b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff;',
+            'binary',
+        ),
         (b'\x1f\x8bsynthetic-gzip', 'binary'),
         (b'\x7fELFsynthetic-binary', 'binary'),
     ],
@@ -408,6 +489,23 @@ def test_text_parser_rejects_recognized_binary_content_mislabeled_as_text(
     for file_name in ('source.txt', 'source.md', 'source.html'):
         with pytest.raises(DocumentParseError, match=message):
             parse_text_document(file_name, payload, document_id='book')
+
+
+@pytest.mark.parametrize('file_name', ['source.txt', 'source.md', 'source.html'])
+@pytest.mark.parametrize('signature', ['GIF87a', 'GIF89a'])
+def test_plain_text_prose_starting_with_gif_signature_remains_readable(
+    file_name: str,
+    signature: str,
+) -> None:
+    text = f'{signature} is a synthetic benign format description.'
+    parsed = parse_text_document(
+        file_name,
+        text.encode('utf-8'),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'utf-8'
+    assert parsed.source_blocks[0].text == text
 
 
 def test_text_parser_rejects_nul_rich_inputs_including_bom_encoded_text() -> None:

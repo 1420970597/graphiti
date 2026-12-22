@@ -982,6 +982,43 @@ async def test_text_upload_records_actual_codec_and_preserves_original_bytes(cli
 
 
 @pytest.mark.asyncio
+async def test_text_upload_ignores_meta_looking_text_in_attributes_and_raw_contexts(
+    client,
+    document_store,
+):
+    source = (
+        b'<div title="<meta charset=\'windows-1252\'>">'
+        b'<template><meta charset="iso-8859-1"></template>'
+        b'<p>caf\xc3\xa9</p></div>'
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('prose.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'html'
+    assert summary['text_encoding'] == 'utf-8'
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.text_encoding == 'utf-8'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    block = detail.json()['source_blocks'][0]
+    assert block['text'] == 'café'
+    assert block['locator']['char_start'] == 0
+    assert block['locator']['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
 async def test_docx_upload_validates_package_and_maps_parse_errors_to_422(client, monkeypatch):
     async def upload(content: bytes):
         return await client.post(
