@@ -50,6 +50,45 @@ def _docx_document() -> bytes:
     return buffer.getvalue()
 
 
+def _docx_with_body(body_xml: str) -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{body_xml}<w:sectPr/></w:body>'
+        '</w:document>'
+    ).encode()
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+    return buffer.getvalue()
+
+
+def _docx_paragraph(
+    text: str,
+    *,
+    style: str | None = None,
+    outline_level: int | None = None,
+) -> str:
+    properties = ''
+    if style is not None:
+        properties += f'<w:pStyle w:val="{style}"/>'
+    if outline_level is not None:
+        properties += f'<w:outlineLvl w:val="{outline_level}"/>'
+    paragraph_properties = f'<w:pPr>{properties}</w:pPr>' if properties else ''
+    return f'<w:p>{paragraph_properties}<w:r><w:t>{text}</w:t></w:r></w:p>'
+
+
+def _docx_table_row(values: tuple[str, ...]) -> str:
+    return ''.join(f'<w:tc><w:p><w:r><w:t>{value}</w:t></w:r></w:p></w:tc>' for value in values)
+
+
+def _docx_table(headers: tuple[str, str], row: tuple[str, str]) -> str:
+    return (
+        f'<w:tbl><w:tr>{_docx_table_row(headers)}</w:tr><w:tr>{_docx_table_row(row)}</w:tr></w:tbl>'
+    )
+
+
 def test_plain_text_preserves_paragraphs_encoding_and_offsets() -> None:
     parsed = parse_text_document(
         'source.txt',
@@ -608,6 +647,248 @@ def test_docx_keeps_paragraph_and_table_order_with_heading_provenance() -> None:
     assert parsed.source_blocks[3].locator.table_index == 0
     assert parsed.source_blocks[3].locator.row_index == 1
     assert [block.sequence for block in parsed.source_blocks] == list(range(5))
+
+
+def test_markdown_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""### Deep
+Deep paragraph.
+
+## Mid
+- Mid item
+
+| Entity | Relation |
+| --- | --- |
+| Alpha | Beta |
+
+#### Mid grandchild
+Grandchild paragraph.
+
+### Mid child
+Child paragraph.
+
+## Mid sibling
+Sibling paragraph.
+
+#### Skipped deep
+Skipped paragraph.
+
+### Late child
+Late paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', '- Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 2]
+
+
+def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b"""<h3>Deep</h3><p>Deep paragraph.</p>
+        <h2>Mid</h2><ul><li>Mid item</li></ul>
+        <table><tr><th>Entity</th><th>Relation</th></tr>
+        <tr><td>Alpha</td><td>Beta</td></tr></table>
+        <h4>Mid grandchild</h4><p>Grandchild paragraph.</p>
+        <h3>Mid child</h3><p>Child paragraph.</p>
+        <h2>Mid sibling</h2><p>Sibling paragraph.</p>
+        <h4>Skipped deep</h4><p>Skipped paragraph.</p>
+        <h3>Late child</h3><p>Late paragraph.</p>""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', 'Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+
+
+def test_docx_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Deep', style='Heading3'),
+            _docx_paragraph('Deep paragraph.'),
+            _docx_paragraph('Mid', style='Heading2'),
+            _docx_paragraph('Mid item', style='ListParagraph'),
+            _docx_table(('Entity', 'Relation'), ('Alpha', 'Beta')),
+            _docx_paragraph('Mid grandchild', style='Heading4'),
+            _docx_paragraph('Grandchild paragraph.'),
+            _docx_paragraph('Mid child', style='Heading3'),
+            _docx_paragraph('Child paragraph.'),
+            _docx_paragraph('Mid sibling', style='Heading2'),
+            _docx_paragraph('Sibling paragraph.'),
+            _docx_paragraph('Skipped deep', outline_level=3),
+            _docx_paragraph('Skipped paragraph.'),
+            _docx_paragraph('Late child', style='Heading3'),
+            _docx_paragraph('Late paragraph.'),
+        ]
+    )
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', 'Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'content'),
+    [
+        (
+            'source.md',
+            b"""### Deep
+Deep section body.
+
+## Mid
+Mid section body.
+
+### Mid child
+Child body.
+""",
+        ),
+        (
+            'source.html',
+            b'<h3>Deep</h3><p>Deep section body.</p>'
+            b'<h2>Mid</h2><p>Mid section body.</p>'
+            b'<h3>Mid child</h3><p>Child body.</p>',
+        ),
+        (
+            'source.docx',
+            _docx_with_body(
+                ''.join(
+                    [
+                        _docx_paragraph('Deep', style='Heading3'),
+                        _docx_paragraph('Deep section body.'),
+                        _docx_paragraph('Mid', style='Heading2'),
+                        _docx_paragraph('Mid section body.'),
+                        _docx_paragraph('Mid child', style='Heading3'),
+                        _docx_paragraph('Child body.'),
+                    ]
+                )
+            ),
+        ),
+    ],
+    ids=['markdown', 'html', 'docx'],
+)
+def test_heading_jump_chunks_retain_actual_section_and_source_paths(
+    file_name: str, content: bytes
+) -> None:
+    parsed = parse_text_document(file_name, content, document_id='book')
+    blocks = list(parsed.source_blocks)
+    assert [(block.text, block.section_path) for block in blocks] == [
+        ('Deep', ('Deep',)),
+        ('Deep section body.', ('Deep',)),
+        ('Mid', ('Mid',)),
+        ('Mid section body.', ('Mid',)),
+        ('Mid child', ('Mid', 'Mid child')),
+        ('Child body.', ('Mid', 'Mid child')),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert [chunk.section_path for chunk in chunks] == [('Deep',), ('Mid',)]
+    assert chunks[0].text.startswith('Deep\n')
+    assert chunks[1].text.startswith('Mid\n')
+    assert 'Deep / Mid' not in chunks[1].text
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    assert {
+        locator.section_path for locator in chunks[0].source_locators if locator.section_path
+    } == {('Deep',)}
+    assert {
+        locator.section_path for locator in chunks[1].source_locators if locator.section_path
+    } == {('Mid',), ('Mid', 'Mid child')}
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.section_path == block.section_path
+            assert locator.char_start is not None and locator.char_end is not None
+            assert 0 <= locator.char_start <= locator.char_end <= len(block.text)
 
 
 def test_docx_rejects_invalid_package_and_oversized_member_count() -> None:
