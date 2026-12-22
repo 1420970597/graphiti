@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
@@ -22,6 +22,8 @@ from graph_service.business.identity import (
     LOGIN_AUDIT_OUTCOME_SUCCESS,
     BusinessAuditPersistenceError,
     BusinessUserStore,
+    validate_new_username,
+    validate_scope_assignment,
 )
 from graph_service.config import get_settings
 
@@ -51,11 +53,14 @@ class UserCreateRequest(BaseModel):
 
     @field_validator('username')
     @classmethod
-    def normalize_username(cls, value: str) -> str:
-        normalized = value.strip()
-        if len(normalized) < 3:
-            raise ValueError('username must be at least 3 characters')
-        return normalized
+    def validate_username(cls, value: str) -> str:
+        return validate_new_username(value)
+
+    @field_validator('corpus_ids', 'graph_scopes')
+    @classmethod
+    def validate_scopes(cls, value: set[str] | None, info: ValidationInfo) -> set[str] | None:
+        validate_scope_assignment(value, field_name=info.field_name or 'scope')
+        return value
 
 
 class UserUpdateRequest(BaseModel):
@@ -66,6 +71,12 @@ class UserUpdateRequest(BaseModel):
     corpus_ids: set[str] | None = None
     graph_scopes: set[str] | None = None
     is_active: bool | None = None
+
+    @field_validator('corpus_ids', 'graph_scopes')
+    @classmethod
+    def validate_scopes(cls, value: set[str] | None, info: ValidationInfo) -> set[str] | None:
+        validate_scope_assignment(value, field_name=info.field_name or 'scope')
+        return value
 
 
 class UserSummary(BaseModel):

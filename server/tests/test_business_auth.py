@@ -430,7 +430,7 @@ def test_login_bucket_capacity_preserves_active_limit_state(tmp_path):
         store.close()
 
 
-def test_unicode_usernames_have_independent_login_limits(tmp_path):
+def test_unicode_equivalent_usernames_share_login_limits(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'unicode-login-limits.db'))
     store._LOGIN_ACCOUNT_LIMIT = 1
     store.create_user(
@@ -440,22 +440,18 @@ def test_unicode_usernames_have_independent_login_limits(tmp_path):
         corpus_ids=set(),
         graph_scopes=set(),
     )
-    store.create_user(
-        username='STRASSE',
-        password='a-long-password-for-double-s',
-        roles=['read_only'],
-        corpus_ids=set(),
-        graph_scopes=set(),
-    )
     try:
         first = store.begin_login_attempt('Straße', '192.0.2.9')
         assert first is not None
         store.finish_login_attempt(first, succeeded=False)
 
+        # NFKC + casefold variants are one account, so they share its bucket.
         assert store.begin_login_attempt('STRAßE', '192.0.2.9') is None
-        second = store.begin_login_attempt('STRASSE', '192.0.2.9')
-        assert second is not None
-        store.finish_login_attempt(second, succeeded=False)
+        assert store.begin_login_attempt('STRASSE', '192.0.2.10') is None
+
+        unrelated = store.begin_login_attempt('unrelated-user', '192.0.2.10')
+        assert unrelated is not None
+        store.finish_login_attempt(unrelated, succeeded=True)
     finally:
         store.close()
 
@@ -648,6 +644,25 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
                     'graph_scopes': ['graph-a'],
                 },
             )
+            duplicate = await client.post(
+                '/api/v1/users',
+                headers=headers,
+                json={
+                    'username': 'ＡPI-READER',
+                    'password': 'a-strong-reader-password',
+                    'roles': ['read_only'],
+                },
+            )
+            oversized = await client.post(
+                '/api/v1/users',
+                headers=headers,
+                json={
+                    'username': 'oversized-reader',
+                    'password': 'a-strong-reader-password',
+                    'roles': ['read_only'],
+                    'corpus_ids': [f'corpus-{index}' for index in range(101)],
+                },
+            )
             listed = await client.get('/api/v1/users', headers=headers)
             audit = repository._connection.execute(
                 'SELECT action, details_json FROM audit_events '
@@ -665,6 +680,8 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
         assert created.json()['corpus_ids'] == ['corpus-a']
         assert created.json()['graph_scopes'] == ['graph-a']
         assert 'password' not in created.json()
+        assert duplicate.status_code == 409
+        assert oversized.status_code == 422
         assert len(listed.json()) == 3
         assert audit is not None
         assert 'api-reader' in audit['details_json']
