@@ -273,10 +273,9 @@ if [ ! -e "$BUSINESS_ENV" ]; then
 fi
 ```
 
-Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials, the
-initial administrator account, and `BUSINESS_CODE_VERSION` (the actual release or source revision; formal export
-rejects missing or `unknown`). Optionally set `VCS_REF` in the same file to supply the shared backend image's build
-revision.
+Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials and the
+initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
+`VCS_REF` when building the shared backend image.
 
 ### Environment values, quoting, and optional settings
 
@@ -304,9 +303,10 @@ expand `$` and `$$` is the process ID, so do not copy `$$` escaping into shell a
 The env file configures only values explicitly forwarded by `docker-compose.business.yml`. `LLM_API_KEY` and
 `NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set for first startup and can be
-emptied after the first administrator exists. Formal export requires a nonempty, non-`unknown` `BUSINESS_CODE_VERSION`;
-startup and preview still work when it is empty. The remaining settings are optional because Compose supplies defaults
-or the application derives persistent defaults:
+emptied after the first administrator exists. Formal export uses `BUSINESS_CODE_VERSION`, falling back to the image's
+`VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
+remain available. The remaining settings are optional because Compose supplies defaults or the application derives
+persistent defaults:
 
 - `BUSINESS_WORKER_CONCURRENCY` (1–16, default 4) and `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` (1–4, default 2) apply
   to `business-worker` jobs and batch page enrichment.
