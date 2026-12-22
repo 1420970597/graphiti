@@ -68,6 +68,31 @@ for file in Dockerfile.dev server/Dockerfile.business frontend/Dockerfile; do
   done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "$file")
 done
 
+# --- Fixed non-root business identity -------------------------------------
+app_uid="$(sed -nE 's/.*useradd .*--uid ([0-9]+).*/\1/p' server/Dockerfile.business)"
+app_gid="$(sed -nE 's/.*groupadd .*--gid ([0-9]+).*/\1/p' server/Dockerfile.business)"
+[ -n "$app_uid" ] && [ -n "$app_gid" ] \
+  || fail 'server/Dockerfile.business must declare an explicit app UID and GID'
+[ "$app_uid" = "$app_gid" ] \
+  || fail "business app UID ($app_uid) and GID ($app_gid) must be the same shared identity"
+[ "$app_uid" -ne 0 ] || fail 'business app must not run as root'
+if grep -vE '^[[:space:]]*#' server/Dockerfile.business | grep -qE 'useradd --system|groupadd --system'; then
+  fail 'business app identity must not be allocated dynamically with --system'
+fi
+python_image="$(sed -nE 's/^FROM[[:space:]]+(python[^[:space:]]+).*/\1/p' server/Dockerfile.business | head -n1)"
+[ -n "$python_image" ] || fail 'python base image not found in server/Dockerfile.business'
+# Prove the exact identity commands work on the pinned base image, without a
+# full backend image build and without network access.
+docker run --rm --network none \
+  --env "APP_UID=$app_uid" --env "APP_GID=$app_gid" \
+  --entrypoint sh "$python_image" -ec '
+    set -eu
+    groupadd --gid "$APP_GID" app
+    useradd --uid "$APP_UID" --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app
+    [ "$(id -u app)" = "$APP_UID" ]
+    [ "$(id -g app)" = "$APP_GID" ]
+  '
+
 # --- Multi-arch manifests --------------------------------------------------
 mapfile -t pinned_refs < <(
   {
@@ -120,4 +145,4 @@ if [ -n "$(docker port "$cid")" ]; then
   fail 'neo4j smoke container unexpectedly publishes a port'
 fi
 
-printf 'business container smoke passed: digest pins, multi-arch manifests, neo4j healthcheck, nginx wget\n'
+printf 'business container smoke passed: digest pins, multi-arch manifests, fixed non-root identity, neo4j healthcheck, nginx wget\n'

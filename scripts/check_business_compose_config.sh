@@ -67,6 +67,22 @@ count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTIVE_LIMIT": "9"'
 count_config "$work/business.json" 1 '"BUSINESS_JOB_ACTOR_ACTIVE_LIMIT": "4"'
 count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
 count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
+# API and worker keep sharing one backend image and one persistent /data volume.
+count_config "$work/business.json" 2 '"image": "graphiti-business-backend:local"'
+count_config "$work/business.json" 2 '"source": "business_data"'
+
+# Every long-running business service keeps bounded Docker logs and an explicit
+# pids cap with headroom. Compose normalizes service pids_limit into the deploy
+# limit, so the rendered form is deploy.resources.limits.pids. The logging
+# counts are 5: four services plus the preserved top-level x-bounded-logging
+# anchor definition.
+count_config "$work/business.json" 5 '"driver": "json-file"'
+count_config "$work/business.json" 5 '"max-size": "10m"'
+count_config "$work/business.json" 5 '"max-file": "3"'
+count_config "$work/business.json" 1 '"pids": 512'
+count_config "$work/business.json" 1 '"pids": 1024'
+count_config "$work/business.json" 1 '"pids": 256'
+count_config "$work/business.json" 1 '"pids": 2048'
 
 # Shell environment overrides --env-file and is inserted without dotenv expansion.
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
