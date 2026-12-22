@@ -347,7 +347,9 @@ export const datasetsApi = {
       body: JSON.stringify(values),
     })
     if (!response.ok) {
-      throw new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
+      const error = new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
+      error.status = response.status
+      throw error
     }
     const disposition = response.headers.get('Content-Disposition') ?? ''
     const extension = values.format === 'grpo'

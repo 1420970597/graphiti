@@ -57,6 +57,15 @@ import {
   resolveIngestionDiagnostic,
 } from './ingestion-diagnostics.js'
 import {
+  formatExportFailure,
+  formatExportPreparationFailure,
+  formatExportPreviewWarnings,
+  formatExportSampleIssue,
+  formatIngestionFailureToast,
+  formatIngestionSubmitFailure,
+  formatLoginFailure,
+} from './user-facing-errors.js'
+import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
   isActiveJob,
@@ -156,6 +165,15 @@ import {
 } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
+export {
+  formatExportFailure,
+  formatExportPreparationFailure,
+  formatExportPreviewWarnings,
+  formatExportSampleIssue,
+  formatIngestionFailureToast,
+  formatIngestionSubmitFailure,
+  formatLoginFailure,
+}
 
 const navigation = [
   { id: 'overview', label: '工作台', icon: LayoutDashboard },
@@ -1609,7 +1627,7 @@ function App() {
 
     if (job.job_type === 'document_ingest') {
       if (job.status === 'succeeded') setToast('文档内容已写入图谱')
-      if (job.status === 'failed') setToast(`图谱入库失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'failed') setToast(formatIngestionFailureToast(job))
       if (job.status === 'cancelled') setToast('文档图谱入库已取消')
       reloadDocuments()
       if (documentDetailId === job.document_id) refreshDocumentDetails(job.document_id)
@@ -2432,7 +2450,7 @@ function App() {
       trackJob(accepted, { document_title: document.title || document.file_name })
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      setToast(`图谱入库失败：${error.message}`)
+      setToast(formatIngestionSubmitFailure(error))
       reloadDocuments()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
@@ -2811,7 +2829,12 @@ function App() {
       await reloadExportHistory()
     } catch (error) {
       if (sessionEpoch.current === epoch) {
-        setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
+        setExportState({
+          loading: false,
+          error: formatExportFailure(error, 'export'),
+          fileName: '',
+          schemaVersion: '',
+        })
       }
     }
   }
@@ -2826,7 +2849,7 @@ function App() {
     try {
       request = currentDatasetExportRequest()
     } catch (error) {
-      setExportPreviewState({ loading: false, error: error.message })
+      setExportPreviewState({ loading: false, error: formatExportPreparationFailure(error) })
       return
     }
     const requestKey = JSON.stringify(request)
@@ -2840,7 +2863,7 @@ function App() {
       setExportPreviewState({ loading: false, error: '' })
     } catch (error) {
       if (exportPreviewRequest.current !== requestId) return
-      setExportPreviewState({ loading: false, error: error.message })
+      setExportPreviewState({ loading: false, error: formatExportFailure(error, 'preview') })
     }
   }
 
@@ -2922,7 +2945,7 @@ function App() {
       setLoginOpen(false)
       setLoginError('')
     } catch (error) {
-      setLoginError(error.message)
+      setLoginError(formatLoginFailure(error))
     } finally {
       setLoginSaving(false)
     }
@@ -3957,6 +3980,14 @@ function App() {
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
     const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
+    const exportPreviewWarnings = formatExportPreviewWarnings(
+      currentExportPreview?.warnings,
+      currentExportPreview?.warning_codes ?? currentExportPreview?.warning_reason_codes,
+    )
+    const previewSampleIssues = currentExportPreview?.sample_issues
+    const exportPreviewSampleIssues = Array.isArray(previewSampleIssues)
+      ? previewSampleIssues.map(formatExportSampleIssue)
+      : []
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
@@ -3989,8 +4020,8 @@ function App() {
           {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
           <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
-          {currentExportPreview?.warnings?.map((warning) => <Callout key={warning} variant="warning" title="预检提醒" description={warning} />)}
-          {currentExportPreview?.sample_issues?.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{currentExportPreview.sample_issues.map((issue) => <article key={issue.sample_id}><strong>{issue.sample_id}</strong>{issue.errors.map((error) => <p className="error-note" key={error}>{error}</p>)}{issue.warnings.map((warning) => <p className="secondary-text" key={warning}>{warning}</p>)}</article>)}</section>}
+          {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
+          {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
