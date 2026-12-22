@@ -265,6 +265,80 @@ def test_html_code_blocks_preserve_indentation_and_line_breaks() -> None:
     )
 
 
+def test_html_code_blocks_preserve_first_line_indentation_and_skip_blank_blocks() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<pre>    def probe():\r\n'
+            b'        return "ready"</pre>'
+            b'<pre>   \r\n\t </pre>'
+            b'<p>After code.</p>'
+        ),
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('code_block', '    def probe():\n        return "ready"'),
+        ('paragraph', 'After code.'),
+    ]
+    code_block = parsed.source_blocks[0]
+    assert code_block.locator.char_start == 0
+    assert code_block.locator.char_end == len(code_block.text)
+    assert (
+        code_block.text[code_block.locator.char_start : code_block.locator.char_end]
+        == code_block.text
+    )
+
+
+def test_html_code_block_chunks_preserve_leading_indentation_at_splits() -> None:
+    lines = [f'    step_{index:02d} = run_probe({index})' for index in range(16)]
+    code = '\n'.join(lines)
+    source = f'<pre>{code}</pre>'
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'code_block'
+    assert block.text == code
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(block.text)
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert [chunk.sequence for chunk in chunks] == list(range(len(chunks)))
+    for previous, current in zip(chunks, chunks[1:], strict=False):
+        assert current.overlap_characters == 32
+        assert (
+            current.text[: current.overlap_characters]
+            == previous.text[-current.overlap_characters :]
+        )
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        for line in chunk.text.splitlines()[1:]:
+            assert line.startswith('    step_')
+        for locator in chunk.source_locators:
+            assert locator.block_start == block.sequence
+            assert locator.kind == 'code_block'
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[
+                locator.char_start - block.locator.char_start : locator.char_end
+                - block.locator.char_start
+            ]
+            assert recovered
+            assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+    assert any(fragment.startswith('    step_08') for fragment in recovered_fragments)
+
+
 def test_html_inline_image_alt_text_is_separated_from_adjacent_text() -> None:
     source = (
         '<p>before<img src="a.png" alt="ALT">after</p>'

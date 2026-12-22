@@ -233,7 +233,8 @@ class _StructuredHtmlParser(HTMLParser):
             return
         raw_value = ''.join(self.active_parts)
         if self.active_type == 'code_block':
-            value = raw_value.replace('\r\n', '\n').replace('\r', '\n').strip()
+            normalized = raw_value.replace('\r\n', '\n').replace('\r', '\n')
+            value = normalized if normalized.strip() else ''
         else:
             value = ' '.join(raw_value.split())
         if value:
