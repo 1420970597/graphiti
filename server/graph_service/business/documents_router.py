@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -124,9 +125,15 @@ from graph_service.business.ingestion_diagnostics import (
     retry_after_headers,
 )
 from graph_service.business.jobs import (
+    ActiveResourceConflictError,
+    ActiveResourceOverlapError,
+    ActorQuotaExceededError,
     IdempotencyConflictError,
     JobCancelledError,
     LeaseLostError,
+    QueueCapacityExceededError,
+    document_ingest_resource_key,
+    page_enrichment_resource_key,
 )
 from graph_service.business.jobs_router import (
     JobQueueDep,
@@ -149,6 +156,15 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
 DOCUMENT_UPLOAD_LIMIT_DETAIL = 'document exceeds the 512 MiB upload limit'
+INGEST_ACTIVE_CONFLICT_DETAIL = (
+    'a different document ingest request is already active for this document'
+)
+PAGE_ENRICHMENT_ACTIVE_CONFLICT_DETAIL = (
+    'a different page enrichment request is already active for these pages'
+)
+PAGE_ENRICHMENT_OVERLAP_DETAIL = (
+    'requested pages overlap an active page enrichment job for this document'
+)
 UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
@@ -340,7 +356,8 @@ class PageEnrichmentJobsRequest(BaseModel):
             raise ValueError('page numbers must be positive integers')
         if len(value) != len(set(value)):
             raise ValueError('page numbers must be unique')
-        return value
+        # Normalize the selection so equivalent batches share one request identity.
+        return sorted(value)
 
 
 class ChunkProfileRequest(BaseModel):
@@ -1197,15 +1214,62 @@ async def create_page_enrichment_job(
         'model_id': settings.model_name,
         'base_url': settings.openai_base_url,
     }
+
+    def guard_page_overlap(connection: sqlite3.Connection, request_hash: str) -> None:
+        """Reject a batch that overlaps other active enrichment for this document.
+
+        An empty selection means "every page that still needs enrichment", so it covers
+        the whole document while active. Malformed stored selections are treated the
+        same conservative way. Disjoint batches, as sent by the frontend, stay allowed.
+        """
+        requested_pages = set(page_numbers)
+        active_rows = connection.execute(
+            'SELECT payload FROM business_jobs WHERE job_type = ? AND status IN (?, ?, ?)',
+            ('page_enrichment', 'queued', 'running', 'retry_wait'),
+        ).fetchall()
+        for row in active_rows:
+            try:
+                active_payload = json.loads(row['payload'])
+            except (TypeError, ValueError):
+                continue
+            if (
+                not isinstance(active_payload, dict)
+                or active_payload.get('document_id') != document.document_id
+            ):
+                continue
+            active_pages = active_payload.get('page_numbers')
+            if not isinstance(active_pages, list):
+                active_pages = []
+            normalized_active = {
+                page_number
+                for page_number in active_pages
+                if isinstance(page_number, int) and not isinstance(page_number, bool)
+            }
+            if not requested_pages or not normalized_active or requested_pages & normalized_active:
+                raise ActiveResourceOverlapError()
+
     try:
         job = queue.enqueue(
             'page_enrichment',
             payload,
             idempotency_key=idempotency_key,
+            resource_key=page_enrichment_resource_key(document.document_id, page_numbers),
+            quota_actor=principal.subject,
             request_identity_payload=request_identity_payload,
+            pre_insert_guard=guard_page_overlap,
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except ActiveResourceConflictError as error:
+        raise HTTPException(
+            status_code=409, detail=PAGE_ENRICHMENT_ACTIVE_CONFLICT_DETAIL
+        ) from error
+    except ActiveResourceOverlapError as error:
+        raise HTTPException(status_code=409, detail=PAGE_ENRICHMENT_OVERLAP_DETAIL) from error
+    except QueueCapacityExceededError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ActorQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     return job_response(job, document_id=document.document_id)
 
 
@@ -1500,10 +1564,18 @@ async def ingest_document(
             'document_ingest',
             payload,
             idempotency_key=idempotency_key,
+            resource_key=document_ingest_resource_key(document.document_id),
+            quota_actor=principal.subject,
             transaction_hook=pin_extraction_profile,
         )
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except ActiveResourceConflictError as error:
+        raise HTTPException(status_code=409, detail=INGEST_ACTIVE_CONFLICT_DETAIL) from error
+    except QueueCapacityExceededError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ActorQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     return job_response(job, document_id=document.document_id)
 
 
