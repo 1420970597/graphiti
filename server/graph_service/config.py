@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     business_auth_bootstrap_username: str | None = Field(None)
     business_auth_bootstrap_password: SecretStr | None = Field(None, repr=False, exclude=True)
     business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
+    business_scenario_review_separation: bool = Field(default=False)
     business_trust_proxy_headers: bool = Field(default=False)
     business_worker_concurrency: int = Field(default=4, ge=1, le=16)
     business_page_enrichment_concurrency: int = Field(default=2, ge=1, le=4)

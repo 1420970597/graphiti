@@ -60,11 +60,25 @@ class TemplateTransitionError(ValueError):
     """Raised when a scenario template lifecycle transition is not allowed."""
 
 
+class TemplateReviewSeparationError(TemplateTransitionError):
+    """Raised when review separation blocks a scenario template review decision."""
+
+
+class TemplateSubmitterUnknownError(TemplateTransitionError):
+    """Raised when a review needs a recorded submitter but the submission has none."""
+
+
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
-    def __init__(self, database_path: str = 'business.db') -> None:
+    def __init__(
+        self,
+        database_path: str = 'business.db',
+        *,
+        scenario_review_separation: bool = False,
+    ) -> None:
         self.database_path = database_path
+        self.scenario_review_separation = scenario_review_separation
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -270,7 +284,13 @@ class BusinessRepository:
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(scenario_templates)')
                 }
-                for column in ('submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'):
+                for column in (
+                    'submitted_at',
+                    'submitted_by_user_id',
+                    'reviewed_at',
+                    'reviewed_by',
+                    'review_note',
+                ):
                     if column not in template_columns:
                         self._connection.execute(
                             f'ALTER TABLE scenario_templates ADD COLUMN {column} TEXT'
@@ -863,10 +883,19 @@ class BusinessRepository:
             return self.get_template(template_id, version)  # type: ignore[return-value]
 
     def submit_template_for_review(
-        self, template_id: UUID, version: int, *, actor: str
+        self,
+        template_id: UUID,
+        version: int,
+        *,
+        actor: str,
+        actor_id: str | None = None,
     ) -> ScenarioTemplate:
         return self._transition_template(
-            template_id, version, TemplateStatus.IN_REVIEW, actor=actor
+            template_id,
+            version,
+            TemplateStatus.IN_REVIEW,
+            actor=actor,
+            actor_id=actor_id,
         )
 
     def review_template(
@@ -876,13 +905,19 @@ class BusinessRepository:
         *,
         approved: bool,
         actor: str,
+        actor_id: str | None = None,
         note: str = '',
     ) -> ScenarioTemplate:
         if not approved and not note.strip():
             raise ValueError('a review note is required when rejecting a scenario template')
         target = TemplateStatus.APPROVED if approved else TemplateStatus.REJECTED
         return self._transition_template(
-            template_id, version, target, actor=actor, review_note=note.strip()
+            template_id,
+            version,
+            target,
+            actor=actor,
+            actor_id=actor_id,
+            review_note=note.strip(),
         )
 
     def set_template_status(
@@ -904,6 +939,7 @@ class BusinessRepository:
         target: TemplateStatus,
         *,
         actor: str,
+        actor_id: str | None = None,
         review_note: str = '',
     ) -> ScenarioTemplate:
         with self._lock:
@@ -912,6 +948,14 @@ class BusinessRepository:
                 template = self.get_template(template_id, version)
                 if template is None:
                     raise KeyError('scenario template version not found')
+                submitter_row = self._connection.execute(
+                    'SELECT submitted_by_user_id FROM scenario_templates '
+                    'WHERE template_id = ? AND version = ?',
+                    (str(template_id), version),
+                ).fetchone()
+                recorded_submitter = (
+                    submitter_row['submitted_by_user_id'] if submitter_row else None
+                )
                 allowed_sources = {
                     TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
                     TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
@@ -919,17 +963,56 @@ class BusinessRepository:
                     TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
                     TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
                 }
-                if template.status not in allowed_sources.get(target, set()):
+                allowed = set(allowed_sources.get(target, set()))
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and template.status is TemplateStatus.IN_REVIEW
+                    and self.scenario_review_separation
+                    and recorded_submitter is None
+                ):
+                    # A submission recorded before trusted submitter tracking can be
+                    # resubmitted once so the current submitter is recorded explicitly.
+                    allowed.add(TemplateStatus.IN_REVIEW)
+                if template.status not in allowed:
                     raise TemplateTransitionError(
                         f'cannot transition scenario template from {template.status.value} '
                         f'to {target.value}'
                     )
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and self.scenario_review_separation
+                    and actor_id is None
+                ):
+                    raise TemplateReviewSeparationError(
+                        'scenario template submission requires a stable authenticated user id'
+                    )
+                if (
+                    target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED)
+                    and self.scenario_review_separation
+                ):
+                    if recorded_submitter is None:
+                        raise TemplateSubmitterUnknownError(
+                            'scenario template submission has no trusted submitter record; '
+                            'a data administrator must resubmit this version for review'
+                        )
+                    if actor_id is None:
+                        raise TemplateReviewSeparationError(
+                            'scenario template review requires a stable authenticated user id'
+                        )
+                    if recorded_submitter == actor_id:
+                        raise TemplateReviewSeparationError(
+                            'scenario template review separation is enabled: the submitter '
+                            'cannot review this submission; ask another reviewer'
+                        )
 
                 now = utc_now().isoformat()
                 submitted_at = (
                     now
                     if target is TemplateStatus.IN_REVIEW
                     else (template.submitted_at.isoformat() if template.submitted_at else None)
+                )
+                submitted_by_user_id = (
+                    actor_id if target is TemplateStatus.IN_REVIEW else recorded_submitter
                 )
                 reviewed_at = template.reviewed_at.isoformat() if template.reviewed_at else None
                 reviewed_by = template.reviewed_by
@@ -948,19 +1031,23 @@ class BusinessRepository:
 
                 cursor = self._connection.execute(
                     'UPDATE scenario_templates SET status = ?, updated_at = ?, published_at = ?, '
-                    'submitted_at = ?, reviewed_at = ?, reviewed_by = ?, review_note = ? '
-                    'WHERE template_id = ? AND version = ? AND status = ?',
+                    'submitted_at = ?, submitted_by_user_id = ?, reviewed_at = ?, reviewed_by = ?, '
+                    'review_note = ? '
+                    'WHERE template_id = ? AND version = ? AND status = ? '
+                    'AND submitted_by_user_id IS ?',
                     (
                         target.value,
                         now,
                         published_at,
                         submitted_at,
+                        submitted_by_user_id,
                         reviewed_at,
                         reviewed_by,
                         stored_review_note,
                         str(template_id),
                         version,
                         template.status.value,
+                        recorded_submitter,
                     ),
                 )
                 if cursor.rowcount != 1:
