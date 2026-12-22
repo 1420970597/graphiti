@@ -78,13 +78,13 @@ test('scenario save separates the mutation settlement from its list refresh', ()
   assert.doesNotMatch(body.slice(refreshAt), /setScenarioError/)
   assert.match(
     body,
-    /if \(settleDialogOperation\(scenarioSaveOperation\.current, operation, epoch\)\) \{\s*setScenarioSaving\(false\)/,
+    /if \(settleDialogOperation\(scenarioSaveOperation\.current, operation, sessionEpoch\.current\)\) \{\s*setScenarioSaving\(false\)/,
   )
   // The operation token is only current for the dialog instance and session
   // epoch that started it, not just for the epoch alone.
   assert.match(
     body,
-    /const isCurrentSave = \(\) => isCurrentDialogOperation\(\s*scenarioSaveOperation\.current,\s*operation,\s*epoch,?\s*\)/,
+    /const isCurrentSave = \(\) => isCurrentDialogOperation\(\s*scenarioSaveOperation\.current,\s*operation,\s*sessionEpoch\.current,?\s*\)/,
   )
 })
 
@@ -191,10 +191,10 @@ test('export revoke guards the revoke settlement before closing or reloading', (
     awaitCall: 'await datasetsApi.revokeExport(',
     followUpCall: 'if (revoked) await reloadExportHistory()',
     staleWrites: ['setExportRevokeTarget(null)', "setExportRevokeReason('')"],
-    staleCatchWrites: ['setExportHistoryState((current) => ({ ...current, error: error.message }))'],
+    staleCatchWrites: ['setExportRevokeError(error.message)'],
     guardPattern: 'if (!isCurrentRevoke()) return',
-    catchGuardPattern: 'if (isCurrentRevoke()) {',
-    finallyPattern: /if \(settleDialogOperation\(exportRevokeOperation\.current, operation, epoch\)\) \{\s*setExportRevokeSaving\(false\)/,
+    catchGuardPattern: 'if (isCurrentRevoke())',
+    finallyPattern: /if \(settleDialogOperation\(exportRevokeOperation\.current, operation, sessionEpoch\.current\)\) \{\s*setExportRevokeSaving\(false\)/,
   })
 })
 

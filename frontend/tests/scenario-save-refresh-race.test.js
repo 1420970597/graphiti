@@ -177,6 +177,18 @@ test('a late scenario list from save A cannot overwrite save B list or its state
   assert.deepEqual(harness.scenarios, ['A', 'B'])
 })
 
+test('a workspace recovery suppresses a pending save settlement and list refresh', async () => {
+  const harness = createScenarioHarness()
+  const save = harness.handlers.saveScenario({ preventDefault() {}, currentTarget: {} })
+  harness.sessionEpoch.current += 1
+  harness.createCalls[0].resolve({})
+  await flush()
+  for (const request of harness.listCalls) request.resolve({ items: [] })
+  await save
+  assert.deepEqual(harness.listCalls, [])
+  assert.notEqual(harness.scenarioDialog, null)
+})
+
 test('a failed scenario list is reported on the page, not in the closed save dialog', async () => {
   const harness = createScenarioHarness()
   const run = harness.handlers.saveScenario({ preventDefault() {}, currentTarget: {} })

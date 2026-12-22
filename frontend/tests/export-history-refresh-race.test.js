@@ -166,6 +166,11 @@ test('the export history view renders refresh recovery separately from action fa
   )
 })
 
+test('the revoke dialog shows its own failure while remaining open', () => {
+  const dialog = flowBody('{exportRevokeTarget && <Modal', 'function renderSettings(')
+  assert.match(dialog, /description=\{exportRevokeError\}/)
+})
+
 test('a late download settlement keeps a newer revoke action and still delivers the file', async () => {
   const harness = createExportActionHarness()
   const downloadA = harness.handlers.downloadExportRecord({

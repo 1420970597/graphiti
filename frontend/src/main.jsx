@@ -1251,6 +1251,7 @@ function AppContent({ sessionEpoch }) {
   const [selectedExportManifest, setSelectedExportManifest] = useState(null)
   const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
   const [exportRevokeReason, setExportRevokeReason] = useState('')
+  const [exportRevokeError, setExportRevokeError] = useState('')
   const [exportRevokeSaving, setExportRevokeSaving] = useState(false)
   const exportRevokeOperation = useRef(createDialogOperationState())
   const documentDetailRequest = React.useRef(0)
@@ -2473,7 +2474,7 @@ function AppContent({ sessionEpoch }) {
     const isCurrentSave = () => isCurrentDialogOperation(
       scenarioSaveOperation.current,
       operation,
-      epoch,
+      sessionEpoch.current,
     )
     setScenarioSaving(true)
     setScenarioError('')
@@ -2495,7 +2496,7 @@ function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (isCurrentSave()) setScenarioError(error.message)
     } finally {
-      if (settleDialogOperation(scenarioSaveOperation.current, operation, epoch)) {
+      if (settleDialogOperation(scenarioSaveOperation.current, operation, sessionEpoch.current)) {
         setScenarioSaving(false)
       }
     }
@@ -3381,6 +3382,7 @@ function AppContent({ sessionEpoch }) {
     setExportRevokeSaving(false)
     setExportRevokeTarget(manifest)
     setExportRevokeReason('')
+    setExportRevokeError('')
   }
 
   async function revokeExportRecord(event) {
@@ -3389,7 +3391,7 @@ function AppContent({ sessionEpoch }) {
     const reason = exportRevokeReason.trim()
     if (!target || !reason) return
     if (!getWorkspaceCapabilities(identity?.roles ?? []).exportRevoke) {
-      setExportHistoryState((current) => ({ ...current, error: '当前账号无撤销导出权限。' }))
+      setExportRevokeError('当前账号无撤销导出权限。')
       return
     }
     const epoch = sessionEpoch.current
@@ -3398,10 +3400,11 @@ function AppContent({ sessionEpoch }) {
     const isCurrentRevoke = () => isCurrentDialogOperation(
       exportRevokeOperation.current,
       operation,
-      epoch,
+      sessionEpoch.current,
     )
     const action = beginExportHistoryAction(target.export_id)
     setExportRevokeSaving(true)
+    setExportRevokeError('')
     let revoked = false
     try {
       await datasetsApi.revokeExport(target.export_id, reason)
@@ -3410,11 +3413,9 @@ function AppContent({ sessionEpoch }) {
       setExportRevokeReason('')
       revoked = true
     } catch (error) {
-      if (isCurrentRevoke()) {
-        setExportHistoryState((current) => ({ ...current, error: error.message }))
-      }
+      if (isCurrentRevoke()) setExportRevokeError(error.message)
     } finally {
-      if (settleDialogOperation(exportRevokeOperation.current, operation, epoch)) {
+      if (settleDialogOperation(exportRevokeOperation.current, operation, sessionEpoch.current)) {
         setExportRevokeSaving(false)
       }
       settleExportHistoryAction(action)
@@ -3688,6 +3689,7 @@ function AppContent({ sessionEpoch }) {
     setSelectedExportManifest(null)
     setExportRevokeTarget(null)
     setExportRevokeReason('')
+    setExportRevokeError('')
     setExportRevokeSaving(false)
   }
 
@@ -4599,6 +4601,7 @@ function AppContent({ sessionEpoch }) {
       {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)} closeDisabled={exportRevokeSaving}>
         <form className="form-grid" onSubmit={revokeExportRecord}>
           <Field label="撤销原因"><TextArea value={exportRevokeReason} onChange={(event) => setExportRevokeReason(event.target.value)} rows={3} minLength={1} maxLength={500} required /></Field>
+          {exportRevokeError && <Callout variant="danger" title="撤销失败" description={exportRevokeError} />}
           <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setExportRevokeTarget(null)} disabled={exportRevokeSaving}>取消</Button><Button variant="secondary" type="submit" iconLeft={<Ban size={14} />} disabled={!exportRevokeReason.trim() || exportRevokeSaving}>{exportRevokeSaving ? '正在撤销…' : '确认撤销'}</Button></div>
         </form>
       </Modal>}
