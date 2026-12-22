@@ -78,10 +78,26 @@ class JobResponse(BaseModel):
     updated_at: datetime | None = None
 
 
+class QueueDepthResponse(BaseModel):
+    """Aggregate queue depth for authorized operators, with no user or scope breakdown."""
+
+    active: int
+    queued: int
+    running: int
+    retry_wait: int
+    actor_active: int
+    active_limit: int | None = None
+    actor_active_limit: int | None = None
+
+
 @lru_cache
 def get_job_queue() -> SQLiteJobQueue:
     settings = get_settings()
-    return SQLiteJobQueue(settings.business_database_path)
+    return SQLiteJobQueue(
+        settings.business_database_path,
+        active_limit=getattr(settings, 'business_job_active_limit', None),
+        actor_active_limit=getattr(settings, 'business_job_actor_active_limit', None),
+    )
 
 
 JobQueueDep = Annotated[SQLiteJobQueue, Depends(get_job_queue)]
@@ -131,6 +147,27 @@ async def list_jobs(
             raise
         visible.append(job_response(job))
     return visible
+
+
+@router.get(
+    '/jobs/queue-depth',
+    response_model=QueueDepthResponse,
+    dependencies=[Depends(require_roles('system_admin', 'data_admin'))],
+    responses={403: FORBIDDEN_RESPONSE},
+)
+async def get_queue_depth(
+    queue: JobQueueDep, principal: BusinessPrincipalDep
+) -> QueueDepthResponse:
+    depth = queue.queue_depth()
+    return QueueDepthResponse(
+        active=depth.active,
+        queued=depth.queued,
+        running=depth.running,
+        retry_wait=depth.retry_wait,
+        actor_active=queue.active_job_count(actor_subject=principal.subject),
+        active_limit=queue.active_limit,
+        actor_active_limit=queue.actor_active_limit,
+    )
 
 
 @router.get('/jobs/{job_id}', response_model=JobResponse, responses={404: NOT_FOUND_RESPONSE})
