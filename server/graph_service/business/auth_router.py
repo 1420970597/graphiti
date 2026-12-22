@@ -24,6 +24,8 @@ from graph_service.business.identity import (
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     BusinessAuditPersistenceError,
+    BusinessPasswordPolicyError,
+    BusinessSessionInvalidError,
     BusinessUserStore,
     validate_new_username,
     validate_scope_assignment,
@@ -33,6 +35,11 @@ from graph_service.config import get_settings
 
 router = APIRouter(prefix='/api/v1', tags=['authentication'])
 UserStoreDep = Annotated[BusinessUserStore, Depends(get_business_user_store)]
+
+# The password-change body carries credentials, so every rejected shape is
+# answered with this one fixed message by the app's validation handler.
+PASSWORD_CHANGE_PATH = f'{router.prefix}/auth/password'
+INVALID_PASSWORD_CHANGE_DETAIL = 'invalid password change request'
 
 
 class LoginRequest(BaseModel):
@@ -227,24 +234,26 @@ async def logout(request: Request, principal: BusinessPrincipalDep, user_store: 
         user_store.revoke_session(token)
 
 
+def _session_invalid_error() -> HTTPException:
+    """The fixed 401 shared by the dependency and the in-transaction re-check."""
+
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail='business session is invalid or expired',
+        headers={'WWW-Authenticate': 'Bearer'},
+    )
+
+
 def _principal_user_id(principal: BusinessPrincipal) -> str:
     if not principal.user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='business session is invalid or expired',
-            headers={'WWW-Authenticate': 'Bearer'},
-        )
+        raise _session_invalid_error()
     return principal.user_id
 
 
 def _require_current_session_token(request: Request) -> str:
     token = getattr(request.state, 'business_session_token', None)
     if not isinstance(token, str) or not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='business session is invalid or expired',
-            headers={'WWW-Authenticate': 'Bearer'},
-        )
+        raise _session_invalid_error()
     return token
 
 
@@ -292,6 +301,8 @@ async def revoke_own_session(
             current_token=_require_current_session_token(request),
             audit_callback=record_revocation_audit,
         )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
     except BusinessAuditPersistenceError:
         raise _audit_persistence_error() from None
     if revoked is None:
@@ -327,6 +338,8 @@ async def revoke_other_sessions(
             current_token=token,
             audit_callback=record_revocation_audit,
         )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
     except BusinessAuditPersistenceError:
         raise _audit_persistence_error() from None
     return RevokeOtherSessionsResponse(revoked=revoked)
@@ -361,10 +374,16 @@ async def change_own_password(
             current_token=token,
             audit_callback=record_password_audit,
         )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
     except BusinessAuditPersistenceError:
         raise _audit_persistence_error() from None
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    except BusinessPasswordPolicyError as error:
+        # Only fixed policy text, never a raw codec/ValueError message.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(error),
+        ) from error
     if not changed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

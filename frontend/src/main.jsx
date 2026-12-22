@@ -1275,6 +1275,13 @@ function AppContent({ sessionEpoch }) {
   const generationTemplateRequest = React.useRef(0)
   const generationSnapshotRequest = React.useRef(0)
   const generationInstantiationRequest = React.useRef(0)
+  // Self-service account reads share one latest-request slot, and each write
+  // owns at most one operation per session epoch. A settle from an older read,
+  // operation or account can then neither overwrite the newer state nor end
+  // the session that a new login established.
+  const sessionsRequest = useRef(createRequestState())
+  const sessionActionOperation = useRef(createDialogOperationState())
+  const passwordOperation = useRef(createDialogOperationState())
   const selectedGenerationTemplate = publishedTemplates.find((item) => `${item.template_id}:${item.version}` === generationTemplateKey) ?? null
   const selectedGenerationTemplateKey = scenarioTemplateKey(selectedGenerationTemplate)
   const graphScopeOptions = useMemo(
@@ -1713,20 +1720,15 @@ function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (!shouldLoadAccountSessions({ page, tokenPresent })) {
+      invalidateRequest(sessionsRequest.current)
       setSessions([])
       setSessionsState({ loading: false, error: '' })
       return undefined
     }
-    let active = true
-    setSessionsState({ loading: true, error: '' })
-    accountApi.listSessions().then((result) => {
-      if (!active) return
-      setSessions(normalizeSessionList(result))
-      setSessionsState({ loading: false, error: '' })
-    }).catch((error) => {
-      if (active) setSessionsState({ loading: false, error: error.message })
-    })
-    return () => { active = false }
+    reloadSessions()
+    // Leaving the page or the session invalidates an in-flight read so its
+    // late result cannot repopulate the next account's view.
+    return () => { invalidateRequest(sessionsRequest.current) }
   }, [page, tokenPresent])
 
   function notify(variant, text) {
@@ -1794,50 +1796,81 @@ function AppContent({ sessionEpoch }) {
 
   function reloadSessions() {
     if (!shouldLoadAccountSessions({ page: pageRef.current, tokenPresent })) {
+      invalidateRequest(sessionsRequest.current)
       setSessions([])
+      setSessionsState({ loading: false, error: '' })
       return
     }
-    const epoch = sessionEpoch.current
+    const request = beginRequest(sessionsRequest.current, {
+      sessionEpoch: sessionEpoch.current,
+      key: pageRef.current,
+    })
+    // Compare against the live page as well: a read that started on the
+    // account page may not settle after navigation (or in another session).
+    const isCurrentRead = () => isCurrentRequest(sessionsRequest.current, request, {
+      sessionEpoch: sessionEpoch.current,
+      key: pageRef.current,
+    })
     setSessionsState({ loading: true, error: '' })
     accountApi.listSessions().then((result) => {
-      if (sessionEpoch.current !== epoch) return
+      if (!isCurrentRead()) return
       setSessions(normalizeSessionList(result))
       setSessionsState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) {
-        setSessionsState({ loading: false, error: error.message })
-      }
+      if (!isCurrentRead()) return
+      setSessionsState({ loading: false, error: error.message })
     })
   }
 
   async function revokeOwnSession(session) {
     const sessionId = session?.session_id
-    if (!sessionId || sessionAction) return
+    if (!sessionId) return
+    // Ownership is claimed synchronously, so a second click before React
+    // re-renders cannot start a duplicate request for the same session.
+    const operation = beginDialogOperation(sessionActionOperation.current, sessionEpoch.current)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      sessionActionOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setSessionAction(sessionId)
     try {
       await accountApi.revokeSession(sessionId)
+      if (!isCurrentOperation()) return
       if (session.current) {
         logout()
         return
       }
       reloadSessions()
     } catch (error) {
-      notify('danger', `撤销会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', `撤销会话失败：${error.message}`)
     } finally {
-      setSessionAction('')
+      if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
+        setSessionAction('')
+      }
     }
   }
 
   async function revokeOtherSessions() {
-    if (sessionAction) return
+    const operation = beginDialogOperation(sessionActionOperation.current, sessionEpoch.current)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      sessionActionOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setSessionAction('others')
     try {
       await accountApi.revokeOtherSessions()
+      if (!isCurrentOperation()) return
       reloadSessions()
     } catch (error) {
-      notify('danger', `撤销其他会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', `撤销其他会话失败：${error.message}`)
     } finally {
-      setSessionAction('')
+      if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
+        setSessionAction('')
+      }
     }
   }
 
@@ -1852,14 +1885,26 @@ function AppContent({ sessionEpoch }) {
       setPasswordState({ saving: false, error: '两次输入的新密码不一致。', success: '' })
       return
     }
+    const operation = beginDialogOperation(passwordOperation.current, sessionEpoch.current)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      passwordOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setPasswordState({ saving: true, error: '', success: '' })
     try {
       await accountApi.changePassword(currentPassword, newPassword)
+      // A late settle from the previous account must not reset the form or
+      // post its success/error into the account that is signed in now.
+      if (!isCurrentOperation()) return
       form.reset()
       setPasswordState({ saving: false, error: '', success: '密码已更新，其他会话已撤销。' })
       reloadSessions()
     } catch (error) {
-      setPasswordState({ saving: false, error: error.message, success: '' })
+      if (isCurrentOperation()) setPasswordState({ saving: false, error: error.message, success: '' })
+    } finally {
+      settleDialogOperation(passwordOperation.current, operation, sessionEpoch.current)
     }
   }
 
@@ -3811,6 +3856,12 @@ function AppContent({ sessionEpoch }) {
     setExportRevokeReason('')
     setExportRevokeError('')
     setExportRevokeSaving(false)
+    // A workspace reset (logout, login or expiry) makes every in-flight
+    // account read/write stale: its late settle must not touch the next
+    // account's list, action flags or password form.
+    invalidateRequest(sessionsRequest.current)
+    invalidateDialogOperation(sessionActionOperation.current)
+    invalidateDialogOperation(passwordOperation.current)
   }
 
   function logout() {

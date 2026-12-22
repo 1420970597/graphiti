@@ -14,7 +14,12 @@ from httpx import ASGITransport, AsyncClient
 
 from graph_service import business_app as business_app_module
 from graph_service.business.auth import get_business_user_store
-from graph_service.business.identity import BusinessAuditPersistenceError, BusinessUserStore
+from graph_service.business.identity import (
+    BusinessAuditPersistenceError,
+    BusinessPasswordPolicyError,
+    BusinessSessionInvalidError,
+    BusinessUserStore,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -275,6 +280,168 @@ def test_password_change_does_not_overwrite_a_concurrent_admin_reset(tmp_path):
         store.close()
 
 
+def test_legacy_sessions_above_the_cap_are_trimmed_at_the_next_login(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'legacy-session-cap.db'))
+    user = _create_user(store)
+    try:
+        issued = [_login(store) for _ in range(4)]
+        base = datetime.now(UTC) - timedelta(minutes=10)
+        for index, token in enumerate(issued):
+            _pin_created_at(store, token, base + timedelta(minutes=index))
+        # Rows created before the bound are not swept at startup.
+        assert len(_active_rows(store, user['user_id'])) == 4
+
+        store._MAX_ACTIVE_SESSIONS_PER_USER = 2
+        newest = _login(store)
+        _pin_created_at(store, newest, base + timedelta(minutes=10))
+
+        assert len(_active_rows(store, user['user_id'])) == 2
+        assert store.get_session_user(issued[0]) is None
+        assert store.get_session_user(issued[1]) is None
+        assert store.get_session_user(issued[2]) is None
+        assert store.get_session_user(issued[3]) is not None
+        assert store.get_session_user(newest) is not None
+    finally:
+        store.close()
+
+
+def test_self_service_writes_reject_a_session_invalidated_while_queued(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'queued-session-check.db'))
+    user = _create_user(store)
+    caller = _login(store)
+    target = _login(store)
+    target_id = next(
+        session['session_id']
+        for session in store.list_own_sessions(user['user_id'], current_token=caller)
+        if not session['current']
+    )
+    # The request dependency accepted the token earlier; a concurrent logout
+    # revokes it before the queued threadpool write runs.
+    assert store.revoke_session(caller)
+    try:
+        with pytest.raises(BusinessSessionInvalidError):
+            store.revoke_own_session(user['user_id'], target_id, current_token=caller)
+        assert store.get_session_user(target) is not None
+
+        with pytest.raises(BusinessSessionInvalidError):
+            store.revoke_other_sessions(user['user_id'], current_token=caller)
+        assert store.get_session_user(target) is not None
+
+        with pytest.raises(BusinessSessionInvalidError):
+            store.change_own_password(
+                user['user_id'],
+                current_password=PASSWORD,
+                new_password=NEW_PASSWORD,
+                current_token=caller,
+            )
+        assert store.create_session(USERNAME, PASSWORD) is not None
+        assert store.create_session(USERNAME, NEW_PASSWORD) is None
+    finally:
+        store.close()
+
+
+def test_self_service_writes_reject_a_deactivated_or_expired_account(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'inactive-session-check.db'))
+    user = _create_user(store)
+    caller = _login(store)
+    target = _login(store)
+    target_id = next(
+        session['session_id']
+        for session in store.list_own_sessions(user['user_id'], current_token=caller)
+        if not session['current']
+    )
+    try:
+        # Deactivate without revoking the rows so the account-activity check
+        # inside the transaction is what rejects the write.
+        store._connection.execute(
+            'UPDATE business_users SET is_active = 0 WHERE user_id = ?', (user['user_id'],)
+        )
+        store._connection.commit()
+        with pytest.raises(BusinessSessionInvalidError):
+            store.revoke_own_session(user['user_id'], target_id, current_token=caller)
+        target_row = store._connection.execute(
+            'SELECT revoked_at FROM business_sessions WHERE token_hash = ?',
+            (store._token_hash(target),),
+        ).fetchone()
+        assert target_row['revoked_at'] is None
+
+        store._connection.execute(
+            'UPDATE business_users SET is_active = 1 WHERE user_id = ?', (user['user_id'],)
+        )
+        store._connection.execute(
+            'UPDATE business_sessions SET expires_at = ? WHERE token_hash = ?',
+            (
+                (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                store._token_hash(caller),
+            ),
+        )
+        store._connection.commit()
+        with pytest.raises(BusinessSessionInvalidError):
+            store.revoke_other_sessions(user['user_id'], current_token=caller)
+        assert store.get_session_user(target) is not None
+    finally:
+        store.close()
+
+
+def test_password_change_rejects_a_session_logged_out_during_verification(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'password-session-race.db'))
+    user = _create_user(store)
+    current = _login(store)
+    other = _login(store)
+    verification_started = Event()
+    continue_change = Event()
+    original_verify = store._verify_password
+
+    def delayed_verify(password: str, encoded: str) -> bool:
+        verification_started.set()
+        assert continue_change.wait(timeout=10)
+        return original_verify(password, encoded)
+
+    store._verify_password = delayed_verify
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            change = executor.submit(
+                store.change_own_password,
+                user['user_id'],
+                current_password=PASSWORD,
+                new_password=NEW_PASSWORD,
+                current_token=current,
+            )
+            assert verification_started.wait(timeout=10)
+            assert store.revoke_session(current)
+            continue_change.set()
+            with pytest.raises(BusinessSessionInvalidError):
+                change.result(timeout=10)
+
+        assert store.get_session_user(other) is not None
+        assert store.create_session(USERNAME, PASSWORD) is not None
+        assert store.create_session(USERNAME, NEW_PASSWORD) is None
+    finally:
+        continue_change.set()
+        store._verify_password = original_verify
+        store.close()
+
+
+def test_password_change_rejects_unencodable_text_without_echoing_it(tmp_path):
+    store = BusinessUserStore(str(tmp_path / 'password-unicode.db'))
+    user = _create_user(store)
+    current = _login(store)
+    try:
+        with pytest.raises(BusinessPasswordPolicyError) as rejected:
+            store.change_own_password(
+                user['user_id'],
+                current_password=PASSWORD,
+                new_password='synthetic-unicode-password-\ud800',
+                current_token=current,
+            )
+        assert str(rejected.value) == 'password must contain only valid Unicode text'
+        assert '\ud800' not in str(rejected.value)
+        assert store.create_session(USERNAME, PASSWORD) is not None
+        assert store.create_session(USERNAME, 'synthetic-unicode-password-\ud800') is None
+    finally:
+        store.close()
+
+
 def _failing_audit(_payload: dict[str, Any]) -> None:
     raise BusinessAuditPersistenceError('synthetic audit failure')
 
@@ -433,6 +600,148 @@ async def test_self_service_session_and_password_api_for_normal_user(
             assert secret not in all_audit_text
         # Detailed domain audits never mention another account's session.
         assert other_session['session_id'] not in domain_audit_text
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        users.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_password_change_validation_response_is_fixed_and_credential_free(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    database_path = str(tmp_path / 'password-validation.db')
+    repository = BusinessRepository(database_path)
+    users = BusinessUserStore(database_path, audit_repository=repository)
+    _create_user(users, 'validation-reader')
+    token = _login(users, 'validation-reader')
+
+    app.dependency_overrides[get_business_user_store] = lambda: users
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    monkeypatch.setattr(business_app_module, 'get_business_repository', lambda: repository)
+    headers = {'Authorization': f'Bearer {token}'}
+    dummy_current = 'dummy-current-credential'
+    dummy_new = 'dummy-new-credential-1234'
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            responses = [
+                await client.post('/api/v1/auth/password', headers=headers, json=payload)
+                for payload in (
+                    {},
+                    {'current_password': dummy_current},
+                    {'current_password': 1234, 'new_password': dummy_new},
+                    {
+                        'current_password': dummy_current,
+                        'new_password': dummy_new,
+                        'unexpected': dummy_current,
+                    },
+                    [],
+                )
+            ]
+            responses.append(
+                await client.post(
+                    '/api/v1/auth/password',
+                    headers={**headers, 'Content-Type': 'application/json'},
+                    content=b'null',
+                )
+            )
+            # Lone surrogates are only representable as escaped JSON text.
+            unicode_body = json.dumps(
+                {
+                    'current_password': dummy_current,
+                    'new_password': f'{dummy_new}\ud800',
+                }
+            )
+            responses.append(
+                await client.post(
+                    '/api/v1/auth/password',
+                    headers={**headers, 'Content-Type': 'application/json'},
+                    content=unicode_body.encode(),
+                )
+            )
+            responses.append(
+                await client.post(
+                    '/api/v1/auth/password',
+                    headers={**headers, 'Content-Type': 'application/json'},
+                    content=b'{"current_password":',
+                )
+            )
+            still_valid = await client.get('/api/v1/me', headers=headers)
+
+        for response in responses:
+            assert response.status_code == 422
+            assert response.json() == {'detail': 'invalid password change request'}
+            assert len(response.text) <= 100
+            for leaked in (
+                dummy_current,
+                dummy_new,
+                'current_password',
+                'new_password',
+                'input',
+                'ctx',
+                'ud800',
+            ):
+                assert leaked not in response.text
+        assert still_valid.status_code == 200
+        assert users.create_session('validation-reader', PASSWORD) is not None
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        users.close()
+        repository.close()
+
+
+class _InvalidatingStore:
+    """Revoke the caller just before the queued self-service write runs.
+
+    Mirrors the review race: the auth dependency already accepted the bearer
+    token, then a concurrent logout lands before the threadpool write.
+    """
+
+    def __init__(self, store: BusinessUserStore, caller_token: str) -> None:
+        self._store = store
+        self._caller_token = caller_token
+
+    def revoke_own_session(self, *args: Any, **kwargs: Any) -> Any:
+        self._store.revoke_session(self._caller_token)
+        return self._store.revoke_own_session(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
+@pytest.mark.asyncio
+async def test_invalidated_session_during_queued_revoke_maps_to_fixed_401(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    database_path = str(tmp_path / 'queued-revoke-401.db')
+    repository = BusinessRepository(database_path)
+    users = BusinessUserStore(database_path, audit_repository=repository)
+    _create_user(users, 'queued-reader')
+    caller = _login(users, 'queued-reader')
+    target = _login(users, 'queued-reader')
+    caller_user = users.get_session_user(caller)
+    assert caller_user is not None
+    target_id = next(
+        session['session_id']
+        for session in users.list_own_sessions(caller_user['user_id'], current_token=caller)
+        if not session['current']
+    )
+    proxy = _InvalidatingStore(users, caller)
+
+    app.dependency_overrides[get_business_user_store] = lambda: proxy
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    monkeypatch.setattr(business_app_module, 'get_business_repository', lambda: repository)
+    headers = {'Authorization': f'Bearer {caller}'}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.delete(f'/api/v1/auth/sessions/{target_id}', headers=headers)
+
+        assert response.status_code == 401
+        assert response.json() == {'detail': 'business session is invalid or expired'}
+        assert response.headers['www-authenticate'] == 'Bearer'
+        assert users.get_session_user(target) is not None
     finally:
         app.dependency_overrides.pop(get_business_user_store, None)
         app.dependency_overrides.pop(get_business_repository, None)

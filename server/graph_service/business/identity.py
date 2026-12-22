@@ -194,6 +194,24 @@ class BusinessAuditPersistenceError(RuntimeError):
     """Raised when a required business audit event cannot be persisted."""
 
 
+class BusinessSessionInvalidError(RuntimeError):
+    """The caller's own session ended before a queued self-service write ran.
+
+    The request dependency validates the bearer token on the event loop, but
+    the write then runs on the threadpool. A concurrent logout, account
+    deactivation, eviction or expiry can invalidate the session in between, so
+    each self-service write re-checks it inside its own SQLite transaction.
+    """
+
+
+class BusinessPasswordPolicyError(ValueError):
+    """A self-service password was rejected by the fixed password policy.
+
+    Messages are fixed text and never embed the rejected value or a codec
+    error, so the API can return them without echoing credentials.
+    """
+
+
 class BusinessUserStore:
     """Persistent account and revocable bearer-session storage.
 
@@ -206,6 +224,14 @@ class BusinessUserStore:
     revocation may end the caller's own current session; a self-service
     password change keeps the caller's current session and revokes their other
     active sessions.
+
+    The cap is enforced at issuance, not by a startup sweep: an account that
+    already has more usable sessions than the cap (for example legacy data
+    created before the bound) keeps them until its next successful login,
+    which trims the excess to the cap inside the same transaction. Each
+    self-service write also re-checks the caller's session inside its write
+    transaction, because the request dependency's check can be stale by the
+    time the queued threadpool work runs.
     """
 
     _SCRYPT_N = 2**14
@@ -810,31 +836,31 @@ class BusinessUserStore:
         Runs inside the caller's write transaction. Only usable sessions
         (not revoked and not expired) count, the newly issued session is never
         a candidate, and ties on ``created_at`` break on ``token_hash`` so the
-        survivor set is deterministic. Returns the number of revoked sessions.
+        survivor set is deterministic. The excess rows are selected and
+        revoked in one set-based statement that projects only ``token_hash``,
+        so an account with many legacy sessions is bounded by the database
+        instead of materializing every active row in Python. Returns the
+        number of revoked sessions.
         """
 
-        active_rows = self._connection.execute(
+        cursor = self._connection.execute(
+            'UPDATE business_sessions SET revoked_at = ? '
+            'WHERE token_hash IN ('
             'SELECT token_hash FROM business_sessions '
             'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
-            'ORDER BY created_at DESC, token_hash DESC',
-            (user_id, now_text),
-        ).fetchall()
-        excess = len(active_rows) - self._MAX_ACTIVE_SESSIONS_PER_USER
-        if excess <= 0:
-            return 0
-        evicted: list[tuple[str, str]] = []
-        for row in reversed(active_rows):
-            if row['token_hash'] == keep_token_hash:
-                continue
-            evicted.append((now_text, row['token_hash']))
-            if len(evicted) >= excess:
-                break
-        self._connection.executemany(
-            'UPDATE business_sessions SET revoked_at = ? '
-            'WHERE token_hash = ? AND revoked_at IS NULL',
-            evicted,
+            'AND token_hash != ? '
+            'ORDER BY created_at DESC, token_hash DESC '
+            'LIMIT -1 OFFSET ?'
+            ')',
+            (
+                now_text,
+                user_id,
+                now_text,
+                keep_token_hash,
+                self._MAX_ACTIVE_SESSIONS_PER_USER - 1,
+            ),
         )
-        return len(evicted)
+        return cursor.rowcount
 
     @staticmethod
     def _login_bucket_hash(kind: str, value: str) -> str:
@@ -986,6 +1012,27 @@ class BusinessUserStore:
             self._connection.commit()
         return cursor.rowcount == 1
 
+    def _require_own_session(self, user_id: str, current_token: str | None, now_text: str) -> None:
+        """Re-check that the caller's session is still usable.
+
+        Runs inside the caller's write transaction: the session must belong to
+        the same active account, be unexpired and not revoked. A concurrent
+        logout, admin deactivation, eviction or expiry therefore aborts the
+        queued write instead of applying it on an old authorization snapshot.
+        """
+
+        if not current_token:
+            raise BusinessSessionInvalidError('business session is invalid or expired')
+        row = self._connection.execute(
+            'SELECT 1 FROM business_sessions s '
+            'JOIN business_users u ON u.user_id = s.user_id '
+            'WHERE s.token_hash = ? AND s.user_id = ? AND s.revoked_at IS NULL '
+            'AND s.expires_at > ? AND u.is_active = 1',
+            (self._token_hash(current_token), user_id, now_text),
+        ).fetchone()
+        if row is None:
+            raise BusinessSessionInvalidError('business session is invalid or expired')
+
     def list_own_sessions(
         self, user_id: str, *, current_token: str | None = None
     ) -> list[dict[str, Any]]:
@@ -1038,6 +1085,7 @@ class BusinessUserStore:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                self._require_own_session(user_id, current_token, now_text)
                 row = self._connection.execute(
                     'SELECT token_hash FROM business_sessions '
                     'WHERE session_id = ? AND user_id = ? AND revoked_at IS NULL',
@@ -1077,6 +1125,7 @@ class BusinessUserStore:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                self._require_own_session(user_id, current_token, now_text)
                 cursor = self._connection.execute(
                     'UPDATE business_sessions SET revoked_at = ? '
                     'WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? '
@@ -1110,14 +1159,21 @@ class BusinessUserStore:
         """
 
         if not 12 <= len(new_password) <= 1024:
-            raise ValueError('password must be between 12 and 1024 characters')
+            raise BusinessPasswordPolicyError('password must be between 12 and 1024 characters')
         with self._lock:
             row = self._connection.execute(
                 'SELECT * FROM business_users WHERE user_id = ?', (user_id,)
             ).fetchone()
         if row is None or not self._verify_password(current_password, row['password_hash']):
             return False
-        new_hash = self._password_hash(new_password)
+        try:
+            new_hash = self._password_hash(new_password)
+        except UnicodeError:
+            # A lone surrogate cannot be encoded; the codec message contains
+            # the offending text, so replace it with fixed policy text.
+            raise BusinessPasswordPolicyError(
+                'password must contain only valid Unicode text'
+            ) from None
         current_hash = self._token_hash(current_token)
         now_text = datetime.now(UTC).isoformat()
         with self._lock:
@@ -1129,8 +1185,12 @@ class BusinessUserStore:
                 if current is None or not hmac.compare_digest(
                     current['password_hash'], row['password_hash']
                 ):
+                    # A concurrent reset wins: report the ordinary CAS failure
+                    # without writing. A reset also revokes sessions, so the
+                    # session re-check below only guards a real update.
                     self._connection.rollback()
                     return False
+                self._require_own_session(user_id, current_token, now_text)
                 self._connection.execute(
                     'UPDATE business_users SET password_hash = ?, updated_at = ? WHERE user_id = ?',
                     (new_hash, now_text, user_id),
