@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
-import React from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 
-let vite
-let buildDatasetExportRequest
-let DatasetExportSubmissionControls
-let performDatasetExport
-let resolveDatasetExportAvailability
+const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 const filters = {
   format: 'alpaca',
@@ -20,9 +15,12 @@ const filters = {
   corpusIds: ['corpus-synthetic'],
   graphScopes: ['scope-synthetic'],
 }
+
+let vite
+let buildDatasetExportRequest
+let resolveDatasetExportAvailability
+let selectCurrentExportPreview
 let request
-let zeroPreview
-let positivePreview
 
 before(async () => {
   vite = await createServer({
@@ -44,16 +42,10 @@ before(async () => {
   })
   ;({
     buildDatasetExportRequest,
-    DatasetExportSubmissionControls,
-    performDatasetExport,
     resolveDatasetExportAvailability,
+    selectCurrentExportPreview,
   } = await vite.ssrLoadModule('/src/main.jsx'))
   request = buildDatasetExportRequest(filters)
-  zeroPreview = preview()
-  positivePreview = preview({
-    matching_approved_sample_count: 2,
-    eligible_sample_count: 2,
-  })
 })
 
 after(async () => {
@@ -65,8 +57,8 @@ function preview(overrides = {}) {
     requestKey: JSON.stringify(request),
     format: 'alpaca',
     schema_version: 'alpaca-v1',
-    matching_approved_sample_count: 0,
-    eligible_sample_count: 0,
+    matching_approved_sample_count: 2,
+    eligible_sample_count: 2,
     invalid_sample_count: 0,
     sample_issues: [],
     sample_issues_truncated: false,
@@ -75,30 +67,18 @@ function preview(overrides = {}) {
   }
 }
 
-function submitButton(markup) {
-  return markup.match(/<button\b[^>]*\btype="submit"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
-}
-
-test('zero matching approved preview disables download and explains missing approved samples', () => {
-  const availability = resolveDatasetExportAvailability(zeroPreview)
-  assert.equal(availability.canDownload, false)
-  assert.equal(availability.title, '缺少已批准样本')
-  assert.match(availability.description, /没有已批准样本/)
-  assert.match(availability.description, /无法确认并下载/)
-
-  const markup = renderToStaticMarkup(React.createElement(DatasetExportSubmissionControls, {
-    preview: zeroPreview,
-    onPreview: () => {},
+test('blocks zero approved, zero passing, and invalid samples with safe guidance', () => {
+  const newAvailability = resolveDatasetExportAvailability(preview({
+    matching_approved_sample_count: 0,
+    eligible_sample_count: 0,
+    invalid_sample_count: 0,
   }))
-  const submit = submitButton(markup)
-  assert.match(markup, /缺少已批准样本/)
-  assert.match(markup, /当前筛选范围内没有已批准样本/)
-  assert.match(submit, /确认并下载/)
-  assert.match(submit, /\bdisabled=""/)
-})
+  assert.equal(newAvailability.canDownload, false)
+  assert.equal(newAvailability.title, '缺少已批准样本')
+  assert.match(newAvailability.description, /没有已批准样本/)
+  assert.match(newAvailability.description, /无法确认并下载/)
 
-test('zero passing preview with matching approved samples blocks without exposing sample issues', () => {
-  const failingPreview = preview({
+  const zeroPassing = resolveDatasetExportAvailability(preview({
     matching_approved_sample_count: 2,
     eligible_sample_count: 0,
     invalid_sample_count: 2,
@@ -107,181 +87,92 @@ test('zero passing preview with matching approved samples blocks without exposin
       errors: ['synthetic private validation detail'],
       warnings: [],
     }],
-  })
-  const availability = resolveDatasetExportAvailability(failingPreview)
-  assert.equal(availability.canDownload, false)
-  assert.equal(availability.title, '预检没有通过的样本')
-  assert.match(availability.description, /已批准样本/)
-  assert.match(availability.description, /无法确认并下载/)
-  assert.doesNotMatch(availability.description, /sample-synthetic-secret|synthetic private validation detail/)
-
-  const markup = renderToStaticMarkup(React.createElement(DatasetExportSubmissionControls, {
-    preview: failingPreview,
-    onPreview: () => {},
   }))
-  assert.match(markup, /预检没有通过的样本/)
-  assert.match(submitButton(markup), /\bdisabled=""/)
-})
+  assert.equal(zeroPassing.canDownload, false)
+  assert.equal(zeroPassing.title, '预检没有通过的样本')
+  assert.match(zeroPassing.description, /没有通过预检的已批准样本/)
+  assert.match(zeroPassing.description, /无法确认并下载/)
+  assert.doesNotMatch(zeroPassing.description, /sample-synthetic-secret|synthetic private validation detail/)
 
-test('zero, missing, malformed, and stale previews never call the export API or confirmation', async () => {
-  const previousFetch = globalThis.fetch
-  let fetchCalls = 0
-  globalThis.fetch = async () => {
-    fetchCalls += 1
-    throw new Error('export API must not be called for blocked previews')
-  }
-  try {
-    const blockedCases = [
-      { exportPreview: zeroPreview, request, error: /没有已批准样本/ },
-      {
-        exportPreview: preview({
-          matching_approved_sample_count: 2,
-          eligible_sample_count: 0,
-          invalid_sample_count: 0,
-        }),
-        request,
-        error: /没有通过预检的已批准样本/,
-      },
-      {
-        exportPreview: preview({
-          matching_approved_sample_count: 2,
-          eligible_sample_count: undefined,
-          invalid_sample_count: 0,
-        }),
-        request,
-        error: /没有通过预检的已批准样本/,
-      },
-      { exportPreview: null, request, error: /请先对当前筛选运行服务端预检/ },
-      {
-        exportPreview: positivePreview,
-        request: buildDatasetExportRequest({ ...filters, graphScopes: ['scope-other'] }),
-        error: /请先对当前筛选运行服务端预检/,
-      },
-    ]
-    for (const blocked of blockedCases) {
-      const outcome = await performDatasetExport({
-        request: blocked.request,
-        exportPreview: blocked.exportPreview,
-        format: filters.format,
-        includeThink: filters.includeThink,
-        confirm: () => {
-          throw new Error('blocked export must not ask for confirmation')
-        },
-      })
-      assert.equal(outcome.status, 'blocked')
-      assert.match(outcome.error, blocked.error)
-    }
-    assert.equal(fetchCalls, 0)
-  } finally {
-    globalThis.fetch = previousFetch
-  }
-})
-
-test('positive preview preserves all filters and exports through one confirmed API request', async () => {
-  const confirmations = []
-  const calls = []
-  let beforeRequestCount = 0
-  const expectedResult = {
-    blob: { size: 10 },
-    fileName: 'synthetic-dataset.jsonl',
-    schemaVersion: 'alpaca-v1',
-  }
-  const outcome = await performDatasetExport({
-    request,
-    exportPreview: positivePreview,
-    format: filters.format,
-    includeThink: filters.includeThink,
-    confirm: (message) => {
-      confirmations.push(message)
-      return true
-    },
-    exportRequest: async (payload) => {
-      calls.push(payload)
-      return expectedResult
-    },
-    beforeRequest: () => {
-      beforeRequestCount += 1
-    },
-  })
-
-  assert.equal(outcome.status, 'exported')
-  assert.equal(outcome.result, expectedResult)
-  assert.equal(outcome.preview, positivePreview)
-  assert.equal(beforeRequestCount, 1)
-  assert.equal(confirmations.length, 1)
-  assert.match(confirmations[0], /将请求导出 2 条已批准样本/)
-  assert.match(confirmations[0], /格式为 alpaca/)
-  assert.match(confirmations[0], /跳过 think 步骤/)
-  assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0], request)
-  assert.deepEqual(calls[0], {
-    format: 'alpaca',
-    task_id: 'task-synthetic',
-    include_think: false,
-    sample_ids: ['sample-synthetic-1'],
-    scenario_id: 'scenario-synthetic',
-    scenario_snapshot_version: 3,
-    coverage_units: ['entity'],
-    corpus_ids: ['corpus-synthetic'],
-    graph_scopes: ['scope-synthetic'],
-  })
-
-  const markup = renderToStaticMarkup(React.createElement(DatasetExportSubmissionControls, {
-    preview: positivePreview,
-    onPreview: () => {},
-  }))
-  const submit = submitButton(markup)
-  assert.match(submit, /确认并下载/)
-  assert.doesNotMatch(submit, /\bdisabled=/)
-  assert.doesNotMatch(markup, /缺少已批准样本|预检没有通过的样本/)
-})
-
-test('existing invalid-sample blocking, cancellation, and stale completion stay safe', async () => {
-  const partialPreview = preview({
-    matching_approved_sample_count: 2,
+  const invalid = resolveDatasetExportAvailability(preview({
     eligible_sample_count: 1,
     invalid_sample_count: 1,
-  })
-  const availability = resolveDatasetExportAvailability(partialPreview)
-  assert.equal(availability.canDownload, false)
-  assert.equal(availability.title, '预检存在未通过样本')
-  assert.match(availability.description, /已批准样本/)
-  const partialMarkup = renderToStaticMarkup(React.createElement(DatasetExportSubmissionControls, {
-    preview: partialPreview,
-    onPreview: () => {},
   }))
-  assert.match(submitButton(partialMarkup), /\bdisabled=""/)
+  assert.equal(invalid.canDownload, false)
+  assert.equal(invalid.title, '预检存在未通过样本')
+  assert.match(invalid.description, /存在未通过预检的样本/)
+  assert.match(invalid.description, /无法确认并下载/)
+})
 
-  let cancelledCalls = 0
-  const cancelled = await performDatasetExport({
-    request,
-    exportPreview: positivePreview,
-    format: filters.format,
-    includeThink: filters.includeThink,
-    confirm: () => false,
-    exportRequest: async () => {
-      cancelledCalls += 1
-      return { blob: { size: 1 } }
-    },
-  })
-  assert.equal(cancelled.status, 'cancelled')
-  assert.equal(cancelledCalls, 0)
+test('only enables download for integer eligible > 0 and integer invalid === 0', () => {
+  const positive = preview()
+  assert.equal(resolveDatasetExportAvailability(positive).canDownload, true)
+  assert.equal(selectCurrentExportPreview(positive, request), positive)
+  assert.equal(
+    selectCurrentExportPreview(positive, buildDatasetExportRequest({ ...filters, graphScopes: ['scope-other'] })),
+    null,
+  )
 
-  let current = true
-  let staleCalls = 0
-  const stale = await performDatasetExport({
-    request,
-    exportPreview: positivePreview,
-    format: filters.format,
-    includeThink: filters.includeThink,
-    confirm: () => true,
-    isCurrent: () => current,
-    exportRequest: async () => {
-      staleCalls += 1
-      current = false
-      return { blob: { size: 1 } }
-    },
-  })
-  assert.equal(stale.status, 'stale')
-  assert.equal(staleCalls, 1)
+  for (const overrides of [
+    { eligible_sample_count: undefined },
+    { eligible_sample_count: null },
+    { eligible_sample_count: '2' },
+    { eligible_sample_count: 1.5 },
+    { eligible_sample_count: NaN },
+    { eligible_sample_count: Infinity },
+    { eligible_sample_count: -1 },
+    { eligible_sample_count: 0 },
+    { invalid_sample_count: undefined },
+    { invalid_sample_count: null },
+    { invalid_sample_count: '0' },
+    { invalid_sample_count: 0.5 },
+    { invalid_sample_count: NaN },
+    { invalid_sample_count: Infinity },
+    { invalid_sample_count: -1 },
+    { invalid_sample_count: 1 },
+  ]) {
+    const availability = resolveDatasetExportAvailability(preview(overrides))
+    assert.equal(availability.canDownload, false, JSON.stringify(overrides))
+    assert.ok(availability.description, JSON.stringify(overrides))
+  }
+
+  const noPreview = resolveDatasetExportAvailability(null)
+  assert.equal(noPreview.canDownload, false)
+  assert.match(noPreview.description, /运行服务端预检/)
+})
+
+test('guards matching preview before confirm and checks session epoch before download', () => {
+  const handlerStart = mainSource.indexOf('async function exportDataset(event)')
+  const handlerEnd = mainSource.indexOf('async function previewDatasetExport()', handlerStart)
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart)
+  const handler = mainSource.slice(handlerStart, handlerEnd)
+  assert.doesNotMatch(handler, /performDatasetExport/)
+
+  const missingPreviewAt = handler.indexOf('if (!currentPreview)')
+  const availabilityAt = handler.indexOf('resolveDatasetExportAvailability(currentPreview)')
+  const blockedAt = handler.indexOf('if (!availability.canDownload)')
+  const confirmAt = handler.indexOf('if (!window.confirm(')
+  const epochAt = handler.indexOf('const epoch = sessionEpoch.current')
+  const exportAt = handler.indexOf('await datasetsApi.export(request)')
+  const epochGuardAt = handler.indexOf('if (sessionEpoch.current !== epoch) return')
+  const createUrlAt = handler.indexOf('URL.createObjectURL(result.blob)')
+  const clickAt = handler.indexOf('anchor.click()')
+  assert.ok(missingPreviewAt >= 0 && missingPreviewAt < availabilityAt)
+  assert.ok(availabilityAt < blockedAt && blockedAt < confirmAt)
+  assert.ok(confirmAt < epochAt && epochAt < exportAt)
+  assert.ok(exportAt < epochGuardAt && epochGuardAt < createUrlAt && createUrlAt < clickAt)
+  assert.doesNotMatch(handler.slice(epochGuardAt, createUrlAt), /\bawait\b/)
+  assert.match(handler, /将请求导出 \$\{currentPreview\.eligible_sample_count\} 条已批准样本/)
+  assert.match(handler, /服务端会再次校验审核状态、来源证据和 schema。继续下载？/)
+})
+
+test('renders visible warning and disables submit using the shared availability decision', () => {
+  const exportsStart = mainSource.indexOf('function renderExports()')
+  const exportsEnd = mainSource.indexOf('function renderSettings()', exportsStart)
+  assert.ok(exportsStart >= 0 && exportsEnd > exportsStart)
+  const exportsView = mainSource.slice(exportsStart, exportsEnd)
+  assert.match(exportsView, /const currentExportAvailability = resolveDatasetExportAvailability\(currentExportPreview\)/)
+  assert.match(exportsView, /currentExportPreview && !currentExportAvailability\.canDownload && <Callout variant="warning" title=\{currentExportAvailability\.title\} description=\{currentExportAvailability\.description\} \/>/)
+  assert.match(exportsView, /type="submit" disabled=\{exportState\.loading \|\| exportPreviewState\.loading \|\| sampleState\.loading \|\| !currentExportAvailability\.canDownload\}/)
+  assert.doesNotMatch(exportsView, /DatasetExportSubmissionControls|performDatasetExport/)
 })

@@ -465,15 +465,6 @@ export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
 }
 
-function datasetExportCount(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
-}
-
 export function resolveDatasetExportAvailability(preview) {
   if (!preview) {
     return {
@@ -482,11 +473,17 @@ export function resolveDatasetExportAvailability(preview) {
       description: '请先对当前筛选运行服务端预检。',
     }
   }
-  const eligible = datasetExportCount(preview.eligible_sample_count)
-  const invalid = datasetExportCount(preview.invalid_sample_count)
-  const matching = datasetExportCount(preview.matching_approved_sample_count)
-  if (eligible === null || eligible <= 0) {
-    if (matching === null || matching <= 0) {
+  const eligible = preview.eligible_sample_count
+  const invalid = preview.invalid_sample_count
+  if (!Number.isInteger(eligible) || !Number.isInteger(invalid) || eligible < 0 || invalid < 0) {
+    return {
+      canDownload: false,
+      title: '预检结果无效',
+      description: '服务端预检结果缺少有效的样本计数，无法确认并下载。请重新运行预检或调整筛选范围。',
+    }
+  }
+  if (eligible === 0) {
+    if (preview.matching_approved_sample_count === 0) {
       return {
         canDownload: false,
         title: '缺少已批准样本',
@@ -499,7 +496,7 @@ export function resolveDatasetExportAvailability(preview) {
       description: '当前筛选没有通过预检的已批准样本，无法确认并下载。请先完成样本审核批准并修复未通过的预检问题，或调整筛选范围。',
     }
   }
-  if (invalid !== null && invalid > 0) {
+  if (invalid > 0) {
     return {
       canDownload: false,
       title: '预检存在未通过样本',
@@ -507,60 +504,6 @@ export function resolveDatasetExportAvailability(preview) {
     }
   }
   return { canDownload: true, title: '', description: '' }
-}
-
-export function buildDatasetExportConfirmation(preview, format, includeThink) {
-  const thinkBehavior = ['alpaca', 'sharegpt', 'llamafactory_sft', 'llamafactory_dpo'].includes(format)
-    ? (includeThink ? '包含已配置的 think 内容' : '跳过 think 步骤，不导出 think 内容')
-    : '所选格式由服务端按其 schema 处理 think 字段'
-  return `将请求导出 ${preview.eligible_sample_count} 条已批准样本，格式为 ${format}，${thinkBehavior}。\n\n` +
-    '服务端会再次校验审核状态、来源证据和 schema。继续下载？'
-}
-
-export async function performDatasetExport({
-  request,
-  exportPreview,
-  format,
-  includeThink,
-  confirm = (message) => window.confirm(message),
-  exportRequest = (payload) => datasetsApi.export(payload),
-  beforeRequest = () => {},
-  isCurrent = () => true,
-}) {
-  const currentPreview = selectCurrentExportPreview(exportPreview, request)
-  if (!currentPreview) {
-    return { status: 'blocked', error: '请先对当前筛选运行服务端预检。' }
-  }
-  const availability = resolveDatasetExportAvailability(currentPreview)
-  if (!availability.canDownload) {
-    return { status: 'blocked', error: availability.description }
-  }
-  if (!confirm(buildDatasetExportConfirmation(currentPreview, format, includeThink))) {
-    return { status: 'cancelled' }
-  }
-  beforeRequest()
-  try {
-    const result = await exportRequest(request)
-    if (!isCurrent()) return { status: 'stale' }
-    return { status: 'exported', result, preview: currentPreview }
-  } catch (error) {
-    if (!isCurrent()) return { status: 'stale' }
-    return { status: 'failed', error: error?.message || '导出失败' }
-  }
-}
-
-export function DatasetExportSubmissionControls({
-  preview,
-  previewLoading = false,
-  samplesLoading = false,
-  exportLoading = false,
-  onPreview = () => {},
-}) {
-  const availability = resolveDatasetExportAvailability(preview)
-  return <>
-    {preview && !availability.canDownload && <Callout variant="warning" title={availability.title} description={availability.description} />}
-    <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={previewLoading || samplesLoading} onClick={onPreview}>{previewLoading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportLoading || previewLoading || samplesLoading || !preview || !availability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportLoading ? '正在导出…' : '确认并下载'}</Button></div></div>
-  </>
 }
 
 function describeJobStage(job) {
@@ -2512,37 +2455,42 @@ function App() {
       return
     }
     const request = currentDatasetExportRequest()
-    const epoch = sessionEpoch.current
-    const outcome = await performDatasetExport({
-      request,
-      exportPreview,
-      format: exportFormat,
-      includeThink,
-      beforeRequest: () => setExportState({ loading: true, error: '', fileName: '', schemaVersion: '' }),
-      isCurrent: () => sessionEpoch.current === epoch,
-    })
-    if (outcome.status === 'exported') {
-      try {
-        const result = outcome.result
-        const url = URL.createObjectURL(result.blob)
-        const anchor = document.createElement('a')
-        anchor.href = url
-        anchor.download = result.fileName
-        document.body.append(anchor)
-        anchor.click()
-        anchor.remove()
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-        setExportState({ loading: false, error: '', fileName: result.fileName, schemaVersion: result.schemaVersion })
-        await reloadExportHistory()
-      } catch (error) {
-        if (sessionEpoch.current === epoch) {
-          setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
-        }
-      }
+    const currentPreview = selectCurrentExportPreview(exportPreview, request)
+    if (!currentPreview) {
+      setExportState({ loading: false, error: '请先对当前筛选运行服务端预检。', fileName: '', schemaVersion: '' })
       return
     }
-    if (outcome.error && sessionEpoch.current === epoch) {
-      setExportState({ loading: false, error: outcome.error, fileName: '', schemaVersion: '' })
+    const availability = resolveDatasetExportAvailability(currentPreview)
+    if (!availability.canDownload) {
+      setExportState({ loading: false, error: availability.description, fileName: '', schemaVersion: '' })
+      return
+    }
+    const thinkBehavior = ['alpaca', 'sharegpt', 'llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat)
+      ? (includeThink ? '包含已配置的 think 内容' : '跳过 think 步骤，不导出 think 内容')
+      : '所选格式由服务端按其 schema 处理 think 字段'
+    if (!window.confirm(
+      `将请求导出 ${currentPreview.eligible_sample_count} 条已批准样本，格式为 ${exportFormat}，${thinkBehavior}。\n\n` +
+      '服务端会再次校验审核状态、来源证据和 schema。继续下载？',
+    )) return
+    const epoch = sessionEpoch.current
+    setExportState({ loading: true, error: '', fileName: '', schemaVersion: '' })
+    try {
+      const result = await datasetsApi.export(request)
+      if (sessionEpoch.current !== epoch) return
+      const url = URL.createObjectURL(result.blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = result.fileName
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      setExportState({ loading: false, error: '', fileName: result.fileName, schemaVersion: result.schemaVersion })
+      await reloadExportHistory()
+    } catch (error) {
+      if (sessionEpoch.current === epoch) {
+        setExportState({ loading: false, error: error.message, fileName: '', schemaVersion: '' })
+      }
     }
   }
 
@@ -3657,6 +3605,7 @@ function App() {
     const approvedSamples = filterApprovedExportSamples(samples, request, documents)
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
+    const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
@@ -3694,13 +3643,8 @@ function App() {
           {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
           {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
           {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          <DatasetExportSubmissionControls
-            preview={currentExportPreview}
-            previewLoading={exportPreviewState.loading}
-            samplesLoading={sampleState.loading}
-            exportLoading={exportState.loading}
-            onPreview={previewDatasetExport}
-          />
+          {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
+          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
         </form>}
       </section>
       <section className="panel page-panel">
