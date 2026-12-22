@@ -740,6 +740,16 @@ In addition to the Neo4j and OpenAi-compatible credentials, Graphiti also has a 
 If you are using one of our supported models, such as Anthropic or Voyage models, the necessary environment variables
 must be set.
 
+### Neo4j fulltext candidate limit
+
+`GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` optionally caps how many hits Neo4j's
+fulltext index returns per search before Graphiti applies search filters,
+ordering and the final limit. It is unset by default, which keeps exact recall.
+Use it to bound hot-term queries on large graphs, accepting that filtered-out
+top hits can hide valid lower-ranked results. See
+[docs/neo4j-fulltext-candidate-limit.md](docs/neo4j-fulltext-candidate-limit.md)
+for semantics, the Neo4j 5.26 analysis and the synthetic benchmark.
+
 ### Database Configuration
 
 Database names are configured directly in the driver constructors:
