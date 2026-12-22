@@ -97,6 +97,15 @@ queue and worker.
   after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
   reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
   exports remain readable.
+  To produce a separate trainer-only copy without the unmapped `metadata_json` column, run
+  `docker compose -f docker-compose.dev.yml run --rm app-dev uv run python scripts/project_llamafactory_trainer.py /workspace/export/canonical-sft.zip --format llamafactory_sft --output /workspace/export/trainer-only-sft.zip`
+  (or `--format llamafactory_dpo`). The output path must be new: the copy is staged in a sibling temporary
+  file and published atomically without replacing an existing file, hardlink, or symlink, and a failure
+  leaves no partial output. Unpack it and point LLaMA-Factory at the extracted directory, for example
+  `dataset_dir: /workspace/export/trainer-only-sft` with `dataset: graphiti_sft` (or `graphiti_dpo`) in the
+  training config; `dataset_info.json` keeps its column mapping. Removing `metadata_json` does not redact
+  training text, and the canonical ZIP stays authoritative because the project readers still require
+  `metadata_json`.
   Exports revalidate schema, approval, evidence, reviews,
   dependencies, and source policy; archive downloads check manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. When generation produces no supported samples, the
