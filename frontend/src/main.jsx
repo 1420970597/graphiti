@@ -548,6 +548,18 @@ export function buildDocumentUploadMetadata(formData) {
   )
 }
 
+export const DOCUMENT_CORPUS_ID_REQUIRED_ERROR = '请填写语料库 ID 后再上传，不能为空或只包含空格。'
+export const DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR = '请填写图谱范围 ID 后再上传，不能为空或只包含空格。'
+
+export function validateDocumentUploadScopes(metadata = {}) {
+  const corpusId = String(metadata?.corpus_id ?? '').trim()
+  const groupId = String(metadata?.group_id ?? '').trim()
+  const errors = {}
+  if (!corpusId) errors.corpus_id = DOCUMENT_CORPUS_ID_REQUIRED_ERROR
+  if (!groupId) errors.group_id = DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR
+  return errors
+}
+
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
 }
@@ -865,6 +877,10 @@ function App() {
   const [documentFormatsError, setDocumentFormatsError] = useState('')
   const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
   const [documentError, setDocumentError] = useState('')
+  const [documentCorpusIdError, setDocumentCorpusIdError] = useState('')
+  const [documentGraphScopeIdError, setDocumentGraphScopeIdError] = useState('')
+  const documentCorpusIdInput = useRef(null)
+  const documentGraphScopeIdInput = useRef(null)
   const [loginSaving, setLoginSaving] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
@@ -2124,6 +2140,8 @@ function App() {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) return
     const epoch = sessionEpoch.current
     setDocumentError('')
+    setDocumentCorpusIdError('')
+    setDocumentGraphScopeIdError('')
     setDocumentChunkStrategy(DEFAULT_CHUNK_STRATEGY_VERSION)
     setDocumentFormatsError('')
     setDocumentFormatsLoading(true)
@@ -2141,6 +2159,28 @@ function App() {
     } finally {
       if (sessionEpoch.current === epoch) setDocumentFormatsLoading(false)
     }
+  }
+
+  function handleDocumentCorpusIdChange(event) {
+    if (documentCorpusIdError && event.target.value.trim()) setDocumentCorpusIdError('')
+  }
+
+  function handleDocumentGraphScopeIdChange(event) {
+    if (documentGraphScopeIdError && event.target.value.trim()) setDocumentGraphScopeIdError('')
+  }
+
+  function handleDocumentScopeInvalid(event) {
+    event.preventDefault()
+    const form = event.currentTarget.form
+    const scopeErrors = validateDocumentUploadScopes({
+      corpus_id: form?.elements?.corpus_id?.value,
+      group_id: form?.elements?.group_id?.value,
+    })
+    setDocumentError('')
+    setDocumentCorpusIdError(scopeErrors.corpus_id ?? '')
+    setDocumentGraphScopeIdError(scopeErrors.group_id ?? '')
+    if (scopeErrors.corpus_id) documentCorpusIdInput.current?.focus()
+    else if (scopeErrors.group_id) documentGraphScopeIdInput.current?.focus()
   }
 
   async function uploadDocument(event) {
@@ -2166,6 +2206,15 @@ function App() {
       return
     }
     const metadata = buildDocumentUploadMetadata(formData)
+    const scopeErrors = validateDocumentUploadScopes(metadata)
+    setDocumentCorpusIdError(scopeErrors.corpus_id ?? '')
+    setDocumentGraphScopeIdError(scopeErrors.group_id ?? '')
+    if (scopeErrors.corpus_id || scopeErrors.group_id) {
+      setDocumentError('')
+      if (scopeErrors.corpus_id) documentCorpusIdInput.current?.focus()
+      else documentGraphScopeIdInput.current?.focus()
+      return
+    }
     const epoch = sessionEpoch.current
     setDocumentSaving(true)
     setDocumentError('')
@@ -3468,7 +3517,15 @@ function App() {
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://（可选）" /></Field>
             <Field label="来源与权利说明"><Input name="authorization_note" maxLength={2000} placeholder="记录来源、权利或授权信息（可选）" /></Field>
             <Field label="用途说明"><Input name="usage_note" maxLength={2000} placeholder="记录使用范围、场景或用途限制（可选）" /></Field>
-            <div className="form-two-col"><Field label="语料库 ID"><Input name="corpus_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field><Field label="图谱范围 ID"><Input name="group_id" defaultValue={documentCorpus || 'public-books'} required maxLength={200} /></Field></div>
+            <DocumentRegistrationScopeFields
+              corpusIdError={documentCorpusIdError}
+              graphScopeIdError={documentGraphScopeIdError}
+              corpusIdInputRef={documentCorpusIdInput}
+              graphScopeIdInputRef={documentGraphScopeIdInput}
+              onCorpusIdChange={handleDocumentCorpusIdChange}
+              onGraphScopeIdChange={handleDocumentGraphScopeIdChange}
+              onScopeInvalid={handleDocumentScopeInvalid}
+            />
             <details className="advanced-fields"><summary>分块参数</summary>
               <div className="form-grid">
                 <DropdownField label="分块策略" name="chunking_strategy_version" value={documentChunkStrategy} onValueChange={setDocumentChunkStrategy} options={CHUNK_STRATEGY_OPTIONS} disabled={documentSaving} required />
@@ -3999,6 +4056,41 @@ function App() {
       </Modal>}
     </div>
   )
+}
+
+export function DocumentRegistrationScopeFields({
+  corpusIdError = '',
+  graphScopeIdError = '',
+  corpusIdInputRef,
+  graphScopeIdInputRef,
+  onCorpusIdChange,
+  onGraphScopeIdChange,
+  onScopeInvalid,
+}) {
+  return <div className="form-two-col">
+    <Field label="语料库 ID" error={corpusIdError}>
+      <Input
+        ref={corpusIdInputRef}
+        name="corpus_id"
+        required
+        maxLength={200}
+        placeholder="必填，例如 team-handbooks"
+        onChange={onCorpusIdChange}
+        onInvalid={onScopeInvalid}
+      />
+    </Field>
+    <Field label="图谱范围 ID" error={graphScopeIdError}>
+      <Input
+        ref={graphScopeIdInputRef}
+        name="group_id"
+        required
+        maxLength={200}
+        placeholder="必填，例如 team-knowledge"
+        onChange={onGraphScopeIdChange}
+        onInvalid={onScopeInvalid}
+      />
+    </Field>
+  </div>
 }
 
 function Field({ label, children, error = '' }) {
