@@ -112,3 +112,5 @@ jobs:
         run: bash scripts/check_business_container_smoke.sh
       - name: Smoke document upload proxy limits
         run: bash scripts/check_business_upload_proxy_smoke.sh
+      - name: Smoke nginx security headers
+        run: bash scripts/check_business_nginx_security_headers.sh
