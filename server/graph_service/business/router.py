@@ -37,6 +37,8 @@ from graph_service.business.repository import (
     BusinessRepository,
     IdempotencyConflictError,
     TemplateConflictError,
+    TemplateReviewSeparationError,
+    TemplateSubmitterUnknownError,
     TemplateTransitionError,
     TemplateVersionConflictError,
 )
@@ -51,7 +53,10 @@ router = APIRouter(
 def get_business_repository() -> BusinessRepository:
     settings = get_settings()
     database_path = getattr(settings, 'business_database_path', 'business.db')
-    return BusinessRepository(database_path)
+    return BusinessRepository(
+        database_path,
+        scenario_review_separation=getattr(settings, 'business_scenario_review_separation', False),
+    )
 
 
 BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
@@ -263,9 +268,16 @@ async def submit_template_for_review(
     principal: BusinessPrincipalDep,
 ) -> ScenarioTemplate:
     try:
-        return repository.submit_template_for_review(template_id, version, actor=principal.subject)
+        return repository.submit_template_for_review(
+            template_id,
+            version,
+            actor=principal.subject,
+            actor_id=principal.user_id,
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except TemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -288,10 +300,15 @@ async def review_template(
             version,
             approved=request.approved,
             actor=principal.subject,
+            actor_id=principal.user_id,
             note=request.note,
         )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateSubmitterUnknownError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except TemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except TemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

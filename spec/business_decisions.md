@@ -68,13 +68,13 @@
 
 ## 0.7 OpenUI 锁定版本、接入方式与真实可达范围
 
-**状态**：`frontend/package.json` 与 lock 锁定 `@openuidev/react-ui@0.20.6`、`@openuidev/react-headless@0.20.6`、`@openuidev/react-lang@1.3.0`、`@radix-ui/react-dialog@1.3.4` 和 React 19.3.1。业务页复用官方 React UI 控件、样式与 Radix Dialog；`openui-runtime.jsx` 仅定义 6 个受限组件（Stack、TextContent、Status、Notice、DataTable、ActionButton）的 Lang library。
+**状态**：`frontend/package.json` 与 lock 锁定 `@openuidev/react-ui@0.20.6`、`@openuidev/react-lang@1.3.0`、`@radix-ui/react-dialog@1.3.4` 和 React 19.3.1。业务页复用官方 React UI 控件、样式与 Radix Dialog；未挂载的受限 Lang library 模块已删除。`@openuidev/react-ui` 的 peer 链要求 `@openuidev/react-headless`、`@openuidev/react-lang`、`zustand` 与 `zod`：lockfile 固定 `@openuidev/react-headless@0.20.6` 与 `zustand@4.5.7` 且无直接声明；`@openuidev/react-lang@1.3.0` 与 `zod@4.6.7` 保留显式固定（`zod` 同时锚定共享 override）。
 
 **边界**：业务页面未导入或挂载 `react-lang` Renderer，业务 API 也未返回 OpenUI Lang 响应；界面为常规 React 页面加自定义图谱和交互组件，数据生成等业务功能已由这些页面提供，不依赖 OpenUI Lang。页面骨架、主题变量、密度和复用组件约定见 [业务工作台界面设计指引](business_ui.md)，属于现有代码与页面约定，不是完整设计系统或所有模块的强制契约。无障碍目前依赖 Radix 焦点管理与 `1ef441c` 双视口只读核验中的局部真实键盘检查；该核验不覆盖 `1ef441c` 之后的 UI 改动、完整登录态、五类角色、读屏/辅助技术、对比度、200% 缩放或真实设备，也无自动化 a11y 验收。前端单元/构建结果与只读浏览器记录见 [文档与图谱验证记录](document_graph_validation.md) 的前端及只读浏览器主题记录；这些记录不能视为完整登录态、最新 UI 或辅助技术验收。
 
 **待确认**：前端与设计负责人确认维持 OpenUI 组件库接入还是启用 Lang Renderer，并确认主题覆盖与组件封装约定、无障碍检查方法和浏览器支持范围。
 
-**核对**：[package.json](../frontend/package.json)、[package-lock.json](../frontend/package-lock.json)、[openui-runtime.jsx](../frontend/src/openui-runtime.jsx)、[main.jsx](../frontend/src/main.jsx)、[high-priority-ui-state.test.js](../frontend/tests/high-priority-ui-state.test.js)、[验证记录](document_graph_validation.md)。
+**核对**：[package.json](../frontend/package.json)、[package-lock.json](../frontend/package-lock.json)、[main.jsx](../frontend/src/main.jsx)、[high-priority-ui-state.test.js](../frontend/tests/high-priority-ui-state.test.js)、[验证记录](document_graph_validation.md)。
 
 ## 0.8 内部 schema、LLaMA-Factory 包装与外部读取框架
 

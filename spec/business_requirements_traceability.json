@@ -367,7 +367,6 @@
       "title": "统一页面规范",
       "status": "partial",
       "implementation": [
-        "frontend/src/openui-runtime.jsx",
         "frontend/src/styles.css",
         "frontend/src/main.jsx",
         "frontend/src/GraphNeighborhood.jsx",
@@ -637,7 +636,6 @@
       "title": "所有页面统一 OpenUI",
       "status": "partial",
       "implementation": [
-        "frontend/src/openui-runtime.jsx",
         "frontend/src/styles.css",
         "frontend/src/main.jsx",
         "frontend/src/GraphNeighborhood.jsx",

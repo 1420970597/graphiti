@@ -24,7 +24,14 @@ from graph_service.business.exports import new_export_manifest
 from graph_service.business.generation import GenerationRequest
 from graph_service.business.generation_router import generate_task_samples
 from graph_service.business.jobs import SQLiteJobQueue
-from graph_service.business.models import TaskStatus
+from graph_service.business.models import (
+    ScenarioInstanceCreate,
+    ScenarioTemplateCreate,
+    TaskCreate,
+    TaskStatus,
+    TemplateStatus,
+)
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 from graph_service.config import Settings
 
@@ -220,28 +227,48 @@ def test_auth_bootstrap_consumer_retains_configured_password(
 
 
 @pytest.mark.asyncio
-async def test_generation_job_snapshot_does_not_persist_credentials() -> None:
-    scenario_id = uuid4()
-    task = SimpleNamespace(
-        graph_scope='books-graph', scenario_id=scenario_id, scenario_snapshot_version=1
-    )
-    repository = SimpleNamespace(
-        get_task=lambda _task_id: task,
-        get_snapshot=lambda _scenario_id, _version: SimpleNamespace(graph_scope='books-graph'),
-    )
+async def test_generation_job_snapshot_does_not_persist_credentials(tmp_path: Path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
     queue = SQLiteJobQueue(':memory:')
     try:
+        template = repository.create_template(
+            ScenarioTemplateCreate(
+                name='Credential snapshot scenario',
+                initial_situation={'area': 'test-area'},
+                forces=[{'unit': 'test-unit'}],
+            )
+        )
+        repository.submit_template_for_review(template.template_id, 1, actor='test-admin')
+        repository.review_template(template.template_id, 1, approved=True, actor='test-reviewer')
+        repository.set_template_status(
+            template.template_id, 1, TemplateStatus.PUBLISHED, actor='test-admin'
+        )
+        snapshot = repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='books-graph',
+            )
+        )
+        task = repository.create_task(
+            TaskCreate(
+                task_type='dataset_generation',
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
+                graph_scope='books-graph',
+            )
+        )
         response = await generate_task_samples(
-            uuid4(),
+            task.task_id,
             GenerationRequest(
-                scenario_id=scenario_id,
-                scenario_snapshot_version=1,
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
                 think_template='think',
                 think_template_version='think-v1',
                 answer_template='answer',
                 answer_template_version='answer-v1',
             ),
-            cast(Any, repository),
+            repository,
             _settings(),
             _principal(),
             queue,
@@ -252,6 +279,7 @@ async def test_generation_job_snapshot_does_not_persist_credentials() -> None:
         assert 'embedding_api_key' not in payload
     finally:
         queue.close()
+        repository.close()
 
 
 @pytest.mark.asyncio
