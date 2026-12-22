@@ -1081,10 +1081,10 @@ class BusinessUserStore:
         """
 
         current_hash = self._token_hash(current_token) if current_token else None
-        now_text = datetime.now(UTC).isoformat()
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                now_text = datetime.now(UTC).isoformat()
                 self._require_own_session(user_id, current_token, now_text)
                 row = self._connection.execute(
                     'SELECT token_hash FROM business_sessions '
@@ -1121,10 +1121,10 @@ class BusinessUserStore:
         """Revoke every usable session of ``user_id`` except the current one."""
 
         current_hash = self._token_hash(current_token)
-        now_text = datetime.now(UTC).isoformat()
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
+                now_text = datetime.now(UTC).isoformat()
                 self._require_own_session(user_id, current_token, now_text)
                 cursor = self._connection.execute(
                     'UPDATE business_sessions SET revoked_at = ? '
@@ -1175,7 +1175,6 @@ class BusinessUserStore:
                 'password must contain only valid Unicode text'
             ) from None
         current_hash = self._token_hash(current_token)
-        now_text = datetime.now(UTC).isoformat()
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
@@ -1190,6 +1189,7 @@ class BusinessUserStore:
                     # session re-check below only guards a real update.
                     self._connection.rollback()
                     return False
+                now_text = datetime.now(UTC).isoformat()
                 self._require_own_session(user_id, current_token, now_text)
                 self._connection.execute(
                     'UPDATE business_users SET password_hash = ?, updated_at = ? WHERE user_id = ?',

@@ -340,6 +340,49 @@ def test_self_service_writes_reject_a_session_invalidated_while_queued(tmp_path)
         store.close()
 
 
+@pytest.mark.parametrize('operation', ['revoke_one', 'revoke_others', 'change_password'])
+def test_self_service_checks_expiry_after_acquiring_write_lock(tmp_path, monkeypatch, operation):
+    store = BusinessUserStore(str(tmp_path / 'session-write-clock.db'))
+    try:
+        user_id = _create_user(store)['user_id']
+        caller = _login(store)
+        target = _login(store)
+        target_id = next(
+            session['session_id']
+            for session in store.list_own_sessions(user_id, current_token=caller)
+            if not session['current']
+        )
+        before = datetime.now(UTC)
+        expiry = before + timedelta(seconds=1)
+        store._connection.execute(
+            'UPDATE business_sessions SET expires_at = ? WHERE token_hash = ?',
+            (expiry.isoformat(), store._token_hash(caller)),
+        )
+        store._connection.commit()
+
+        class WriteClock:
+            @staticmethod
+            def now(tz: Any) -> datetime:
+                return expiry if store._connection.in_transaction else before
+
+        monkeypatch.setattr('graph_service.business.identity.datetime', WriteClock)
+        with pytest.raises(BusinessSessionInvalidError):
+            if operation == 'revoke_one':
+                store.revoke_own_session(user_id, target_id, current_token=caller)
+            elif operation == 'revoke_others':
+                store.revoke_other_sessions(user_id, current_token=caller)
+            else:
+                store.change_own_password(
+                    user_id,
+                    current_password=PASSWORD,
+                    new_password=NEW_PASSWORD,
+                    current_token=caller,
+                )
+        assert store.get_session_user(target) is not None
+    finally:
+        store.close()
+
+
 def test_self_service_writes_reject_a_deactivated_or_expired_account(tmp_path):
     store = BusinessUserStore(str(tmp_path / 'inactive-session-check.db'))
     user = _create_user(store)
