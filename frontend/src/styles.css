@@ -86,6 +86,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .ops-table .openui-table-row:hover .openui-table-cell { background: #fbfcfb; }
 .empty-cell { height: 104px; color: #748183 !important; text-align: center; }
 .table-footer { display: flex; justify-content: space-between; gap: 14px; padding: 10px 14px; border-top: 1px solid var(--line); color: #667477; font-size: 11px; }
+.table-scroll-hint { margin: 0 0 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #f8faf9; color: #526164; font-size: 11px; line-height: 1.45; }
+.overview-recent-documents .openui-table-container:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
 .secondary-text { margin-top: 3px; color: #667477; font-size: 12px; overflow-wrap: anywhere; }
 .row-actions { white-space: nowrap; }
 .row-actions > * + * { margin-left: 6px; }
@@ -538,6 +540,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .search-control { width: 100%; }
   .corpus-control { width: auto; min-width: 0; flex: 1; }
   .table-footer { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .overview-recent-documents .ops-table .openui-table-head:first-child,
+  .overview-recent-documents .ops-table .openui-table-cell:first-child { position: static; left: auto; z-index: auto; box-shadow: none; }
+  .toast-region { position: static; z-index: auto; width: auto; margin: 4px 0 8px; }
   .ops-table { min-width: 680px; }
   .ops-table .openui-table-head:first-child,
   .ops-table .openui-table-cell:first-child { position: sticky; left: 0; }
