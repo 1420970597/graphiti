@@ -386,6 +386,71 @@ def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
 
 
 @pytest.mark.parametrize(
+    ('reader', 'content', 'match'),
+    [
+        (
+            read_alpaca_jsonl,
+            '{"instruction":"a","instruction":"b"}',
+            'duplicate JSON key',
+        ),
+        (
+            read_sharegpt_jsonl,
+            '{"conversations":[],"metadata":{"a":1,"a":2}}',
+            'duplicate JSON key',
+        ),
+        (read_dpo_jsonl, '{"prompt":"a","metadata":{"a":1,"a":2}}', 'duplicate JSON key'),
+        (read_alpaca_jsonl, '{"metadata":{"value":NaN}}', 'non-finite JSON number'),
+        (
+            read_sharegpt_jsonl,
+            '{"metadata":{"value":Infinity}}',
+            'non-finite JSON number',
+        ),
+        (read_dpo_jsonl, '{"metadata":{"value":-Infinity}}', 'non-finite JSON number'),
+        (read_alpaca_jsonl, '{"metadata":{"value":1e999}}', 'non-finite JSON number'),
+        (read_dpo_jsonl, '{"metadata":{"value":-1e999}}', 'non-finite JSON number'),
+    ],
+)
+def test_jsonl_readers_share_strict_json_decoding(
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    content: str,
+    match: str,
+) -> None:
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+
+
+@pytest.mark.parametrize('line_ending', ['\n', '\r\n'])
+@pytest.mark.parametrize(
+    ('bad_line', 'match'),
+    [
+        ('{"instruction":', 'line 4 is not valid JSON'),
+        (
+            '{"instruction":"a","instruction":"b"}',
+            'line 4 has duplicate JSON keys',
+        ),
+        (
+            '{"metadata":{"value":NaN}}',
+            'line 4 contains a non-finite JSON number',
+        ),
+        ('[]', 'line 4 must be a JSON object'),
+    ],
+)
+def test_jsonl_readers_report_physical_line_numbers(
+    line_ending: str, bad_line: str, match: str
+) -> None:
+    content = line_ending.join(
+        ['{"instruction":"a","input":"b","output":"c","metadata":{}}', '', '   ', bad_line]
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match=match):
+        read_alpaca_jsonl(content)
+
+
+def test_jsonl_readers_reject_invalid_utf8_with_dataset_error() -> None:
+    with pytest.raises(DatasetValidationError, match='UTF-8'):
+        read_alpaca_jsonl(b'\xff')
+
+
+@pytest.mark.parametrize(
     'export',
     [
         pytest.param(SftAlpacaExporter.to_records, id='alpaca-records'),
@@ -427,6 +492,58 @@ def test_exporters_keep_nonempty_iterator_and_approval_contracts() -> None:
     without_evidence = _sample(evidence=[])
     with pytest.raises(DatasetValidationError, match='evidence reference is required'):
         SftAlpacaExporter.to_records(iter([without_evidence]))
+
+
+def _non_finite_dpo_sample(value: float) -> DatasetSample:
+    metadata = {**_dpo_sample().metadata, 'invalid': {'nested': [value]}}
+    return _dpo_sample(metadata=metadata)
+
+
+@pytest.mark.parametrize(
+    ('export', 'sample'),
+    [
+        (SftAlpacaExporter.to_jsonl, _sample(metadata={'invalid': float('nan')})),
+        (
+            SftShareGptExporter.to_jsonl,
+            _sample(metadata={'invalid': [float('inf')]}),
+        ),
+        (DpoExporter.to_jsonl, _non_finite_dpo_sample(-float('inf'))),
+        (
+            LlamaFactorySftExporter.to_zip_bytes,
+            _sample(metadata={'invalid': float('nan')}),
+        ),
+        (
+            LlamaFactoryDpoExporter.to_zip_bytes,
+            _non_finite_dpo_sample(float('inf')),
+        ),
+        (SftAlpacaExporter.to_records, _sample(metadata={'invalid': float('-inf')})),
+    ],
+)
+def test_exporters_reject_non_finite_values_with_dataset_error(
+    export: Callable[..., Any], sample: DatasetSample
+) -> None:
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        export([sample])
+
+
+def test_grpo_exporter_rejects_non_finite_provenance_parameters() -> None:
+    sample = _grpo_sample()
+    question = sample.provenance.generation_stages['question'].model_copy(
+        update={'parameters': {'temperature': float('nan')}}
+    )
+    provenance = sample.provenance.model_copy(
+        update={
+            'generation_stages': {
+                **sample.provenance.generation_stages,
+                'question': question,
+            }
+        }
+    )
+    sample = sample.model_copy(update={'provenance': provenance})
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        GrpoExporter.to_rows([sample])
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        SftAlpacaExporter.to_jsonl([sample])
 
 
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
@@ -1341,6 +1458,37 @@ def test_grpo_parquet_readback_accepts_two_stage_or_empty_and_rejects_other_sets
             read_grpo_parquet(_parquet_with_rows([row]))
 
 
+@pytest.mark.parametrize(
+    ('stages_json', 'match'),
+    [
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1"},'
+            '"question":{"model_id":"other-model","prompt_version":"question.v2"}}',
+            'duplicate JSON key',
+        ),
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1",'
+            '"parameters":{"temperature":NaN}}}',
+            'non-finite JSON number',
+        ),
+        (
+            '{"answer":{"model_id":"answer-model","prompt_version":"answer.v1",'
+            '"parameters":{"temperature":1e999}}}',
+            'non-finite JSON number',
+        ),
+    ],
+)
+def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match: str) -> None:
+    pytest.importorskip('pyarrow')
+
+    def mutate(rows: list[dict[str, Any]]) -> None:
+        rows[0]['provenance']['generation_stages_json'] = stages_json
+
+    content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
+    with pytest.raises(DatasetValidationError, match=match):
+        read_grpo_parquet(content)
+
+
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
     sft_sample = _sample()
     dpo_sample = _dpo_sample()
@@ -2241,6 +2389,92 @@ def test_llamafactory_v1_legacy_zip_readers_reject_tampered_packages_and_records
                     }
                 )
             )
+
+
+def test_llamafactory_archive_readers_share_strict_json_decoding() -> None:
+    sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    sft_info = sft_payloads['dataset_info.json']
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+
+    duplicate_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":{},"graphiti_sft":{}}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_info_zip)
+
+    non_finite_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":NaN}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_info_zip)
+
+    duplicate_metadata_zip = _llamafactory_v2_zip(
+        [{**sft_raw, 'metadata_json': '{"value":1,"value":2}'}],
+        json.loads(sft_info),
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_metadata_zip)
+
+    for metadata_json in ('{"value":NaN}', '{"value":-Infinity}', '{"value":1e999}'):
+        non_finite_metadata_zip = _llamafactory_v2_zip(
+            [{**sft_raw, 'metadata_json': metadata_json}],
+            json.loads(sft_info),
+        )
+        with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+            read_llamafactory_sft_zip(non_finite_metadata_zip)
+
+    duplicate_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (sft_payloads['data.jsonl'] + b'\n{"instruction":"a","instruction":"b"}'),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 has duplicate JSON keys'):
+        read_llamafactory_sft_zip(duplicate_record_zip)
+
+    non_finite_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (
+                sft_payloads['data.jsonl'] + b'\n{"instruction":"a","metadata":{"value":Infinity}}'
+            ),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 contains a non-finite'):
+        read_llamafactory_sft_zip(non_finite_record_zip)
+
+    numbered_lines = '\n'.join(
+        ['', sft_payloads['data.jsonl'].decode('utf-8'), '   ', '{"bad":']
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match='data.jsonl line 4 is not valid JSON'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip({'data.jsonl': numbered_lines, 'dataset_info.json': sft_info})
+        )
+
+    legacy_info = json.dumps(_llamafactory_v1_info(dpo=False)).encode('utf-8')
+    duplicate_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","instruction":"b"}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_legacy_zip)
+
+    non_finite_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","metadata":{"value":1e999}}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_legacy_zip)
 
 
 @pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\u0085'])

@@ -25,16 +25,100 @@ class DatasetValidationError(ValueError):
     """Raised when a sample cannot pass a deterministic export gate."""
 
 
+class _DuplicateJsonKeyError(DatasetValidationError):
+    def __init__(self, key: str) -> None:
+        super().__init__(f'duplicate JSON key {key!r}')
+        self.key = key
+
+
+class _NonFiniteJsonNumberError(DatasetValidationError):
+    def __init__(self, token: str) -> None:
+        super().__init__(f'non-finite JSON number {token!r}')
+        self.token = token
+
+
+def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKeyError(key)
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise _NonFiniteJsonNumberError(token)
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _NonFiniteJsonNumberError(token)
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Decode JSON while rejecting duplicate keys and non-finite numbers."""
+
+    return json.loads(
+        text,
+        object_pairs_hook=_json_object_without_duplicate_keys,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
+def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
+    try:
+        return json.dumps(value, allow_nan=False, **kwargs)
+    except ValueError as exc:
+        if 'Out of range float values' in str(exc):
+            raise DatasetValidationError(
+                f'{context} must not contain non-finite JSON numbers (NaN or Infinity): {exc}'
+            ) from exc
+        raise DatasetValidationError(f'{context} cannot be encoded as valid JSON: {exc}') from exc
+
+
+def _has_non_finite_json_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(
+            _has_non_finite_json_number(key) or _has_non_finite_json_number(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_finite_json_number(item) for item in value)
+    return False
+
+
 def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any]]:
-    text = content.decode('utf-8') if isinstance(content, bytes) else content
-    lines = [line for line in text.split('\n') if line.strip()]
-    if not lines:
-        raise DatasetValidationError(f'{format_name} export must contain at least one record')
-    records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+    if isinstance(content, bytes):
         try:
-            value = json.loads(line)
-        except (TypeError, json.JSONDecodeError) as exc:
+            text = content.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise DatasetValidationError(f'{format_name} export must be UTF-8 JSONL') from exc
+    else:
+        text = content
+    records: list[dict[str, Any]] = []
+    for line_number, line in enumerate(text.split('\n'), start=1):
+        if not line.strip():
+            continue
+        try:
+            value = _strict_json_loads(line)
+        except json.JSONDecodeError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} is not valid JSON'
+            ) from exc
+        except _DuplicateJsonKeyError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} has duplicate JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} contains a {exc}'
+            ) from exc
+        except ValueError as exc:
             raise DatasetValidationError(
                 f'{format_name} export line {line_number} is not valid JSON'
             ) from exc
@@ -43,6 +127,8 @@ def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any
                 f'{format_name} export line {line_number} must be a JSON object'
             )
         records.append(value)
+    if not records:
+        raise DatasetValidationError(f'{format_name} export must contain at least one record')
     return records
 
 
@@ -318,8 +404,20 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
         if not isinstance(locators_json, str):
             raise DatasetValidationError(f'{context}: evidence source_locators_json is required')
         try:
-            json_locators = json.loads(locators_json)
+            json_locators = _strict_json_loads(locators_json)
         except json.JSONDecodeError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json is not valid JSON'
+            ) from exc
+        except _DuplicateJsonKeyError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json has duplicate JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json contains a {exc}'
+            ) from exc
+        except ValueError as exc:
             raise DatasetValidationError(
                 f'{context} evidence source_locators_json is not valid JSON'
             ) from exc
@@ -374,8 +472,20 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
     if not isinstance(stages_json, str):
         raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
     try:
-        stages = json.loads(stages_json)
+        stages = _strict_json_loads(stages_json)
     except json.JSONDecodeError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json is not valid JSON'
+        ) from exc
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json has duplicate JSON keys: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json contains a {exc}'
+        ) from exc
+    except ValueError as exc:
         raise DatasetValidationError(
             f'{context}: provenance generation_stages_json is not valid JSON'
         ) from exc
@@ -994,6 +1104,15 @@ def validate_sample(
             failures.append('completion_id values must be unique')
             break
         seen_completion_ids.add(completion.completion_id)
+    if _has_non_finite_json_number(sample.metadata):
+        failures.append('metadata must not contain non-finite JSON numbers (NaN or Infinity)')
+    for stage_name, stage in sample.provenance.generation_stages.items():
+        if _has_non_finite_json_number(stage.parameters):
+            failures.append(
+                f'provenance {stage_name} parameters must not contain '
+                'non-finite JSON numbers (NaN or Infinity)'
+            )
+            break
     if failures:
         raise DatasetValidationError('; '.join(failures))
 
@@ -1100,7 +1219,8 @@ class SftAlpacaExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='Alpaca export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
 
 
@@ -1133,7 +1253,8 @@ class SftShareGptExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='ShareGPT export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
 
 
@@ -1270,8 +1391,12 @@ class GrpoExporter:
             ]
             provenance = sample.provenance.model_dump(mode='json')
             generation_stages = provenance.pop('generation_stages')
-            provenance['generation_stages_json'] = json.dumps(
-                generation_stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+            provenance['generation_stages_json'] = _strict_json_dumps(
+                generation_stages,
+                context=f'{sample.sample_id}: provenance generation_stages_json',
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
             )
             rows.append(
                 {
@@ -1364,7 +1489,8 @@ class DpoExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='DPO export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
 
 
@@ -1423,7 +1549,13 @@ def _llamafactory_dpo_dataset_info(data_file: str) -> dict[str, Any]:
 
 def _llamafactory_jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
     return '\n'.join(
-        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        _strict_json_dumps(
+            record,
+            context='LLaMA-Factory JSONL export',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
         for record in records
     ).encode('utf-8')
 
@@ -1445,9 +1577,13 @@ def _llamafactory_zip_bytes(
 ) -> bytes:
     """Build a deterministic LLaMA-Factory ZIP package containing JSON documents."""
 
-    info_bytes = json.dumps(dataset_info, ensure_ascii=False, sort_keys=True, indent=2).encode(
-        'utf-8'
-    )
+    info_bytes = _strict_json_dumps(
+        dataset_info,
+        context=f'{format_name} {LLAMAFACTORY_DATASET_INFO_FILE}',
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+    ).encode('utf-8')
     if len(data) > LLAMAFACTORY_MAX_DATA_BYTES:
         raise DatasetValidationError(
             f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} exceeds the allowed size'
@@ -1532,15 +1668,6 @@ class LlamaFactoryDpoExporter:
         )
 
 
-def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise DatasetValidationError(f'duplicate JSON key {key!r}')
-        result[key] = value
-    return result
-
-
 def _canonical_json_text(value: Any) -> str:
     """Serialize JSON with sorted object keys after Python key coercion.
 
@@ -1551,12 +1678,23 @@ def _canonical_json_text(value: Any) -> str:
     original text so readers still reject the ambiguous object instead of dropping a value.
     """
 
-    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    raw = _strict_json_dumps(
+        value,
+        context='LLaMA-Factory metadata_json',
+        ensure_ascii=False,
+        separators=(',', ':'),
+    )
     try:
-        normalized = json.loads(raw, object_pairs_hook=_json_object_without_duplicate_keys)
-    except DatasetValidationError:
+        normalized = _strict_json_loads(raw)
+    except _DuplicateJsonKeyError:
         return raw
-    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return _strict_json_dumps(
+        normalized,
+        context='LLaMA-Factory metadata_json',
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
 
 
 def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label: str) -> Any:
@@ -1565,8 +1703,16 @@ def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label
     except UnicodeDecodeError as exc:
         raise DatasetValidationError(f'{format_name} {label} must be UTF-8 JSON') from exc
     try:
-        return json.loads(text)
+        return _strict_json_loads(text)
     except json.JSONDecodeError as exc:
+        raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{format_name} {label} has duplicate JSON keys: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{format_name} {label} contains a {exc}') from exc
+    except ValueError as exc:
         raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
 
 
@@ -1579,29 +1725,38 @@ def _parse_llamafactory_jsonl_document(
         raise DatasetValidationError(
             f'{format_name} {LLAMAFACTORY_DATA_FILE} must be UTF-8 JSONL'
         ) from exc
-    lines = [line for line in text.split('\n') if line.strip()]
-    if not lines:
-        raise DatasetValidationError(
-            f'{format_name} {LLAMAFACTORY_DATA_FILE} must contain at least one JSON record'
-        )
     records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+    for line_number, line in enumerate(text.split('\n'), start=1):
+        if not line.strip():
+            continue
         try:
-            value = json.loads(line, object_pairs_hook=_json_object_without_duplicate_keys)
+            value = _strict_json_loads(line)
         except json.JSONDecodeError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
             ) from exc
-        except DatasetValidationError as exc:
+        except _DuplicateJsonKeyError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} has duplicate '
                 f'JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} contains a {exc}'
+            ) from exc
+        except ValueError as exc:
+            raise DatasetValidationError(
+                f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
             ) from exc
         if not isinstance(value, dict):
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} must be a JSON object'
             )
         records.append(value)
+    if not records:
+        raise DatasetValidationError(
+            f'{format_name} {LLAMAFACTORY_DATA_FILE} must contain at least one JSON record'
+        )
     return records
 
 
@@ -1609,13 +1764,17 @@ def _parse_llamafactory_metadata_json(value: Any, *, context: str) -> dict[str, 
     if not isinstance(value, str):
         raise DatasetValidationError(f'{context} metadata_json must be a string')
     try:
-        metadata = json.loads(value, object_pairs_hook=_json_object_without_duplicate_keys)
+        metadata = _strict_json_loads(value)
     except json.JSONDecodeError as exc:
         raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
-    except DatasetValidationError as exc:
+    except _DuplicateJsonKeyError as exc:
         raise DatasetValidationError(
             f'{context} metadata_json has duplicate JSON keys: {exc}'
         ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{context} metadata_json contains a {exc}') from exc
+    except ValueError as exc:
+        raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
     if not isinstance(metadata, dict):
         raise DatasetValidationError(f'{context} metadata_json must encode a JSON object')
     return metadata
@@ -1804,7 +1963,13 @@ def _validate_llamafactory_records(
     require_approved: bool,
 ) -> list[dict[str, Any]]:
     jsonl = '\n'.join(
-        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+        _strict_json_dumps(
+            record,
+            context='LLaMA-Factory record',
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+        for record in records
     )
     return reader(jsonl, require_approved=require_approved)
 
