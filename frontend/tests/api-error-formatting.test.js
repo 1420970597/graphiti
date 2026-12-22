@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { datasetsApi, documentsApi, scenariosApi } from '../src/api.js'
+import { datasetsApi, documentsApi, samplesApi, scenariosApi } from '../src/api.js'
 
 const SESSION_TOKEN = 'synthetic-session-token'
 const SUBMITTED_SECRET = 'synthetic-submitted-secret'
@@ -11,6 +11,11 @@ const FORCE_ID_SECRET = 'synthetic-force-id'
 const UNIT_ID_SECRET = 'synthetic-unit-id'
 const UNKNOWN_FIELD_SECRET = 'synthetic_extra_field'
 const PATH_SECRET = 'synthetic path secret'
+const RUBRIC_DIMENSION_LABEL = 'synthetic_dimension_label'
+const RUBRIC_WEIGHT_LABEL = 'synthetic_weight_label'
+const RUBRIC_DIMENSION_INPUT = 123
+const RUBRIC_WEIGHT_INPUT = 'synthetic-heavy-weight'
+const RUBRIC_MINIMUM_INPUT = 'synthetic-not-a-number'
 const EXPECTED_VALIDATION_MESSAGE = (
   'body.scenario.name: Field required; '
   + 'body.steps.0.prompt: String should have at least 1 character'
@@ -193,6 +198,113 @@ test('unexpected validation path segments use fixed safe location wording', asyn
     assert.equal(error.message, 'request: Input should be a valid integer; request: Invalid input')
     assert.equal(error.status, 422)
     assert.equal(error.message.includes(PATH_SECRET), false)
+  })
+})
+
+test('score 422 map-entry locations hide rubric dimension and weight labels while retaining field paths', async () => {
+  // Synthetic ScoreCandidatesRequest/Rubric validation shape for map value errors.
+  const payload = {
+    detail: [
+      {
+        type: 'string_type',
+        loc: ['body', 'rubric', 'dimensions', RUBRIC_DIMENSION_LABEL],
+        msg: 'Input should be a valid string',
+        input: RUBRIC_DIMENSION_INPUT,
+      },
+      {
+        type: 'float_parsing',
+        loc: ['body', 'rubric', 'weights', RUBRIC_WEIGHT_LABEL],
+        msg: 'Input should be a valid number, unable to parse string as a number',
+        input: RUBRIC_WEIGHT_INPUT,
+      },
+    ],
+  }
+  const values = {
+    rubric: {
+      version: 'synthetic-rubric-v1',
+      dimensions: { [RUBRIC_DIMENSION_LABEL]: RUBRIC_DIMENSION_INPUT },
+      weights: { [RUBRIC_WEIGHT_LABEL]: RUBRIC_WEIGHT_INPUT },
+    },
+    candidates: [
+      { completion_id: 'synthetic-candidate-1', answer: 'Synthetic answer one' },
+      { completion_id: 'synthetic-candidate-2', answer: 'Synthetic answer two' },
+    ],
+  }
+  await withErrorResponse({ status: 422, body: payload }, async (calls) => {
+    const error = await captureError(samplesApi.score('sample-1', values))
+
+    assert.equal(
+      error.message,
+      'body.rubric.dimensions: Input should be a valid string; '
+      + 'body.rubric.weights: Input should be a valid number, unable to parse string as a number',
+    )
+    assert.equal(error.status, 422)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, '/api/v1/samples/sample-1/score')
+    assert.equal(calls[0].options.method, 'POST')
+    assert.equal(calls[0].options.headers.Authorization, `Bearer ${SESSION_TOKEN}`)
+    assert.deepEqual(JSON.parse(calls[0].options.body), values)
+    assert.equal(error.message.includes(RUBRIC_DIMENSION_LABEL), false)
+    assert.equal(error.message.includes(RUBRIC_WEIGHT_LABEL), false)
+    assert.equal(error.message.includes(RUBRIC_WEIGHT_INPUT), false)
+  })
+})
+
+test('score 422 retains rubric schema field paths and hides submitted values', async () => {
+  // Synthetic ScoreCandidatesRequest/Rubric validation shape for schema field errors.
+  const payload = {
+    detail: [
+      {
+        type: 'missing',
+        loc: ['body', 'rubric', 'version'],
+        msg: 'Field required',
+        input: {
+          dimensions: { [RUBRIC_DIMENSION_LABEL]: 'Synthetic definition' },
+          weights: [RUBRIC_WEIGHT_INPUT],
+          minimum_score: RUBRIC_MINIMUM_INPUT,
+        },
+      },
+      {
+        type: 'dict_type',
+        loc: ['body', 'rubric', 'weights'],
+        msg: 'Input should be a valid dictionary',
+        input: [RUBRIC_WEIGHT_INPUT],
+      },
+      {
+        type: 'float_parsing',
+        loc: ['body', 'rubric', 'minimum_score'],
+        msg: 'Input should be a valid number, unable to parse string as a number',
+        input: RUBRIC_MINIMUM_INPUT,
+      },
+    ],
+  }
+  const values = {
+    rubric: {
+      dimensions: { [RUBRIC_DIMENSION_LABEL]: 'Synthetic definition' },
+      weights: [RUBRIC_WEIGHT_INPUT],
+      minimum_score: RUBRIC_MINIMUM_INPUT,
+    },
+    candidates: [
+      { completion_id: 'synthetic-candidate-1', answer: 'Synthetic answer one' },
+      { completion_id: 'synthetic-candidate-2', answer: 'Synthetic answer two' },
+    ],
+  }
+  await withErrorResponse({ status: 422, body: payload }, async (calls) => {
+    const error = await captureError(samplesApi.score('sample-1', values))
+
+    assert.equal(
+      error.message,
+      'body.rubric.version: Field required; '
+      + 'body.rubric.weights: Input should be a valid dictionary; '
+      + 'body.rubric.minimum_score: Input should be a valid number, unable to parse string as a number',
+    )
+    assert.equal(error.status, 422)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(JSON.parse(calls[0].options.body), values)
+    assert.equal(error.message.includes(RUBRIC_DIMENSION_LABEL), false)
+    assert.equal(error.message.includes(RUBRIC_WEIGHT_LABEL), false)
+    assert.equal(error.message.includes(RUBRIC_WEIGHT_INPUT), false)
+    assert.equal(error.message.includes(RUBRIC_MINIMUM_INPUT), false)
   })
 })
 

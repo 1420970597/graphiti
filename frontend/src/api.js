@@ -3,6 +3,12 @@ const API_ROOT = '/api/v1'
 const SAFE_VALIDATION_LOCATION = 'request'
 const SAFE_CUSTOM_VALIDATION_MESSAGE = 'Invalid input'
 const SAFE_LOCATION_ROOTS = new Set(['body', 'query', 'path', 'header', 'cookie'])
+// Pydantic includes dictionary entry labels in loc for map value errors.
+// These request maps take caller-supplied labels, so keep only the schema path.
+const VALIDATION_MAP_CONTAINER_PATHS = [
+  ['body', 'rubric', 'dimensions'],
+  ['body', 'rubric', 'weights'],
+]
 const SAFE_LOCATION_SEGMENT = /^[A-Za-z_][A-Za-z0-9_-]{0,99}$/
 const ORDINARY_VALIDATION_ERROR_TYPES = new Set([
   'arguments_type',
@@ -94,6 +100,13 @@ function safeValidationLocation(item) {
   }
   if (parts.length === 0 || typeof parts[0] !== 'string' || !SAFE_LOCATION_ROOTS.has(parts[0])) {
     return SAFE_VALIDATION_LOCATION
+  }
+  const mapContainer = VALIDATION_MAP_CONTAINER_PATHS.find((prefix) => (
+    parts.length > prefix.length
+    && prefix.every((segment, index) => parts[index] === segment)
+  ))
+  if (mapContainer) {
+    parts = mapContainer
   }
   const safePath = parts.every((part, index) => {
     if (index === 0) return true
