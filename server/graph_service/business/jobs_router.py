@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from functools import lru_cache
 from typing import Annotated, Any
 from uuid import UUID
@@ -71,6 +72,10 @@ class JobResponse(BaseModel):
     result: dict[str, Any] | None = None
     cancellation_requested: bool = False
     page_numbers: list[int] | None = None
+    # Server record version: the queue persists it inside the write lock on
+    # every state change, so clients can order responses by it instead of by
+    # the order in which their own requests were sent.
+    updated_at: datetime | None = None
 
 
 class QueueDepthResponse(BaseModel):
@@ -140,7 +145,7 @@ async def list_jobs(
             if error.status_code == 404:
                 continue
             raise
-        visible.append(_response(job))
+        visible.append(job_response(job))
     return visible
 
 
@@ -169,7 +174,7 @@ async def get_queue_depth(
 async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
-    return _response(job)
+    return job_response(job)
 
 
 @router.get(
@@ -231,7 +236,7 @@ async def cancel_job(
                 )
             if not cancelled.domain_reconciled:
                 queue.mark_domain_reconciled(job_id)
-        return _response(cancelled)
+        return job_response(cancelled)
     except JobNotFoundError as error:
         raise HTTPException(status_code=404, detail='job not found') from error
 
@@ -266,18 +271,28 @@ def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
             raise HTTPException(status_code=404, detail='job not found')
 
 
-def _response(job: Job) -> JobResponse:
+def job_response(job: Job, **overrides: Any) -> JobResponse:
+    """Project a queue record onto the public response, reusing every field.
+
+    Enqueue endpoints pass the identifiers they resolved from the request
+    (``document_id``/``task_id``) as overrides instead of rebuilding the
+    projection by hand, so a new public field such as ``updated_at`` is
+    threaded through list, get, cancel and all enqueue responses at once.
+    """
     page_numbers = job.payload.get('page_numbers')
-    return JobResponse(
-        job_id=job.job_id,
-        job_type=job.job_type,
-        task_id=job.payload.get('task_id'),
-        document_id=job.payload.get('document_id'),
-        status=job.status.value,
-        progress=job.progress,
-        stage=job.stage,
-        error=job.error,
-        result=job.result,
-        cancellation_requested=job.cancellation_requested,
-        page_numbers=page_numbers if isinstance(page_numbers, list) else None,
-    )
+    fields: dict[str, Any] = {
+        'job_id': job.job_id,
+        'job_type': job.job_type,
+        'task_id': job.payload.get('task_id'),
+        'document_id': job.payload.get('document_id'),
+        'status': job.status.value,
+        'progress': job.progress,
+        'stage': job.stage,
+        'error': job.error,
+        'result': job.result,
+        'cancellation_requested': job.cancellation_requested,
+        'page_numbers': page_numbers if isinstance(page_numbers, list) else None,
+        'updated_at': job.updated_at,
+    }
+    fields.update(overrides)
+    return JobResponse(**fields)

@@ -211,7 +211,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.doesNotMatch(uploadBody, /notify/)
   assert.match(uploadBody, /setDocumentDialogOpen\(false\)/)
   assert.match(uploadBody, /setDocuments\(\(current\) => \[created, \.\.\.current\.filter\(\(item\) => item\.document_id !== created\.document_id\)\]\)/)
-  assert.match(uploadBody, /catch \(error\) \{\s*if \(sessionEpoch\.current === epoch\) setDocumentError\(error\.message\)/)
+  assert.match(uploadBody, /catch \(error\) \{\s*if \(!isCurrentUpload\(\)\) return\s*if \(!isAbortError\(error\)\) setDocumentError\(error\.message\)/)
 
   const uploadedMarkup = renderDocumentRow({
     document_id: 'synthetic-doc-new',
@@ -234,7 +234,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   const enrichBody = sourceBetween('async function enrichPages(', 'async function ingestDocument(')
   assert.doesNotMatch(enrichBody, /notify\('success'/)
   assert.ok(enrichBody.includes("notify('danger', `页面视觉识别任务提交失败：${error.message}`)"))
-  assert.match(enrichBody, /trackJob\(accepted, \{ page_numbers: batch \}\)/)
+  assert.match(enrichBody, /trackJob\(accepted, \{ page_numbers: batch \}, requestSeq\)/)
   assert.match(mainSource, /activeJobs\.map\(\(job\) => <div className="page-enrichment-job"/)
   assert.match(mainSource, /<strong>页面视觉识别任务<\/strong>/)
 
@@ -243,7 +243,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.ok(ingestBody.includes("notify('danger', '当前账号无文档图谱入库权限。')"))
   assert.ok(ingestBody.includes("notify('danger', formatIngestionSubmitFailure(error))"))
   assert.doesNotMatch(ingestBody, /notify\([^)]*图谱入库失败：\$\{error\.message\}/)
-  assert.match(ingestBody, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}\)/)
+  assert.match(ingestBody, /trackJob\(accepted, \{ document_title: document\.title \|\| document\.file_name \}, requestSeq\)/)
 
   const queuedIngestMarkup = renderDocumentRow({
     document_id: 'synthetic-doc-queued',
@@ -271,14 +271,14 @@ test('document upload, page enrichment, ingest, and generation queue progress st
 
   const generateBody = sourceBetween('async function createGenerationTask(event)', 'async function reloadSamples()')
   assert.doesNotMatch(generateBody, /notify\(|生成任务已排队/)
-  assert.match(generateBody, /trackJob\(accepted, \{ snapshot, graphScope \}\)/)
+  assert.match(generateBody, /trackJob\(accepted, \{ snapshot, graphScope \}, requestSeq\)/)
   assert.match(mainSource, /const activeGenerationJobs = jobs\.filter\(\(job\) => job\.job_type === 'dataset_generation' && isActiveJob\(job\)\)/)
   assert.match(mainSource, /<h2>生成任务正在处理<\/h2>/)
   assert.match(mainSource, /<JobProgress job=\{job\} onCancel=\{cancelJob\} canCancel=\{capabilities\.documentWrites\} \/>/)
 })
 
 test('background terminal completions and actionable permission or failure toasts are preserved', () => {
-  const terminalBody = sourceBetween('function handleTerminalJob(job)', 'function trackJob(job, context = {})')
+  const terminalBody = sourceBetween('function handleTerminalJob(job)', 'function trackJob(')
   for (const message of [
     '未生成样本：请查看覆盖报告和停止原因',
     '任务已生成 ${result.question_count} 条问题样本',

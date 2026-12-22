@@ -4,6 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 import { documentsApi } from '../src/api.js'
+import { FakeXMLHttpRequest } from './helpers/fake-xhr.js'
 
 let vite
 let buildDatasetExportRequest
@@ -539,21 +540,14 @@ test('document upload metadata includes optional usage_note and trims provided v
   assert.equal(legacyValueMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
 })
 
-test('document upload request sends the chunk strategy version query parameter', async () => {
+test('document upload request sends the chunk strategy version as a multipart field', async () => {
   const previousSessionStorage = globalThis.sessionStorage
-  const previousFetch = globalThis.fetch
-  const calls = []
+  const previousXhr = globalThis.XMLHttpRequest
   globalThis.sessionStorage = {
     getItem: (key) => (key === 'graphitiBusinessToken' ? 'token-1' : null),
   }
-  globalThis.fetch = async (url, options) => {
-    calls.push({ url: String(url), options })
-    return {
-      ok: true,
-      status: 201,
-      json: async () => ({ document_id: 'doc-1', file_name: 'book.txt', chunk_count: 1 }),
-    }
-  }
+  globalThis.XMLHttpRequest = FakeXMLHttpRequest
+  FakeXMLHttpRequest.reset()
   try {
     const metadata = buildDocumentUploadMetadata({
       get: (key) => ({
@@ -566,23 +560,32 @@ test('document upload request sends the chunk strategy version query parameter',
         chunking_strategy_version: 'recursive-sentence-first-v1',
       })[key] ?? null,
     })
-    const result = await documentsApi.upload(new Blob(['hello'], { type: 'text/plain' }), metadata)
+    const pending = documentsApi.upload(new Blob(['hello'], { type: 'text/plain' }), metadata)
+    const [xhr] = FakeXMLHttpRequest.instances
+    assert.equal(xhr.method, 'POST')
+    assert.equal(xhr.url, '/api/v1/documents')
+    assert.equal(new URL(xhr.url, 'http://localhost').search, '')
+    assert.equal(xhr.body.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
+    assert.equal(xhr.body.get('title'), 'Field manual')
+    assert.ok(xhr.body.get('file') instanceof Blob)
+    xhr.respond({ status: 201, body: { document_id: 'doc-1', file_name: 'book.txt', chunk_count: 1 } })
+    const result = await pending
     assert.equal(result.document_id, 'doc-1')
-    assert.equal(calls.length, 1)
-    const url = new URL(calls[0].url, 'http://localhost')
-    assert.equal(url.pathname, '/api/v1/documents')
-    assert.equal(url.searchParams.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
-    assert.equal(url.searchParams.get('title'), 'Field manual')
-    assert.equal(calls[0].options.method, 'POST')
 
     const legacyMetadata = buildDocumentUploadMetadata({ get: () => null })
-    await documentsApi.upload(new Blob(['legacy'], { type: 'text/plain' }), legacyMetadata)
-    const legacyUrl = new URL(calls[1].url, 'http://localhost')
-    assert.equal(legacyUrl.searchParams.get('chunking_strategy_version'), 'recursive-boundaries-v2')
-    assert.notEqual(legacyUrl.searchParams.get('chunking_strategy_version'), 'unversioned-legacy')
+    const legacyPending = documentsApi.upload(
+      new Blob(['legacy'], { type: 'text/plain' }),
+      legacyMetadata,
+    )
+    const legacyXhr = FakeXMLHttpRequest.instances[1]
+    assert.equal(legacyXhr.body.get('chunking_strategy_version'), 'recursive-boundaries-v2')
+    assert.notEqual(legacyXhr.body.get('chunking_strategy_version'), 'unversioned-legacy')
+    legacyXhr.respond({ status: 201, body: { document_id: 'doc-2' } })
+    await legacyPending
   } finally {
     globalThis.sessionStorage = previousSessionStorage
-    globalThis.fetch = previousFetch
+    globalThis.XMLHttpRequest = previousXhr
+    FakeXMLHttpRequest.reset()
   }
 })
 

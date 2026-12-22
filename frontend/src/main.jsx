@@ -23,8 +23,8 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
 import {
-  authApi, datasetsApi, documentsApi, generationApi, graphApi, jobsApi, samplesApi, scenariosApi,
-  usersApi,
+  authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, samplesApi,
+  scenariosApi, usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
@@ -86,12 +86,10 @@ import {
 import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
+  createJobSession,
   isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
-  reconcileAuthorizedJobs,
-  retainRecentJobs,
-  updateRecentJob,
 } from './job-session-state.js'
 import {
   bindExtractionProfileResponse,
@@ -134,7 +132,10 @@ import {
   truncateUnicode,
 } from './ChunkPreviewSummary.jsx'
 import {
+  DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES,
+  formatDocumentFileSize,
   isSupportedDocumentFileName,
+  normalizeDocumentMaxBytes,
   normalizeSupportedExtensions,
 } from './document-formats.js'
 import { filterReviewSamples, preserveReviewSampleSelection } from './review-sample-selection.js'
@@ -201,6 +202,7 @@ import {
 } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
+export { createJobSession }
 export {
   formatExportFailure,
   formatExportPreparationFailure,
@@ -666,6 +668,37 @@ export function validateDocumentUploadScopes(metadata = {}) {
   return errors
 }
 
+export function documentFileSizeError(file, maxBytes = DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES) {
+  const size = file?.size
+  if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) return ''
+  const limit = normalizeDocumentMaxBytes(maxBytes)
+  if (size <= limit) return ''
+  return `文件大小 ${formatDocumentFileSize(size)} 超过上限 ${formatDocumentFileSize(limit)}，请拆分或压缩后再上传。`
+}
+
+export function documentUploadPercent(progress) {
+  if (!progress || progress.phase !== 'upload') return null
+  if (!progress.total || progress.total <= 0) return null
+  const loaded = Math.min(Math.max(progress.loaded ?? 0, 0), progress.total)
+  return Math.floor((loaded / progress.total) * 100)
+}
+
+export function documentUploadProgressLabel(progress) {
+  if (!progress) return ''
+  if (progress.phase === 'processing') {
+    return '文件已发送，服务器正在解析与登记。取消只会停止等待，不会回滚服务器已完成的登记；可刷新文档列表确认。'
+  }
+  const percent = documentUploadPercent(progress)
+  return percent === null ? '正在发送文件…' : `正在发送文件… ${percent}%`
+}
+
+export function documentUploadButtonLabel(progress) {
+  if (!progress) return '上传中…'
+  if (progress.phase === 'processing') return '服务器处理中…'
+  const percent = documentUploadPercent(progress)
+  return percent === null ? '上传中…' : `上传中 ${percent}%…`
+}
+
 export function selectCurrentExportPreview(preview, request) {
   return preview?.requestKey === JSON.stringify(request) ? preview : null
 }
@@ -1113,6 +1146,10 @@ function AppContent({ sessionEpoch }) {
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentChunkStrategy, setDocumentChunkStrategy] = useState(DEFAULT_CHUNK_STRATEGY_VERSION)
   const [documentSaving, setDocumentSaving] = useState(false)
+  const [documentMaxBytes, setDocumentMaxBytes] = useState(DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES)
+  const [documentUploadProgress, setDocumentUploadProgress] = useState(null)
+  const documentUploadController = useRef(null)
+  const documentUploadRequest = useRef(0)
   const [documentFormats, setDocumentFormats] = useState([])
   const [documentFormatsLoading, setDocumentFormatsLoading] = useState(false)
   const [documentFormatsError, setDocumentFormatsError] = useState('')
@@ -1147,8 +1184,15 @@ function AppContent({ sessionEpoch }) {
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
-  const jobsRef = React.useRef(jobs)
-  const handledJobsRef = React.useRef(new Set())
+  // Authoritative job store for this session: it applies every server response
+  // synchronously (so late list snapshots reconcile against newer poll/enqueue
+  // records) and owns the one terminal side effect per tracked job.
+  const jobSessionCallbacks = React.useRef({})
+  const jobSession = useMemo(() => createJobSession({
+    onChange: (nextJobs) => setJobs(nextJobs),
+    onTerminal: (job) => jobSessionCallbacks.current.onTerminal?.(job),
+    onGenerationJob: (job) => jobSessionCallbacks.current.onGenerationJob?.(job),
+  }), [])
   const [sampleFilter, setSampleFilter] = useState('')
   const [sampleSearch, setSampleSearch] = useState('')
   const [samples, setSamples] = useState([])
@@ -1199,8 +1243,11 @@ function AppContent({ sessionEpoch }) {
     [documents, identity],
   )
 
-  jobsRef.current = jobs
   generationResultRef.current = generationResult
+  jobSessionCallbacks.current = {
+    onTerminal: handleTerminalJob,
+    onGenerationJob: restoreGenerationResult,
+  }
 
   useEffect(() => {
     setScenarioInstanceFormState((current) => syncScenarioInstanceFormState(current, selectedGenerationTemplateKey))
@@ -1327,16 +1374,15 @@ function AppContent({ sessionEpoch }) {
     if (!tokenPresent || !identity) return undefined
     let active = true
     const epoch = sessionEpoch.current
+    // Request order breaks ties when job records have no distinct server time.
+    const snapshotSeq = jobSession.beginList()
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       if (!Array.isArray(remoteJobs)) return
-      const { jobs: mergedJobs, generationJob } = reconcileAuthorizedJobs(
-        jobsRef.current,
-        remoteJobs,
-        { hasGenerationResult: Boolean(generationResultRef.current) },
-      )
-      setJobs(mergedJobs)
-      if (generationJob) restoreGenerationResult(generationJob)
+      jobSession.applyList(remoteJobs, {
+        hasGenerationResult: Boolean(generationResultRef.current),
+        snapshotSeq,
+      })
     }).catch(() => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       // In-memory tracked jobs still support polling when the recovery endpoint is unavailable.
@@ -1357,19 +1403,16 @@ function AppContent({ sessionEpoch }) {
       if (polling || !isCurrent()) return
       polling = true
       try {
-        const pending = jobsRef.current.filter(isActiveJob)
+        const pending = jobSession.getJobs().filter(isActiveJob)
         await Promise.all(pending.map(async (tracked) => {
+          const pollRequest = jobSession.beginPoll(tracked.job_id)
           try {
             const latest = await jobsApi.get(tracked.job_id)
             if (!isCurrent()) return
-            const updated = { ...tracked, ...latest, pollError: '' }
-            setJobs((current) => updateRecentJob(current, updated))
-            if (!isActiveJob(updated)) handleTerminalJob(updated)
+            jobSession.applyPollResponse(tracked.job_id, latest, pollRequest.seq)
           } catch (error) {
             if (!isCurrent()) return
-            setJobs((current) => current.map((job) => job.job_id === tracked.job_id
-              ? { ...job, pollError: error.message }
-              : job))
+            jobSession.applyPollError(pollRequest, error.message)
           }
         }))
       } finally {
@@ -1787,8 +1830,8 @@ function AppContent({ sessionEpoch }) {
   }
 
   function handleTerminalJob(job) {
-    if (!['succeeded', 'failed', 'cancelled'].includes(job.status) || handledJobsRef.current.has(job.job_id)) return
-    handledJobsRef.current.add(job.job_id)
+    // The job session dispatches this at most once per tracked job.
+    if (!['succeeded', 'failed', 'cancelled'].includes(job.status)) return
 
     if (job.job_type === 'dataset_generation') {
       if (job.status === 'succeeded') {
@@ -1831,10 +1874,8 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
-  function trackJob(job, context = {}) {
-    const tracked = { ...job, ...context }
-    setJobs((current) => retainRecentJobs([tracked, ...current]))
-    return tracked
+  function trackJob(job, context, requestSeq) {
+    return jobSession.track(job, context, requestSeq)
   }
 
   async function cancelJob(job) {
@@ -1843,20 +1884,14 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
-    setJobs((current) => current.map((item) => item.job_id === job.job_id
-      ? { ...item, cancellationSaving: true, pollError: '' }
-      : item))
+    const cancelRequest = jobSession.beginCancel(job.job_id)
     try {
       const latest = await jobsApi.cancel(job.job_id)
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      const updated = { ...job, ...latest, cancellationSaving: false, pollError: '' }
-      setJobs((current) => updateRecentJob(current, updated))
-      if (!isActiveJob(updated)) handleTerminalJob(updated)
+      jobSession.settleCancel(cancelRequest, { latest })
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      setJobs((current) => current.map((item) => item.job_id === job.job_id
-        ? { ...item, cancellationSaving: false, pollError: `取消请求失败：${error.message}` }
-        : item))
+      jobSession.settleCancel(cancelRequest, { error })
     }
   }
 
@@ -2586,12 +2621,14 @@ function AppContent({ sessionEpoch }) {
     setDocumentCorpusIdError('')
     setDocumentGraphScopeIdError('')
     setDocumentChunkStrategy(DEFAULT_CHUNK_STRATEGY_VERSION)
+    setDocumentUploadProgress(null)
     setDocumentFormatsError('')
     setDocumentFormatsLoading(true)
     setDocumentDialogOpen(true)
     try {
       const response = await documentsApi.formats()
       if (sessionEpoch.current !== epoch) return
+      setDocumentMaxBytes(normalizeDocumentMaxBytes(response?.max_file_bytes))
       const extensions = normalizeSupportedExtensions(response?.extensions)
       if (!extensions.length) throw new Error('服务端未提供可用文档格式')
       setDocumentFormats(extensions)
@@ -2602,6 +2639,22 @@ function AppContent({ sessionEpoch }) {
     } finally {
       if (sessionEpoch.current === epoch) setDocumentFormatsLoading(false)
     }
+  }
+
+  function handleDocumentFileChange(event) {
+    const file = event.target.files?.[0]
+    if (!(file instanceof File)) return
+    setDocumentError(documentFileSizeError(file, documentMaxBytes))
+  }
+
+  function cancelDocumentUpload() {
+    documentUploadRequest.current += 1
+    const controller = documentUploadController.current
+    documentUploadController.current = null
+    controller?.abort()
+    setDocumentSaving(false)
+    setDocumentUploadProgress(null)
+    setDocumentError('')
   }
 
   function handleDocumentCorpusIdChange(event) {
@@ -2636,6 +2689,11 @@ function AppContent({ sessionEpoch }) {
       setDocumentError('请选择服务端支持的文档格式。')
       return
     }
+    const sizeError = documentFileSizeError(file, documentMaxBytes)
+    if (sizeError) {
+      setDocumentError(sizeError)
+      return
+    }
     const chunkMinimum = Number(formData.get('chunk_min_characters'))
     const chunkLimit = Number(formData.get('chunk_max_characters'))
     const chunkOverlap = Number(formData.get('chunk_overlap_characters'))
@@ -2659,19 +2717,37 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const requestId = documentUploadRequest.current + 1
+    documentUploadRequest.current = requestId
+    const controller = new AbortController()
+    documentUploadController.current = controller
+    const isCurrentUpload = () => (
+      documentUploadRequest.current === requestId && sessionEpoch.current === epoch
+    )
     setDocumentSaving(true)
+    setDocumentUploadProgress({ phase: 'upload', loaded: 0, total: file.size })
     setDocumentError('')
     try {
-      const created = await documentsApi.upload(file, metadata)
-      if (sessionEpoch.current !== epoch) return
+      const created = await documentsApi.upload(file, metadata, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (isCurrentUpload()) setDocumentUploadProgress(progress)
+        },
+      })
+      if (!isCurrentUpload()) return
       setDocumentDialogOpen(false)
       setDocumentCorpus(metadata.corpus_id)
       setDocumentCorpusInput(metadata.corpus_id)
       setDocuments((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
     } catch (error) {
-      if (sessionEpoch.current === epoch) setDocumentError(error.message)
+      if (!isCurrentUpload()) return
+      if (!isAbortError(error)) setDocumentError(error.message)
     } finally {
-      if (sessionEpoch.current === epoch) setDocumentSaving(false)
+      if (isCurrentUpload()) {
+        documentUploadController.current = null
+        setDocumentSaving(false)
+        setDocumentUploadProgress(null)
+      }
     }
   }
 
@@ -2696,9 +2772,10 @@ function AppContent({ sessionEpoch }) {
       for (let offset = 0; offset < orderedPages.length; offset += MAX_PAGE_ENRICHMENT_BATCH) {
         if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
         const batch = orderedPages.slice(offset, offset + MAX_PAGE_ENRICHMENT_BATCH)
+        const requestSeq = jobSession.beginEnqueue()
         const accepted = await documentsApi.enrichPages(documentId, batch)
         if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
-        trackJob(accepted, { page_numbers: batch })
+        trackJob(accepted, { page_numbers: batch }, requestSeq)
         lastAccepted = accepted
       }
       return lastAccepted
@@ -2727,13 +2804,14 @@ function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     setIngestSubmittingIds((current) => new Set(current).add(document.document_id))
     try {
+      const requestSeq = jobSession.beginEnqueue()
       const accepted = await documentsApi.ingest(
         document.document_id,
         allowUnresolved,
         makeIdempotencyKey(`ingest-${document.document_id}`),
       )
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      trackJob(accepted, { document_title: document.title || document.file_name })
+      trackJob(accepted, { document_title: document.title || document.file_name }, requestSeq)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       notify('danger', formatIngestionSubmitFailure(error))
@@ -2890,13 +2968,14 @@ function AppContent({ sessionEpoch }) {
       })
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
+      const requestSeq = jobSession.beginEnqueue()
       const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         ...generationRequest,
       }, makeIdempotencyKey(`generation-${task.task_id}`))
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      trackJob(accepted, { snapshot, graphScope })
+      trackJob(accepted, { snapshot, graphScope }, requestSeq)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationError(task
@@ -3359,14 +3438,16 @@ function AppContent({ sessionEpoch }) {
     graphSearchRequest.current += 1
     graphReviewRequest.current += 1
     documentDetailRequest.current += 1
+    documentUploadRequest.current += 1
+    documentUploadController.current?.abort()
+    documentUploadController.current = null
     sampleDetailRequest.current += 1
     sampleScoreRequest.current += 1
     exportPreviewRequest.current += 1
     generationTemplateRequest.current += 1
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
-    handledJobsRef.current = new Set()
-    jobsRef.current = []
+    jobSession.reset()
     generationResultRef.current = null
   }
 
@@ -3425,6 +3506,8 @@ function AppContent({ sessionEpoch }) {
     setGraphReviewSourceStates({})
     setDocumentDialogOpen(false)
     setDocumentSaving(false)
+    setDocumentMaxBytes(DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES)
+    setDocumentUploadProgress(null)
     setDocumentFormats([])
     setDocumentFormatsLoading(false)
     setDocumentFormatsError('')
@@ -3988,9 +4071,10 @@ function AppContent({ sessionEpoch }) {
             }}
           />}
         </Modal>}
-        {capabilities.documentWrites && documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)}>
+        {capabilities.documentWrites && documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)} closeDisabled={documentSaving}>
           <form className="form-grid" onSubmit={uploadDocument}>
-            <Field label="文档文件"><Input name="file" type="file" accept={documentFormats.join(',')} disabled={documentFormatsLoading || !documentFormats.length} required /></Field>
+            <Field label="文档文件"><Input name="file" type="file" accept={documentFormats.join(',')} disabled={documentFormatsLoading || !documentFormats.length} onChange={handleDocumentFileChange} required /></Field>
+            <p className="secondary-text">单文件上限 {formatDocumentFileSize(documentMaxBytes)}；超过上限的文件会在选择或提交时提示，不会读取文件内容。</p>
             <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
             <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
             <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://（可选）" /></Field>
@@ -4016,8 +4100,11 @@ function AppContent({ sessionEpoch }) {
               </div>
             </details>
             {documentFormatsError && <Callout variant="danger" title="文档格式列表不可用" description={documentFormatsError} />}
-            {documentError && <Callout variant="danger" title="上传失败" description={documentError} />}
-            <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button><Button variant="primary" type="submit" disabled={documentSaving || documentFormatsLoading || !documentFormats.length}>{documentSaving ? '上传解析中…' : '上传并解析'}</Button></div>
+            {documentSaving && documentUploadProgress && <Callout variant="info" title={documentUploadProgress.phase === 'processing' ? '服务器处理中' : '正在上传'} description={documentUploadProgressLabel(documentUploadProgress)} />}
+            {documentError && <Callout variant="danger" title="无法上传" description={documentError} />}
+            <div className="modal-actions">{documentSaving
+              ? <Button variant="secondary" type="button" onClick={cancelDocumentUpload}>取消上传</Button>
+              : <Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={documentSaving || documentFormatsLoading || !documentFormats.length}>{documentSaving ? documentUploadButtonLabel(documentUploadProgress) : '上传并解析'}</Button></div>
           </form>
         </Modal>}
         {shouldRenderGraphReviewDialog('documents', graphReviewDialog) && <Modal

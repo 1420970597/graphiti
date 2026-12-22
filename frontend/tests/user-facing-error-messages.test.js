@@ -681,7 +681,7 @@ test('business error paths use localized helpers while preserving session, toast
   const terminalBody = sourceBetween(
     mainSource,
     'function handleTerminalJob(job)',
-    'function trackJob(job, context = {})',
+    'function trackJob(',
   )
   assert.ok(terminalBody.includes("if (job.status === 'succeeded') notify('success', '文档内容已写入图谱')"))
   assert.ok(terminalBody.includes("if (job.status === 'failed') notify('danger', formatIngestionFailureToast(job))"))

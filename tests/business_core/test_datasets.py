@@ -1636,6 +1636,300 @@ def test_include_think_policy_is_honored_by_grpo_parquet_round_trip() -> None:
     assert grpo_rows[0]['completions'][0]['text'] == 'candidate A'
 
 
+# The reserved markers are assembled from fragments so this file never stores a
+# ready-made boundary sequence that could be mistaken for rendered content.
+THINK_OPEN = '<' + 'think>'
+THINK_CLOSE = '</' + 'think>'
+
+
+def test_think_boundary_markers_are_reserved_for_the_structural_think_field() -> None:
+    for think in (f'reasoning {THINK_CLOSE} more', f'reasoning {THINK_OPEN} more'):
+        sample = _sample(think=think)
+        for export in (
+            lambda item: SftAlpacaExporter.to_records([item]),
+            lambda item: SftShareGptExporter.to_records([item]),
+            lambda item: LlamaFactorySftExporter.to_zip_bytes([item]),
+        ):
+            with pytest.raises(DatasetValidationError, match='think must not contain reserved'):
+                export(sample)
+
+
+@pytest.mark.parametrize('include_think', [True, False])
+def test_embedded_think_blocks_are_rejected_in_rendered_answers(include_think: bool) -> None:
+    sample = _sample(answer=f'visible {THINK_OPEN} hidden {THINK_CLOSE} suffix')
+    with pytest.raises(DatasetValidationError, match='answer must not contain reserved'):
+        SftAlpacaExporter.to_records([sample], include_think=include_think)
+
+
+@pytest.mark.parametrize('field', ['question', 'instruction', 'scenario_context'])
+def test_reserved_markers_are_rejected_in_other_rendered_text(field: str) -> None:
+    sample = _sample(**{field: f'prefix {THINK_CLOSE} suffix'})
+    with pytest.raises(DatasetValidationError, match=f'{field} must not contain reserved'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_preference_and_ranking_exports_reject_candidate_markers() -> None:
+    grpo_sample = _grpo_sample()
+    bad_grpo_think = grpo_sample.model_copy(
+        update={
+            'completions': [
+                grpo_sample.completions[0].model_copy(
+                    update={'think': f'reasoning {THINK_CLOSE} more'}
+                ),
+                grpo_sample.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        GrpoExporter.to_rows([bad_grpo_think])
+    bad_grpo_answer = grpo_sample.model_copy(
+        update={
+            'completions': [
+                grpo_sample.completions[0].model_copy(
+                    update={'answer': f'candidate {THINK_OPEN} hidden'}
+                ),
+                grpo_sample.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        GrpoExporter.to_rows([bad_grpo_answer], include_think=False)
+
+    dpo_sample = _dpo_sample()
+    bad_dpo_answer = f'candidate {THINK_CLOSE} hidden'
+    bad_dpo = dpo_sample.model_copy(
+        update={
+            'completions': [
+                dpo_sample.completions[0].model_copy(update={'answer': bad_dpo_answer}),
+                dpo_sample.completions[1],
+            ],
+            'chosen': bad_dpo_answer,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        DpoExporter.to_records([bad_dpo], include_think=False)
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        LlamaFactoryDpoExporter.to_zip_bytes([bad_dpo], include_think=False)
+
+
+def test_metadata_think_markers_are_rejected_only_when_think_is_omitted() -> None:
+    trace = f'prefix {THINK_CLOSE} suffix'
+    think_value = f'secret {THINK_CLOSE} value'
+    sample = _sample(metadata={'nested': {'trace': trace}, 'think': think_value})
+    with_think = SftAlpacaExporter.to_records([sample])[0]
+    assert with_think['metadata']['nested']['trace'] == trace
+    assert with_think['metadata']['think'] == think_value
+
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        SftAlpacaExporter.to_records([sample], include_think=False)
+
+    scrubbed = _sample(metadata={'think': f'secret {THINK_OPEN} value'})
+    record = SftAlpacaExporter.to_records([scrubbed], include_think=False)[0]
+    assert 'think' not in record['metadata']
+
+
+def test_omitted_think_scans_fully_assembled_canonical_metadata() -> None:
+    base = _sample()
+    marked_excerpt = f'quote {THINK_CLOSE} tail'
+    sample = base.model_copy(
+        update={'evidence': [base.evidence[0].model_copy(update={'excerpt': marked_excerpt})]}
+    )
+
+    for export in (
+        lambda: SftAlpacaExporter.to_records([sample], include_think=False),
+        lambda: SftAlpacaExporter.to_jsonl([sample], include_think=False),
+        lambda: LlamaFactorySftExporter.to_zip_bytes([sample], include_think=False),
+    ):
+        with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+            export()
+
+    record = SftAlpacaExporter.to_records([sample])[0]
+    assert record['metadata']['evidence_refs'][0]['excerpt'] == marked_excerpt
+
+
+@pytest.mark.parametrize('injected', ['rubric', 'rewards'])
+def test_omitted_think_scans_dpo_metadata_added_after_assembly(injected: str) -> None:
+    sample = _dpo_sample()
+    if injected == 'rubric':
+        assert sample.rubric is not None
+        marked = sample.model_copy(
+            update={
+                'rubric': sample.rubric.model_copy(
+                    update={'dimensions': {'quality': f'quality {THINK_CLOSE} trace'}}
+                )
+            }
+        )
+    else:
+        reward = sample.completions[0].reward.model_copy(
+            update={'rationale': f'evidence {THINK_OPEN} trace'}
+        )
+        marked = sample.model_copy(
+            update={
+                'completions': [
+                    sample.completions[0].model_copy(update={'reward': reward}),
+                    sample.completions[1],
+                ]
+            }
+        )
+
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        DpoExporter.to_records([marked], include_think=False)
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        DpoExporter.to_jsonl([marked], include_think=False)
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        LlamaFactoryDpoExporter.to_zip_bytes([marked], include_think=False)
+    marker = THINK_CLOSE if injected == 'rubric' else THINK_OPEN
+    assert marker in json.dumps(DpoExporter.to_records([marked]), ensure_ascii=False)
+
+
+def test_omitted_think_scans_grpo_row_after_provenance_encoding() -> None:
+    marked_provenance = _with_provenance_parameters(
+        _grpo_sample(), {'trace': f'prefix {THINK_CLOSE} suffix'}
+    )
+    with pytest.raises(DatasetValidationError, match="export field 'provenance'"):
+        GrpoExporter.to_rows([marked_provenance], include_think=False)
+
+    reward = marked_provenance.completions[0].reward.model_copy(
+        update={'rationale': f'evidence {THINK_OPEN} trace'}
+    )
+    marked_rewards = marked_provenance.model_copy(
+        update={
+            'completions': [
+                marked_provenance.completions[0].model_copy(update={'reward': reward}),
+                marked_provenance.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match="export field 'completions'"):
+        GrpoExporter.to_rows([marked_rewards], include_think=False)
+
+    row = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
+    stages = json.loads(row['provenance']['generation_stages_json'])
+    assert stages['think']['prompt_version'] == 'think.v2.sha256'
+    assert stages['question']['parameters'] == {'temperature': 0.2}
+
+
+def test_omitted_think_scans_grpo_parquet() -> None:
+    pytest.importorskip('pyarrow')
+    marked = _with_provenance_parameters(_grpo_sample(), {'trace': f'prefix {THINK_OPEN} suffix'})
+    with pytest.raises(DatasetValidationError, match="export field 'provenance'"):
+        GrpoExporter.to_parquet_bytes([marked], include_think=False)
+
+
+def test_omitted_think_marker_error_reports_only_trusted_field_names() -> None:
+    arbitrary_key = f'user-{THINK_CLOSE}-key'
+    sample = _sample(metadata={arbitrary_key: {'deep': [f'prefix {THINK_OPEN} suffix']}})
+    with pytest.raises(DatasetValidationError) as error:
+        SftAlpacaExporter.to_records([sample], include_think=False)
+
+    message = str(error.value)
+    assert "export field 'metadata'" in message
+    assert arbitrary_key not in message
+    assert '.deep[0]' not in message
+
+
+def test_omitted_think_allows_ordinary_angle_brackets_in_metadata() -> None:
+    comparison = 'a < b and <thought> tags'
+    record = SftAlpacaExporter.to_records(
+        [_sample(metadata={'comparison': comparison})], include_think=False
+    )[0]
+
+    assert record['metadata']['comparison'] == comparison
+
+
+def test_complete_think_structure_round_trips_in_every_format() -> None:
+    pytest.importorskip('pyarrow')
+
+    sample = _sample()
+    expected_output = f'{THINK_OPEN}{sample.think}{THINK_CLOSE}\n{sample.answer}'
+    alpaca = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_alpaca_jsonl(alpaca)[0]['output'] == expected_output
+    sharegpt = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_sharegpt_jsonl(sharegpt)[0]['conversations'][-1]['value'] == expected_output
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sample])
+    assert read_llamafactory_sft_zip(sft_zip)[0]['output'] == expected_output
+
+    dpo_sample = _dpo_sample()
+    expected_chosen = f'{THINK_OPEN}reasoning A{THINK_CLOSE}\ncandidate A'
+    dpo = DpoExporter.to_jsonl([dpo_sample]).encode('utf-8')
+    assert read_dpo_jsonl(dpo)[0]['chosen'] == expected_chosen
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    assert read_llamafactory_dpo_zip(dpo_zip)[0]['chosen'] == expected_chosen
+
+    parquet = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+    grpo_rows = read_grpo_parquet(parquet)
+    assert grpo_rows[0]['completions'][0]['text'] == (
+        f'{THINK_OPEN}reasoning A{THINK_CLOSE}\ncandidate A'
+    )
+
+
+def test_include_think_false_still_round_trips_without_reserved_markers() -> None:
+    sample = _sample()
+    record = read_alpaca_jsonl(
+        SftAlpacaExporter.to_jsonl([sample], include_think=False).encode('utf-8')
+    )[0]
+    assert record['output'] == sample.answer
+    assert record['metadata']['include_think'] is False
+
+    sharegpt = read_sharegpt_jsonl(
+        SftShareGptExporter.to_jsonl([sample], include_think=False).encode('utf-8')
+    )[0]
+    assert sharegpt['conversations'][-1]['value'] == sample.answer
+
+    dpo_record = read_dpo_jsonl(
+        DpoExporter.to_jsonl([_dpo_sample()], include_think=False).encode('utf-8')
+    )[0]
+    assert dpo_record['chosen'] == 'candidate A'
+    assert dpo_record['rejected'] == 'candidate B'
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'sample', 'exporter', 'reader', 'field'),
+    [
+        (
+            'llamafactory_sft',
+            _sample(),
+            LlamaFactorySftExporter,
+            read_llamafactory_sft_zip,
+            'output',
+        ),
+        (
+            'llamafactory_dpo',
+            _dpo_sample(),
+            LlamaFactoryDpoExporter,
+            read_llamafactory_dpo_zip,
+            'chosen',
+        ),
+    ],
+)
+def test_llamafactory_trainer_projection_preserves_think_contract(
+    format_name: str,
+    sample: DatasetSample,
+    exporter: Any,
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    field: str,
+) -> None:
+    archive = exporter.to_zip_bytes([sample])
+    projected = project_llamafactory_trainer_zip(archive, format_name=format_name)
+    records = _llamafactory_jsonl_records(_llamafactory_payloads(projected)['data.jsonl'])
+
+    assert 'metadata_json' not in records[0]
+    assert records[0][field] == reader(archive)[0][field]
+
+
+def test_training_content_projection_shares_the_marker_contract() -> None:
+    sample = _sample(answer=f'prefix {THINK_CLOSE} suffix')
+    with pytest.raises(DatasetValidationError, match='reserved think boundary'):
+        duplicate_training_content_groups([sample], format_name='alpaca', include_think=True)
+
+
+def test_non_reserved_angle_brackets_are_preserved() -> None:
+    answer = 'compare <thinker> and </thought> tags'
+    record = SftAlpacaExporter.to_records([_sample(answer=answer)])[0]
+
+    assert record['output'].endswith(answer)
+
+
 def test_json_exports_retain_usage_declarations_and_review_provenance() -> None:
     usage_evidence = EvidenceRef(
         kind='document_chunk',

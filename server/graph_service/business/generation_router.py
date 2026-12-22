@@ -89,6 +89,7 @@ from graph_service.business.jobs import (
 from graph_service.business.jobs_router import (
     JobQueueDep,
     JobResponse,
+    job_response,
     validate_idempotency_key_header,
 )
 from graph_service.business.models import utc_now
@@ -1178,16 +1179,7 @@ async def generate_task_samples(
             status_code=409,
             detail=GENERATION_REQUEST_UNVERIFIABLE_ERROR,
         )
-    return JobResponse(
-        job_id=job.job_id,
-        job_type=job.job_type,
-        task_id=str(task_id),
-        status=job.status.value,
-        progress=job.progress,
-        stage=job.stage,
-        error=job.error,
-        result=job.result,
-    )
+    return job_response(job, task_id=str(task_id))
 
 
 @router.get(

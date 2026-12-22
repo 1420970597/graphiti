@@ -195,6 +195,93 @@ async function requestBlob(path) {
   }
 }
 
+export function isAbortError(error) {
+  return error?.name === 'AbortError'
+}
+
+function createAbortError() {
+  const error = new Error('上传已取消')
+  error.name = 'AbortError'
+  return error
+}
+
+function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError())
+      return
+    }
+    const xhr = new XMLHttpRequest()
+    let settled = false
+    let sentBytes = 0
+    let totalBytes = null
+
+    function cleanup() {
+      signal?.removeEventListener('abort', handleAbort)
+    }
+
+    function settle(callback, value) {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback(value)
+    }
+
+    function handleAbort() {
+      if (settled) return
+      settle(reject, createAbortError())
+      xhr.abort()
+    }
+
+    function report(progress) {
+      if (settled) return
+      onProgress?.(progress)
+    }
+
+    xhr.open('POST', `${API_ROOT}/documents`)
+    const token = sessionStorage.getItem('graphitiBusinessToken')
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    xhr.upload.onprogress = (event) => {
+      sentBytes = event.loaded
+      totalBytes = event.lengthComputable ? event.total : null
+      report({ phase: 'upload', loaded: sentBytes, total: totalBytes })
+    }
+    // Network send finished; the server is still parsing and registering the document.
+    xhr.upload.onload = () => report({ phase: 'processing', loaded: sentBytes, total: totalBytes })
+    xhr.onload = () => {
+      if (settled) return
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let document
+        try {
+          document = JSON.parse(xhr.responseText)
+        } catch {
+          // A successful HTTP status alone cannot confirm the registration.
+        }
+        if (typeof document?.document_id === 'string' && document.document_id.trim()) {
+          settle(resolve, document)
+        } else {
+          settle(reject, new Error('无法确认文档登记结果，请刷新文档列表后再试。'))
+        }
+        return
+      }
+      let message = `上传失败 (${xhr.status})`
+      try {
+        message = formatApiError(JSON.parse(xhr.responseText), message, xhr.status)
+      } catch {
+        // Keep the operation fallback for non-JSON error bodies.
+      }
+      const error = new Error(message)
+      error.status = xhr.status
+      settle(reject, error)
+    }
+    xhr.onerror = () => settle(reject, new Error('网络错误，上传未完成，请检查连接后重试'))
+    xhr.ontimeout = () => settle(reject, new Error('上传超时，请重试'))
+    xhr.onabort = () => settle(reject, createAbortError())
+    signal?.addEventListener('abort', handleAbort, { once: true })
+    xhr.send(form)
+  })
+}
+
 export const scenariosApi = {
   list(search = '', status = '') {
     const parameters = new URLSearchParams()
@@ -477,22 +564,14 @@ export const documentsApi = {
       `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/image`,
     )
   },
-  async upload(file, metadata) {
-    const parameters = new URLSearchParams(metadata)
-    const token = sessionStorage.getItem('graphitiBusinessToken')
-    const response = await fetch(`${API_ROOT}/documents?${parameters}`, {
-      method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: (() => {
-        const form = new FormData()
-        form.append('file', file)
-        return form
-      })(),
-    })
-    if (!response.ok) {
-      throw new Error(await readErrorMessage(response, `上传失败 (${response.status})`))
+  async upload(file, metadata, options = {}) {
+    const form = new FormData()
+    form.append('file', file)
+    for (const [key, value] of Object.entries(metadata ?? {})) {
+      if (value === undefined || value === null || value === '') continue
+      form.append(key, String(value))
     }
-    return response.json()
+    return uploadDocumentWithProgress(form, options)
   },
   enrichPage(documentId, pageNumber) {
     return request(
