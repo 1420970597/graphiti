@@ -12,6 +12,7 @@ import {
   normalizeSampleList,
   normalizeUser,
   normalizeUserList,
+  readUserScopeField,
 } from '../src/api-data.js'
 
 test('document format labels keep valid legacy formats and fall back for dirty values', () => {
@@ -126,8 +127,12 @@ test('user records keep legacy fields while dirty roles and scopes stay display-
     roles: ['read_only'],
     corpus_ids: null,
     graph_scopes: [],
+    is_active: true,
   })
   assert.equal(valid.mutationSafe, true)
+  assert.equal(normalizeUser({ ...valid, is_active: 'false' }).mutationSafe, false)
+  assert.equal(normalizeUser({ ...valid, roles: [] }).mutationSafe, false)
+  assert.equal(normalizeUser({ ...valid, user_id: ' user-2' }).mutationSafe, false)
   assert.equal(normalizeUser({
     user_id: 'user-3',
     username: 'carol',
@@ -159,6 +164,16 @@ test('user records keep legacy fields while dirty roles and scopes stay display-
   assert.equal(list.length, 1)
   assert.deepEqual(list[0].roles, ['read_only'])
   assert.deepEqual(normalizeUserList({ items: [] }), [])
+})
+
+test('an unchanged scope field preserves its original values for an account edit', () => {
+  const scopes = ['whole,id', ' surrounded ', 'line\nbreak']
+  const emptyScopes = []
+  assert.equal(readUserScopeField('whole,id,  surrounded , linebreak', scopes), scopes)
+  assert.equal(readUserScopeField('', emptyScopes), emptyScopes)
+  assert.equal(readUserScopeField('', null), null)
+  assert.deepEqual(readUserScopeField('scope-a, scope-b', scopes), ['scope-a', 'scope-b'])
+  assert.equal(readUserScopeField('', undefined), null)
 })
 
 test('sample normalization keeps valid completions and evidence arrays safe', () => {

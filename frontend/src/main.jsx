@@ -57,12 +57,14 @@ import {
   documentSourceFormatLabel,
   formatBestCompletionReward,
   formatRewardScore,
+  isVerifiedSessionIdentity,
   normalizeIdentity,
   normalizeRecordList,
   normalizeRoleList,
   normalizeSample,
   normalizeSampleList,
   normalizeUserList,
+  readUserScopeField,
 } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
@@ -332,21 +334,6 @@ export function resolveAuthView({
   if (authChecking || tokenPresent) return 'loading'
   if (verificationError) return 'verification-error'
   return 'login'
-}
-
-function isStringArray(value) {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string')
-}
-
-export function isVerifiedSessionIdentity(identity) {
-  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
-  if (typeof identity.subject !== 'string' || identity.subject.trim() === '') return false
-  if (identity.user_id !== null && typeof identity.user_id !== 'string') return false
-  if (!Array.isArray(identity.roles) || identity.roles.length === 0) return false
-  if (!identity.roles.every((role) => typeof role === 'string')) return false
-  if (identity.corpus_ids !== null && !isStringArray(identity.corpus_ids)) return false
-  if (identity.graph_scopes !== null && !isStringArray(identity.graph_scopes)) return false
-  return true
 }
 
 function isWorkspaceRoute(route) {
@@ -3244,36 +3231,26 @@ function AppContent({ sessionEpoch }) {
     const formData = new FormData(event.currentTarget)
     const username = String(formData.get('username') ?? '').trim()
     const password = String(formData.get('password') ?? '')
-    const epoch = sessionEpoch.current
+    const epoch = ++sessionEpoch.current
     setLoginSaving(true)
     setLoginError('')
+    let result
     try {
-      const result = await authApi.login(username, password, {
+      result = await authApi.login(username, password, {
         shouldApply: () => sessionEpoch.current === epoch,
       })
-      if (!result) return
-      // Verify the raw /me contract before mounting a workspace. A partial
-      // object must not be normalized into a verified identity.
-      if (!isVerifiedSessionIdentity(result)) {
-        sessionStorage.removeItem(SESSION_TOKEN_KEY)
-        resetPrivateWorkspaceState()
-        setTokenPresent(false)
-        setAuthChecking(false)
-        setAuthVerificationError('')
-        setLoginOpen(true)
-        throw new Error('登录响应缺少有效账户信息')
-      }
-      resetPrivateWorkspaceState()
-      setIdentity(normalizeIdentity(result))
-      setTokenPresent(true)
-      setAuthVerificationError('')
-      setLoginOpen(false)
-      setLoginError('')
     } catch (error) {
-      setLoginError(formatLoginFailure(error))
+      if (sessionEpoch.current === epoch) setLoginError(formatLoginFailure(error))
+      return
     } finally {
-      setLoginSaving(false)
+      if (sessionEpoch.current === epoch) setLoginSaving(false)
     }
+    if (sessionEpoch.current !== epoch || !result) return
+    resetPrivateWorkspaceState()
+    setIdentity(normalizeIdentity(result))
+    setTokenPresent(true)
+    setAuthVerificationError('')
+    setLoginOpen(false)
   }
 
   function openUserForm(user = null) {
@@ -3312,23 +3289,19 @@ function AppContent({ sessionEpoch }) {
       setUserError('请选择至少一个角色。')
       return
     }
-    const parseScopes = (value) => {
-      const items = String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
-      return items.length ? items : null
-    }
     const password = String(formData.get('password') ?? '')
-    const corpusIds = parseScopes(formData.get('corpus_ids'))
-    const graphScopes = parseScopes(formData.get('graph_scopes'))
+    const existingCorpusIds = editingUserId ? userDialog.corpus_ids : undefined
+    const existingGraphScopes = editingUserId ? userDialog.graph_scopes : undefined
+    const corpusIds = readUserScopeField(formData.get('corpus_ids'), existingCorpusIds)
+    const graphScopes = readUserScopeField(formData.get('graph_scopes'), existingGraphScopes)
     const hasUnrestrictedScopeRole = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
-    if (!hasUnrestrictedScopeRole && (!corpusIds || !graphScopes)) {
+    if (!hasUnrestrictedScopeRole && (!corpusIds?.length || !graphScopes?.length)) {
       setUserError('非管理员账户必须分配语料范围和图谱范围。')
       return
     }
-    const payload = {
-      roles,
-      corpus_ids: corpusIds,
-      graph_scopes: graphScopes,
-    }
+    const payload = { roles }
+    if (corpusIds !== existingCorpusIds) payload.corpus_ids = corpusIds
+    if (graphScopes !== existingGraphScopes) payload.graph_scopes = graphScopes
     if (password) payload.password = password
     const epoch = sessionEpoch.current
     setUserSaving(true)

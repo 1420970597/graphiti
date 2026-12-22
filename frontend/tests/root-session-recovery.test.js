@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
 import { authApi } from '../src/api.js'
@@ -7,7 +6,6 @@ import { authApi } from '../src/api.js'
 const SESSION_KEY = 'graphitiBusinessToken'
 const OLD_TOKEN = 'synthetic-old-token'
 const NEW_TOKEN = 'synthetic-new-token'
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 let vite
 let beginWorkspaceRootLogout
@@ -62,27 +60,96 @@ function createMemoryStorage(initialToken) {
   }
 }
 
-test('fresh login verifies the raw /me contract before mounting and cleans a malformed token', () => {
-  assert.match(
-    mainSource,
-    /const result = await authApi\.login\(username, password, \{\s*shouldApply: \(\) => sessionEpoch\.current === epoch,\s*\}\)/,
-  )
-  assert.match(mainSource, /if \(!result\) return/)
-  assert.match(mainSource, /if \(!isVerifiedSessionIdentity\(result\)\) \{/)
-  const loginBody = mainSource.slice(
-    mainSource.indexOf('async function login(event)'),
-    mainSource.indexOf('function openUserForm('),
-  )
-  const malformed = loginBody.slice(
-    loginBody.indexOf('if (!isVerifiedSessionIdentity(result)) {'),
-    loginBody.indexOf("throw new Error('登录响应缺少有效账户信息')"),
-  )
-  assert.match(malformed, /sessionStorage\.removeItem\(SESSION_TOKEN_KEY\)/)
-  assert.match(malformed, /resetPrivateWorkspaceState\(\)/)
-  assert.match(malformed, /setTokenPresent\(false\)/)
-  assert.match(malformed, /setLoginOpen\(true\)/)
-  assert.doesNotMatch(malformed, /setIdentity\(/)
-  assert.doesNotMatch(malformed, /setTokenPresent\(true\)/)
+const verifiedIdentity = {
+  subject: 'synthetic-user',
+  user_id: 'synthetic-user-id',
+  roles: ['read_only'],
+  corpus_ids: [],
+  graph_scopes: null,
+}
+
+function jsonResponse(value) {
+  return { ok: true, status: 200, json: async () => value }
+}
+
+test('a late credential response leaves a newer session intact without requesting identity', async (t) => {
+  const previousSessionStorage = globalThis.sessionStorage
+  t.after(() => { globalThis.sessionStorage = previousSessionStorage })
+  const storage = createMemoryStorage()
+  const credentials = createDeferred()
+  const fetch = t.mock.method(globalThis, 'fetch', (url) => (
+    url === '/api/v1/auth/login' ? credentials.promise : Promise.resolve(jsonResponse(verifiedIdentity))
+  ))
+  globalThis.sessionStorage = storage
+  let current = true
+  const pending = authApi.login('old-user', 'synthetic-password', { shouldApply: () => current })
+  current = false
+  storage.setItem(SESSION_KEY, NEW_TOKEN)
+  credentials.resolve(jsonResponse({ access_token: OLD_TOKEN }))
+
+  assert.equal(await pending, null)
+  assert.equal(storage.getItem(SESSION_KEY), NEW_TOKEN)
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: args }) => args[0]), ['/api/v1/auth/login'])
+})
+
+for (const rejectIdentity of [false, true]) {
+  test(`a late identity ${rejectIdentity ? 'failure' : 'success'} leaves the newer session intact`, async () => {
+    const previousFetch = globalThis.fetch
+    const previousSessionStorage = globalThis.sessionStorage
+    const storage = createMemoryStorage()
+    const identityRequested = createDeferred()
+    const identityResponse = createDeferred()
+    let current = true
+    globalThis.sessionStorage = storage
+    globalThis.fetch = (url, options) => {
+      if (url === '/api/v1/auth/login') return Promise.resolve(jsonResponse({ access_token: OLD_TOKEN }))
+      identityRequested.resolve(options.headers.Authorization)
+      return identityResponse.promise
+    }
+    try {
+      const pending = authApi.login('old-user', 'synthetic-password', { shouldApply: () => current })
+      assert.equal(await identityRequested.promise, `Bearer ${OLD_TOKEN}`)
+      current = false
+      storage.setItem(SESSION_KEY, NEW_TOKEN)
+      if (rejectIdentity) identityResponse.reject(new Error('synthetic identity failure'))
+      else identityResponse.resolve(jsonResponse(verifiedIdentity))
+
+      assert.equal(await pending, null)
+      assert.equal(storage.getItem(SESSION_KEY), NEW_TOKEN)
+    } finally {
+      globalThis.fetch = previousFetch
+      globalThis.sessionStorage = previousSessionStorage
+    }
+  })
+}
+
+test('a current login publishes a token only after a complete identity is verified', async () => {
+  const previousFetch = globalThis.fetch
+  const previousSessionStorage = globalThis.sessionStorage
+  const storage = createMemoryStorage()
+  globalThis.sessionStorage = storage
+  try {
+    for (const value of [null, false, { subject: 'partial' }, verifiedIdentity]) {
+      let tokenDuringIdentity
+      globalThis.fetch = async (url) => {
+        if (url === '/api/v1/auth/login') return jsonResponse({ access_token: OLD_TOKEN })
+        tokenDuringIdentity = storage.getItem(SESSION_KEY)
+        return jsonResponse(value)
+      }
+      const pending = authApi.login('synthetic-user', 'synthetic-password')
+      if (value === verifiedIdentity) {
+        assert.deepEqual(await pending, verifiedIdentity)
+        assert.equal(storage.getItem(SESSION_KEY), OLD_TOKEN)
+      } else {
+        await assert.rejects(pending, /登录响应缺少有效账户信息/)
+        assert.equal(storage.getItem(SESSION_KEY), null)
+      }
+      assert.equal(tokenDuringIdentity, null)
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.sessionStorage = previousSessionStorage
+  }
 })
 
 test('root logout starts the authenticated revocation before clearing the old token and does not wait for it', async () => {
@@ -131,49 +198,6 @@ test('root logout swallows a failed revocation so recovery still reaches login',
     assert.equal(storage.getItem(SESSION_KEY), null)
     response.reject(new Error('synthetic logout failure'))
     assert.equal(await pending, null)
-  } finally {
-    globalThis.fetch = previousFetch
-    globalThis.sessionStorage = previousSessionStorage
-  }
-})
-
-test('a login that settles after its shell was invalidated is discarded with its issued token', async () => {
-  const previousFetch = globalThis.fetch
-  const previousSessionStorage = globalThis.sessionStorage
-  const storage = createMemoryStorage()
-  globalThis.sessionStorage = storage
-  let loginSettled = false
-  globalThis.fetch = async (url) => {
-    if (url === '/api/v1/auth/login') {
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        async json() {
-          return { access_token: 'synthetic-issued-token' }
-        },
-      }
-    }
-    if (url === '/api/v1/me') {
-      loginSettled = true
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        async json() {
-          return { subject: 'synthetic-user', roles: ['read_only'] }
-        },
-      }
-    }
-    throw new Error(`unexpected URL ${url}`)
-  }
-  try {
-    const result = await authApi.login('synthetic-user', 'synthetic-password', {
-      shouldApply: () => false,
-    })
-    assert.equal(result, null)
-    assert.equal(loginSettled, true)
-    assert.equal(storage.getItem(SESSION_KEY), null)
   } finally {
     globalThis.fetch = previousFetch
     globalThis.sessionStorage = previousSessionStorage

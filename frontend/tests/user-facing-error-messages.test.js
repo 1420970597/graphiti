@@ -201,19 +201,26 @@ test('login credential and request failures return actionable Chinese without ra
 })
 
 test('successful login still returns identity after storing the bearer token', async () => {
+  const expectedIdentity = {
+    subject: 'synthetic-user',
+    user_id: null,
+    roles: ['read_only'],
+    corpus_ids: ['corpus-a'],
+    graph_scopes: ['graph-a'],
+  }
   await withSyntheticTransport(
     ({ url }) => {
       if (url === '/api/v1/auth/login') {
         return jsonResponse(200, { access_token: 'synthetic-access-token' })
       }
       if (url === '/api/v1/me') {
-        return jsonResponse(200, { subject: 'synthetic-user', roles: ['read_only'] })
+        return jsonResponse(200, expectedIdentity)
       }
       throw new Error(`unexpected URL ${url}`)
     },
     async ({ calls, sessionStorage }) => {
       const identity = await authApi.login(RAW_USERNAME, RAW_PASSWORD)
-      assert.deepEqual(identity, { subject: 'synthetic-user', roles: ['read_only'] })
+      assert.deepEqual(identity, expectedIdentity)
       assert.equal(sessionStorage.getItem(SESSION_KEY), 'synthetic-access-token')
       assert.equal(calls.length, 2)
       assert.equal(calls[1].url, '/api/v1/me')
@@ -662,7 +669,7 @@ test('business error paths use localized helpers while preserving session, toast
   const apiSource = readFileSync(new URL('../src/api.js', import.meta.url), 'utf8')
 
   const loginBody = sourceBetween(mainSource, 'async function login(event)', 'function openUserForm(')
-  assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(formatLoginFailure\(error\)\)/)
+  assert.match(loginBody, /if \(sessionEpoch\.current === epoch\) setLoginError\(formatLoginFailure\(error\)\)/)
   assert.doesNotMatch(loginBody, /setLoginError\(error\.message\)/)
   assert.match(loginBody, /resetPrivateWorkspaceState\(\)/)
   assert.match(loginBody, /setIdentity\(normalizeIdentity\(result\)\)/)

@@ -1,3 +1,5 @@
+import { isVerifiedSessionIdentity } from './api-data.js'
+
 const API_ROOT = '/api/v1'
 
 const SAFE_VALIDATION_LOCATION = 'request'
@@ -378,29 +380,29 @@ export const datasetsApi = {
 }
 
 export const authApi = {
-  async login(username, password, { shouldApply } = {}) {
+  async login(username, password, { shouldApply = () => true } = {}) {
+    if (!shouldApply()) return null
     sessionStorage.removeItem('graphitiBusinessToken')
     try {
       const result = await request('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username, password }),
       })
-      if (typeof result.access_token !== 'string' || !result.access_token) {
+      if (!shouldApply()) return null
+      if (typeof result?.access_token !== 'string' || !result.access_token) {
         throw new Error('登录响应缺少访问凭据')
       }
-      sessionStorage.setItem('graphitiBusinessToken', result.access_token)
-      const identity = await request('/me')
-      if (typeof shouldApply === 'function' && !shouldApply()) {
-        // The shell that started this login is gone. Discard the credential it
-        // issued, but never touch a token another flow has since installed.
-        if (sessionStorage.getItem('graphitiBusinessToken') === result.access_token) {
-          sessionStorage.removeItem('graphitiBusinessToken')
-        }
-        return null
+      const identity = await request('/me', {
+        headers: { Authorization: `Bearer ${result.access_token}` },
+      })
+      if (!shouldApply()) return null
+      if (!isVerifiedSessionIdentity(identity)) {
+        throw new Error('登录响应缺少有效账户信息')
       }
+      sessionStorage.setItem('graphitiBusinessToken', result.access_token)
       return identity
     } catch (error) {
-      sessionStorage.removeItem('graphitiBusinessToken')
+      if (!shouldApply()) return null
       throw error
     }
   },

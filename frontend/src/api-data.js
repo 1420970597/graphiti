@@ -28,6 +28,17 @@ export function normalizeRoleList(value) {
   return stringList(value)
 }
 
+export function isVerifiedSessionIdentity(identity) {
+  return isRecord(identity)
+    && typeof identity.subject === 'string'
+    && identity.subject.trim() !== ''
+    && (identity.user_id === null || typeof identity.user_id === 'string')
+    && strictStringArray(identity.roles)
+    && identity.roles.length > 0
+    && nullableStrictStringArray(identity.corpus_ids)
+    && nullableStrictStringArray(identity.graph_scopes)
+}
+
 export function normalizeIdentity(value) {
   if (!isRecord(value)) return null
   return {
@@ -140,7 +151,10 @@ export function normalizeUser(value) {
     corpus_ids: Array.isArray(value.corpus_ids) ? stringList(value.corpus_ids) : null,
     graph_scopes: Array.isArray(value.graph_scopes) ? stringList(value.graph_scopes) : null,
     mutationSafe: Boolean(userId)
+      && userId === value.user_id
+      && typeof value.is_active === 'boolean'
       && strictStringArray(value.roles)
+      && value.roles.length > 0
       && nullableStrictStringArray(value.corpus_ids)
       && nullableStrictStringArray(value.graph_scopes),
   }
@@ -148,4 +162,15 @@ export function normalizeUser(value) {
 
 export function normalizeUserList(value) {
   return Array.isArray(value) ? value.map(normalizeUser).filter(Boolean) : []
+}
+
+export function readUserScopeField(value, existing) {
+  const text = String(value ?? '')
+  // Single-line inputs strip CR/LF. Preserve the original array when the
+  // displayed value is unchanged, including commas within a scope ID.
+  if (existing !== undefined && text === (existing?.join(', ') ?? '').replace(/[\r\n]/g, '')) {
+    return existing
+  }
+  const items = text.split(',').map((item) => item.trim()).filter(Boolean)
+  return items.length ? items : null
 }
