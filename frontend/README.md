@@ -70,6 +70,11 @@ registrations `N 个片段 · M 次登记 · K 份文件`; same-title documents 
 (`跨文档共享节点`, `N 份文档`) note that sharing is not multi-book confirmation, and imperfect legacy metadata
 degrades conservatively.
 
+**Graph search.** The graph scope/query form, result summary, graph, relation evidence, and review controls share one
+view. First use, loading, failure, empty results, and repeat searches keep the form and results feedback on the same
+page so a query can be revised and resubmitted without switching tabs; scope changes and session resets still clear
+prior results, and stale responses are ignored.
+
 **Graph and mobile controls.** Selecting a relation shows a readable 14px wrapping row below the canvas
 (`source → relation → target`) and highlights its edge without moving the graph or page. The 关联视图缩放 buttons
 have Chinese accessible names and visible focus, zoom around the selected entity, relation midpoint, or viewport
