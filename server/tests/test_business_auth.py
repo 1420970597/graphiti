@@ -660,8 +660,13 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
                     'username': 'oversized-reader',
                     'password': 'a-strong-reader-password',
                     'roles': ['read_only'],
-                    'corpus_ids': [f'corpus-{index}' for index in range(101)],
+                    'corpus_ids': ['corpus-a'] * 101,
                 },
+            )
+            oversized_update = await client.patch(
+                f'/api/v1/users/{created.json()["user_id"]}',
+                headers=headers,
+                json={'graph_scopes': ['g' * 201]},
             )
             listed = await client.get('/api/v1/users', headers=headers)
             audit = repository._connection.execute(
@@ -682,6 +687,21 @@ async def test_database_auth_api_login_me_user_management_audit_and_logout(tmp_p
         assert 'password' not in created.json()
         assert duplicate.status_code == 409
         assert oversized.status_code == 422
+        assert oversized.json()['detail'] == [
+            {
+                'type': 'business_request_limit',
+                'loc': ['body', 'corpus_ids'],
+                'msg': 'corpus_ids must contain at most 100 entries',
+            }
+        ]
+        assert oversized_update.status_code == 422
+        assert oversized_update.json()['detail'] == [
+            {
+                'type': 'business_request_limit',
+                'loc': ['body', 'graph_scopes'],
+                'msg': 'graph_scopes entries must be at most 200 characters',
+            }
+        ]
         assert len(listed.json()) == 3
         assert audit is not None
         assert 'api-reader' in audit['details_json']

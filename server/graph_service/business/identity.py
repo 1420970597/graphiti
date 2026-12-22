@@ -2,10 +2,10 @@
 
 Usernames have two representations:
 
-- the display name stored in ``business_users.username`` (NFKC normalized,
+- the display name stored in ``business_users.username`` (NFKC normalized and stripped,
   original case preserved), and
 - the canonical identity key stored in ``business_users.username_key``
-  (NFKC normalized, then casefolded).
+  (NFKC normalized and stripped, then casefolded).
 
 The key is the uniqueness and lookup identity. SQLite's ``NOCASE`` collation
 only folds ASCII, so it cannot keep ``Äbcdef`` and ``äbcdef`` apart. The key
@@ -33,7 +33,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -132,7 +132,7 @@ def normalize_username(username: str) -> str:
     keeps exposing the stored display name.
     """
 
-    return unicodedata.normalize('NFKC', username).casefold()
+    return _normalize_username_display(username).casefold()
 
 
 def _normalize_username_display(username: str) -> str:
@@ -165,7 +165,7 @@ def validate_new_username(username: str) -> str:
     return display_name
 
 
-def validate_scope_assignment(values: set[str] | None, *, field_name: str) -> None:
+def validate_scope_assignment(values: Collection[object] | None, *, field_name: str) -> None:
     """Bound a new corpus/graph scope assignment without rewriting identifiers."""
 
     if values is None:
@@ -173,12 +173,20 @@ def validate_scope_assignment(values: set[str] | None, *, field_name: str) -> No
     if len(values) > MAX_USER_SCOPE_ENTRIES:
         raise ValueError(f'{field_name} must contain at most {MAX_USER_SCOPE_ENTRIES} entries')
     for value in values:
+        if not isinstance(value, str):
+            raise ValueError(f'{field_name} entries must be strings')
         if not value:
             raise ValueError(f'{field_name} entries must be non-empty')
         if len(value) > MAX_USER_SCOPE_ENTRY_LENGTH:
             raise ValueError(
                 f'{field_name} entries must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters'
             )
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f'{field_name} entries must contain only valid Unicode text'
+            ) from error
 
 
 class BusinessAuditPersistenceError(RuntimeError):
@@ -692,19 +700,10 @@ class BusinessUserStore:
         ).fetchone()
         if row is not None:
             return row
-        rows = self._connection.execute(
+        return self._connection.execute(
             'SELECT * FROM business_users WHERE username_key = ?',
-            (normalize_username(candidate),),
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]
-        if rows:
-            return None
-        legacy_rows = self._connection.execute(
-            'SELECT * FROM business_users WHERE username_key IS NULL AND username = ?',
-            (candidate,),
-        ).fetchall()
-        return legacy_rows[0] if len(legacy_rows) == 1 else None
+            (normalize_username(username),),
+        ).fetchone()
 
     def create_session(
         self,
@@ -781,7 +780,7 @@ class BusinessUserStore:
                         (cutoff_text,),
                     )
                     self._login_attempts_since_cleanup = 0
-                normalized_username = normalize_username(username.strip())
+                normalized_username = normalize_username(username)
                 buckets = (
                     (
                         self._login_bucket_hash('address', normalized_address),

@@ -206,12 +206,13 @@ def test_user_request_models_apply_the_same_bounds() -> None:
             )
         with pytest.raises(ValidationError):
             UserUpdateRequest(**kwargs)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc:
         UserCreateRequest(
             username='bad\nname',
             password='a-strong-user-password',
             roles={BusinessRole.READ_ONLY},
         )
+    assert exc.value.errors(include_input=False)[0]['type'] == 'business_request_limit'
 
     accepted = UserCreateRequest(
         username='analyst',
@@ -222,6 +223,24 @@ def test_user_request_models_apply_the_same_bounds() -> None:
     )
     assert accepted.corpus_ids is not None
     assert len(accepted.corpus_ids) == MAX_USER_SCOPE_ENTRIES
+    repeated = UserUpdateRequest.model_validate(
+        {'corpus_ids': [' Corpus-A '] * MAX_USER_SCOPE_ENTRIES}
+    )
+    assert repeated.corpus_ids == {' Corpus-A '}
+
+
+def test_new_username_and_login_share_whitespace_normalization(tmp_path) -> None:
+    store = BusinessUserStore(str(tmp_path / 'username-normalization.db'))
+    try:
+        # NFKC expands a spacing diaeresis into a space followed by a combining mark.
+        username = '\u00a8analyst'
+        user = _create_user(store, username)
+        assert user['username'] == '\u0308analyst'
+        session = store.create_session(username, 'a-strong-user-password')
+        assert session is not None
+        assert _session_user(store, session[0])['user_id'] == user['user_id']
+    finally:
+        store.close()
 
 
 def test_legacy_equivalent_usernames_are_preserved_without_merging(tmp_path) -> None:
