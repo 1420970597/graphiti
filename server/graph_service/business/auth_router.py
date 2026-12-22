@@ -3,7 +3,7 @@ from __future__ import annotations
 import ipaddress
 from contextlib import suppress
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
@@ -15,7 +15,14 @@ from graph_service.business.auth import (
     get_business_user_store,
     require_roles,
 )
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import (
+    LOGIN_AUDIT_ANONYMOUS_ACTOR,
+    LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
+    LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
+    LOGIN_AUDIT_OUTCOME_SUCCESS,
+    BusinessAuditPersistenceError,
+    BusinessUserStore,
+)
 from graph_service.config import get_settings
 
 router = APIRouter(prefix='/api/v1', tags=['authentication'])
@@ -72,6 +79,39 @@ class UserSummary(BaseModel):
     updated_at: datetime
 
 
+def _invalid_credentials_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail='username or password is invalid',
+        headers={'WWW-Authenticate': 'Bearer'},
+    )
+
+
+def _audit_persistence_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail='business audit record could not be persisted',
+    )
+
+
+async def _record_login_audit(
+    user_store: BusinessUserStore,
+    *,
+    actor: str,
+    outcome: str,
+    status_code: int,
+) -> None:
+    try:
+        await run_in_threadpool(
+            user_store.record_login_audit,
+            actor=actor,
+            outcome=outcome,
+            status_code=status_code,
+        )
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+
+
 @router.post('/auth/login', response_model=LoginResponse)
 async def login(
     request: LoginRequest, user_store: UserStoreDep, http_request: Request
@@ -85,21 +125,36 @@ async def login(
         user_store.begin_login_attempt, request.username, remote_address
     )
     if reservation is None:
-        raise HTTPException(
+        await _record_login_audit(
+            user_store,
+            actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
+            outcome=LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='username or password is invalid',
-            headers={'WWW-Authenticate': 'Bearer'},
         )
+        raise _invalid_credentials_error()
     session = None
     attempt_succeeded: bool | None = None
-    try:
-        session = await run_in_threadpool(
-            user_store.create_session,
-            request.username,
-            request.password,
-            ttl_seconds=get_settings().business_auth_token_ttl_seconds,
+
+    def record_issued_session_audit(user: dict[str, Any]) -> None:
+        user_store.record_login_audit(
+            actor=user['user_id'],
+            outcome=LOGIN_AUDIT_OUTCOME_SUCCESS,
+            status_code=status.HTTP_200_OK,
+            commit=False,
         )
-        attempt_succeeded = session is not None
+
+    try:
+        try:
+            session = await run_in_threadpool(
+                user_store.create_session,
+                request.username,
+                request.password,
+                ttl_seconds=get_settings().business_auth_token_ttl_seconds,
+                audit_callback=record_issued_session_audit,
+            )
+            attempt_succeeded = session is not None
+        except BusinessAuditPersistenceError:
+            raise _audit_persistence_error() from None
     finally:
         await run_in_threadpool(
             user_store.finish_login_attempt,
@@ -107,11 +162,13 @@ async def login(
             succeeded=attempt_succeeded,
         )
     if session is None:
-        raise HTTPException(
+        await _record_login_audit(
+            user_store,
+            actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
+            outcome=LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='username or password is invalid',
-            headers={'WWW-Authenticate': 'Bearer'},
         )
+        raise _invalid_credentials_error()
     token, expires_at = session
     return LoginResponse(access_token=token, expires_at=expires_at)
 

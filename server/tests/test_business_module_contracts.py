@@ -43,6 +43,7 @@ PURE_BUSINESS_MODULES = (
     'retrieval',
     'embedding',
     'page_enrichment',
+    'provider_config',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',

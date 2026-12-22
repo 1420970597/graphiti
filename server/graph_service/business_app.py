@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.auth_router import router as auth_router
@@ -106,6 +107,79 @@ async def audit_business_request(request: Request, call_next):
                 status_code=503,
             )
     return response
+
+
+def _is_business_api_path(path: str) -> bool:
+    return path == '/api/v1' or path.startswith('/api/v1/')
+
+
+def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
+    cache_control_indexes = [
+        index for index, (name, _) in enumerate(headers) if name.lower() == b'cache-control'
+    ]
+    if not cache_control_indexes:
+        headers.append((b'cache-control', b'no-store'))
+        return
+    has_no_store = any(
+        directive.strip().lower() == b'no-store'
+        for index in cache_control_indexes
+        for directive in headers[index][1].split(b',')
+    )
+    if has_no_store:
+        return
+    index = cache_control_indexes[0]
+    name, value = headers[index]
+    stripped = value.strip()
+    if stripped:
+        headers[index] = (name, stripped + b', no-store')
+    else:
+        headers[index] = (name, b'no-store')
+
+
+def _ensure_x_content_type_options(headers: list[tuple[bytes, bytes]]) -> None:
+    x_content_type_options_indexes = [
+        index
+        for index, (name, _) in enumerate(headers)
+        if name.lower() == b'x-content-type-options'
+    ]
+    if not x_content_type_options_indexes:
+        headers.append((b'x-content-type-options', b'nosniff'))
+        return
+    first_index = x_content_type_options_indexes[0]
+    headers[first_index] = (headers[first_index][0], b'nosniff')
+    for index in reversed(x_content_type_options_indexes[1:]):
+        del headers[index]
+
+
+def _apply_business_api_headers(message: Message) -> None:
+    raw_headers = message.get('headers') or []
+    headers = [(bytes(name), bytes(value)) for name, value in raw_headers]
+    _ensure_cache_control(headers)
+    _ensure_x_content_type_options(headers)
+    message['headers'] = headers
+
+
+class BusinessAPIResponseHeadersMiddleware:
+    """Apply uniform cache and content-sniffing headers to business API responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get('type') != 'http' or not _is_business_api_path(str(scope.get('path', ''))):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_business_headers(message: Message) -> None:
+            if message.get('type') == 'http.response.start':
+                _apply_business_api_headers(message)
+            await send(message)
+
+        await self.app(scope, receive, send_with_business_headers)
+
+
+# Added after the audit middleware so it wraps audit-generated failures as well.
+app.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
 
 @app.get('/healthcheck')
