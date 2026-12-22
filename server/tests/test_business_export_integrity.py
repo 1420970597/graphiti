@@ -8,7 +8,13 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
-from business_core.datasets import DatasetSample, DatasetStatus, read_sharegpt_jsonl
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    RewardScore,
+    read_sharegpt_jsonl,
+)
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef
 from fastapi import HTTPException
 from test_business_generation_api import (
@@ -213,6 +219,204 @@ async def test_graph_scope_filter_is_explicit_authorized_and_recorded(export_sta
     manifest = export_state.exports.list()[0]
     assert manifest.filters['graph_scopes'] == ['books-graph']
     assert manifest.graph_scopes == ['books-graph']
+
+
+@pytest.mark.asyncio
+async def test_preview_and_export_report_duplicate_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    second = persist_valid_sample(export_state)
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 2
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert len(result.sample_issues) == 1
+    issue = result.sample_issues[0]
+    assert issue.sample_id in {first.sample_id, second.sample_id}
+    assert any('duplicate training content' in message for message in issue.errors)
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+    export_state.samples.update_review(
+        second.model_copy(update={'status': DatasetStatus.REJECTED}),
+        expected_status=DatasetStatus.APPROVED,
+    )
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_count == 1
+    assert manifest.sample_ids == [first.sample_id]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gate_ignores_think_only_when_output_omits_it(export_state):
+    first = persist_valid_sample(export_state)
+    second = first.model_copy(update={'sample_id': str(uuid4()), 'think': '另一个推理过程。'})
+    export_state.samples.create_many([second])
+
+    omitted_preview = await preview(
+        export_state, export_request(export_state, include_think=False)
+    )
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted_preview.eligible_sample_count == 1
+    assert omitted_preview.invalid_sample_count == 1
+    assert any(
+        'duplicate training content' in item
+        for issue in omitted_preview.sample_issues
+        for item in issue.errors
+    )
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    included_preview = await preview(export_state, export_request(export_state, include_think=True))
+    response = await formal_export(export_state, export_request(export_state, include_think=True))
+
+    assert included_preview.eligible_sample_count == 2
+    assert included_preview.invalid_sample_count == 0
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format_name', ['alpaca', 'llamafactory_sft'])
+async def test_duplicate_gate_for_sft_ignores_scoring_only_differences(
+    export_state, format_name
+):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    export_state.samples.create_many([first])
+    changed = first.completions[0].model_copy(
+        update={
+            'reward': first.completions[0].reward.model_copy(
+                update={'total': 0.8, 'dimensions': {'evidence': 0.8, 'format': 0.8}}
+            )
+        }
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': str(uuid4()),
+            'completions': [changed, *first.completions[1:]],
+        }
+    )
+    export_state.samples.create_many([second])
+    request = ExportRequest(format=format_name, task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format_name', ['dpo', 'llamafactory_dpo'])
+async def test_duplicate_gate_for_dpo_ignores_unused_candidates_and_trace_data(
+    export_state, format_name
+):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_dpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    export_state.samples.create_many([first])
+    unused = CandidateCompletion(
+        completion_id='completion-unused',
+        answer='未选择的候选答案',
+        reward=RewardScore(
+            total=0.5,
+            dimensions={'evidence': 0.5, 'format': 0.5},
+            rationale='未选择的候选理由。',
+            reward_model_version='teacher-v1',
+        ),
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': str(uuid4()),
+            'metadata': {**first.metadata, 'preference_reason': '另一个选择理由。'},
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': '变化的评分理由。'}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+                unused,
+            ],
+        }
+    )
+    export_state.samples.create_many([second])
+    request = ExportRequest(format=format_name, task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gate_for_grpo_keeps_distinct_reward_inputs(export_state):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    changed = first.completions[0].model_copy(
+        update={
+            'reward': RewardScore(
+                total=0.8,
+                dimensions={'evidence': 0.82, 'format': 0.74},
+                rationale='changed rationale',
+                reward_model_version='teacher-v1',
+            )
+        }
+    )
+    second = first.model_copy(
+        update={'sample_id': str(uuid4()), 'completions': [changed, *first.completions[1:]]}
+    )
+    export_state.samples.create_many([first, second])
+    request = ExportRequest(format='grpo', task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 2
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_export_keeps_samples_with_distinct_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    distinct = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'answer': '另一个可区分的训练答案。'})
+    export_state.samples.create_many([distinct])
+
+    result = await preview(export_state, export_request(export_state))
+    response = await formal_export(export_state, export_request(export_state))
+
+    assert result.eligible_sample_count == 2
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [first.sample_id, distinct.sample_id]
 
 
 @pytest.mark.asyncio

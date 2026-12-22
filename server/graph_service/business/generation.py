@@ -4,8 +4,12 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -24,6 +28,7 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from graph_service.business.document_store import DocumentStore
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
     EndpointCorrection,
@@ -55,6 +60,7 @@ JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
+QUESTION_DUPLICATE_THRESHOLD = 0.92
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 
@@ -205,6 +211,23 @@ def correction_dependencies_valid(
         ):
             return False
     return True
+
+
+def document_sources_share_sqlite(
+    document_store: Any, business_repository: BusinessRepository
+) -> bool:
+    """Whether the document store reads the same SQLite file as the repository."""
+
+    if not isinstance(document_store, DocumentStore):
+        return False
+    repository_path = business_repository.database_path
+    document_path = document_store.database_path
+    if repository_path == ':memory:' or document_path == ':memory:':
+        return False
+    try:
+        return Path(repository_path).resolve() == Path(document_path).resolve()
+    except OSError:
+        return repository_path == document_path
 
 
 class GenerationModelParameters(BaseModel):
@@ -1202,6 +1225,8 @@ class GenerationService:
         goals = request.coverage_goals or ['scenario-relevant graph evidence']
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
+        existing_scope_questions = self._existing_scope_questions(scope)
+        question_deduplicator = _QuestionDeduplicator(existing_scope_questions)
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
@@ -1360,11 +1385,10 @@ class GenerationService:
                 )
                 questions = _parse_questions(await self.llm_call(question_prompt))
                 self._check_cancelled()
-                unique_questions, duplicate_count = _unique_questions(
-                    questions, existing_questions=accepted_questions
-                )
+                unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
                 goal_questions[goal] = unique_questions[:budget]
                 accepted_questions.extend(goal_questions[goal])
+                question_deduplicator.remember(goal_questions[goal])
                 duplicate_counts[goal] = duplicate_count
                 self._progress(
                     'generating_questions',
@@ -1843,6 +1867,93 @@ class GenerationService:
             allowed_corpus_ids=self.allowed_corpus_ids,
         )
 
+    def _existing_scope_questions(self, graph_scope: str) -> list[str]:
+        """Collect questions from existing samples in the same authorized scope.
+
+        Every status is compared because a question that already exists in the
+        dataset is a duplicate regardless of its review outcome. Only samples with
+        a persisted graph scope and evidence are considered, so legacy rows whose
+        scope cannot be verified are skipped rather than compared across scopes.
+
+        When the caller is corpus-restricted, the minimum authorization boundary
+        is the same one the sample list and export visibility use: every direct
+        evidence document plus every current and pinned relation correction
+        dependency must resolve to an allowed corpus in the document store before
+        its question is used. Samples whose corpus cannot be verified are skipped.
+        Scenario-field evidence carries no corpus, so such samples are scoped by
+        graph only. Samples from other graph scopes or corpora therefore neither
+        block a generated question nor reveal that they exist.
+
+        When the document store shares the business SQLite database, the sample
+        query prefilters direct document sources so out-of-scope rows are never
+        hydrated; correction dependencies are still verified in Python. Custom
+        document stores keep the fail-closed in-memory verification path.
+        """
+
+        if self.allowed_corpus_ids is None:
+            samples = self.sample_repository.list(
+                graph_scopes={graph_scope},
+                require_graph_scope=True,
+                require_evidence=True,
+            )
+            return [sample.question for sample in samples]
+        samples = self.sample_repository.list(
+            graph_scopes={graph_scope},
+            allowed_corpus_ids=self.allowed_corpus_ids,
+            filter_document_sources=document_sources_share_sqlite(
+                self.document_store, self.business_repository
+            ),
+            require_document_group_match=True,
+            require_graph_scope=True,
+            require_evidence=True,
+        )
+        document_corpora: dict[str, tuple[str | None, str | None]] = {}
+        return [
+            sample.question
+            for sample in samples
+            if self._sample_corpus_authorized(sample, graph_scope, document_corpora)
+        ]
+
+    def _sample_corpus_authorized(
+        self,
+        sample: DatasetSample,
+        graph_scope: str,
+        document_corpora: dict[str, tuple[str | None, str | None]],
+    ) -> bool:
+        if self.allowed_corpus_ids is None:
+            return True
+        document_ids: list[str] = []
+        for reference in sample.evidence:
+            if reference.kind == 'scenario_field':
+                continue
+            if reference.document_id is None:
+                return False
+            document_ids.append(reference.document_id)
+        try:
+            document_ids.extend(sample_correction_document_ids(sample, self.business_repository))
+            pinned = pinned_correction_document_ids(sample)
+        except ValueError:
+            return False
+        if pinned:
+            document_ids.extend(pinned)
+        for document_id in document_ids:
+            cached = document_corpora.get(document_id)
+            if cached is None:
+                document = self.document_store.get(document_id)
+                cached = (
+                    (None, None)
+                    if document is None
+                    else (
+                        getattr(document, 'group_id', None),
+                        getattr(document, 'corpus_id', None),
+                    )
+                )
+                document_corpora[document_id] = cached
+            group_id, corpus_id = cached
+            if group_id != graph_scope or corpus_id not in self.allowed_corpus_ids:
+                return False
+        return True
+
     def _validate_scope(
         self, task: DatasetTask, request: GenerationRequest
     ) -> tuple[ScenarioSnapshot, str]:
@@ -2008,34 +2119,111 @@ def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
 
 
+@dataclass(frozen=True)
+class _QuestionSignature:
+    text: str
+    bigrams: frozenset[str]
+    characters: Counter[str]
+    numeric_expressions: tuple[tuple[str, ...], ...]
+
+
+_QUESTION_NUMERIC_SPAN = re.compile(r'[\d+\-*/×÷^=<>≤≥≠±%(). \t]+')
+_QUESTION_EXPRESSION_TOKEN = re.compile(r'\d+(?:\.\d+)?|\.\d+|[+\-*/×÷^=<>≤≥≠±%()]')
+
+
+def _question_signature(question: str) -> _QuestionSignature:
+    normalized = unicodedata.normalize('NFKC', question).casefold().replace('−', '-')
+    text = ''.join(character for character in normalized if character.isalnum())
+    # Extract tokens before dropping whitespace and punctuation from the prose.
+    # Adjacent tokens retain their order and grouping without joining spaced numbers.
+    expressions = []
+    for span in _QUESTION_NUMERIC_SPAN.finditer(normalized):
+        tokens = _QUESTION_EXPRESSION_TOKEN.findall(span[0])
+        if any(token[-1].isdecimal() for token in tokens):
+            expressions.append(tuple(tokens))
+    return _QuestionSignature(
+        text=text,
+        bigrams=frozenset(text[index : index + 2] for index in range(len(text) - 1)),
+        characters=Counter(text),
+        numeric_expressions=tuple(expressions),
+    )
+
+
+class _QuestionDeduplicator:
+    """Compare generated questions against a history whose signatures are kept once.
+
+    ``generate`` calls this for every coverage goal, so recomputing signatures
+    for the whole history on each goal would grow quadratically with the number
+    of existing and accepted questions.
+    """
+
+    def __init__(self, existing_questions: list[str] | None = None) -> None:
+        self._seen = [_question_signature(question) for question in existing_questions or []]
+
+    def deduplicate(self, questions: list[str]) -> tuple[list[str], int]:
+        seen = list(self._seen)
+        unique: list[str] = []
+        duplicate_count = 0
+        for question in questions:
+            signature = _question_signature(question)
+            if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
+                duplicate_count += 1
+                continue
+            seen.append(signature)
+            unique.append(question)
+        return unique, duplicate_count
+
+    def remember(self, questions: list[str]) -> None:
+        self._seen.extend(_question_signature(question) for question in questions)
+
+
 def _unique_questions(
     questions: list[str], *, existing_questions: list[str] | None = None
 ) -> tuple[list[str], int]:
-    seen = [_normalize_question(question) for question in existing_questions or []]
-    unique: list[str] = []
-    duplicate_count = 0
-    for question in questions:
-        normalized = _normalize_question(question)
-        if not normalized or any(_question_similarity(normalized, prior) >= 0.92 for prior in seen):
-            duplicate_count += 1
-            continue
-        seen.append(normalized)
-        unique.append(question)
-    return unique, duplicate_count
+    return _QuestionDeduplicator(existing_questions).deduplicate(questions)
 
 
-def _normalize_question(question: str) -> str:
-    return ''.join(character for character in question.casefold() if character.isalnum())
+def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
+    """Decide whether two questions express the same request.
+
+    Matches must preserve numeric expressions. Near matches may only add
+    characters to the shorter question. Paraphrases with different wording may
+    be missed, while filler variants above the similarity threshold are merged.
+    """
+
+    if not left.text or not right.text:
+        return left.text == right.text
+    if left.numeric_expressions != right.numeric_expressions:
+        return False
+    if left.text == right.text:
+        return True
+    if sum(left.characters.values()) <= sum(right.characters.values()):
+        shorter, longer = left.characters, right.characters
+    else:
+        shorter, longer = right.characters, left.characters
+    if any(count > longer[character] for character, count in shorter.items()):
+        return False
+    return _question_similarity(left, right) >= QUESTION_DUPLICATE_THRESHOLD
 
 
-def _question_similarity(left: str, right: str) -> float:
-    if left == right:
+def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
+    if left.text == right.text:
         return 1.0
-    left_pairs = {left[index : index + 2] for index in range(len(left) - 1)}
-    right_pairs = {right[index : index + 2] for index in range(len(right) - 1)}
-    if not left_pairs or not right_pairs:
+    shorter_length = min(len(left.text), len(right.text))
+    longer_length = max(len(left.text), len(right.text))
+    # Require comparable lengths even when repeated bigrams make the sets similar.
+    if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
         return 0.0
-    return len(left_pairs & right_pairs) / len(left_pairs | right_pairs)
+    if left.bigrams and right.bigrams:
+        bigram_overlap = len(left.bigrams & right.bigrams) / len(left.bigrams | right.bigrams)
+    else:
+        bigram_overlap = 0.0
+    if bigram_overlap >= QUESTION_DUPLICATE_THRESHOLD:
+        return bigram_overlap
+    # SequenceMatcher stays meaningful for very short questions where bigram
+    # overlap collapses, while the caller's guards keep distinct facts apart.
+    sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()
+    return max(bigram_overlap, sequence_overlap)
 
 
 def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:

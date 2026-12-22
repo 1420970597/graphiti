@@ -7,6 +7,7 @@ version in every result so a downstream training job can reproduce its input.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import zlib
@@ -1303,6 +1304,83 @@ def validate_dpo_preference(sample: DatasetSample) -> None:
     _resolve_dpo_preference(sample)
 
 
+MAX_DUPLICATE_CONTENT_GROUPS = 10
+MAX_DUPLICATE_CONTENT_IDS_PER_GROUP = 10
+
+
+def _training_content_sha256(
+    sample: DatasetSample, *, format_name: str, include_think: bool
+) -> str:
+    """Hash the model-visible training projection for one export format.
+
+    Identity, review state, provenance, evidence, generation metadata, and
+    format-specific trace details are excluded from the projection because rows
+    that differ only there still produce the same training example. ``think``
+    text is included only when the request renders it.
+    """
+
+    payload = training_content_projection(
+        sample, format_name=format_name, include_think=include_think
+    )
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def duplicate_training_content_groups(
+    samples: Iterable[DatasetSample],
+    *,
+    format_name: str,
+    include_think: bool,
+) -> list[tuple[str, list[str]]]:
+    """Return ``(content sha256, sample ids)`` groups that train identically.
+
+    Each sample is projected through the same format-specific field rendering
+    the exporters use, so SFT ignores scoring-only fields, DPO ignores unused
+    candidates and trace data, and GRPO keeps its prompt, rubric, rendered text,
+    and reward semantics. Groups keep first-occurrence order and contain at
+    least two sample IDs.
+    """
+
+    sample_ids_by_content: dict[str, list[str]] = {}
+    for sample in samples:
+        digest = _training_content_sha256(
+            sample, format_name=format_name, include_think=include_think
+        )
+        sample_ids_by_content.setdefault(digest, []).append(sample.sample_id)
+    return [
+        (digest, sample_ids)
+        for digest, sample_ids in sample_ids_by_content.items()
+        if len(sample_ids) > 1
+    ]
+
+
+def duplicate_training_content_message(
+    duplicates: list[tuple[str, list[str]]],
+) -> str:
+    reported_groups = []
+    for digest, sample_ids in duplicates[:MAX_DUPLICATE_CONTENT_GROUPS]:
+        reported_ids = ', '.join(
+            repr(sample_id) for sample_id in sample_ids[:MAX_DUPLICATE_CONTENT_IDS_PER_GROUP]
+        )
+        if len(sample_ids) > MAX_DUPLICATE_CONTENT_IDS_PER_GROUP:
+            reported_ids += (
+                f' and {len(sample_ids) - MAX_DUPLICATE_CONTENT_IDS_PER_GROUP} more samples'
+            )
+        reported_groups.append(f'sha256 {digest}: {reported_ids}')
+    reported = '; '.join(reported_groups)
+    if len(duplicates) > MAX_DUPLICATE_CONTENT_GROUPS:
+        reported += f'; and {len(duplicates) - MAX_DUPLICATE_CONTENT_GROUPS} more groups'
+    return (
+        'duplicate training content across exported samples: '
+        f'{reported}. Reject or revise all but one sample in each group.'
+    )
+
+
 def _checked_samples(
     samples: Iterable[DatasetSample],
     *,
@@ -1332,6 +1410,119 @@ def _render_candidate(completion: CandidateCompletion, include_think: bool) -> s
     return completion.answer
 
 
+DEFAULT_SFT_INSTRUCTION = '请依据给定证据和场景信息生成规范回答。'
+
+
+def _alpaca_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str]:
+    """Render the Alpaca SFT fields that trainers actually consume."""
+
+    return {
+        'instruction': (
+            sample.instruction if sample.instruction.strip() else DEFAULT_SFT_INSTRUCTION
+        ),
+        'input': _join_input(sample),
+        'output': _render_output(sample, include_think),
+    }
+
+
+def _sharegpt_training_fields(
+    sample: DatasetSample, include_think: bool
+) -> dict[str, list[dict[str, str]]]:
+    """Render the ShareGPT conversation that trainers actually consume."""
+
+    conversations: list[dict[str, str]] = []
+    if sample.instruction.strip():
+        conversations.append({'from': 'system', 'value': sample.instruction})
+    conversations.append({'from': 'human', 'value': _join_input(sample)})
+    conversations.append({'from': 'gpt', 'value': _render_output(sample, include_think)})
+    return {'conversations': conversations}
+
+
+def _render_dpo_fields(
+    sample: DatasetSample,
+    chosen: CandidateCompletion,
+    rejected: CandidateCompletion,
+    include_think: bool,
+) -> dict[str, str | None]:
+    return {
+        'prompt': _join_input(sample),
+        'chosen': _render_candidate(chosen, include_think),
+        'rejected': _render_candidate(rejected, include_think),
+        'system': sample.instruction or None,
+    }
+
+
+def _dpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str | None]:
+    """Render the preference fields that DPO trainers actually consume.
+
+    The exported metadata carries rubric, reward, and identity details, but DPO
+    training only reads the prompt, optional system turn, and the rendered
+    chosen/rejected continuations.
+    """
+
+    chosen, rejected, _ = _resolve_dpo_preference(sample)
+    return _render_dpo_fields(sample, chosen, rejected, include_think)
+
+
+def _grpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, Any]:
+    """Render the fields that GRPO training and reward computation consume.
+
+    GRPO reads the prompt, the rubric used to normalize rewards, and each
+    candidate's rendered text with its reward total and dimension scores.
+    Completion identifiers, reward rationale, the reward model version, row
+    identity, provenance, evidence, and review state are trace or bookkeeping
+    details and are intentionally excluded.
+    """
+
+    return {
+        'prompt': _join_input(sample),
+        'rubric': sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+        'completions': [
+            {
+                'text': _render_candidate(completion, include_think),
+                'reward': {
+                    'total': completion.reward.total,
+                    'dimensions': dict(completion.reward.dimensions),
+                },
+            }
+            for completion in sample.completions
+        ],
+    }
+
+
+TRAINING_CONTENT_FORMATS = frozenset(
+    {
+        'alpaca',
+        'sharegpt',
+        'grpo',
+        'dpo',
+        'llamafactory_sft',
+        'llamafactory_dpo',
+    }
+)
+
+
+def training_content_projection(
+    sample: DatasetSample, *, format_name: str, include_think: bool
+) -> Any:
+    """Return exactly the model-visible fields one export format trains on.
+
+    The projection mirrors the exporters' field rendering so the duplicate gate
+    compares what a trainer consumes rather than raw format-neutral sample
+    fields. It never builds or decodes an export artifact.
+    """
+
+    if format_name not in TRAINING_CONTENT_FORMATS:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    if format_name in {'alpaca', 'llamafactory_sft'}:
+        return _alpaca_training_fields(sample, include_think)
+    if format_name == 'sharegpt':
+        return _sharegpt_training_fields(sample, include_think)
+    if format_name in {'dpo', 'llamafactory_dpo'}:
+        return _dpo_training_fields(sample, include_think)
+    return _grpo_training_fields(sample, include_think)
+
+
 class SftAlpacaExporter:
     schema_version = 'alpaca.single-turn.v3'
 
@@ -1346,13 +1537,7 @@ class SftAlpacaExporter:
         records = _checked_samples(samples, require_approved=require_approved)
         return [
             {
-                'instruction': (
-                    sample.instruction
-                    if sample.instruction.strip()
-                    else '请依据给定证据和场景信息生成规范回答。'
-                ),
-                'input': _join_input(sample),
-                'output': _render_output(sample, include_think),
+                **_alpaca_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
             for sample in records
@@ -1380,13 +1565,7 @@ class SftShareGptExporter:
         records = _checked_samples(samples, require_approved=require_approved)
         return [
             {
-                'conversations': [
-                    {'from': 'system', 'value': sample.instruction}
-                    for sample in [sample]
-                    if sample.instruction.strip()
-                ]
-                + [{'from': 'human', 'value': _join_input(sample)}]
-                + [{'from': 'gpt', 'value': _render_output(sample, include_think)}],
+                **_sharegpt_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
             for sample in records
@@ -1622,10 +1801,7 @@ class DpoExporter:
             ]
             result.append(
                 {
-                    'prompt': _join_input(sample),
-                    'chosen': _render_candidate(chosen, include_think),
-                    'rejected': _render_candidate(rejected, include_think),
-                    'system': sample.instruction or None,
+                    **_render_dpo_fields(sample, chosen, rejected, include_think),
                     'metadata': metadata,
                 }
             )

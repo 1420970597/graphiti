@@ -38,7 +38,7 @@ from graph_service.business.exports import (
     DatasetExportRepository,
     new_export_manifest,
 )
-from graph_service.business.generation import DatasetSampleRepository
+from graph_service.business.generation import DatasetSampleRepository, GenerationService
 from graph_service.business.generation_router import (
     get_dataset_sample_repository,
 )
@@ -1103,3 +1103,72 @@ async def test_sample_evidence_sql_guards_non_object_json_without_failing_candid
     for sample_id in requested_ids[1:]:
         assert sample_id not in preview.text
     assert all('NON_OBJECT_EVIDENCE_MARKER' not in payload for payload in hydrated)
+
+
+@pytest.mark.asyncio
+async def test_existing_scope_questions_prefilters_direct_documents_without_hydration(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    visible = _save_document(synthetic_api.documents, document_id='scope-visible-document')
+    hidden = _save_document(
+        synthetic_api.documents,
+        document_id='scope-hidden-document',
+        corpus_id=CORPUS_B,
+        group_id=GRAPH_A,
+    )
+    visible_sample = _sample(
+        sample_id='scope-visible-sample',
+        documents=[visible],
+        graph_scope=GRAPH_A,
+        question='可见问题？',
+    )
+    hidden_sample = _sample(
+        sample_id='scope-hidden-sample',
+        documents=[hidden],
+        graph_scope=GRAPH_A,
+        question='隐藏问题？',
+    )
+    scenario_sample = visible_sample.model_copy(
+        update={
+            'sample_id': 'scope-scenario-sample',
+            'question': '场景字段问题？',
+            'evidence': [
+                EvidenceRef(
+                    kind='scenario_field',
+                    source_id='snapshot:fields',
+                    field_path='forces',
+                    excerpt='training-unit',
+                )
+            ],
+        }
+    )
+    sample_repository = DatasetSampleRepository(synthetic_api.repository)
+    sample_repository.create_many([visible_sample, hidden_sample, scenario_sample])
+
+    async def llm_call(prompt: str) -> str:
+        raise AssertionError('question history lookup must not call the model')
+
+    service = GenerationService(
+        business_repository=synthetic_api.repository,
+        sample_repository=sample_repository,
+        graphiti=SimpleNamespace(),
+        document_store=synthetic_api.documents,
+        allowed_corpus_ids={CORPUS_A},
+        llm_call=llm_call,
+        model_id='synthetic-model',
+    )
+    hydrated: list[str] = []
+    original_validate = DatasetSample.model_validate_json
+
+    def tracking_validate(cls, payload, *args, **kwargs):
+        hydrated.append(json.loads(payload)['sample_id'])
+        return original_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_validate), raising=True
+    )
+
+    questions = service._existing_scope_questions(GRAPH_A)
+
+    assert questions == ['场景字段问题？', '可见问题？']
+    assert 'scope-hidden-sample' not in hydrated
