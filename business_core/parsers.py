@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable, Sequence
 from io import BytesIO
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 
 from business_core.documents import PageContent, PdfLayoutItem
+
+# PyMuPDF does not support concurrent use from multiple threads in one process.
+# Serialize every native document operation, including rendering, through this lock.
+_PYMUPDF_LOCK = threading.RLock()
 
 
 class _PdfTextPage(Protocol):
@@ -144,80 +150,135 @@ class PyMuPdfPageParser:
     def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
         if not pdf_bytes.startswith(b'%PDF-'):
             raise ValueError('input does not have a PDF header')
-        try:
-            document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
-        except Exception as error:
-            return self._parse_with_pypdf(pdf_bytes, document_id=document_id, cause=error)
-        try:
-            if not len(document):
-                return self._parse_with_pypdf(
-                    pdf_bytes,
-                    document_id=document_id,
-                    cause=RuntimeError('PyMuPDF opened the PDF but reported zero pages'),
-                )
-            pages: list[PageContent] = []
-            for page_index in range(len(document)):
-                page = document[page_index]
-                extracted_text = _extract_page_text(page)
-                has_embedded_images = _has_visual_content(page)
-                page_png = (
-                    self._render_page(page)
-                    if self._needs_render(extracted_text, has_embedded_images)
-                    else b''
-                )
-                page_content = self._enricher.enrich(
-                    document_id=document_id,
-                    page_number=page_index + 1,
-                    extracted_text=extracted_text,
-                    page_png=page_png,
-                    has_embedded_images=has_embedded_images,
-                )
-                text_blocks, layout_items = _extract_pdf_layout(page, extracted_text)
-                pages.append(
-                    page_content.model_copy(
-                        update={
-                            'text_blocks': text_blocks,
-                            'layout_items': layout_items,
-                        }
-                    )
-                )
-            return pages
-        finally:
-            document.close()
+        failure: Exception | None = None
+        with _PYMUPDF_LOCK:
+            try:
+                document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            except Exception as error:
+                failure = error
+            else:
+                try:
+                    if len(document):
+                        return self._extract_document_pages(document, document_id=document_id)
+                    failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
+                finally:
+                    document.close()
+        assert failure is not None
+        return self._parse_with_pypdf(pdf_bytes, document_id=document_id, cause=failure)
+
+    def parse_file(self, pdf_path: str | Path, *, document_id: str) -> list[PageContent]:
+        """Parse a PDF from disk without materializing the whole file as Python bytes."""
+        path = Path(pdf_path)
+        self._validate_pdf_file_header(path)
+        failure: Exception | None = None
+        with _PYMUPDF_LOCK:
+            try:
+                document = self._fitz.open(str(path), filetype='pdf')
+            except Exception as error:
+                failure = error
+            else:
+                try:
+                    if len(document):
+                        return self._extract_document_pages(document, document_id=document_id)
+                    failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
+                finally:
+                    document.close()
+        assert failure is not None
+        return self._parse_file_with_pypdf(path, document_id=document_id, cause=failure)
 
     def declared_page_count(self, pdf_bytes: bytes) -> int:
         """Read the PDF container's page count independently of extracted pages."""
         if not pdf_bytes.startswith(b'%PDF-'):
             raise ValueError('input does not have a PDF header')
-        try:
-            document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
-        except Exception as cause:
-            return self._page_count_with_pypdf(pdf_bytes, cause=cause)
-        try:
-            if len(document):
-                return len(document)
-        finally:
-            document.close()
-        return self._page_count_with_pypdf(
-            pdf_bytes, cause=RuntimeError('PyMuPDF opened the PDF but reported zero pages')
-        )
+        failure: Exception | None = None
+        with _PYMUPDF_LOCK:
+            try:
+                document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            except Exception as error:
+                failure = error
+            else:
+                try:
+                    if len(document):
+                        return len(document)
+                    failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
+                finally:
+                    document.close()
+        assert failure is not None
+        return self._page_count_with_pypdf(pdf_bytes, cause=failure)
+
+    def declared_page_count_file(self, pdf_path: str | Path) -> int:
+        """Read the PDF container's page count from disk without whole-file bytes."""
+        path = Path(pdf_path)
+        self._validate_pdf_file_header(path)
+        failure: Exception | None = None
+        with _PYMUPDF_LOCK:
+            try:
+                document = self._fitz.open(str(path), filetype='pdf')
+            except Exception as error:
+                failure = error
+            else:
+                try:
+                    if len(document):
+                        return len(document)
+                    failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
+                finally:
+                    document.close()
+        assert failure is not None
+        return self._page_count_with_pypdf_file(path, cause=failure)
+
+    @staticmethod
+    def _validate_pdf_file_header(pdf_path: Path) -> None:
+        with pdf_path.open('rb') as stream:
+            header = stream.read(len(b'%PDF-'))
+        if not header.startswith(b'%PDF-'):
+            raise ValueError('input does not have a PDF header')
+
+    def _extract_document_pages(self, document: Any, *, document_id: str) -> list[PageContent]:
+        pages: list[PageContent] = []
+        for page_index in range(len(document)):
+            page = document[page_index]
+            extracted_text = _extract_page_text(page)
+            has_embedded_images = _has_visual_content(page)
+            page_png = (
+                self._render_page(page)
+                if self._needs_render(extracted_text, has_embedded_images)
+                else b''
+            )
+            page_content = self._enricher.enrich(
+                document_id=document_id,
+                page_number=page_index + 1,
+                extracted_text=extracted_text,
+                page_png=page_png,
+                has_embedded_images=has_embedded_images,
+            )
+            text_blocks, layout_items = _extract_pdf_layout(page, extracted_text)
+            pages.append(
+                page_content.model_copy(
+                    update={
+                        'text_blocks': text_blocks,
+                        'layout_items': layout_items,
+                    }
+                )
+            )
+        return pages
 
     def render_page(self, pdf_bytes: bytes, page_number: int) -> tuple[str, bytes, bool]:
         """Return selectable text, rendered page image, and visual-content presence."""
         if not pdf_bytes.startswith(b'%PDF-'):
             raise ValueError('input does not have a PDF header')
-        document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
-        try:
-            if page_number < 1 or page_number > len(document):
-                raise IndexError(f'page number out of range: {page_number}')
-            page = document.load_page(page_number - 1)
-            return (
-                _extract_page_text(page),
-                self._render_page(page),
-                _has_visual_content(page),
-            )
-        finally:
-            document.close()
+        with _PYMUPDF_LOCK:
+            document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            try:
+                if page_number < 1 or page_number > len(document):
+                    raise IndexError(f'page number out of range: {page_number}')
+                page = document.load_page(page_number - 1)
+                return (
+                    _extract_page_text(page),
+                    self._render_page(page),
+                    _has_visual_content(page),
+                )
+            finally:
+                document.close()
 
     def _needs_render(self, extracted_text: str, has_embedded_images: bool) -> bool:
         if isinstance(self._enricher, DefaultPageEnricher):
@@ -228,35 +289,60 @@ class PyMuPdfPageParser:
         matrix = self._fitz.Matrix(self._render_scale, self._render_scale)
         return page.get_pixmap(matrix=matrix, alpha=False).tobytes('png')  # type: ignore[union-attr]
 
+    def _parse_pypdf_reader(self, reader: Any, *, document_id: str) -> list[PageContent]:
+        pages: list[PageContent] = []
+        for page_number, page in enumerate(reader.pages, start=1):
+            try:
+                text = page.extract_text() or ''
+            except Exception:
+                text = ''
+            pages.append(
+                self._enricher.enrich(
+                    document_id=document_id,
+                    page_number=page_number,
+                    extracted_text=text,
+                    page_png=b'',
+                    has_embedded_images=not bool(text.strip()),
+                ).model_copy(
+                    update={
+                        'text_blocks': tuple(
+                            value.strip()
+                            for value in re.split(r'\n\s*\n', text or '')
+                            if value.strip()
+                        )
+                    }
+                )
+            )
+        return pages
+
     def _parse_with_pypdf(
         self, pdf_bytes: bytes, *, document_id: str, cause: Exception
     ) -> list[PageContent]:
         try:
             from pypdf import PdfReader
 
-            reader = PdfReader(stream=BytesIO(pdf_bytes), strict=False)
-            pages: list[PageContent] = []
-            for page_number, page in enumerate(reader.pages, start=1):
-                try:
-                    text = page.extract_text() or ''
-                except Exception:
-                    text = ''
-                pages.append(
-                    self._enricher.enrich(
-                        document_id=document_id,
-                        page_number=page_number,
-                        extracted_text=text,
-                        page_png=b'',
-                        has_embedded_images=not bool(text.strip()),
-                    ).model_copy(
-                        update={
-                            'text_blocks': tuple(
-                                value.strip()
-                                for value in re.split(r'\n\s*\n', text or '')
-                                if value.strip()
-                            )
-                        }
-                    )
+            pages = self._parse_pypdf_reader(
+                PdfReader(stream=BytesIO(pdf_bytes), strict=False),
+                document_id=document_id,
+            )
+            if pages:
+                return pages
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f'PDF parsing failed in PyMuPDF and pypdf fallback: {fallback_error}'
+            ) from cause
+        raise RuntimeError('PDF parser returned zero pages in both PyMuPDF and pypdf') from cause
+
+    def _parse_file_with_pypdf(
+        self, pdf_path: Path, *, document_id: str, cause: Exception
+    ) -> list[PageContent]:
+        try:
+            from pypdf import PdfReader
+
+            with pdf_path.open('rb') as stream:
+                pages = self._parse_pypdf_reader(
+                    PdfReader(stream, strict=False),
+                    document_id=document_id,
                 )
             if pages:
                 return pages
@@ -272,6 +358,21 @@ class PyMuPdfPageParser:
             from pypdf import PdfReader
 
             count = len(PdfReader(stream=BytesIO(pdf_bytes), strict=False).pages)
+            if count:
+                return count
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f'PDF page count failed in PyMuPDF and pypdf fallback: {fallback_error}'
+            ) from cause
+        raise RuntimeError('PDF page count is zero in PyMuPDF and pypdf') from cause
+
+    @staticmethod
+    def _page_count_with_pypdf_file(pdf_path: Path, *, cause: Exception) -> int:
+        try:
+            from pypdf import PdfReader
+
+            with pdf_path.open('rb') as stream:
+                count = len(PdfReader(stream, strict=False).pages)
             if count:
                 return count
         except Exception as fallback_error:

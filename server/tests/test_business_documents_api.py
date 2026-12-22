@@ -1,10 +1,13 @@
 import asyncio
 import json
+import warnings
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from typing import cast
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pymupdf as fitz
 import pytest
@@ -156,6 +159,29 @@ async def test_document_format_list_requires_an_authenticated_principal(client):
     response = await client.get('/api/v1/documents/formats')
 
     assert response.status_code == 401
+
+
+def _synthetic_docx_xml() -> bytes:
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Synthetic paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+
+
+def _docx_package(entries: list[tuple[str, bytes]]) -> bytes:
+    buffer = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _synthetic_docx() -> bytes:
+    return _docx_package([('word/document.xml', _synthetic_docx_xml())])
 
 
 def _text_pdf() -> bytes:
@@ -921,6 +947,56 @@ async def test_html_upload_preserves_section_and_table_locators(client):
     assert blocks[1]['section_path'] == ['Fleet']
     assert blocks[2]['locator']['table_index'] == 0
     assert blocks[2]['locator']['row_index'] == 0
+
+
+@pytest.mark.asyncio
+async def test_docx_upload_validates_package_and_maps_parse_errors_to_422(client, monkeypatch):
+    async def upload(content: bytes):
+        return await client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={
+                'file': (
+                    'source.docx',
+                    content,
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                )
+            },
+        )
+
+    valid = await upload(_synthetic_docx())
+    assert valid.status_code == 201, valid.text
+    assert valid.json()['source_format'] == 'docx'
+    assert valid.json()['source_block_count'] == 1
+
+    corrupt = await upload(b'PKnot-a-valid-zip-package')
+    assert corrupt.status_code == 422
+    assert corrupt.json()['detail'] == 'DOCX package is invalid'
+
+    duplicate = await upload(
+        _docx_package(
+            [
+                ('word/document.xml', _synthetic_docx_xml()),
+                ('word/document.xml', _synthetic_docx_xml()),
+            ]
+        )
+    )
+    assert duplicate.status_code == 422
+    assert 'duplicate member names' in duplicate.json()['detail']
+
+    def fail_read(self, name):
+        raise RuntimeError(
+            "File 'word/document.xml' is encrypted, password required for extraction"
+        )
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    encrypted = await upload(_synthetic_docx())
+    assert encrypted.status_code == 422
+    assert 'encrypted' in encrypted.json()['detail']
+
+    listed = await client.get('/api/v1/documents', params={'corpus_id': 'public-books'})
+    assert listed.status_code == 200
+    assert [item['document_id'] for item in listed.json()] == [valid.json()['document_id']]
 
 
 @pytest.mark.asyncio
