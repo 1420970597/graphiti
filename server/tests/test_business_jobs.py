@@ -332,6 +332,149 @@ def test_final_expired_lease_becomes_reconcilable_failure(tmp_path):
     assert queue.list_unreconciled_terminal_jobs() == []
 
 
+def _insert_stored_terminal_job(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str,
+    payload: str,
+    updated_at: str = '2000-01-01T00:00:00.000000+00:00',
+    created_at: str | None = None,
+    progress: int = 0,
+) -> None:
+    timestamp = created_at or updated_at
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+        'created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            job_id,
+            'document_ingest',
+            payload,
+            'malformed-hash',
+            'failed',
+            0,
+            1,
+            progress,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            timestamp,
+            timestamp,
+            updated_at,
+        ),
+    )
+    queue._connection.commit()
+
+
+def test_list_unreconciled_terminal_jobs_isolates_malformed_rows_across_limits(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    secret = 'malformed-secret-value'
+    stop = datetime(2100, 1, 1, tzinfo=UTC)
+    try:
+        _insert_stored_terminal_job(
+            queue,
+            job_id='11111111-1111-1111-1111-111111111111',
+            payload=f'{{"secret":"{secret}"',
+        )
+        _insert_stored_terminal_job(
+            queue,
+            job_id='22222222-2222-2222-2222-222222222222',
+            payload=f'["{secret}"]',
+        )
+        _insert_stored_terminal_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload=f'{{"secret":"{secret}"}}',
+        )
+        _insert_stored_terminal_job(
+            queue,
+            job_id='44444444-4444-4444-4444-444444444444',
+            payload=f'{{"secret":"{secret}"}}',
+            created_at=f'not-a-timestamp-{secret}',
+        )
+        _insert_stored_terminal_job(
+            queue,
+            job_id='55555555-5555-5555-5555-555555555555',
+            payload=f'{{"secret":"{secret}"}}',
+            progress=150,
+        )
+        for index in range(105):
+            _insert_stored_terminal_job(
+                queue,
+                job_id=f'00000000-0000-0000-0000-{index:012d}',
+                payload=f'{{"secret":"{secret}"',
+            )
+
+        failed = queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-failed'},
+            max_attempts=1,
+            now=stop,
+        )
+        failed_claim = _claim(queue, 'failed-worker', now=stop)
+        queue.fail(
+            failed.job_id,
+            _token(failed_claim),
+            'ingestion failed',
+            retryable=False,
+            now=stop + timedelta(seconds=1),
+        )
+        cancelled = queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-cancelled'},
+            now=stop + timedelta(seconds=2),
+        )
+        queue.request_cancel(cancelled.job_id, now=stop + timedelta(seconds=3))
+
+        first_page = queue.list_unreconciled_terminal_jobs(limit=1)
+        assert [job.job_id for job in first_page] == [failed.job_id]
+        both = queue.list_unreconciled_terminal_jobs(limit=2)
+        assert [job.job_id for job in both] == [failed.job_id, cancelled.job_id]
+        assert queue.list_unreconciled_terminal_jobs(limit=3) == both
+
+        malformed_rows = queue._connection.execute(
+            'SELECT domain_reconciled, updated_at FROM business_jobs '
+            "WHERE job_id LIKE '%secret%' OR job_id LIKE '00000000-%' "
+            'OR job_id IN (?, ?, ?, ?) ORDER BY job_id',
+            (
+                '11111111-1111-1111-1111-111111111111',
+                '22222222-2222-2222-2222-222222222222',
+                '44444444-4444-4444-4444-444444444444',
+                '55555555-5555-5555-5555-555555555555',
+            ),
+        ).fetchall()
+        assert len(malformed_rows) == 110
+        assert all(row['domain_reconciled'] == 0 for row in malformed_rows)
+        assert all(
+            row['updated_at'] == '2000-01-01T00:00:00.000000+00:00' for row in malformed_rows
+        )
+        assert secret not in caplog.text
+        assert 'skipping malformed unreconciled terminal job row' in caplog.text
+    finally:
+        queue.close()
+
+
+def test_list_unreconciled_terminal_jobs_preserves_sqlite_failure_paths(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        queue._connection.execute('DROP TABLE business_jobs')
+        with pytest.raises(sqlite3.OperationalError, match='no such table: business_jobs'):
+            queue.list_unreconciled_terminal_jobs()
+    finally:
+        queue.close()
+
+
 def test_idempotency_key_reuses_same_request_and_rejects_different_payload(tmp_path):
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     first = queue.enqueue(

@@ -122,7 +122,13 @@ queue and worker.
   reconciliations of failed documents, changed source snapshots, and out-of-scope documents are preserved. If a
   `document_ingest` job ends `failed` (including final-attempt lease expiry), worker reconciliation releases only the
   matching `processing` document still owned by that job, marks it `failed`, preserves stored pages, source blocks, and
-  chunks, allows a new ingestion submission, and does not auto-retry.
+  chunks, allows a new ingestion submission, and does not auto-retry. Malformed stored terminal rows (for example,
+  invalid payload JSON, job identifiers, timestamps, or model fields) are isolated per row during reconciliation: the
+  worker logs only a sanitized row reference and error class (never payloads or credentials), leaves
+  `domain_reconciled=0` for operator repair instead of marking the row reconciled, and continues scanning past batch
+  limits so healthy terminal jobs still progress. This isolation does not repair stored rows; malformed queued or
+  running rows and malformed jobs read through the API still follow the normal strict claim, dispatch, and validation
+  paths.
 
 ## Roles and API
 

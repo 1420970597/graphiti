@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
 
@@ -850,20 +852,66 @@ class SQLiteJobQueue:
         return [self._event_from_row(row) for row in reversed(rows)]
 
     def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
+        """Return decodable unreconciled terminal jobs, skipping malformed rows.
+
+        Malformed stored rows stay unreconciled for operator repair. Paginating raw rows past
+        the requested limit prevents persistent malformed rows from starving healthy jobs.
+        """
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
+        terminal_statuses = (
+            JobStatus.SUCCEEDED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+        )
+        page_size = max(limit, 100)
+        jobs: list[Job] = []
         with self._lock:
-            rows = self._connection.execute(
-                'SELECT * FROM business_jobs WHERE domain_reconciled = 0 '
-                'AND status IN (?, ?, ?) ORDER BY updated_at, job_id LIMIT ?',
-                (
-                    JobStatus.SUCCEEDED.value,
-                    JobStatus.FAILED.value,
-                    JobStatus.CANCELLED.value,
-                    limit,
-                ),
-            ).fetchall()
-        return [self._job_from_row(row) for row in rows]
+            cursor_updated_at: str | None = None
+            cursor_job_id: str | None = None
+            while len(jobs) < limit:
+                if cursor_updated_at is None:
+                    rows = self._connection.execute(
+                        'SELECT rowid AS reconciliation_rowid, * FROM business_jobs '
+                        'WHERE domain_reconciled = 0 AND status IN (?, ?, ?) '
+                        'ORDER BY updated_at, job_id LIMIT ?',
+                        (*terminal_statuses, page_size),
+                    ).fetchall()
+                else:
+                    rows = self._connection.execute(
+                        'SELECT rowid AS reconciliation_rowid, * FROM business_jobs '
+                        'WHERE domain_reconciled = 0 AND status IN (?, ?, ?) '
+                        'AND (updated_at > ? OR (updated_at = ? AND job_id > ?)) '
+                        'ORDER BY updated_at, job_id LIMIT ?',
+                        (
+                            *terminal_statuses,
+                            cursor_updated_at,
+                            cursor_updated_at,
+                            cursor_job_id,
+                            page_size,
+                        ),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    try:
+                        job = self._job_from_row(row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        logger.warning(
+                            'skipping malformed unreconciled terminal job row %s '
+                            'during reconciliation (%s)',
+                            row['reconciliation_rowid'],
+                            type(error).__name__,
+                        )
+                        continue
+                    jobs.append(job)
+                    if len(jobs) >= limit:
+                        break
+                if len(rows) < page_size:
+                    break
+                cursor_updated_at = rows[-1]['updated_at']
+                cursor_job_id = rows[-1]['job_id']
+        return jobs
 
     def mark_domain_reconciled(self, job_id: UUID | str) -> Job:
         with self._transaction() as connection:
