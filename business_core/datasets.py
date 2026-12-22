@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
@@ -25,6 +25,10 @@ from business_core.documents import EvidenceRef, SourceLocator
 
 class DatasetValidationError(ValueError):
     """Raised when a sample cannot pass a deterministic export gate."""
+
+
+class DatasetBudgetExceeded(DatasetValidationError):
+    """Raised when rendered export content exceeds an explicit working-set budget."""
 
 
 class _DuplicateJsonKeyError(DatasetValidationError):
@@ -111,6 +115,19 @@ def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
 
 
 _JSON_VALUE_ADAPTER = TypeAdapter(Any)
+
+
+def _json_payload_size(value: Any) -> int:
+    """Return the compact UTF-8 JSON size of a JSON-compatible value."""
+
+    payload = _JSON_VALUE_ADAPTER.dump_python(value, mode='json')
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(',', ':'),
+    )
+    return len(encoded.encode('utf-8'))
 
 
 def _provenance_raw_json_value(value: Any) -> Any:
@@ -988,6 +1005,43 @@ def validate_export_content(format_name: str, content: bytes) -> None:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
 
 
+# Per-sample resource bounds for the dataset export working set.
+#
+# These bounds are enforced at the export boundary by
+# ``validate_export_sample_limits`` (and by the stored payload cap on writes),
+# not by the stored DTOs themselves: samples persisted before the bounds existed
+# remain readable for history and review, while one selected export sample
+# cannot grow without limit even when the caller controls its text, completion,
+# evidence, or provenance payloads. The numbers are chosen from the surrounding
+# contracts:
+#
+# - Text fields: review preference fields and scoring candidate answers are
+#   already capped at 50,000 characters by ``request_limits``; 1 MiB leaves
+#   ample headroom for generated answers while bounding every
+#   ``_require_marker_free`` scan and join.
+# - Completions: teacher scoring accepts at most 20 candidates of 50,000
+#   characters each; 32 completions of 50,000 characters keeps headroom
+#   without allowing an unbounded candidate list.
+# - Evidence: ordinary samples carry a handful of references; 256 references
+#   of at most 64 KiB each bound the list at roughly 16 MiB.
+# - Metadata and provenance: 1 MiB each matches the largest request JSON maps
+#   (256 KiB) with headroom for stored workflow and stage snapshots.
+# - Stored payload: 8 MiB is 128 times the 64 KiB average implied by the
+#   64 MiB artifact cap spread over 1,000 samples, so it only rejects
+#   pathological samples while bounding every hydrated row.
+MAX_SAMPLE_TEXT_CHARS = 1024 * 1024
+MAX_SAMPLE_COMPLETION_COUNT = 32
+MAX_SAMPLE_COMPLETION_TEXT_CHARS = 50_000
+MAX_SAMPLE_EVIDENCE_COUNT = 256
+MAX_SAMPLE_EVIDENCE_REF_BYTES = 64 * 1024
+MAX_SAMPLE_COVERAGE_UNIT_COUNT = 256
+MAX_SAMPLE_COVERAGE_UNIT_CHARS = 500
+MAX_SAMPLE_METADATA_BYTES = 1024 * 1024
+MAX_SAMPLE_PROVENANCE_BYTES = 1024 * 1024
+MAX_SAMPLE_RUBRIC_BYTES = 256 * 1024
+MAX_STORED_SAMPLE_PAYLOAD_BYTES = 8 * 1024 * 1024
+
+
 class DatasetStatus(StrEnum):
     DRAFT = 'draft'
     NEEDS_REVIEW = 'needs_review'
@@ -1256,6 +1310,98 @@ def validate_sample(
         raise DatasetValidationError('; '.join(failures))
 
 
+def validate_export_sample_limits(sample: DatasetSample) -> None:
+    """Enforce the per-sample working-set bounds for one selected export sample.
+
+    The stored DTOs stay lenient so samples persisted before these bounds remain
+    readable for history and review outside an export. The export boundary uses
+    this check so one selected sample cannot make request memory, the rendered
+    artifact, or a retained export unbounded.
+    """
+
+    failures: list[str] = []
+    for field_name in (
+        'question',
+        'think',
+        'answer',
+        'instruction',
+        'scenario_context',
+        'chosen',
+        'rejected',
+    ):
+        value = getattr(sample, field_name)
+        if value is not None and len(value) > MAX_SAMPLE_TEXT_CHARS:
+            failures.append(f'{field_name} exceeds the export text bound')
+    if len(sample.completions) > MAX_SAMPLE_COMPLETION_COUNT:
+        failures.append('completions exceed the export completion count bound')
+    for completion in sample.completions:
+        if len(completion.completion_id) > 200:
+            failures.append('completion_id exceeds the export identifier bound')
+            break
+        completion_text = [completion.answer]
+        if completion.think is not None:
+            completion_text.append(completion.think)
+        if any(len(value) > MAX_SAMPLE_COMPLETION_TEXT_CHARS for value in completion_text):
+            failures.append('completion text exceeds the export text bound')
+            break
+        if len(completion.reward.rationale) > MAX_SAMPLE_COMPLETION_TEXT_CHARS:
+            failures.append('reward rationale exceeds the export text bound')
+            break
+        if len(completion.reward.reward_model_version) > 500:
+            failures.append('reward_model_version exceeds the export identifier bound')
+            break
+    if len(sample.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
+        failures.append('evidence exceeds the export evidence count bound')
+    else:
+        for reference in sample.evidence:
+            if len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES:
+                failures.append('evidence reference exceeds the export byte bound')
+                break
+    if len(sample.coverage_units) > MAX_SAMPLE_COVERAGE_UNIT_COUNT:
+        failures.append('coverage_units exceed the export count bound')
+    elif any(len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS for unit in sample.coverage_units):
+        failures.append('coverage unit exceeds the export text bound')
+    for label, value, limit in (
+        ('metadata', sample.metadata, MAX_SAMPLE_METADATA_BYTES),
+        (
+            'provenance',
+            sample.provenance.model_dump(mode='json'),
+            MAX_SAMPLE_PROVENANCE_BYTES,
+        ),
+        (
+            'rubric',
+            sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+            MAX_SAMPLE_RUBRIC_BYTES,
+        ),
+    ):
+        if value is None:
+            continue
+        try:
+            size = _json_payload_size(value)
+        except (TypeError, ValueError):
+            failures.append(f'{label} must serialize to finite JSON')
+            continue
+        if size > limit:
+            failures.append(f'{label} exceeds the export byte bound')
+    provenance = sample.provenance
+    provenance_strings = [
+        provenance.graph_version,
+        provenance.scenario_snapshot_id,
+        provenance.model_id,
+        provenance.prompt_version,
+        provenance.generator_version,
+        provenance.schema_version,
+    ]
+    for stage in provenance.generation_stages.values():
+        provenance_strings.extend((stage.model_id, stage.prompt_version))
+    if any(len(value) > 500 for value in provenance_strings):
+        failures.append('provenance identifier exceeds the export text bound')
+    if failures:
+        raise DatasetValidationError(
+            'export sample exceeds resource bounds: ' + '; '.join(failures)
+        )
+
+
 def _resolve_dpo_preference(
     sample: DatasetSample,
 ) -> tuple[CandidateCompletion, CandidateCompletion, Rubric]:
@@ -1396,6 +1542,32 @@ def _checked_samples(
             raise DatasetValidationError('sample_id values must be unique within an export')
         seen_sample_ids.add(sample.sample_id)
     return checked
+
+
+def iter_jsonl_export_records(
+    exporter: Any,
+    samples: Iterable[DatasetSample],
+    *,
+    include_think: bool = True,
+    require_approved: bool = True,
+) -> Iterator[str]:
+    """Yield one strict JSONL record text at a time from an established writer.
+
+    ``exporter`` is a JSONL writer class (``SftAlpacaExporter``,
+    ``SftShareGptExporter`` or ``DpoExporter``). Each record is rendered from a
+    single sample through the exporter's own ``to_records`` logic and encoded
+    exactly as ``to_jsonl`` does, so joined output is byte-identical while a
+    caller can enforce a byte budget before the whole artifact exists.
+    """
+
+    for sample in _checked_samples(samples, require_approved=require_approved):
+        records = exporter.to_records(
+            [sample], include_think=include_think, require_approved=require_approved
+        )
+        for record in records:
+            yield _strict_json_dumps(
+                record, context=f'{exporter.__name__} export', ensure_ascii=False
+            )
 
 
 # Canonical think boundary contract for the dataset writers.
@@ -1654,6 +1826,50 @@ class SftShareGptExporter:
         )
 
 
+# Bounds for GRPO Parquet writing.
+#
+# The established writer materializes Python rows, an Arrow table and the
+# compressed buffer, so it is bounded on both sides of the conversion:
+#
+# - Rendered rows are measured as compact UTF-8 JSON while they are produced
+#   and stopped at ``GRPO_MAX_RENDERED_BYTES``. The budget is twice the 64 MiB
+#   artifact cap because Parquet compresses text (measured on the repository's
+#   GRPO fixtures: about 1.9x for ordinary rows and 4x for highly repetitive
+#   text); beyond it the request fails with the same clean error family as an
+#   oversized artifact instead of building an unbounded Python row list.
+# - The Parquet sink refuses to buffer more than the artifact cap, so the
+#   compressed output can never exceed the limit even before the final check.
+#
+# Peak working memory is therefore bounded by the rendered budget, one Arrow
+# table copy of those rows, and the capped output buffer. The single-row-group
+# writer is unchanged, so accepted exports keep their exact bytes.
+GRPO_MAX_RENDERED_BYTES = 128 * 1024 * 1024
+GRPO_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
+class _BoundedByteSink:
+    """File-like byte sink for pyarrow that enforces a byte budget while writing."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._buffer = bytearray()
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        if len(self._buffer) + len(data) > self._limit:
+            raise DatasetBudgetExceeded(
+                f'GRPO Parquet export exceeds the allowed artifact size of {self._limit} bytes'
+            )
+        self._buffer += data
+        return len(data)
+
+    def close(self) -> None:
+        self.closed = True
+
+    def getvalue(self) -> bytes:
+        return bytes(self._buffer)
+
+
 class GrpoExporter:
     schema_version = 'grpo.parquet.v7'
 
@@ -1752,78 +1968,131 @@ class GrpoExporter:
         )
 
     @classmethod
+    def _render_row(cls, sample: DatasetSample, *, include_think: bool) -> dict[str, Any]:
+        if sample.rubric is None:
+            raise DatasetValidationError(f'{sample.sample_id}: rubric is required for GRPO')
+        if not sample.completions:
+            raise DatasetValidationError(
+                f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
+            )
+        normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
+        _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
+        for completion in sample.completions:
+            _validate_completion_reward(
+                sample,
+                completion,
+                normalized_weights=normalized_weights,
+                context=f'{sample.sample_id} completion {completion.completion_id}',
+            )
+        completions = [
+            {
+                'completion_id': completion.completion_id,
+                'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                'reward': completion.reward.model_dump(mode='json'),
+            }
+            for completion in sample.completions
+        ]
+        provenance = _provenance_json_value(
+            sample.provenance.model_dump(mode='python'),
+            context=f'{sample.sample_id}: provenance generation_stages_json',
+        )
+        generation_stages = provenance.pop('generation_stages')
+        provenance['generation_stages_json'] = _strict_json_dumps(
+            generation_stages,
+            context=f'{sample.sample_id}: provenance generation_stages_json',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        row = {
+            'sample_id': sample.sample_id,
+            'prompt': _join_input(sample),
+            'scenario_id': sample.scenario_id,
+            'scenario_version': sample.scenario_version,
+            'rubric': sample.rubric.model_dump(mode='json'),
+            'completions': completions,
+            'evidence_refs': [
+                {
+                    **ref.model_dump(mode='json', exclude={'source_locators'}),
+                    'source_locators': [
+                        locator.model_dump(mode='json') for locator in ref.source_locators
+                    ],
+                }
+                for ref in sample.evidence
+            ],
+            'provenance': provenance,
+            'status': sample.status.value,
+            'review_reason': sample.review_reason,
+        }
+        # generation_stages_json is encoded above, so this scan covers
+        # exactly the strings the Parquet writer receives, including the
+        # nested provenance payload.
+        if not include_think:
+            _reject_exported_think_markers(row, context=sample.sample_id, format_name='GRPO')
+        return row
+
+    @classmethod
+    def iter_rows(
+        cls,
+        samples: Iterable[DatasetSample],
+        *,
+        include_think: bool = True,
+        require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield validated GRPO rows while enforcing a rendered-content budget.
+
+        Each row is measured as compact UTF-8 JSON before it is yielded, so a
+        caller that converts rows into an Arrow table holds at most
+        ``max_rendered_bytes`` of rendered Python data (plus one row).
+        """
+
+        budget = GRPO_MAX_RENDERED_BYTES if max_rendered_bytes is None else max_rendered_bytes
+        if budget < 1:
+            raise ValueError('max_rendered_bytes must be positive')
+        seen_sample_ids: set[str] = set()
+        rendered_bytes = 0
+        exported = False
+        for sample in samples:
+            exported = True
+            validate_sample(sample, require_approved=require_approved)
+            if sample.sample_id in seen_sample_ids:
+                raise DatasetValidationError('sample_id values must be unique within an export')
+            seen_sample_ids.add(sample.sample_id)
+            row = cls._render_row(sample, include_think=include_think)
+            rendered_bytes += len(
+                _strict_json_dumps(
+                    row,
+                    context=f'{sample.sample_id}: GRPO export row',
+                    ensure_ascii=False,
+                ).encode('utf-8')
+            )
+            if rendered_bytes > budget:
+                raise DatasetBudgetExceeded(
+                    'GRPO export rendered content exceeds the allowed working set of '
+                    f'{budget} bytes; narrow the export or choose a smaller format'
+                )
+            yield row
+        if not exported:
+            raise DatasetValidationError('export must contain at least one sample')
+
+    @classmethod
     def to_rows(
         cls,
         samples: Iterable[DatasetSample],
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
     ) -> list[dict[str, Any]]:
-        records = _checked_samples(samples, require_approved=require_approved)
-        rows: list[dict[str, Any]] = []
-        for sample in records:
-            if sample.rubric is None:
-                raise DatasetValidationError(f'{sample.sample_id}: rubric is required for GRPO')
-            if not sample.completions:
-                raise DatasetValidationError(
-                    f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
-                )
-            normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
-            _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
-            for completion in sample.completions:
-                _validate_completion_reward(
-                    sample,
-                    completion,
-                    normalized_weights=normalized_weights,
-                    context=f'{sample.sample_id} completion {completion.completion_id}',
-                )
-            completions = [
-                {
-                    'completion_id': completion.completion_id,
-                    'text': _render_candidate(completion, include_think, context=sample.sample_id),
-                    'reward': completion.reward.model_dump(mode='json'),
-                }
-                for completion in sample.completions
-            ]
-            provenance = _provenance_json_value(
-                sample.provenance.model_dump(mode='python'),
-                context=f'{sample.sample_id}: provenance generation_stages_json',
+        return list(
+            cls.iter_rows(
+                samples,
+                include_think=include_think,
+                require_approved=require_approved,
+                max_rendered_bytes=max_rendered_bytes,
             )
-            generation_stages = provenance.pop('generation_stages')
-            provenance['generation_stages_json'] = _strict_json_dumps(
-                generation_stages,
-                context=f'{sample.sample_id}: provenance generation_stages_json',
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
-            row = {
-                'sample_id': sample.sample_id,
-                'prompt': _join_input(sample),
-                'scenario_id': sample.scenario_id,
-                'scenario_version': sample.scenario_version,
-                'rubric': sample.rubric.model_dump(mode='json'),
-                'completions': completions,
-                'evidence_refs': [
-                    {
-                        **ref.model_dump(mode='json', exclude={'source_locators'}),
-                        'source_locators': [
-                            locator.model_dump(mode='json') for locator in ref.source_locators
-                        ],
-                    }
-                    for ref in sample.evidence
-                ],
-                'provenance': provenance,
-                'status': sample.status.value,
-                'review_reason': sample.review_reason,
-            }
-            # generation_stages_json is encoded above, so this scan covers
-            # exactly the strings the Parquet writer receives, including the
-            # nested provenance payload.
-            if not include_think:
-                _reject_exported_think_markers(row, context=sample.sample_id, format_name='GRPO')
-            rows.append(row)
-        return rows
+        )
 
     @classmethod
     def to_parquet_bytes(
@@ -1832,8 +2101,18 @@ class GrpoExporter:
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
-        """Serialize GRPO rows to Parquet with a stable, typed nested schema."""
+        """Serialize GRPO rows to Parquet with a stable, typed nested schema.
+
+        Rows are measured against ``GRPO_MAX_RENDERED_BYTES`` (or
+        ``max_rendered_bytes``) while they are rendered, and the Parquet sink is
+        capped at ``GRPO_MAX_ARTIFACT_BYTES`` (or ``max_bytes``) while writing,
+        so neither the Python rows nor the compressed buffer is unbounded. The
+        established single-row-group writer is kept, so bytes for an accepted
+        export are unchanged.
+        """
 
         try:
             import pyarrow as pa  # pyright: ignore[reportMissingImports]
@@ -1843,12 +2122,24 @@ class GrpoExporter:
                 'GRPO Parquet export requires the optional pyarrow dependency'
             ) from exc
 
-        rows = cls.to_rows(samples, include_think=include_think, require_approved=require_approved)
+        artifact_limit = GRPO_MAX_ARTIFACT_BYTES if max_bytes is None else max_bytes
+        if artifact_limit < 1:
+            raise ValueError('max_bytes must be positive')
+        rows = cls.to_rows(
+            samples,
+            include_think=include_think,
+            require_approved=require_approved,
+            max_rendered_bytes=max_rendered_bytes,
+        )
         schema = cls.arrow_schema(pa)
         table = pa.Table.from_pylist(rows, schema=schema)
-        sink = pa.BufferOutputStream()
-        parquet.write_table(table, sink)
-        return sink.getvalue().to_pybytes()
+        sink = _BoundedByteSink(artifact_limit)
+        output = pa.PythonFile(sink, mode='w')
+        try:
+            parquet.write_table(table, output)
+        finally:
+            output.close()
+        return sink.getvalue()
 
 
 class DpoExporter:
@@ -1973,6 +2264,39 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
     return result
 
 
+def _llamafactory_data_bytes(
+    records: Iterable[dict[str, Any]], *, dpo: bool, format_name: str
+) -> bytes:
+    """Render the ``data.jsonl`` member incrementally under its established cap.
+
+    Each record is converted to its v2 payload and serialized on its own, so an
+    oversized package fails at the first record beyond ``LLAMAFACTORY_MAX_DATA_BYTES``
+    instead of after joining the whole member in memory.
+    """
+
+    buffer = bytearray()
+    total = 0
+    for record in records:
+        payload = _llamafactory_v2_records([record], dpo=dpo)[0]
+        encoded = _strict_json_dumps(
+            payload,
+            context=f'{format_name} JSONL export',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        total += len(encoded) + (1 if buffer else 0)
+        if total > LLAMAFACTORY_MAX_DATA_BYTES:
+            raise DatasetValidationError(
+                f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} '
+                'exceeds the allowed size'
+            )
+        if buffer:
+            buffer += b'\n'
+        buffer += encoded
+    return bytes(buffer)
+
+
 def _llamafactory_zip_bytes(
     data: bytes, dataset_info: dict[str, Any], *, format_name: str = 'LLaMA-Factory'
 ) -> bytes:
@@ -2031,11 +2355,14 @@ class LlamaFactorySftExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = SftAlpacaExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            SftAlpacaExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=False)),
+            _llamafactory_data_bytes(records, dpo=False, format_name='LLaMA-Factory SFT'),
             cls.dataset_info(),
             format_name='LLaMA-Factory SFT',
         )
@@ -2059,11 +2386,14 @@ class LlamaFactoryDpoExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = DpoExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            DpoExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=True)),
+            _llamafactory_data_bytes(records, dpo=True, format_name='LLaMA-Factory DPO'),
             cls.dataset_info(),
             format_name='LLaMA-Factory DPO',
         )

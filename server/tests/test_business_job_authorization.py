@@ -114,15 +114,15 @@ def create_actor(
 def install_dispatch_doubles(worker: BusinessJobWorker) -> list[tuple[str, Any]]:
     calls: list[tuple[str, Any]] = []
 
-    async def fake_generate(job, _cancelled, authorization):
+    async def fake_generate(job, _cancelled, authorization, _watch):
         calls.append(('dataset_generation', authorization))
         return {'synthetic': True}
 
-    async def fake_ingest(job, _cancelled):
+    async def fake_ingest(job, _cancelled, _watch):
         calls.append(('document_ingest', None))
         return {'synthetic': True}
 
-    async def fake_enrich(job, _cancelled):
+    async def fake_enrich(job, _cancelled, _watch):
         calls.append(('page_enrichment', None))
         return {'synthetic': True}
 
@@ -260,7 +260,7 @@ async def test_retry_rechecks_authorization_before_redispatch(
     worker, queue, repository = make_worker(tmp_path, user_store=identity_store)
     attempts: list[int] = []
 
-    async def fail_once(job, _cancelled, _authorization):
+    async def fail_once(job, _cancelled, _authorization, _watch):
         attempts.append(job.attempt)
         if len(attempts) == 1:
             raise RuntimeError('synthetic retryable provider failure')

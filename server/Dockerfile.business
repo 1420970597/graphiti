@@ -43,4 +43,8 @@ USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-m", "graph_service.business.health_probe"]
-CMD ["python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000"]
+# The business API resolves the client address itself from the single
+# X-Real-IP set by the fronting web proxy. Uvicorn's server-level proxy header
+# parsing would trust X-Forwarded-For/Proto from peers in its allow list, so it
+# is explicitly disabled here; 0.0.0.0 remains the container listen address.
+CMD ["python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

@@ -18,6 +18,23 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
+
+@pytest.fixture(autouse=True)
+def _isolate_fixed_window_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep these tests on the fixed-window limits.
+
+    The progressive account-plus-source cooldown has dedicated coverage in
+    test_business_login_throttle.py; here every attempt must keep reaching the
+    15-minute window limits and their audit outcomes.
+    """
+
+    monkeypatch.setattr(
+        BusinessUserStore,
+        '_LOGIN_COOLDOWN_START_FAILURES',
+        BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT + 1,
+    )
+
+
 ADMIN_USERNAME = 'synthetic-login-admin'
 ADMIN_PASSWORD = 'synthetic-login-admin-password'
 INVALID_SUBMITTED_USERNAME = 'SUBMITTED-UNKNOWN-ACCOUNT-7f3c'
@@ -190,7 +207,7 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         corpus_ids=set(),
         graph_scopes=set(),
     )
-    for _ in range(users._LOGIN_USER_IP_LIMIT):
+    for _ in range(users._LOGIN_ACCOUNT_SOURCE_LIMIT):
         failed = await client.post(
             '/api/v1/auth/login',
             json={'username': throttle_username, 'password': INVALID_PASSWORD},
@@ -198,7 +215,7 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         assert failed.status_code == 401
         assert failed.json() == invalid_body
         assert failed.headers['www-authenticate'] == 'Bearer'
-    assert len(_login_events(repository)) == 2 + users._LOGIN_USER_IP_LIMIT
+    assert len(_login_events(repository)) == 2 + users._LOGIN_ACCOUNT_SOURCE_LIMIT
 
     before_rate_limit = len(_login_events(repository))
     rate_limited = await client.post(
@@ -206,16 +223,16 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         headers={'X-Real-IP': HEADER_MARKER, 'User-Agent': USER_AGENT_MARKER},
         json={'username': throttle_username, 'password': throttle_password},
     )
-    assert rate_limited.status_code == invalid.status_code
-    assert rate_limited.json() == invalid_body
-    assert rate_limited.headers['www-authenticate'] == 'Bearer'
+    assert rate_limited.status_code == 429
+    assert rate_limited.json() == {'detail': 'too many login attempts'}
+    assert 1 <= int(rate_limited.headers['retry-after']) <= users._LOGIN_RETRY_AFTER_MAX
     events = _login_events(repository)
     assert len(events) == before_rate_limit + 1
     _assert_login_event(
         events[-1],
         actor='anonymous',
         outcome='rate_limited',
-        status_code=401,
+        status_code=429,
     )
     serialized = _serialized_audit_rows(repository)
     for sensitive in (
@@ -278,8 +295,8 @@ async def test_login_audit_failure_rolls_back_session_and_returns_fixed_sanitize
         corpus_ids=set(),
         graph_scopes=set(),
     )
-    for index in range(users._LOGIN_ACCOUNT_LIMIT):
-        reservation = users.begin_login_attempt(limited_username, f'192.0.2.{index + 1}')
+    for _ in range(users._LOGIN_ACCOUNT_SOURCE_LIMIT):
+        reservation = users.begin_login_attempt(limited_username, '127.0.0.1')
         assert reservation is not None
         users.finish_login_attempt(reservation, succeeded=False)
 
@@ -329,33 +346,36 @@ async def test_login_audit_failure_rolls_back_session_and_returns_fixed_sanitize
     ).fetchall()
     assert all(row['pending_attempts'] == 0 for row in login_buckets)
 
-    admin_account = users._login_bucket_hash('account', ADMIN_USERNAME)
+    admin_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{ADMIN_USERNAME}')
     admin_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (admin_account,),
+        (admin_pair,),
     ).fetchone()
     assert admin_row['failed_attempts'] == 0
     assert admin_row['pending_attempts'] == 0
 
-    invalid_account = users._login_bucket_hash('account', invalid_username)
+    invalid_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{invalid_username}')
     invalid_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (invalid_account,),
+        (invalid_pair,),
     ).fetchone()
     assert invalid_row['failed_attempts'] == 1
     assert invalid_row['pending_attempts'] == 0
 
-    limited_account = users._login_bucket_hash('account', limited_username)
+    limited_pair = users._login_bucket_hash('address-user', f'127.0.0.1\0{limited_username}')
     limited_row = users._connection.execute(
         'SELECT failed_attempts, pending_attempts FROM business_login_attempts '
         'WHERE bucket_hash = ?',
-        (limited_account,),
+        (limited_pair,),
     ).fetchone()
-    assert limited_row['failed_attempts'] == users._LOGIN_ACCOUNT_LIMIT
+    assert limited_row['failed_attempts'] == users._LOGIN_ACCOUNT_SOURCE_LIMIT
     assert limited_row['pending_attempts'] == 0
-    assert users.begin_login_attempt(limited_username, '203.0.113.5') is None
+    # The throttled pair does not lock the account for another source.
+    reservation = users.begin_login_attempt(limited_username, '203.0.113.5')
+    assert reservation is not None
+    users.finish_login_attempt(reservation, succeeded=True)
 
     monkeypatch.setattr(repository, 'record_audit', original_record_audit)
     recovered = await client.post(
@@ -402,3 +422,69 @@ async def test_authenticated_route_audits_remain_single_events_after_login(
     ]
     assert [row['actor'] for row in rows[1:]] == [ADMIN_USERNAME, ADMIN_USERNAME]
     assert len(_login_events(repository)) == 1
+
+
+@pytest.mark.asyncio
+async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
+    harness: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: AsyncClient = harness.client
+    users: BusinessUserStore = harness.users
+    observed: list[str] = []
+    original_begin = users.begin_login_attempt
+
+    def capture_begin(username: str, remote_address: str):
+        observed.append(remote_address)
+        return original_begin(username, remote_address)
+
+    monkeypatch.setattr(users, 'begin_login_attempt', capture_begin)
+
+    def settings(*, trust: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            business_trust_proxy_headers=trust,
+            business_auth_token_ttl_seconds=43200,
+        )
+
+    forwarded = {
+        'X-Real-IP': '203.0.113.7',
+        'X-Forwarded-For': '198.51.100.9',
+    }
+    monkeypatch.setattr(
+        'graph_service.business.auth_router.get_settings', lambda: settings(trust=False)
+    )
+    untrusted = await client.post(
+        '/api/v1/auth/login',
+        headers=forwarded,
+        json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+    )
+    assert untrusted.status_code == 401
+    assert observed[-1] == '127.0.0.1'
+
+    monkeypatch.setattr(
+        'graph_service.business.auth_router.get_settings', lambda: settings(trust=True)
+    )
+    trusted = await client.post(
+        '/api/v1/auth/login',
+        headers=forwarded,
+        json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+    )
+    assert trusted.status_code == 401
+    assert observed[-1] == forwarded['X-Real-IP']
+
+    # Only one parseable address is accepted; chains, garbage and empty values
+    # fall back to the direct peer, and X-Forwarded-For alone is never used.
+    for headers in (
+        {'X-Real-IP': '203.0.113.7, 198.51.100.9'},
+        {'X-Real-IP': 'not-an-ip'},
+        {'X-Real-IP': 'fe80::1%eth0'},
+        {'X-Real-IP': ''},
+        {'X-Forwarded-For': '198.51.100.9'},
+    ):
+        response = await client.post(
+            '/api/v1/auth/login',
+            headers=headers,
+            json={'username': ADMIN_USERNAME, 'password': INVALID_PASSWORD},
+        )
+        assert response.status_code == 401
+        assert observed[-1] == '127.0.0.1', headers
