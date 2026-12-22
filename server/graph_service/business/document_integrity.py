@@ -125,6 +125,12 @@ def _validate_page_range(
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
 
 
+def _is_heading_source_block(block: DocumentSourceBlock) -> bool:
+    """Resolve heading provenance from the source block, never a chunk locator claim."""
+
+    return block.block_type == 'heading' or block.locator.kind == 'heading'
+
+
 def _validate_block_locator_fragment(
     block: DocumentSourceBlock,
     locator: Any,
@@ -142,7 +148,7 @@ def _validate_block_locator_fragment(
     origin = block_char_start if _is_int(block_char_start) else 0
     if char_start < origin:
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
-    is_heading = locator.kind == 'heading' or block.block_type == 'heading'
+    is_heading = _is_heading_source_block(block)
     text_end = origin + len(block.text)
     if is_heading and _is_int(block.locator.char_end):
         block_end = max(text_end, block.locator.char_end)
@@ -161,6 +167,45 @@ def _validate_block_locator_fragment(
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
 
 
+def _resolve_block_locator_range(
+    locator: Any,
+    source_blocks_by_sequence: dict[int, DocumentSourceBlock],
+) -> tuple[DocumentSourceBlock, ...]:
+    block_start = locator.block_start
+    block_end = locator.block_end
+    if block_start is None and block_end is None:
+        return ()
+    if not _is_int(block_start) or not _is_int(block_end) or block_start > block_end:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if any(
+        sequence not in source_blocks_by_sequence for sequence in range(block_start, block_end + 1)
+    ):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    return tuple(
+        source_blocks_by_sequence[sequence] for sequence in range(block_start, block_end + 1)
+    )
+
+
+def _validate_locator_page_correspondence(
+    locator: Any,
+    blocks: tuple[DocumentSourceBlock, ...],
+) -> None:
+    if locator.page_start is None or locator.page_end is None or not blocks:
+        return
+    block_pages: list[tuple[int, int]] = []
+    for block in blocks:
+        block_page_start = block.locator.page_start
+        block_page_end = block.locator.page_end
+        if _is_int(block_page_start) and _is_int(block_page_end):
+            block_pages.append((block_page_start, block_page_end))
+    if not block_pages:
+        return
+    expected_page_start = min(page_start for page_start, _ in block_pages)
+    expected_page_end = max(page_end for _, page_end in block_pages)
+    if locator.page_start != expected_page_start or locator.page_end != expected_page_end:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
 def _validate_chunk_source_attribution(
     document: Any,
     chunk: DocumentChunk,
@@ -174,21 +219,14 @@ def _validate_chunk_source_attribution(
     if chunk.page_start is None and not chunk.source_locators:
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     for locator in chunk.source_locators:
-        block: DocumentSourceBlock | None = None
-        if locator.block_start is not None or locator.block_end is not None:
-            if (
-                not _is_int(locator.block_start)
-                or not _is_int(locator.block_end)
-                or locator.block_start > locator.block_end
-            ):
-                raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
-            block = source_blocks_by_sequence.get(locator.block_start)
-            if block is None or locator.block_end not in source_blocks_by_sequence:
-                raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+        blocks = _resolve_block_locator_range(locator, source_blocks_by_sequence)
+        block = blocks[0] if blocks else None
         if (locator.char_start is None) != (locator.char_end is None):
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if locator.char_start is not None and locator.char_end is not None:
             if block is not None:
+                # Character offsets stay in the documented single-block coordinate
+                # space of block_start even when the locator names a block range.
                 _validate_block_locator_fragment(block, locator, chunk.text)
             elif (
                 not _is_int(locator.char_start)
@@ -199,6 +237,7 @@ def _validate_chunk_source_attribution(
                 raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if locator.page_start is not None and locator.page_end is not None:
             _validate_page_range(document, locator.page_start, locator.page_end, page_numbers)
+            _validate_locator_page_correspondence(locator, blocks)
         elif locator.page_start is not None or locator.page_end is not None:
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if locator.block_start is None and locator.page_start is None:

@@ -1,19 +1,27 @@
 from __future__ import annotations
 
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Literal
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+from business_core.document_formats import parse_text_document
 from business_core.documents import (
+    CorpusScope,
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
+    PdfLayoutItem,
     SourceLocator,
+    chunk_source_blocks,
     sha256_bytes,
+    source_blocks_from_pages,
 )
 
 from graph_service.business.document_integrity import (
     DocumentIntegrityError,
+    DocumentSourceSnapshotMismatchError,
     validate_document_pages,
     validate_document_source,
 )
@@ -34,6 +42,8 @@ def _block(
     kind: LocatorKind = 'paragraph',
     char_start: int | None = 0,
     char_end: int | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
 ) -> DocumentSourceBlock:
     if char_start is not None and char_end is None:
         char_end = char_start + len(text)
@@ -49,6 +59,8 @@ def _block(
             block_end=sequence,
             char_start=char_start,
             char_end=char_end,
+            page_start=page_start,
+            page_end=page_end,
         ),
     )
 
@@ -84,6 +96,8 @@ def _document(
     source_blocks: tuple[DocumentSourceBlock, ...] = (),
     chunks: tuple[DocumentChunk, ...] = (),
     page_count: int | None = None,
+    parser_version: str = 'parser-v1',
+    chunking_strategy_version: str = 'recursive-boundaries-v2',
 ) -> SimpleNamespace:
     if page_count is None:
         page_count = max((page.page_number for page in pages), default=0)
@@ -92,8 +106,8 @@ def _document(
         corpus_id='corpus',
         group_id='graph',
         file_sha256='a' * 64,
-        parser_version='parser-v1',
-        chunking_strategy_version='recursive-boundaries-v2',
+        parser_version=parser_version,
+        chunking_strategy_version=chunking_strategy_version,
         chunk_min_characters=0,
         chunk_max_characters=4_000,
         chunk_overlap_characters=400,
@@ -102,6 +116,31 @@ def _document(
         source_blocks=source_blocks,
         chunks=chunks,
     )
+
+
+def _docx_source() -> bytes:
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Fleet Operations</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Alpha supports Beta during the exercise.</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tr>
+            <w:tc><w:p><w:r><w:t>Unit</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>Role</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc><w:p><w:r><w:t>Alpha</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>Screening</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>
+      </w:body>
+    </w:document>"""
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+    return buffer.getvalue()
 
 
 def test_validate_document_source_keeps_valid_snapshot_stable() -> None:
@@ -291,3 +330,315 @@ def test_validate_document_source_rejects_duplicate_chunk_sequences() -> None:
 
     with pytest.raises(DocumentIntegrityError):
         validate_document_source(document)
+
+
+def test_validate_document_source_rejects_heading_kind_locator_on_non_heading_block() -> None:
+    block = _block(TEXT, sequence=0, block_type='paragraph', kind='paragraph')
+    locator = SourceLocator(
+        kind='heading',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(TEXT),
+    )
+    chunk = _chunk('Unrelated synthetic chunk body.', locators=(locator,))
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_pdf_heading_context_not_in_chunk_text() -> None:
+    heading = _block(
+        '第一章',
+        sequence=0,
+        block_type='heading',
+        kind='pdf_page',
+        char_end=5,
+        page_start=1,
+        page_end=1,
+    )
+    paragraph = _block(
+        '正文段落。',
+        sequence=1,
+        kind='pdf_page',
+        char_start=5,
+        char_end=10,
+        page_start=1,
+        page_end=1,
+    )
+    locators = (
+        SourceLocator(
+            kind='pdf_page',
+            block_start=1,
+            block_end=1,
+            page_start=1,
+            page_end=1,
+            char_start=5,
+            char_end=10,
+        ),
+        SourceLocator(
+            kind='pdf_page',
+            block_start=0,
+            block_end=0,
+            page_start=1,
+            page_end=1,
+            char_start=0,
+            char_end=5,
+        ),
+    )
+    page = PageContent(document_id='document', page_number=1, text_blocks=('第一章', '正文段落。'))
+    chunk = _chunk('正文段落。', locators=locators, page_start=1, page_end=1)
+    document = _document(pages=(page,), source_blocks=(heading, paragraph), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_rejects_block_range_with_missing_intermediate_sequence() -> None:
+    first = _block('First source block.', sequence=0)
+    third = _block('Third source block.', sequence=2)
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=2)
+    chunk = _chunk('First source block.\nThird source block.', locators=(locator,))
+    document = _document(source_blocks=(first, third), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_contiguous_paired_block_range() -> None:
+    first = _block('First source block.', sequence=0)
+    second = _block('Second source block.', sequence=1)
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=1)
+    chunk = _chunk('First source block.\nSecond source block.', locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_uses_single_block_offsets_for_paired_block_range() -> None:
+    first = _block(TEXT, sequence=0)
+    second = _block('Gamma supports Delta.', sequence=1)
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=1,
+        char_start=0,
+        char_end=len(TEXT),
+    )
+    chunk = _chunk(locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_rejects_paired_block_offsets_outside_start_block() -> None:
+    first = _block('Alpha.', sequence=0)
+    second = _block('Gamma supports Delta.', sequence=1)
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=1,
+        char_start=0,
+        char_end=len(second.text),
+    )
+    chunk = _chunk(second.text, locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_locator_page_matching_resolved_block_range() -> None:
+    first = _block('第一页正文。', sequence=0, kind='pdf_page', page_start=1, page_end=1)
+    second = _block('第二页正文。', sequence=1, kind='pdf_page', page_start=2, page_end=2)
+    locator = SourceLocator(
+        kind='pdf_page',
+        block_start=0,
+        block_end=1,
+        page_start=1,
+        page_end=2,
+    )
+    chunk = _chunk('第一页正文。\n第二页正文。', locators=(locator,), page_start=1, page_end=2)
+    pages = (
+        PageContent(document_id='document', page_number=1, text='第一页正文。'),
+        PageContent(document_id='document', page_number=2, text='第二页正文。'),
+    )
+    document = _document(pages=pages, source_blocks=(first, second), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+@pytest.mark.parametrize(
+    ('block_pages', 'locator_pages'),
+    [
+        (((1, 1),), (2, 2)),
+        (((1, 1), (2, 2)), (1, 1)),
+        (((1, 1), (2, 2)), (2, 3)),
+    ],
+)
+def test_validate_document_source_rejects_locator_page_mismatching_resolved_blocks(
+    block_pages: tuple[tuple[int, int], ...],
+    locator_pages: tuple[int, int],
+) -> None:
+    blocks = tuple(
+        _block(
+            f'第{page_start}页正文。',
+            sequence=sequence,
+            kind='pdf_page',
+            page_start=page_start,
+            page_end=page_end,
+        )
+        for sequence, (page_start, page_end) in enumerate(block_pages)
+    )
+    locator = SourceLocator(
+        kind='pdf_page',
+        block_start=0,
+        block_end=len(blocks) - 1,
+        page_start=locator_pages[0],
+        page_end=locator_pages[1],
+    )
+    chunk = _chunk(
+        '\n'.join(block.text for block in blocks),
+        locators=(locator,),
+        page_start=locator_pages[0],
+        page_end=locator_pages[1],
+    )
+    pages = tuple(
+        PageContent(
+            document_id='document', page_number=page_number, text=f'第{page_number}页正文。'
+        )
+        for page_number in (1, 2, 3)
+    )
+    document = _document(pages=pages, source_blocks=blocks, chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_keeps_snapshot_mismatch_before_locator_attribution() -> None:
+    block = _block(TEXT, sequence=0, block_type='paragraph', kind='paragraph')
+    locator = SourceLocator(
+        kind='heading',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(TEXT),
+    )
+    chunk = _chunk('Unrelated synthetic chunk body.', locators=(locator,))
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError) as attribution_error:
+        validate_document_source(document)
+    assert not isinstance(attribution_error.value, DocumentSourceSnapshotMismatchError)
+    with pytest.raises(DocumentSourceSnapshotMismatchError):
+        validate_document_source(document, expected_source_snapshot_sha256='0' * 64)
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'content', 'source_format'),
+    [
+        (
+            'source.txt',
+            b'Chapter One\n\nAlpha supports Beta.\n\nGamma supports Delta.',
+            'txt',
+        ),
+        (
+            'source.md',
+            (
+                '# Fleet Doctrine\n\n'
+                '## Operations\n\n'
+                '- Alpha supports Beta with communications.\n'
+                '1. Gamma escorts Delta.\n\n'
+                '| Unit | Role |\n'
+                '| --- | --- |\n'
+                '| Alpha | Screening |\n\n'
+                '```text\n'
+                'node_a -> node_b\n'
+                'node_b -> node_c\n'
+                '```\n\n' + ('Operation paragraph sentence. ' * 30)
+            ).encode(),
+            'md',
+        ),
+        (
+            'source.html',
+            (
+                b'<h1>Fleet Doctrine</h1>'
+                b'<h2>Operations</h2>'
+                b'<p>Alpha supports Beta during the exercise.</p>'
+                b'<ul><li>Gamma escorts Delta.</li></ul>'
+            ),
+            'html',
+        ),
+        ('source.docx', _docx_source(), 'docx'),
+    ],
+)
+def test_validate_document_source_accepts_parsed_text_document_chunks(
+    file_name: str,
+    content: bytes,
+    source_format: str,
+) -> None:
+    parsed = parse_text_document(file_name, content, document_id='document')
+    assert parsed.source_format == source_format
+    source_blocks = tuple(parsed.source_blocks)
+    chunks = tuple(
+        chunk_source_blocks(
+            list(source_blocks),
+            scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+            parser_version=parsed.parser_version,
+            max_characters=256,
+            overlap_characters=32,
+        )
+    )
+    assert chunks
+    document = _document(
+        source_blocks=source_blocks,
+        chunks=chunks,
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+
+    snapshot = validate_document_source(document)
+    assert snapshot is not None and len(snapshot) == 64
+    assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
+
+
+def test_validate_document_source_accepts_parsed_pdf_heading_chunks() -> None:
+    pages = (
+        PageContent(
+            document_id='document',
+            page_number=1,
+            layout_items=(PdfLayoutItem(kind='text', text='第一章\n\n正文段落。'),),
+        ),
+        PageContent(
+            document_id='document',
+            page_number=2,
+            text_blocks=('第二页正文。',),
+        ),
+    )
+    source_blocks = tuple(source_blocks_from_pages(list(pages)))
+    assert any(
+        block.block_type == 'heading' and block.locator.kind == 'pdf_page'
+        for block in source_blocks
+    )
+    chunks = tuple(
+        chunk_source_blocks(
+            list(source_blocks),
+            scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+            parser_version='pymupdf-structure-v3',
+            max_characters=256,
+            overlap_characters=32,
+        )
+    )
+    assert chunks
+    document = _document(
+        pages=pages,
+        source_blocks=source_blocks,
+        chunks=chunks,
+        parser_version='pymupdf-structure-v3',
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+
+    snapshot = validate_document_source(document)
+    assert snapshot is not None and len(snapshot) == 64
+    assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
