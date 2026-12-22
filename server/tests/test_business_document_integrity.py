@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Literal
@@ -32,6 +33,7 @@ BlockType = Literal['paragraph', 'heading', 'list_item', 'table_row', 'code_bloc
 LocatorKind = Literal[
     'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
 ]
+PartRole = Literal['header', 'footer', 'footnote', 'endnote']
 
 
 def _block(
@@ -44,6 +46,8 @@ def _block(
     char_end: int | None = None,
     page_start: int | None = None,
     page_end: int | None = None,
+    part_path: str | None = None,
+    part_role: PartRole | None = None,
 ) -> DocumentSourceBlock:
     if char_start is not None and char_end is None:
         char_end = char_start + len(text)
@@ -61,6 +65,8 @@ def _block(
             char_end=char_end,
             page_start=page_start,
             page_end=page_end,
+            part_path=part_path,
+            part_role=part_role,
         ),
     )
 
@@ -431,6 +437,94 @@ def test_validate_document_source_uses_single_block_offsets_for_paired_block_ran
     assert validate_document_source(document) is not None
 
 
+def test_validate_document_source_accepts_same_part_multi_block_locator() -> None:
+    first = _block(
+        'Header one.',
+        sequence=0,
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    second = _block(
+        'Header two.',
+        sequence=1,
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=1,
+        char_start=0,
+        char_end=len(first.text),
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    chunk = _chunk(f'{first.text}\n{second.text}', locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_accepts_legacy_multi_block_locator_without_parts() -> None:
+    first = _block('Legacy one.', sequence=0, char_start=None, char_end=None)
+    second = _block('Legacy two.', sequence=1, char_start=None, char_end=None)
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=1)
+    chunk = _chunk(f'{first.text}\n{second.text}', locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+@pytest.mark.parametrize(
+    ('block_parts', 'locator_part'),
+    [
+        ((None, ('word/header1.xml', 'header')), None),
+        (
+            (
+                ('word/header1.xml', 'header'),
+                ('word/header2.xml', 'header'),
+            ),
+            ('word/header1.xml', 'header'),
+        ),
+        (
+            (
+                ('word/header1.xml', 'header'),
+                ('word/footer1.xml', 'footer'),
+            ),
+            ('word/header1.xml', 'header'),
+        ),
+        ((None, None), ('word/header1.xml', 'header')),
+    ],
+)
+def test_validate_document_source_rejects_part_locator_not_matching_full_block_range(
+    block_parts: tuple[tuple[str, PartRole] | None, ...],
+    locator_part: tuple[str, PartRole] | None,
+) -> None:
+    blocks = tuple(
+        _block(
+            f'Block {index}.',
+            sequence=index,
+            char_start=None,
+            char_end=None,
+            part_path=part[0] if part is not None else None,
+            part_role=part[1] if part is not None else None,
+        )
+        for index, part in enumerate(block_parts)
+    )
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=len(blocks) - 1,
+        part_path=locator_part[0] if locator_part is not None else None,
+        part_role=locator_part[1] if locator_part is not None else None,
+    )
+    chunk = _chunk('\n'.join(block.text for block in blocks), locators=(locator,))
+    document = _document(source_blocks=blocks, chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
 def test_validate_document_source_rejects_paired_block_offsets_outside_start_block() -> None:
     first = _block('Alpha.', sequence=0)
     second = _block('Gamma supports Delta.', sequence=1)
@@ -601,6 +695,214 @@ def test_validate_document_source_accepts_parsed_text_document_chunks(
     snapshot = validate_document_source(document)
     assert snapshot is not None and len(snapshot) == 64
     assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
+
+
+def test_validate_document_source_accepts_docx_part_locators_and_legacy_locator_payloads() -> None:
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Body paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    header_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Header paragraph.</w:t></w:r></w:p></w:hdr>'
+    )
+    footer_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Footer paragraph.</w:t></w:r></w:p></w:ftr>'
+    )
+    footnotes_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:footnote w:id="1"><w:p><w:r><w:t>Footnote paragraph.</w:t></w:r></w:p>'
+        b'</w:footnote></w:footnotes>'
+    )
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+        archive.writestr('word/header1.xml', header_xml)
+        archive.writestr('word/footer1.xml', footer_xml)
+        archive.writestr('word/footnotes.xml', footnotes_xml)
+    parsed = parse_text_document('source.docx', buffer.getvalue(), document_id='document')
+
+    assert parsed.source_format == 'docx'
+    source_blocks = tuple(parsed.source_blocks)
+    chunks = tuple(
+        chunk_source_blocks(
+            list(source_blocks),
+            scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+            parser_version=parsed.parser_version,
+            max_characters=256,
+            overlap_characters=32,
+        )
+    )
+    assert [block.locator.part_role for block in source_blocks] == [
+        None,
+        'header',
+        'footer',
+        'footnote',
+    ]
+    assert all(chunk.page_start is None and chunk.page_end is None for chunk in chunks)
+    assert {locator.part_path for chunk in chunks for locator in chunk.source_locators} == {
+        None,
+        'word/header1.xml',
+        'word/footer1.xml',
+        'word/footnotes.xml',
+    }
+    document = _document(
+        source_blocks=source_blocks,
+        chunks=chunks,
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+
+    snapshot = validate_document_source(document)
+    assert snapshot is not None and len(snapshot) == 64
+    assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
+
+    mismatched_chunk = next(
+        chunk
+        for chunk in chunks
+        if any(locator.part_role == 'header' for locator in chunk.source_locators)
+    )
+    mismatched_locators = tuple(
+        locator.model_copy(update={'part_role': 'footer'})
+        if locator.part_role == 'header'
+        else locator
+        for locator in mismatched_chunk.source_locators
+    )
+    mismatched_chunks = tuple(
+        chunk.model_copy(update={'source_locators': mismatched_locators})
+        if chunk.chunk_id == mismatched_chunk.chunk_id
+        else chunk
+        for chunk in chunks
+    )
+    mismatched_document = _document(
+        source_blocks=source_blocks,
+        chunks=mismatched_chunks,
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(mismatched_document)
+
+    legacy_payload = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(TEXT),
+    ).model_dump(mode='json')
+    assert 'part_path' not in legacy_payload and 'part_role' not in legacy_payload
+    assert SourceLocator.model_validate(legacy_payload).model_dump(mode='json') == legacy_payload
+    header_locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len('Header'),
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    assert header_locator.model_dump(mode='json')['part_path'] == 'word/header1.xml'
+    assert header_locator.model_dump(mode='json')['part_role'] == 'header'
+    with pytest.raises(ValueError):
+        SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            part_path='word/header1.xml',
+        )
+    with pytest.raises(ValueError):
+        SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            part_path='word/header1.xml',
+            part_role='footer',
+        )
+
+
+def test_legacy_source_locator_serialization_remains_byte_stable() -> None:
+    locator = SourceLocator(
+        kind='pdf_page',
+        block_start=0,
+        block_end=1,
+        char_start=2,
+        char_end=9,
+        page_start=4,
+        page_end=5,
+        section_path=('Fleet', 'Ops'),
+        table_index=1,
+        row_index=2,
+        enrichment_model_ids=('vision-v1',),
+    )
+    expected = (
+        '{"kind":"pdf_page","block_start":0,"block_end":1,"char_start":2,'
+        '"char_end":9,"page_start":4,"page_end":5,"section_path":["Fleet","Ops"],'
+        '"table_index":1,"row_index":2,"enrichment_model_ids":["vision-v1"]}'
+    )
+
+    assert locator.model_dump_json() == expected
+    assert SourceLocator.model_validate_json(expected).model_dump_json() == expected
+    dumped = locator.model_dump(mode='json')
+    assert 'part_path' not in dumped and 'part_role' not in dumped
+    assert json.dumps(dumped, ensure_ascii=False, separators=(',', ':')) == expected
+
+
+def test_validate_document_source_accepts_modern_parsed_docx_multi_block_auxiliary_range() -> None:
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Body paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    header_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Header one.</w:t></w:r></w:p>'
+        b'<w:p><w:r><w:t>Header two.</w:t></w:r></w:p>'
+        b'</w:hdr>'
+    )
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+        archive.writestr('word/header1.xml', header_xml)
+    parsed = parse_text_document('source.docx', buffer.getvalue(), document_id='document')
+    source_blocks = tuple(parsed.source_blocks)
+    header_blocks = tuple(
+        block for block in source_blocks if block.locator.part_path == 'word/header1.xml'
+    )
+    assert [block.text for block in header_blocks] == ['Header one.', 'Header two.']
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=header_blocks[0].sequence,
+        block_end=header_blocks[1].sequence,
+        char_start=0,
+        char_end=len(header_blocks[0].text),
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    chunk = _chunk(
+        '\n'.join(block.text for block in header_blocks),
+        locators=(locator,),
+    )
+    document = _document(
+        source_blocks=source_blocks,
+        chunks=(chunk,),
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunk.chunking_strategy_version,
+    )
+
+    assert validate_document_source(document) is not None
 
 
 def test_validate_document_source_accepts_parsed_pdf_heading_chunks() -> None:

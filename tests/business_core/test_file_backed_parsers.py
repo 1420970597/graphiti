@@ -58,6 +58,34 @@ def _synthetic_docx() -> bytes:
     )
 
 
+def _synthetic_docx_with_auxiliary_parts() -> bytes:
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:p><w:r><w:t>Body paragraph.</w:t></w:r></w:p></w:body>
+    </w:document>"""
+    header_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p><w:r><w:t>Header paragraph.</w:t></w:r></w:p>
+    </w:hdr>"""
+    footer_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p><w:r><w:t>Footer paragraph.</w:t></w:r></w:p>
+    </w:ftr>"""
+    footnotes_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnote w:id="1"><w:p><w:r><w:t>Footnote paragraph.</w:t></w:r></w:p></w:footnote>
+    </w:footnotes>"""
+    return _docx_package(
+        [
+            ('[Content_Types].xml', b'<Types/>'),
+            ('word/document.xml', document_xml),
+            ('word/header1.xml', header_xml),
+            ('word/footer1.xml', footer_xml),
+            ('word/footnotes.xml', footnotes_xml),
+        ]
+    )
+
+
 def test_file_backed_pdf_parser_matches_byte_parser_and_provenance(tmp_path: Path) -> None:
     content = _synthetic_pdf()
     path = tmp_path / 'synthetic.pdf'
@@ -127,6 +155,72 @@ def test_file_backed_docx_parser_matches_byte_parser_without_read_bytes(
         'Closing synthetic paragraph.',
     ]
     assert parsed.parser_version == 'docx-structure-v1'
+
+
+def test_file_backed_docx_parser_matches_byte_parser_for_auxiliary_parts_and_header_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _synthetic_docx_with_auxiliary_parts()
+    path = tmp_path / 'synthetic-aux.docx'
+    path.write_bytes(content)
+    expected = parse_text_document('synthetic-aux.docx', content, document_id='synthetic-doc')
+
+    def fail_read_bytes(self: Path) -> bytes:
+        raise AssertionError('DOCX file parser must not materialize the whole file as bytes')
+
+    monkeypatch.setattr(Path, 'read_bytes', fail_read_bytes)
+    parsed = parse_text_document_file('synthetic-aux.docx', path, document_id='synthetic-doc')
+
+    assert parsed == expected
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed.source_blocks
+    ] == [
+        ('Body paragraph.', None, None),
+        ('Header paragraph.', 'word/header1.xml', 'header'),
+        ('Footer paragraph.', 'word/footer1.xml', 'footer'),
+        ('Footnote paragraph.', 'word/footnotes.xml', 'footnote'),
+    ]
+    assert all(
+        block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        and block.locator.page_start is None
+        and block.locator.page_end is None
+        for block in parsed.source_blocks
+    )
+
+    header_only_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:sectPr/></w:body>
+    </w:document>"""
+    header_only = _docx_package(
+        [
+            ('[Content_Types].xml', b'<Types/>'),
+            ('word/document.xml', header_only_xml),
+            (
+                'word/header1.xml',
+                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b'<w:p><w:r><w:t>Header only text.</w:t></w:r></w:p></w:hdr>',
+            ),
+        ]
+    )
+    header_path = tmp_path / 'header-only.docx'
+    header_path.write_bytes(header_only)
+    expected_header = parse_text_document(
+        'header-only.docx', header_only, document_id='synthetic-doc'
+    )
+    parsed_header = parse_text_document_file(
+        'header-only.docx', header_path, document_id='synthetic-doc'
+    )
+
+    assert parsed_header == expected_header
+    assert len(parsed_header.source_blocks) == 1
+    block = parsed_header.source_blocks[0]
+    assert block.text == 'Header only text.'
+    assert block.locator.part_path == 'word/header1.xml'
+    assert block.locator.part_role == 'header'
+    assert block.locator.page_start is None and block.locator.page_end is None
 
 
 def test_file_backed_docx_rejects_invalid_duplicate_corrupt_and_encrypted_packages(
