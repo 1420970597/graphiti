@@ -68,15 +68,44 @@ def _strict_json_loads(text: str) -> Any:
     )
 
 
+def _json_contains_non_string_key(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(
+            not isinstance(key, str) or _json_contains_non_string_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_json_contains_non_string_key(item) for item in value)
+    return False
+
+
 def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
+    has_coerced_keys = _json_contains_non_string_key(value)
+    sort_keys = bool(kwargs.get('sort_keys'))
+    serialization_kwargs = (
+        {**kwargs, 'sort_keys': False} if has_coerced_keys and sort_keys else kwargs
+    )
     try:
-        return json.dumps(value, allow_nan=False, **kwargs)
+        raw = json.dumps(value, allow_nan=False, **serialization_kwargs)
     except ValueError as exc:
         if 'Out of range float values' in str(exc):
             raise DatasetValidationError(
                 f'{context} must not contain non-finite JSON numbers (NaN or Infinity): {exc}'
             ) from exc
         raise DatasetValidationError(f'{context} cannot be encoded as valid JSON: {exc}') from exc
+    if not has_coerced_keys:
+        return raw
+    try:
+        normalized = _strict_json_loads(raw)
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{context} contains ambiguous JSON object keys that duplicate after coercion: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{context} contains a {exc}') from exc
+    if not sort_keys:
+        return raw
+    return _strict_json_dumps(normalized, context=context, **kwargs)
 
 
 def _has_non_finite_json_number(value: Any) -> bool:
@@ -1389,7 +1418,7 @@ class GrpoExporter:
                 }
                 for completion in sample.completions
             ]
-            provenance = sample.provenance.model_dump(mode='json')
+            provenance = sample.provenance.model_dump(mode='python')
             generation_stages = provenance.pop('generation_stages')
             provenance['generation_stages_json'] = _strict_json_dumps(
                 generation_stages,
@@ -1672,24 +1701,12 @@ def _canonical_json_text(value: Any) -> str:
     """Serialize JSON with sorted object keys after Python key coercion.
 
     ``sort_keys=True`` compares raw Python keys before non-string keys are converted to
-    strings, which raises ``TypeError`` for objects mixing supported key types. Serialize
-    first so json performs the usual key coercion, then parse and re-emit with sorted keys.
-    If key coercion created a duplicate key (for example ``3`` and ``"3"``), keep the
-    original text so readers still reject the ambiguous object instead of dropping a value.
+    strings, which raises ``TypeError`` for objects mixing supported key types. The shared
+    writer first validates any coerced keys, then re-emits with sorted string keys.
     """
 
-    raw = _strict_json_dumps(
-        value,
-        context='LLaMA-Factory metadata_json',
-        ensure_ascii=False,
-        separators=(',', ':'),
-    )
-    try:
-        normalized = _strict_json_loads(raw)
-    except _DuplicateJsonKeyError:
-        return raw
     return _strict_json_dumps(
-        normalized,
+        value,
         context='LLaMA-Factory metadata_json',
         ensure_ascii=False,
         sort_keys=True,
@@ -2056,7 +2073,7 @@ def _metadata(
             'review_reason': sample.review_reason,
             'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
             'coverage_units': sample.coverage_units,
-            'provenance': sample.provenance.model_dump(mode='json'),
+            'provenance': sample.provenance.model_dump(mode='python'),
             'schema_version': schema_version,
         }
     )
