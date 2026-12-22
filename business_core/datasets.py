@@ -1404,7 +1404,8 @@ def _llamafactory_dpo_dataset_info(data_file: str) -> dict[str, Any]:
 
 def _llamafactory_jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
     return '\n'.join(
-        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        for record in records
     ).encode('utf-8')
 
 
@@ -1415,7 +1416,9 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
         payload = {key: value for key, value in record.items() if key != 'metadata'}
         if dpo and payload.get('system') is None:
             payload['system'] = ''
-        payload['metadata_json'] = json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))
+        payload['metadata_json'] = json.dumps(
+            metadata, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        )
         result.append(payload)
     return result
 
@@ -1426,7 +1429,7 @@ def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
     files = {
         LLAMAFACTORY_DATA_FILE: data,
         LLAMAFACTORY_DATASET_INFO_FILE: json.dumps(
-            dataset_info, ensure_ascii=False, indent=2
+            dataset_info, ensure_ascii=False, sort_keys=True, indent=2
         ).encode('utf-8'),
     }
     buffer = BytesIO()
