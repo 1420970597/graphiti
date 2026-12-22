@@ -32,6 +32,7 @@ PURE_BUSINESS_MODULES = (
     'document_integrity',
     'repository',
     'models',
+    'request_limits',
     'identity',
     'exports',
     'generation',
