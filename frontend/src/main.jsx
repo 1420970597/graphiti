@@ -803,9 +803,16 @@ export function DocumentListRow({
   ))
   const activeIngestJob = documentJobs.find(isActiveJob)
   const terminalIngestJob = documentJobs.find((job) => !isActiveJob(job))
-  const ingestionDiagnostic = !activeIngestJob
-    ? resolveIngestionDiagnostic({ document, job: terminalIngestJob })
+  const terminalJobDiagnosticApplies = !activeIngestJob
+    && document.ingest_status !== 'completed'
+    && document.ingest_status !== 'failed'
+  const ingestionDiagnostic = !activeIngestJob && document.ingest_status !== 'completed'
+    ? resolveIngestionDiagnostic({
+        document,
+        job: terminalJobDiagnosticApplies ? terminalIngestJob : null,
+      })
     : null
+  const ingestionDiagnosticJob = terminalJobDiagnosticApplies ? terminalIngestJob : null
   const status = documentDisplayStatus(document, jobs)
   const title = String(document.title ?? '').trim()
   const fileName = String(document.file_name ?? '')
@@ -817,7 +824,7 @@ export function DocumentListRow({
     <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
     <TableCell>{document.chunk_count}</TableCell>
     <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
-      ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={terminalIngestJob?.job_id} />
+      ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={ingestionDiagnosticJob?.job_id} />
       : document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
     <TableCell className="row-actions">
       <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => onOpenDetails(document.document_id)}>查看详情</Button>

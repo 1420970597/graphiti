@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from typing import Any
 
 import httpx
@@ -331,29 +334,92 @@ def ingestion_http_status(diagnostic: IngestionDiagnostic) -> int:
     return status_code
 
 
-def retry_after_headers(error: Exception) -> dict[str, str] | None:
-    """Keep a bounded Retry-After signal from the original transient provider error."""
-    sources: list[Any] = [getattr(error, 'headers', None)]
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def _status_code(error: BaseException) -> int | None:
+    status_code = getattr(error, 'status_code', None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code
     response = getattr(error, 'response', None)
-    if response is not None:
-        sources.append(getattr(response, 'headers', None))
-    for headers in sources:
-        if headers is None:
-            continue
-        value = headers.get('Retry-After')
-        if value is None:
+    response_status = getattr(response, 'status_code', None)
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        return response_status
+    return None
+
+
+def _header_value(headers: Any, name: str) -> Any:
+    if headers is None:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return value
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for key, candidate in items:
+        if isinstance(key, str) and key.lower() == name.lower():
+            return candidate
+    return None
+
+
+def _retry_after_seconds(value: Any, *, now: datetime | None = None) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        seconds = float(value)
+    elif isinstance(value, str):
+        candidate = value.strip()
+        if not candidate or len(candidate) > 200:
+            return None
+        try:
+            seconds = float(candidate)
+        except ValueError:
             try:
-                items = headers.items()
-            except AttributeError:
-                continue
-            for key, candidate in items:
-                if isinstance(key, str) and key.lower() == 'retry-after':
-                    value = candidate
-                    break
-        if isinstance(value, str) and value.strip():
-            return {'Retry-After': value.strip()[:200]}
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return {'Retry-After': str(value)}
+                retry_at = parsedate_to_datetime(candidate)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if retry_at is None:
+                return None
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            current = now or datetime.now(UTC)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=UTC)
+            seconds = max(0.0, (retry_at - current).total_seconds())
+    else:
+        return None
+    if not isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, _MAX_RETRY_AFTER_SECONDS)
+
+
+def _format_retry_after(seconds: float) -> str:
+    if seconds.is_integer():
+        return str(int(seconds))
+    return f'{seconds:.3f}'.rstrip('0').rstrip('.')
+
+
+def retry_after_headers(error: Exception) -> dict[str, str] | None:
+    """Keep a validated bounded Retry-After from an actual wrapped 429 response."""
+    seen: set[int] = set()
+    candidate: BaseException | None = error
+    while candidate is not None and id(candidate) not in seen:
+        seen.add(id(candidate))
+        if _status_code(candidate) == 429:
+            response = getattr(candidate, 'response', None)
+            for headers in (
+                getattr(candidate, 'headers', None),
+                getattr(response, 'headers', None),
+            ):
+                raw_value = _header_value(headers, 'Retry-After')
+                seconds = _retry_after_seconds(raw_value)
+                if seconds is not None:
+                    return {'Retry-After': _format_retry_after(seconds)}
+        cause = getattr(candidate, '__cause__', None)
+        context = getattr(candidate, '__context__', None)
+        candidate = cause if cause is not None else context
     return None
 
 
@@ -398,7 +464,7 @@ def classify_ingestion_failure(
         return build(INGEST_MODEL_RATE_LIMITED)
     if isinstance(error, openai.APIStatusError):
         return build(_diagnostic_for_provider_status(error.status_code))
-    if isinstance(error, (openai.APIConnectionError, openai.APITimeoutError)):
+    if isinstance(error, openai.APIConnectionError | openai.APITimeoutError):
         return build(INGEST_MODEL_UNAVAILABLE)
     if isinstance(error, httpx.HTTPStatusError):
         return build(_diagnostic_for_provider_status(error.response.status_code))
@@ -414,7 +480,7 @@ def classify_ingestion_failure(
             return build(INGEST_VALIDATION_FAILED)
         if status_code >= 500:
             return build(INGEST_MODEL_UNAVAILABLE)
-    if isinstance(error, (KeyError, TypeError)):
+    if isinstance(error, KeyError | TypeError):
         return build(
             INGEST_MODEL_RESPONSE_INVALID
             if phase in {None, PHASE_GRAPH_INGESTION}

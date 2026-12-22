@@ -81,6 +81,10 @@ def _create_llm_runtime(settings: ZepEnvDep) -> LLMRuntime:
         ),
         structured_output_mode='json_object',
     )
+    # Ingestion reports malformed model JSON as a deterministic failure. Keep one
+    # model request per queue attempt instead of retrying malformed output inside the
+    # client; transient and empty responses still use the client's bounded retry.
+    llm_client.retry_malformed_json = False
     return LLMRuntime(model=LLMTransport(llm_client).model(settings.model_name or DEFAULT_MODEL))
 
 

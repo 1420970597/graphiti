@@ -360,3 +360,101 @@ test('active retry progress shows diagnostics parsed from job error without raw 
     assert.equal(text.includes(forbidden), false)
   }
 })
+
+test('stale failed terminal jobs do not override current document diagnostics or completed state', () => {
+  const baseDocument = {
+    title: 'Synthetic document',
+    file_name: 'doc.pdf',
+    file_sha256: 'd'.repeat(64),
+    corpus_id: 'synthetic-corpus',
+    group_id: 'synthetic-graph',
+    source_format: 'pdf',
+    page_count: 1,
+    source_block_count: 0,
+    chunk_count: 1,
+    parse_status: 'parsed',
+    unresolved_pages: [],
+  }
+  const oldFailedJob = {
+    job_id: 'job-old-failed',
+    job_type: 'document_ingest',
+    document_id: 'doc-completed',
+    status: 'failed',
+    progress: 20,
+    error: 'Graphiti ingestion failed [INGEST_MODEL_RESPONSE_INVALID] '
+      + '(stage=validation; retryable=no; document=doc-completed): old failure. Guidance: old.',
+  }
+
+  const completedMarkup = renderDocumentRow({
+    document: {
+      ...baseDocument,
+      document_id: 'doc-completed',
+      ingest_status: 'completed',
+      ingest_error: null,
+      ingest_diagnostic: null,
+    },
+    jobs: [oldFailedJob],
+  })
+  const completedText = visibleText(completedMarkup)
+  assert.match(completedText, /已完成/)
+  assert.doesNotMatch(completedText, /INGEST_MODEL_RESPONSE_INVALID/)
+  assert.doesNotMatch(completedText, /old failure/)
+  assert.doesNotMatch(completedText, /图谱入库失败诊断/)
+
+  const failedMarkup = renderDocumentRow({
+    document: {
+      ...baseDocument,
+      document_id: 'doc-failed',
+      ingest_status: 'failed',
+      ingest_error: 'Graphiti ingestion failed [INGEST_SOURCE_SNAPSHOT_MISMATCH] '
+        + '(stage=source_validation; retryable=no; document=doc-failed): current failure. Guidance: current.',
+      ingest_diagnostic: {
+        code: 'INGEST_SOURCE_SNAPSHOT_MISMATCH',
+        stage: 'source_validation',
+        retryable: false,
+        document_id: 'doc-failed',
+      },
+    },
+    jobs: [{ ...oldFailedJob, document_id: 'doc-failed' }],
+  })
+  const failedText = visibleText(failedMarkup)
+  assert.match(failedText, /INGEST_SOURCE_SNAPSHOT_MISMATCH/)
+  assert.match(failedText, /来源校验/)
+  assert.doesNotMatch(failedText, /INGEST_MODEL_RESPONSE_INVALID/)
+
+  const legacyFailedMarkup = renderDocumentRow({
+    document: {
+      ...baseDocument,
+      document_id: 'doc-failed',
+      ingest_status: 'failed',
+      ingest_error: 'worker warning',
+      ingest_diagnostic: null,
+    },
+    jobs: [{ ...oldFailedJob, document_id: 'doc-failed' }],
+  })
+  const legacyFailedText = visibleText(legacyFailedMarkup)
+  assert.match(legacyFailedText, /worker warning/)
+  assert.doesNotMatch(legacyFailedText, /INGEST_MODEL_RESPONSE_INVALID/)
+
+  const preflightMarkup = renderDocumentRow({
+    document: {
+      ...baseDocument,
+      document_id: 'doc-preflight',
+      ingest_status: 'not_started',
+      ingest_error: null,
+      ingest_diagnostic: null,
+    },
+    jobs: [{
+      job_id: 'job-preflight-failed',
+      job_type: 'document_ingest',
+      document_id: 'doc-preflight',
+      status: 'failed',
+      progress: 0,
+      error: 'Graphiti ingestion failed [INGEST_DOCUMENT_NOT_READY] '
+        + '(stage=preflight; retryable=no; document=doc-preflight): preflight failure. Guidance: preflight.',
+    }],
+  })
+  const preflightText = visibleText(preflightMarkup)
+  assert.match(preflightText, /INGEST_DOCUMENT_NOT_READY/)
+  assert.match(preflightText, /入图前检查/)
+})

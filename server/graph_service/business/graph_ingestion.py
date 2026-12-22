@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Container
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
@@ -72,10 +73,8 @@ _DOCUMENT_REGISTRATION_METADATA_FIELDS = (
 
 def _tag_ingestion_phase(error: Exception, phase: str) -> Exception:
     if getattr(error, 'ingestion_phase', None) is None:
-        try:
-            setattr(error, 'ingestion_phase', phase)
-        except Exception:
-            pass
+        with suppress(Exception):
+            error.ingestion_phase = phase  # type: ignore[attr-defined]
     return error
 
 
@@ -83,7 +82,8 @@ async def _with_ingestion_phase(awaitable: Any, phase: str) -> Any:
     try:
         return await awaitable
     except Exception as error:
-        raise _tag_ingestion_phase(error, phase) from None
+        _tag_ingestion_phase(error, phase)
+        raise
 
 
 def _ambiguous_graph_state_error(

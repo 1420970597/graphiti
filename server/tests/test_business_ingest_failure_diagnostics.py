@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
+import openai
 import pytest
 from business_core.documents import DocumentChunk, PageContent, SourceLocator
 from graphiti_core.errors import NodeNotFoundError
+from graphiti_core.llm_client import openai_generic_client as openai_generic_client_module
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.errors import (
     EmptyResponseError,
@@ -20,23 +23,29 @@ from graphiti_core.llm_client.errors import (
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.prompts.extract_nodes_and_edges import CombinedExtraction
 from graphiti_core.prompts.models import Message
+from tenacity import wait_none
 
+from graph_service import zep_graphiti
 from graph_service.business import jobs as jobs_module
 from graph_service.business import worker as worker_module
 from graph_service.business.document_store import (
     DocumentStore,
     StoredDocument,
 )
+from graph_service.business.graph_ingestion import _with_ingestion_phase
 from graph_service.business.ingestion_diagnostics import (
     INGEST_GRAPH_STATE_AMBIGUOUS,
     INGEST_MODEL_RATE_LIMITED,
     INGEST_MODEL_RESPONSE_INVALID,
+    INGEST_MODEL_RESPONSE_NOT_JSON,
     INGEST_MODEL_UNAVAILABLE,
     INGEST_PROVENANCE_CONFLICT,
+    PHASE_GRAPH_INGESTION,
     GraphIngestionConflictError,
     GraphIngestionStateAmbiguousError,
     classify_ingestion_failure,
     make_ingestion_diagnostic,
+    retry_after_headers,
 )
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.repository import BusinessRepository
@@ -147,8 +156,84 @@ class _SyntheticGraph:
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
         openai_api_key=PROVIDER_SECRET,
+        openai_base_url='https://synthetic.invalid/v1',
+        model_name='synthetic-model',
         business_worker_concurrency=1,
     )
+
+
+def _chat_completion_payload(content: str) -> dict[str, Any]:
+    return {
+        'id': 'chatcmpl-synthetic',
+        'object': 'chat.completion',
+        'created': 0,
+        'model': 'synthetic-model',
+        'choices': [
+            {
+                'index': 0,
+                'message': {'role': 'assistant', 'content': content},
+                'finish_reason': 'stop',
+            }
+        ],
+        'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+    }
+
+
+def _install_synthetic_sdk(monkeypatch: pytest.MonkeyPatch, handler: Any) -> list[httpx.Request]:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return handler(request)
+
+    def create_sdk_client(**_kwargs: Any) -> openai.AsyncOpenAI:
+        return openai.AsyncOpenAI(
+            api_key='synthetic-key',
+            base_url='https://synthetic.invalid/v1',
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+            max_retries=0,
+        )
+
+    monkeypatch.setattr(openai_generic_client_module, 'AsyncOpenAI', create_sdk_client)
+    return requests
+
+
+def _disable_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    retrying = OpenAIGenericClient._generate_response_with_retry.retry  # type: ignore[attr-defined]
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(retrying, 'wait', wait_none())
+    monkeypatch.setattr(retrying, 'sleep', no_sleep)
+
+
+async def _close_runtime(runtime: Any) -> None:
+    close = getattr(getattr(runtime.client, 'client', None), 'close', None)
+    if callable(close):
+        await cast(Awaitable[Any], close())
+
+
+def _create_production_runtime() -> Any:
+    return zep_graphiti._create_llm_runtime(cast(Any, _settings()))
+
+
+class _RuntimeBackedGraph(_SyntheticGraph):
+    def __init__(self, runtime: Any) -> None:
+        super().__init__()
+        self.runtime = runtime
+
+    async def add_episode(self, *, uuid: str, **_kwargs: Any) -> Any:
+        episode = await self.episode_store.get_by_uuid(uuid, '')
+        await self.runtime.client.generate_response(
+            [
+                Message(role='system', content='Extract synthetic entities and facts.'),
+                Message(role='user', content=episode.content),
+            ],
+            response_model=CombinedExtraction,
+            model='synthetic-model',
+        )
+        return SimpleNamespace(episode=episode, nodes=[], edges=[])
 
 
 def _document(document_id: str = 'document-1') -> StoredDocument:
@@ -600,3 +685,304 @@ def test_preflight_diagnostic_catalog_is_available_without_raw_details() -> None
     assert diagnostic.page_start is None
     assert diagnostic.page_end is None
     assert 'snapshot' in diagnostic.public_message()
+
+
+def test_retry_after_headers_requires_wrapped_429_and_validates_bounds() -> None:
+    request = httpx.Request('POST', URL_MARKER)
+    wrapped = RateLimitError()
+    wrapped.__cause__ = openai.RateLimitError(
+        message=f'rate limited {RAW_MODEL_MARKER}',
+        response=httpx.Response(
+            429,
+            headers={'Retry-After': '12', 'X-Provider-Detail': RAW_MODEL_MARKER},
+            request=request,
+        ),
+        body=None,
+    )
+    huge = RateLimitError()
+    huge.__cause__ = openai.RateLimitError(
+        message='rate limited',
+        response=httpx.Response(429, headers={'Retry-After': '999'}, request=request),
+        body=None,
+    )
+    invalid = RateLimitError()
+    invalid.__cause__ = openai.RateLimitError(
+        message='rate limited',
+        response=httpx.Response(429, headers={'Retry-After': 'not-a-delay'}, request=request),
+        body=None,
+    )
+    non_429 = RateLimitError()
+    non_429.__cause__ = httpx.HTTPStatusError(
+        'unavailable',
+        request=request,
+        response=httpx.Response(503, headers={'Retry-After': '12'}, request=request),
+    )
+
+    assert retry_after_headers(wrapped) == {'Retry-After': '12'}
+    assert retry_after_headers(huge) == {'Retry-After': '60'}
+    assert retry_after_headers(invalid) is None
+    assert retry_after_headers(non_429) is None
+
+
+@pytest.mark.asyncio
+async def test_production_openai_wrapper_429_preserves_cause_and_bounded_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            429,
+            headers={'Retry-After': '999', 'Content-Type': 'application/json'},
+            json={
+                'error': {
+                    'message': f'rate limited {RAW_MODEL_MARKER} {URL_MARKER} {PROVIDER_SECRET}',
+                    'type': 'rate_limit_error',
+                }
+            },
+        ),
+    )
+    runtime = _create_production_runtime()
+    try:
+        with pytest.raises(RateLimitError) as caught:
+            await _with_ingestion_phase(
+                runtime.client.generate_response(
+                    [
+                        Message(role='system', content='Extract synthetic entities and facts.'),
+                        Message(role='user', content='Synthetic document text.'),
+                    ],
+                    response_model=CombinedExtraction,
+                    model='synthetic-model',
+                ),
+                PHASE_GRAPH_INGESTION,
+            )
+        error = caught.value
+        assert len(requests) == 4
+        assert getattr(error, 'ingestion_phase', None) == PHASE_GRAPH_INGESTION
+        assert isinstance(error.__cause__, openai.RateLimitError)
+        assert retry_after_headers(error) == {'Retry-After': '60'}
+        diagnostic = classify_ingestion_failure(
+            error,
+            document_id='document-1',
+            phase=PHASE_GRAPH_INGESTION,
+        )
+        assert diagnostic.code == INGEST_MODEL_RATE_LIMITED
+        assert diagnostic.retryable is True
+        for forbidden in (RAW_MODEL_MARKER, URL_MARKER, PROVIDER_SECRET):
+            assert forbidden not in diagnostic.public_message()
+    finally:
+        await _close_runtime(runtime)
+
+
+@pytest.mark.asyncio
+async def test_production_wrapper_429_propagates_bounded_delay_without_persisting_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            429,
+            headers={'Retry-After': '999', 'Content-Type': 'application/json'},
+            json={
+                'error': {
+                    'message': f'rate limited {RAW_MODEL_MARKER} {URL_MARKER} {PROVIDER_SECRET}',
+                    'type': 'rate_limit_error',
+                }
+            },
+        ),
+    )
+    runtime = _create_production_runtime()
+    graph = _RuntimeBackedGraph(runtime)
+    database = str(tmp_path / 'business.db')
+    store = DocumentStore(database, str(tmp_path / 'documents'))
+    queue = SQLiteJobQueue(database)
+    repository = BusinessRepository(database)
+    document = _document('document-rate-limit-production')
+    store.save(document)
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=store,
+        settings=_settings(),
+        worker_id='production-rate-limit-worker',
+    )
+    job = queue.enqueue(
+        'document_ingest',
+        _ingest_payload('document-rate-limit-production'),
+        max_attempts=3,
+        now=START,
+    )
+    try:
+        assert await worker.run_once() is True
+        retrying = queue.get(job.job_id)
+        assert retrying.status is JobStatus.RETRY_WAIT
+        assert retrying.attempt == 1
+        assert len(requests) == 4
+        assert retrying.available_at.timestamp() - START.timestamp() == 60
+        assert retrying.error is not None
+        assert f'[{INGEST_MODEL_RATE_LIMITED}]' in retrying.error
+        assert 'retryable=yes' in retrying.error
+        stored = store.get(document.document_id)
+        assert stored is not None
+        assert stored.ingest_status == 'failed'
+        assert stored.ingest_diagnostic is not None
+        assert stored.ingest_diagnostic.code == INGEST_MODEL_RATE_LIMITED
+        assert stored.ingest_error == stored.ingest_diagnostic.public_message()
+        events = queue.list_events(job.job_id)
+        assert any(event.event_type == 'retry_scheduled' for event in events)
+        persisted = json.dumps(
+            {
+                'job_error': retrying.error,
+                'document_error': stored.ingest_error,
+                'diagnostic': stored.ingest_diagnostic.model_dump(mode='json'),
+                'events': [event.model_dump(mode='json') for event in events],
+            },
+            default=str,
+        )
+        for forbidden in (
+            RAW_MODEL_MARKER,
+            USER_TEXT_MARKER,
+            URL_MARKER,
+            SECTION_MARKER,
+            PROVIDER_SECRET,
+        ):
+            assert forbidden not in persisted
+    finally:
+        store.close()
+        repository.close()
+        queue.close()
+        await _close_runtime(runtime)
+
+
+@pytest.mark.asyncio
+async def test_production_factory_malformed_json_sends_one_request_and_sanitizes_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    malformed = f'not-json {RAW_MODEL_MARKER} {URL_MARKER} {PROVIDER_SECRET}'
+    requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            200,
+            headers={'Content-Type': 'application/json'},
+            json=_chat_completion_payload(malformed),
+        ),
+    )
+    runtime = _create_production_runtime()
+    graph = _RuntimeBackedGraph(runtime)
+    database = str(tmp_path / 'business.db')
+    store = DocumentStore(database, str(tmp_path / 'documents'))
+    queue = SQLiteJobQueue(database)
+    repository = BusinessRepository(database)
+    document = _document('document-malformed-json')
+    store.save(document)
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(jobs_module, '_utc_now', lambda: START)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=store,
+        settings=_settings(),
+        worker_id='production-malformed-json-worker',
+    )
+    job = queue.enqueue(
+        'document_ingest',
+        _ingest_payload('document-malformed-json'),
+        max_attempts=3,
+        now=START,
+    )
+    try:
+        assert await worker.run_once() is True
+        failed = queue.get(job.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.max_attempts == 3
+        assert len(requests) == 1
+        assert failed.error is not None
+        assert f'[{INGEST_MODEL_RESPONSE_NOT_JSON}]' in failed.error
+        assert 'stage=validation' in failed.error
+        assert 'retryable=no' in failed.error
+        events = queue.list_events(job.job_id)
+        assert not any(event.event_type == 'retry_scheduled' for event in events)
+        stored = store.get(document.document_id)
+        assert stored is not None
+        assert stored.ingest_status == 'failed'
+        assert stored.ingest_diagnostic is not None
+        assert stored.ingest_diagnostic.code == INGEST_MODEL_RESPONSE_NOT_JSON
+        assert stored.ingest_diagnostic.retryable is False
+        assert stored.ingest_error == stored.ingest_diagnostic.public_message()
+        persisted = json.dumps(
+            {
+                'job_error': failed.error,
+                'document_error': stored.ingest_error,
+                'diagnostic': stored.ingest_diagnostic.model_dump(mode='json'),
+                'events': [event.model_dump(mode='json') for event in events],
+            },
+            default=str,
+        )
+        for forbidden in (
+            RAW_MODEL_MARKER,
+            USER_TEXT_MARKER,
+            URL_MARKER,
+            SECTION_MARKER,
+            PROVIDER_SECRET,
+        ):
+            assert forbidden not in persisted
+    finally:
+        store.close()
+        repository.close()
+        queue.close()
+        await _close_runtime(runtime)
+
+
+@pytest.mark.asyncio
+async def test_production_client_keeps_bounded_retry_for_empty_and_transient_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    messages = [
+        Message(role='system', content='Extract synthetic entities and facts.'),
+        Message(role='user', content='Synthetic document text.'),
+    ]
+    empty_requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            200,
+            headers={'Content-Type': 'application/json'},
+            json=_chat_completion_payload(''),
+        ),
+    )
+    empty_runtime = _create_production_runtime()
+    try:
+        with pytest.raises(EmptyResponseError):
+            await empty_runtime.client.generate_response(
+                list(messages),
+                response_model=CombinedExtraction,
+                model='synthetic-model',
+            )
+        assert len(empty_requests) == 4
+    finally:
+        await _close_runtime(empty_runtime)
+
+    transient_requests = _install_synthetic_sdk(
+        monkeypatch,
+        lambda _request: httpx.Response(
+            503,
+            headers={'Content-Type': 'application/json'},
+            json={'error': {'message': 'temporarily unavailable', 'type': 'server_error'}},
+        ),
+    )
+    transient_runtime = _create_production_runtime()
+    try:
+        with pytest.raises(openai.InternalServerError):
+            await transient_runtime.client.generate_response(
+                list(messages),
+                response_model=CombinedExtraction,
+                model='synthetic-model',
+            )
+        assert len(transient_requests) == 4
+    finally:
+        await _close_runtime(transient_runtime)
