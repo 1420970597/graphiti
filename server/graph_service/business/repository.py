@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
-    GENERATION_TASK_JOB_QUERY,
+    GENERATION_TASK_JOB_FILTER,
     generation_resource_key,
 )
 from graph_service.business.models import (
@@ -1368,16 +1368,17 @@ class BusinessRepository:
                 if task.status not in GENERATION_OWNED_TASK_STATUSES:
                     self._connection.commit()
                     return task
-                job_rows = self._connection.execute(
-                    GENERATION_TASK_JOB_QUERY,
+                owning_job = self._connection.execute(
+                    'SELECT job_id, status, attempt FROM business_jobs '
+                    f'WHERE {GENERATION_TASK_JOB_FILTER} '
+                    'ORDER BY created_at DESC, job_id DESC LIMIT 1',
                     (
                         GENERATION_JOB_TYPE,
                         generation_resource_key(str(task_id)),
                         str(task_id),
                     ),
-                ).fetchall()
-                owning_job = next((job for job in job_rows if job['job_id'] == str(job_id)), None)
-                if owning_job is None:
+                ).fetchone()
+                if owning_job is None or owning_job['job_id'] != str(job_id):
                     self._connection.commit()
                     return task
                 if (
@@ -1385,13 +1386,6 @@ class BusinessRepository:
                 ) or (
                     required_job_attempt is not None
                     and owning_job['attempt'] != required_job_attempt
-                ):
-                    self._connection.commit()
-                    return task
-                if any(
-                    (other['created_at'], other['job_id'])
-                    > (owning_job['created_at'], owning_job['job_id'])
-                    for other in job_rows
                 ):
                     self._connection.commit()
                     return task

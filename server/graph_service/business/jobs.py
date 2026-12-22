@@ -32,12 +32,11 @@ GENERATION_RESOURCE_KEY_PREFIX = 'dataset-generation:'
 # One predicate for every generation job of a task, shared by the queue and by
 # the repository's reconciliation transaction so both read the same history on
 # their own SQLite connection.
-GENERATION_TASK_JOB_QUERY = (
-    'SELECT * FROM business_jobs WHERE job_type = ? AND resource_key = ? AND '
+GENERATION_TASK_JOB_FILTER = (
+    'job_type = ? AND resource_key = ? AND '
     'CASE WHEN json_valid(payload) THEN CASE WHEN '
     "json_type(payload, '$.task_id') = 'text' THEN "
-    "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END "
-    'ORDER BY created_at, job_id'
+    "json_extract(payload, '$.task_id') = ? ELSE 0 END ELSE 0 END"
 )
 
 
@@ -1014,7 +1013,8 @@ class SQLiteJobQueue:
             return []
         with self._lock:
             rows = self._connection.execute(
-                GENERATION_TASK_JOB_QUERY,
+                f'SELECT * FROM business_jobs WHERE {GENERATION_TASK_JOB_FILTER} '
+                'ORDER BY created_at, job_id',
                 (GENERATION_JOB_TYPE, generation_resource_key(task_id), task_id),
             ).fetchall()
         jobs: list[Job] = []
