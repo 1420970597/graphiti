@@ -548,7 +548,7 @@ export function buildDocumentUploadMetadata(formData) {
 }
 
 export const DOCUMENT_CORPUS_ID_REQUIRED_ERROR = '请填写语料库 ID 后再上传，不能为空或只包含空格。'
-export const DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR = '请填写图谱范围 ID 后再上传，不能为空或只包含空格；需与已入图文档的图谱范围一致。'
+export const DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR = '请填写图谱范围 ID 后再上传，不能为空或只包含空格。'
 
 export function validateDocumentUploadScopes(metadata = {}) {
   const corpusId = String(metadata?.corpus_id ?? '').trim()
@@ -4028,7 +4028,7 @@ export function DocumentRegistrationScopeFields({
         name="group_id"
         required
         maxLength={200}
-        placeholder="必填，需与已入图文档的 graph scope 一致"
+        placeholder="必填，例如 team-knowledge"
         onChange={onGraphScopeIdChange}
         onInvalid={onScopeInvalid}
       />
