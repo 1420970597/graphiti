@@ -1,19 +1,28 @@
 import pytest
 
+from business_core import documents as documents_module
 from business_core.document_formats import parse_text_document
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
+    ChunkDiagnostics,
     CorpusScope,
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
     SourceLocator,
+    _aligned_suffix_start,
+    _grapheme_boundaries,
+    _GraphemeBoundaryCursor,
+    _recursive_split_spans,
     _split_source_block,
+    _StreamingBoundaryIndex,
+    _word_boundary_positions,
     build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_pages,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    effective_chunk_overlap,
     sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
@@ -533,6 +542,43 @@ def test_chunk_source_blocks_preserves_interior_whitespace_for_offsets() -> None
     assert chunks[0].text == text
     assert chunks[0].source_locators[0].char_start == 40
     assert chunks[0].source_locators[0].char_end == 40 + len(text)
+
+
+def test_chunk_rebalance_keeps_a_grapheme_ending_in_whitespace() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    prefix = 'a' * 182 + '\u0600 '
+    suffix = 'b' * 70
+    texts = (prefix + suffix, 'c' * 29)
+    blocks = [
+        DocumentSourceBlock(
+            block_id=f'book:txt:{index}',
+            document_id='book',
+            block_type='paragraph',
+            text=source,
+            sequence=index,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=index,
+                block_end=index,
+                char_start=0,
+                char_end=len(source),
+            ),
+        )
+        for index, source in enumerate(texts)
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=100,
+    )
+
+    assert [chunk.text for chunk in chunks] == [prefix, f'{suffix}\n{texts[1]}']
+    assert chunks[0].source_locators[0].char_end == len(prefix)
+    assert chunks[1].source_locators[0].char_start == len(prefix)
 
 
 def test_chunk_pages_rejects_invalid_limits() -> None:
@@ -2123,3 +2169,504 @@ def test_chunk_diagnostics_reports_measured_below_min_reasons_and_size_dropped_h
     )
     assert short_only_diagnostics.below_min_chunks[0].reason == 'source_shorter_than_min'
     assert short_only_diagnostics.below_min_chunks[0].length == len(short_only_chunks[0].text)
+
+
+def test_high_overlap_caps_effective_target_and_avoids_fragmented_chunks() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:03d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            char_start=50,
+            char_end=50 + len(text),
+        ),
+    )
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=200,
+    )
+    repeat = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=200,
+    )
+    diagnostics = build_chunk_diagnostics(
+        [block],
+        chunks,
+        min_characters=0,
+        max_characters=256,
+        overlap_characters=200,
+    )
+
+    assert effective_chunk_overlap(200, 256) == 85
+    assert effective_chunk_overlap(40, 256) == 40
+    assert effective_chunk_overlap(0, 256) == 0
+    assert [chunk.model_dump() for chunk in chunks] == [chunk.model_dump() for chunk in repeat]
+    assert len(chunks) >= 3
+    assert all(150 <= len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.overlap_characters <= 85 for chunk in chunks)
+    assert 0 < max(chunk.overlap_characters for chunk in chunks[1:]) <= 85
+    assert max(chunk.overlap_characters for chunk in chunks[1:]) >= 64
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert diagnostics.overlap_characters == 200
+    assert diagnostics.effective_overlap_characters == 85
+    assert diagnostics.chunk_count == len(chunks)
+    assert text not in diagnostics.model_dump_json()
+
+    covered = bytearray(len(text))
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            start = locator.char_start - 50
+            end = locator.char_end - 50
+            assert text[start:end] in chunk.text
+            covered[start:end] = b'\x01' * (end - start)
+    assert all(covered[index] for index, char in enumerate(text) if not char.isspace())
+
+
+def test_split_source_block_aligns_words_and_grapheme_clusters() -> None:
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text='placeholder',
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=100, char_end=111
+        ),
+    )
+
+    words = [f'word{index}' for index in range(30)]
+    word_block = block.model_copy(
+        update={
+            'text': ' '.join(words),
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(' '.join(words))}),
+        }
+    )
+    word_fragments = _split_source_block(word_block, max_characters=24)
+    assert ' '.join(fragment for fragment, _ in word_fragments).split() == words
+    assert all(len(fragment) <= 24 for fragment, _ in word_fragments)
+    for fragment, locator in word_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert word_block.text[start:end] == fragment
+
+    unicode_text = 'e\u0301' * 20 + '👨‍👩‍👧‍👦' * 5
+    unicode_block = block.model_copy(
+        update={
+            'text': unicode_text,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(unicode_text)}),
+        }
+    )
+    unicode_fragments = _split_source_block(unicode_block, max_characters=32)
+    assert ''.join(fragment for fragment, _ in unicode_fragments) == unicode_text
+    assert all(len(fragment) <= 32 for fragment, _ in unicode_fragments)
+    assert all(
+        fragment
+        and not fragment.startswith(('\u0301', '\u200d'))
+        and not fragment.endswith('\u200d')
+        for fragment, _ in unicode_fragments
+    )
+    for fragment, locator in unicode_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert unicode_text[start:end] == fragment
+
+    long_word = 'x' * 250
+    long_word_block = block.model_copy(
+        update={
+            'text': long_word,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(long_word)}),
+        }
+    )
+    long_word_fragments = _split_source_block(long_word_block, max_characters=100)
+    assert ''.join(fragment for fragment, _ in long_word_fragments) == long_word
+    assert all(len(fragment) <= 100 for fragment, _ in long_word_fragments)
+    assert long_word_fragments[0][0] == 'x' * 100
+
+    oversized_cluster = 'a' + '\u0301' * 300
+    cluster_block = block.model_copy(
+        update={
+            'text': oversized_cluster,
+            'locator': block.locator.model_copy(update={'char_end': 100 + len(oversized_cluster)}),
+        }
+    )
+    cluster_fragments = _split_source_block(cluster_block, max_characters=100)
+    cluster_repeat = _split_source_block(cluster_block, max_characters=100)
+    assert [item[0] for item in cluster_fragments] == [item[0] for item in cluster_repeat]
+    assert [item[1].model_dump() for item in cluster_fragments] == [
+        item[1].model_dump() for item in cluster_repeat
+    ]
+    assert ''.join(fragment for fragment, _ in cluster_fragments) == oversized_cluster
+    assert all(0 < len(fragment) <= 100 for fragment, _ in cluster_fragments)
+    for fragment, locator in cluster_fragments:
+        assert locator.char_start is not None and locator.char_end is not None
+        start = locator.char_start - 100
+        end = locator.char_end - 100
+        assert oversized_cluster[start:end] == fragment
+
+
+def test_grapheme_boundaries_follow_extended_cluster_rules() -> None:
+    def clusters(text: str) -> list[str]:
+        boundaries = _grapheme_boundaries(text)
+        assert boundaries[0] == 0
+        assert boundaries[-1] == len(text)
+        assert boundaries == sorted(set(boundaries))
+        return [text[start:end] for start, end in zip(boundaries, boundaries[1:], strict=False)]
+
+    # Unicode composition: marks stay with their base; Devanagari conjuncts,
+    # conjoining Hangul jamo, Thai spacing marks, and Arabic prepends join.
+    assert clusters('e\u0301') == ['e\u0301']
+    assert clusters('\u0915\u094d\u0937') == ['\u0915\u094d\u0937']
+    assert clusters('\u1100\u1161\u11a8') == ['\u1100\u1161\u11a8']
+    assert clusters('\u0e01\u0e33') == ['\u0e01\u0e33']
+    assert clusters('\u0600\u0661') == ['\u0600\u0661']
+
+    # Multi-language text: non-joining scripts stay per code point.
+    assert clusters('\ud55c\uad6d\uc5b4') == ['\ud55c', '\uad6d', '\uc5b4']
+    assert clusters('\u4f60\u597d') == ['\u4f60', '\u597d']
+
+    # Emoji: ZWJ sequences, modifiers, flags, and keycaps are single clusters.
+    family = '👨\u200d👩\u200d👧\u200d👦'
+    assert clusters(family) == [family]
+    assert clusters('👍🏽') == ['👍🏽']
+    assert clusters('🇯🇵🇰🇷') == ['🇯🇵', '🇰🇷']
+    assert clusters('1\ufe0f\u20e3') == ['1\ufe0f\u20e3']
+
+    # Negative cases: no over-joining across ordinary characters or controls.
+    assert clusters('ab') == ['a', 'b']
+    assert clusters('👨👩') == ['👨', '👩']
+    # A ZWJ only joins after an emoji base, never arbitrary letters.
+    assert clusters('a\u200db') == ['a\u200d', 'b']
+    assert clusters('\r\n') == ['\r\n']
+    assert clusters('a\r\nb') == ['a', '\r\n', 'b']
+    assert clusters('a\u2028b') == ['a', '\u2028', 'b']
+
+
+def test_word_boundaries_keep_dictionary_free_mixed_script_segmentation() -> None:
+    text = 'hello世界，안녕'
+    positions = _word_boundary_positions(text)
+    assert positions[0] == 0
+    # A Latin word run stays whole, while script changes and each CJK/Hangul
+    # cluster remain separate units without a dictionary.
+    assert all(position not in positions for position in range(1, 5))
+    assert positions == [0, 5, 6, 7, 8, 9]
+    assert positions == sorted(set(positions))
+
+
+def test_recursive_split_relaxes_minimum_before_cutting_a_cluster() -> None:
+    cluster = 'a' + '\u0301' * 6
+    text = cluster + 'qq'
+    spans = _recursive_split_spans(text, 8, 4)
+    assert [text[start:end] for start, end in spans] == [cluster, 'qq']
+
+    # Hard budget 8 can end the 7-code-point cluster even though only 3
+    # characters remain for the next piece, below the soft minimum of 4.
+    text = 'a' + '\u0301' * 6 + 'q' * 4
+    spans = _recursive_split_spans(text, 8, 4)
+    assert spans[0] == (0, 7)
+    assert all(not text[start:end].startswith('\u0301') for start, end in spans)
+
+    # One cluster longer than the whole budget still falls back deterministically:
+    # non-empty bounded spans, exact concatenation, and no split before a cut.
+    oversized = 'a' + '\u0301' * 30
+    spans = _recursive_split_spans(oversized, 8, 4)
+    assert ''.join(oversized[start:end] for start, end in spans) == oversized
+    assert all(0 < end - start <= 8 for start, end in spans)
+    assert spans == _recursive_split_spans(oversized, 8, 4)
+
+
+def test_aligned_suffix_start_never_duplicates_a_partial_cluster() -> None:
+    cluster = 'a' + '\u0301' * 8
+    content = 'x' * 10 + cluster
+    boundaries = _grapheme_boundaries(content)
+    for limit in range(1, len(cluster) + 1):
+        start = _aligned_suffix_start(content, limit)
+        assert start in boundaries
+        assert start >= 10
+    # When the only legal start is beyond the optional window, overlap is dropped.
+    assert _aligned_suffix_start(content, 5) == len(content)
+
+
+def test_chunk_diagnostics_distinguish_missing_effective_overlap_from_zero() -> None:
+    legacy = ChunkDiagnostics.model_validate(
+        {
+            'min_characters': 0,
+            'max_characters': 500,
+            'overlap_characters': 40,
+            'chunk_count': 0,
+        }
+    )
+    assert legacy.effective_overlap_characters is None
+
+    explicit = legacy.model_copy(update={'effective_overlap_characters': 40})
+    assert explicit.effective_overlap_characters == 40
+    with pytest.raises(ValueError):
+        ChunkDiagnostics.model_validate(
+            {
+                'min_characters': 0,
+                'max_characters': 500,
+                'overlap_characters': 40,
+                'effective_overlap_characters': 41,
+                'chunk_count': 0,
+            }
+        )
+
+
+def test_high_overlap_aligned_windows_preserve_overlap_boundaries_and_locators() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:02d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=0, char_end=len(text)
+        ),
+    )
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 2
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    for index, chunk in enumerate(chunks[1:], start=1):
+        previous = chunks[index - 1]
+        assert chunk.overlap_characters > 0
+        overlap_text = chunk.text[: chunk.overlap_characters]
+        assert previous.text.endswith(overlap_text)
+        boundary = len(previous.text) - len(overlap_text)
+        assert boundary == 0 or previous.text[boundary - 1] == ' '
+        assert not overlap_text.startswith(('\u0301', '\u200d'))
+        assert ' ' not in overlap_text[:1]
+    for chunk in chunks:
+        assert chunk.text
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            recovered = text[locator.char_start : locator.char_end]
+            assert recovered in chunk.text
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    ['recursive-boundaries-v2', 'recursive-sentence-first-v1'],
+)
+def test_high_overlap_table_chunks_keep_header_once_and_unicode_source(strategy: str) -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    source = (
+        '# Fleet\n\n'
+        '| Name | Value |\n'
+        '| --- | --- |\n'
+        + '\n'.join(f'| Row{index} | {"word " * 12} |' for index in range(5))
+        + '\n\nShort e\u0301 👨‍👩‍👧‍👦 tail.\n'
+    )
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+    blocks_by_start = {block.locator.block_start: block for block in blocks}
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=200,
+        min_characters=0,
+        chunking_strategy_version=strategy,
+    )
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert all(chunk.chunking_strategy_version == strategy for chunk in chunks)
+    table_chunks = [
+        chunk
+        for chunk in chunks
+        if any(locator.kind == 'table_row' for locator in chunk.source_locators)
+    ]
+    assert len(table_chunks) > 1
+    assert all(chunk.overlap_characters <= 85 for chunk in table_chunks)
+    for chunk in table_chunks:
+        assert chunk.text.count('Name | Value') == 1
+    for chunk in chunks:
+        assert chunk.text
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_start[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            origin = block.locator.char_start if block.locator.char_start is not None else 0
+            recovered = block.text[locator.char_start - origin : locator.char_end - origin]
+            assert recovered
+            if locator.kind == 'heading' or block.block_type == 'heading':
+                assert recovered == block.text
+            else:
+                assert recovered in chunk.text
+
+
+def test_chunk_overlap_skips_a_hard_cut_grapheme_continuation() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    cluster = 'a' + '\u0301' * 400
+    tail = 'b' * 150
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:txt:0',
+            document_id='book',
+            block_type='paragraph',
+            text=cluster,
+            sequence=0,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=len(cluster),
+            ),
+        ),
+        DocumentSourceBlock(
+            block_id='book:txt:1',
+            document_id='book',
+            block_type='paragraph',
+            text=tail,
+            sequence=1,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=1,
+                char_start=len(cluster),
+                char_end=len(cluster) + len(tail),
+            ),
+        ),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=84,
+        min_characters=0,
+    )
+
+    # The optional overlap must not repeat the 59-character continuation of
+    # the cluster that the hard budget already split at 171 and 342.
+    assert [chunk.overlap_characters for chunk in chunks] == [0, 0, 0, 0]
+    assert chunks[-1].text == tail
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    covered = bytearray(len(cluster) + len(tail))
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.char_start is not None and locator.char_end is not None
+            covered[locator.char_start : locator.char_end] = b'\x01' * (
+                locator.char_end - locator.char_start
+            )
+    assert all(covered)
+
+
+def test_chunk_overlap_keeps_a_normal_word_aligned_suffix() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ' '.join(f'word{index:03d}' for index in range(80))
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph', block_start=0, block_end=0, char_start=0, char_end=len(text)
+        ),
+    )
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=scope,
+        parser_version='plain-text-structure-v1',
+        max_characters=256,
+        overlap_characters=84,
+        min_characters=0,
+    )
+
+    assert len(chunks) > 2
+    for previous, chunk in zip(chunks, chunks[1:], strict=False):
+        assert chunk.overlap_characters > 0
+        overlap_text = chunk.text[: chunk.overlap_characters]
+        assert previous.text.endswith(overlap_text)
+        boundary = len(previous.text) - len(overlap_text)
+        assert boundary == 0 or previous.text[boundary - 1] == ' '
+        assert not overlap_text.startswith(('\u0301', '\u200d'))
+
+
+def test_streaming_boundary_index_matches_full_scan_windows() -> None:
+    text = (
+        'e\u0301' * 3
+        + '👨\u200d👩\u200d👧\u200d👦'
+        + 'hello 世界，안녕'
+        + 'a'
+        + '\u0301' * 20
+        + ' tail words'
+    )
+    graphemes = _grapheme_boundaries(text)
+    words = _word_boundary_positions(text, graphemes)
+    index = _StreamingBoundaryIndex(text)
+
+    for start, end in ((0, 5), (3, 12), (10, 30), (25, 40), (48, len(text))):
+        cluster_window, word_window = index.window(start, end)
+        assert cluster_window == [offset for offset in graphemes if start < offset <= end]
+        assert word_window == [offset for offset in words if start < offset <= end]
+
+
+def test_streaming_boundary_index_keeps_window_sized_buffers() -> None:
+    text = ('a\u0301' * 500 + ' ') * 10
+    index = _StreamingBoundaryIndex(text)
+    width = 64
+    peak = 0
+    for start in range(0, len(text) - width, 37):
+        index.window(start, start + width)
+        peak = max(peak, len(index._graphemes), len(index._words))
+    assert peak <= width + 2
+
+
+def test_grapheme_boundary_cursor_answers_monotonic_queries() -> None:
+    text = 'a' + '\u0301' * 8 + 'b👨\u200d👩\u200d👧\u200d👦c'
+    boundaries = set(_grapheme_boundaries(text))
+    cursor = _GraphemeBoundaryCursor(text)
+    for offset in range(1, len(text) + 1):
+        assert cursor.is_boundary(offset) is (offset in boundaries)
+    # A rewind cannot be answered without rescanning and is reported unsafe.
+    assert cursor.is_boundary(5) is False
+
+
+def test_recursive_split_streams_boundaries_without_full_length_lists(monkeypatch) -> None:
+    calls: list[int] = []
+    original = documents_module._grapheme_boundaries
+
+    def spy(text: str) -> list[int]:
+        calls.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(documents_module, '_grapheme_boundaries', spy)
+    text = ('word ' * 2000).strip()
+
+    spans = _recursive_split_spans(text, 256, 0)
+
+    assert calls == []
+    assert ''.join(text[start:end] for start, end in spans) == text
+    assert all(0 < end - start <= 256 for start, end in spans)
