@@ -880,7 +880,40 @@ def _strip_markdown_blockquote_prefix(line: str) -> tuple[str, bool]:
     return stripped, found
 
 
-def _markdown_html_tag_end(text: str, start: int) -> int | None:
+# Unfinished markup can otherwise make every lookahead rescan a long suffix.
+# Bound their combined character work per inline block to a small multiple of
+# the block length; when exhausted, remaining inline markup stays literal.
+_MARKDOWN_INLINE_SCAN_FACTOR = 8
+_MARKDOWN_INLINE_MIN_SCAN_BUDGET = 64
+
+
+class _MarkdownInlineScanBudget:
+    """Track a bounded lookahead-character budget for one inline block."""
+
+    __slots__ = ('remaining',)
+
+    def __init__(self, text_length: int) -> None:
+        self.remaining = max(
+            _MARKDOWN_INLINE_MIN_SCAN_BUDGET,
+            _MARKDOWN_INLINE_SCAN_FACTOR * text_length,
+        )
+
+    def spend(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining <= 0
+
+
+def _markdown_html_tag_end(
+    text: str,
+    start: int,
+    budget: _MarkdownInlineScanBudget,
+) -> int | None:
     if start + 1 >= len(text):
         return None
     next_char = text[start + 1]
@@ -888,6 +921,8 @@ def _markdown_html_tag_end(text: str, start: int) -> int | None:
         return None
     quote: str | None = None
     for index in range(start + 1, len(text)):
+        if not budget.spend():
+            return None
         char = text[index]
         if quote is not None:
             if char == quote:
@@ -901,15 +936,25 @@ def _markdown_html_tag_end(text: str, start: int) -> int | None:
     return None
 
 
-def _markdown_link_destination_end(text: str, close_bracket: int) -> int | None:
+def _markdown_link_destination_end(
+    text: str,
+    close_bracket: int,
+    budget: _MarkdownInlineScanBudget,
+) -> int | None:
     if close_bracket + 1 >= len(text) or text[close_bracket + 1] != '(':
         return None
     cursor = close_bracket + 2
     while cursor < len(text) and text[cursor] in ' \t\r\n':
+        if not budget.spend():
+            return None
         cursor += 1
     if cursor < len(text) and text[cursor] == '<':
+        if not budget.spend():
+            return None
         cursor += 1
         while cursor < len(text) and text[cursor] != '>':
+            if not budget.spend():
+                return None
             if text[cursor] == '\\' and cursor + 1 < len(text):
                 cursor += 2
                 continue
@@ -922,6 +967,8 @@ def _markdown_link_destination_end(text: str, close_bracket: int) -> int | None:
     else:
         parentheses = 0
         while cursor < len(text):
+            if not budget.spend():
+                return None
             char = text[cursor]
             if char == '\\' and cursor + 1 < len(text):
                 cursor += 2
@@ -938,12 +985,18 @@ def _markdown_link_destination_end(text: str, close_bracket: int) -> int | None:
         if parentheses != 0:
             return None
     while cursor < len(text) and text[cursor] in ' \t\r\n':
+        if not budget.spend():
+            return None
         cursor += 1
     if cursor < len(text) and text[cursor] in {'"', "'", '('}:
+        if not budget.spend():
+            return None
         opening = text[cursor]
         closing_quote = ')' if opening == '(' else opening
         cursor += 1
         while cursor < len(text):
+            if not budget.spend():
+                return None
             char = text[cursor]
             if char == '\\' and cursor + 1 < len(text):
                 cursor += 2
@@ -955,6 +1008,8 @@ def _markdown_link_destination_end(text: str, close_bracket: int) -> int | None:
         else:
             return None
         while cursor < len(text) and text[cursor] in ' \t\r\n':
+            if not budget.spend():
+                return None
             cursor += 1
     if cursor >= len(text) or text[cursor] != ')':
         return None
@@ -981,15 +1036,18 @@ def _markdown_code_span_closers(text: str) -> dict[int, int]:
 
 
 def _normalize_markdown_inline(text: str) -> str:
+    if '[' not in text or '](' not in text:
+        return text
+    budget = _MarkdownInlineScanBudget(len(text))
     code_span_closers = _markdown_code_span_closers(text)
     parts: list[str] = []
     bracket_stack: list[int] = []
     index = 0
     length = len(text)
+    literal_start = 0
     while index < length:
         char = text[index]
         if char == '\\' and index + 1 < length:
-            parts.append(text[index : index + 2])
             index += 2
             continue
         if char == '`':
@@ -997,41 +1055,46 @@ def _normalize_markdown_inline(text: str) -> str:
             while run_end < length and text[run_end] == '`':
                 run_end += 1
             closing_end = code_span_closers.get(index)
-            if closing_end is not None:
-                parts.append(text[index:closing_end])
-                index = closing_end
-            else:
-                parts.append(text[index:run_end])
-                index = run_end
+            index = closing_end if closing_end is not None else run_end
             continue
         if char == '<':
-            tag_end = _markdown_html_tag_end(text, index)
+            tag_end = _markdown_html_tag_end(text, index, budget)
             if tag_end is not None:
-                parts.append(text[index : tag_end + 1])
                 index = tag_end + 1
                 continue
+            if budget.exhausted:
+                break
         if char == '!' and index + 1 < length and text[index + 1] == '[':
+            if literal_start < index:
+                parts.append(text[literal_start:index])
             bracket_stack.append(len(parts))
             parts.append('![')
             index += 2
+            literal_start = index
             continue
         if char == '[':
+            if literal_start < index:
+                parts.append(text[literal_start:index])
             bracket_stack.append(len(parts))
             parts.append('[')
             index += 1
+            literal_start = index
             continue
         if char == ']' and bracket_stack:
             open_index = bracket_stack.pop()
-            destination_end = _markdown_link_destination_end(text, index)
+            destination_end = _markdown_link_destination_end(text, index, budget)
             if destination_end is not None:
+                if literal_start < index:
+                    parts.append(text[literal_start:index])
                 parts[open_index] = ''
                 index = destination_end
+                literal_start = destination_end
                 continue
-            parts.append(']')
-            index += 1
-            continue
-        parts.append(char)
+            if budget.exhausted:
+                break
         index += 1
+    if literal_start < length:
+        parts.append(text[literal_start:])
     return ''.join(parts)
 
 

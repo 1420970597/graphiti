@@ -1909,6 +1909,88 @@ Unmatched [ bracket and [linked](https://example.test) text.
     ]
 
 
+def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> None:
+    source = (
+        b'# Inline fidelity\n\n'
+        b'Unfinished [draft](https://example.test and later [Guide](https://guide.test).\n\n'
+        b'Unfinished <span title="still open and later [Notes](https://notes.test).\n\n'
+        b'Kept `[code](https://example.test)` and '
+        b'<span data-note="[literal](https://example.test)">text</span>.\n'
+    )
+    original = bytes(source)
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert source == original
+    assert parsed.parser_version == 'markdown-structure-v2'
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'heading',
+        'paragraph',
+        'paragraph',
+        'paragraph',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline fidelity',
+        'Unfinished [draft](https://example.test and later Guide.',
+        'Unfinished <span title="still open and later Notes.',
+        (
+            'Kept `[code](https://example.test)` and '
+            '<span data-note="[literal](https://example.test)">text</span>.'
+        ),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> None:
+    def fail(*_args, **_kwargs):
+        raise AssertionError('benign prose should not scan inline syntax')
+
+    monkeypatch.setattr(document_formats, '_markdown_code_span_closers', fail)
+    monkeypatch.setattr(document_formats, '_markdown_html_tag_end', fail)
+    monkeypatch.setattr(document_formats, '_markdown_link_destination_end', fail)
+
+    text = (
+        'Ordinary prose includes parentheses (), square brackets [note], '
+        'an angle bracket < comparison, and unicode café — done.'
+    )
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(text)
+
+
+def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() -> None:
+    prose = 'Plain prose sentence with punctuation, numbers 123, and unicode café. '
+    source = f'{prose}See [Guide](https://example.test) for details.\n'.encode()
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    expected = f'{prose}See Guide for details.'
+    assert [block.text for block in parsed.source_blocks] == [expected]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(expected)
+    assert block.locator.section_path == ()
+
+
+def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch) -> None:
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_SCAN_FACTOR', 0)
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_MIN_SCAN_BUDGET', 1)
+    text = 'Before <unfinished and [link](https://example.test)'
+
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+
+
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
     parsed = parse_text_document(
         'source.html',
