@@ -274,6 +274,21 @@ def test_jsonl_readers_round_trip_real_export_bytes() -> None:
     validate_export_content('sharegpt', sharegpt)
 
 
+def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
+    samples = [_sample(), _sample(sample_id='sample-2')]
+    crlf = SftAlpacaExporter.to_jsonl(samples).replace('\n', '\r\n').encode('utf-8')
+    assert [row['metadata']['sample_id'] for row in read_alpaca_jsonl(crlf)] == [
+        'sample-1',
+        'sample-2',
+    ]
+
+    multiline = json.dumps(
+        SftAlpacaExporter.to_records([samples[0]])[0], ensure_ascii=False, indent=2
+    )
+    with pytest.raises(DatasetValidationError, match='line 1 is not valid JSON'):
+        read_alpaca_jsonl(multiline)
+
+
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
     sample = _sample(status=DatasetStatus.NEEDS_REVIEW)
     with pytest.raises(DatasetValidationError, match='status must be approved'):
@@ -1407,31 +1422,98 @@ def test_llamafactory_zip_readers_reject_tampered_packages_and_records() -> None
             )
 
 
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\u0085'])
+def test_sft_jsonl_and_llamafactory_zip_preserve_unicode_line_separators(
+    separator: str,
+) -> None:
+    samples = [
+        _sample(
+            sample_id='sft-unicode-1',
+            instruction=f'按模板回答{separator}并保留正文。',
+            answer=f'第一段{separator}第二段',
+            metadata={'note': f'保留{separator}元数据'},
+        ),
+        _sample(
+            sample_id='sft-unicode-2',
+            instruction='',
+            metadata={'note': f'第二条{separator}元数据'},
+        ),
+    ]
+    expected_records = SftAlpacaExporter.to_records(samples)
+    jsonl = SftAlpacaExporter.to_jsonl(samples)
+    assert separator in jsonl
+    assert read_alpaca_jsonl(jsonl) == expected_records
+
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes(samples)
+    payloads = _llamafactory_payloads(zip_bytes)
+    assert separator in payloads['data.json'].decode('utf-8')
+    assert read_llamafactory_sft_zip(zip_bytes) == expected_records
+
+
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\u0085'])
+def test_dpo_jsonl_and_llamafactory_zip_preserve_unicode_line_separators(
+    separator: str,
+) -> None:
+    base_metadata = _dpo_sample().metadata
+    samples = [
+        _dpo_sample(
+            sample_id='dpo-unicode-1',
+            instruction=f'系统说明{separator}保持完整。',
+            metadata={
+                **base_metadata,
+                'note': f'保留{separator}元数据',
+                'preference_reason': f'第一候选{separator}更完整。',
+            },
+        ),
+        _dpo_sample(
+            sample_id='dpo-unicode-2',
+            instruction='',
+            metadata={**base_metadata, 'note': f'第二条{separator}元数据'},
+        ),
+    ]
+    expected_records = DpoExporter.to_records(samples)
+    jsonl = DpoExporter.to_jsonl(samples)
+    assert separator in jsonl
+    assert read_dpo_jsonl(jsonl) == expected_records
+
+    zip_bytes = LlamaFactoryDpoExporter.to_zip_bytes(samples)
+    payloads = _llamafactory_payloads(zip_bytes)
+    assert separator in payloads['data.json'].decode('utf-8')
+    assert read_llamafactory_dpo_zip(zip_bytes) == expected_records
+
+
+def test_llamafactory_dpo_reader_requires_boolean_ranking() -> None:
+    payloads = _llamafactory_payloads(LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()]))
+    dataset_info = json.loads(payloads['dataset_info.json'])
+    assert dataset_info['graphiti_dpo']['ranking'] is True
+    dataset_info['graphiti_dpo']['ranking'] = 1
+    tampered = _llamafactory_zip(
+        {
+            'data.json': payloads['data.json'],
+            'dataset_info.json': json.dumps(dataset_info).encode('utf-8'),
+        }
+    )
+
+    with pytest.raises(DatasetValidationError, match='documented LLaMA-Factory column mapping'):
+        read_llamafactory_dpo_zip(tampered)
+
+
 def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessing() -> None:
-    """Validate the official documented mapping without loading a training framework.
+    """Verify static documented column mappings and the unmapped metadata boundary.
 
     Official guidance: https://llamafactory.readthedocs.io/en/latest/getting_started/data_preparation.html
-    Current upstream preprocessing reads only columns configured in dataset_info.json,
-    converts them with the dataset converter, then calls dataset.map(...,
-    remove_columns=column_names), removing unmapped fields such as metadata before
-    tokenization. LLaMA-Factory is not installed in these containers, so this test verifies
-    the mapping contract and metadata exclusion deterministically without training.
+    Actual LLaMA-Factory loading and preprocessing are outside this unit check.
     """
 
     sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
     sft_payloads = _llamafactory_payloads(sft_zip)
     sft_info = json.loads(sft_payloads['dataset_info.json'])['graphiti_sft']
     sft_records = json.loads(sft_payloads['data.json'])
-    mapped_sft_columns = list(sft_info['columns'].values())
-    assert mapped_sft_columns == ['instruction', 'input', 'output']
+    mapped_sft_columns = set(sft_info['columns'].values())
+    assert mapped_sft_columns == {'instruction', 'input', 'output'}
     assert 'metadata' not in mapped_sft_columns
     for record in sft_records:
-        assert 'metadata' in record
-        converted_inputs = {column: record[column] for column in mapped_sft_columns}
-        assert set(converted_inputs) == {'instruction', 'input', 'output'}
-        original_columns = set(record)
-        remaining_columns = original_columns - original_columns
-        assert remaining_columns == set()
+        assert set(record) - mapped_sft_columns == {'metadata'}
 
     dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
     dpo_payloads = _llamafactory_payloads(dpo_zip)
@@ -1442,7 +1524,4 @@ def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessi
     assert mapped_dpo_columns == {'prompt', 'chosen', 'rejected', 'system'}
     assert 'metadata' not in mapped_dpo_columns
     for record in dpo_records:
-        assert 'metadata' in record
-        assert mapped_dpo_columns <= record.keys()
-        converted_inputs = {column: record[column] for column in mapped_dpo_columns}
-        assert set(converted_inputs) == mapped_dpo_columns
+        assert set(record) - mapped_dpo_columns == {'metadata'}

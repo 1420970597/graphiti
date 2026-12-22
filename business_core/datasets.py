@@ -26,7 +26,7 @@ class DatasetValidationError(ValueError):
 
 def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any]]:
     text = content.decode('utf-8') if isinstance(content, bytes) else content
-    lines = [line for line in text.splitlines() if line.strip()]
+    lines = [line for line in text.split('\n') if line.strip()]
     if not lines:
         raise DatasetValidationError(f'{format_name} export must contain at least one record')
     records: list[dict[str, Any]] = []
@@ -1495,7 +1495,9 @@ def _read_llamafactory_zip_documents(
             raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
 
     dataset_info = parse_document(info_bytes, label=LLAMAFACTORY_DATASET_INFO_FILE)
-    if dataset_info != expected_dataset_info:
+    if json.dumps(dataset_info, sort_keys=True, ensure_ascii=False) != json.dumps(
+        expected_dataset_info, sort_keys=True, ensure_ascii=False
+    ):
         raise DatasetValidationError(
             f'{format_name} {LLAMAFACTORY_DATASET_INFO_FILE} does not match the '
             'documented LLaMA-Factory column mapping'
