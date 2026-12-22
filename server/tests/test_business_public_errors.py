@@ -164,8 +164,9 @@ def test_public_job_error_rebuilds_structured_diagnostics_from_catalog():
     canonical = diagnostic.public_message()
 
     assert public_job_error(canonical) == canonical
-    tampered = canonical.replace(diagnostic.summary, 'synthetic summary')
-    assert public_job_error(tampered) == canonical
+    for text in (diagnostic.summary, diagnostic.guidance):
+        tampered = canonical.replace(text, 'synthetic stored text')
+        assert public_job_error(tampered) == JOB_PUBLIC_UNVERIFIED_ERROR
     unknown_code = (
         'Graphiti ingestion failed [INGEST_SYNTHETIC] (stage=extraction; retryable=no): '
         'synthetic Guidance: synthetic'
@@ -216,6 +217,7 @@ def test_ingestion_diagnostic_ignores_injected_instance_fields():
         guidance='synthetic guidance',
     )
     assert unknown.public_message() == PUBLIC_DIAGNOSTIC_FALLBACK
+    assert public_job_error(unknown.public_message()) == PUBLIC_DIAGNOSTIC_FALLBACK
     assert unknown.event_detail() is None
 
 

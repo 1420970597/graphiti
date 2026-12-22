@@ -72,7 +72,7 @@ PUBLIC_DIAGNOSTIC_FALLBACK = (
 # they match it exactly and every field agrees with the catalog entry for the code.
 _PUBLIC_DIAGNOSTIC_MESSAGE = re.compile(
     r'Graphiti ingestion failed \[(?P<code>[A-Z][A-Z0-9_]{0,79})\] '
-    r'\(stage=(?P<stage>[a-z][a-z_]{0,39}); retryable=(?P<retryable>yes|no)'
+    r'\(stage=[a-z][a-z_]{0,39}; retryable=(?:yes|no)'
     r'(?:; document=(?P<document>[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}))?'
     r'(?:; chunk=(?P<chunk>[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}))?'
     r'(?:; pages=(?P<page_start>[1-9][0-9]{0,8})-(?P<page_end>[1-9][0-9]{0,8}))?'
@@ -569,8 +569,7 @@ def public_diagnostic_message(message: str) -> str | None:
     """Rebuild a stored diagnostic message from the catalog, or reject it.
 
     The stored string is only used to recover the code and bounded metadata.
-    Summary, guidance, stage and retryability always come from the catalog, so
-    an edited or injected message can never publish its own text.
+    Accept it only when the catalog and metadata reproduce the entire message.
     """
     if not isinstance(message, str) or len(message) > 1000:
         return None
@@ -582,10 +581,6 @@ def public_diagnostic_message(message: str) -> str | None:
     if values is None:
         return None
     stage, retryable, summary, guidance = values
-    if match.group('stage') != stage:
-        return None
-    if (match.group('retryable') == 'yes') is not retryable:
-        return None
     document_id = _safe_identifier(match.group('document'))
     if match.group('document') is not None and document_id is None:
         return None
@@ -607,4 +602,5 @@ def public_diagnostic_message(message: str) -> str | None:
         page_start=page_start,
         page_end=page_end,
     )
-    return diagnostic.public_message()
+    canonical_message = diagnostic.public_message()
+    return canonical_message if canonical_message == message else None

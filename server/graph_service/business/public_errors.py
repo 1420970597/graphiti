@@ -30,6 +30,7 @@ from graph_service.business.generation import (
     StoredGenerationResultError,
 )
 from graph_service.business.ingestion_diagnostics import (
+    PUBLIC_DIAGNOSTIC_FALLBACK,
     IngestionDiagnostic,
     public_diagnostic_message,
 )
@@ -82,6 +83,7 @@ _KNOWN_PUBLIC_JOB_MESSAGES = (
             JOB_PUBLIC_RATE_LIMITED_ERROR,
             JOB_PUBLIC_AUTH_ERROR,
             JOB_PUBLIC_REJECTED_ERROR,
+            PUBLIC_DIAGNOSTIC_FALLBACK,
             GENERATION_REQUEST_MISMATCH_ERROR,
             GENERATION_REQUEST_UNVERIFIABLE_ERROR,
             GENERATION_TASK_NOT_READY_ERROR,
