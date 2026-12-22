@@ -11,6 +11,7 @@ import {
   reconcileAuthorizedJobs,
   retainRecentJobs,
   updateRecentJob,
+  withServerJobSeq,
 } from '../src/job-session-state.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
@@ -123,8 +124,8 @@ test('authorized job list restores jobs and the latest completed generation resu
   assert.equal(reconcileAuthorizedJobs([], many).jobs.length, 100)
 })
 
-test('authorized list refresh preserves in-memory tracked context and newer progress', () => {
-  const localTracked = {
+test('authorized list refresh keeps newer local server state and in-memory context', () => {
+  const localTracked = withServerJobSeq({
     job_id: 'job-generation',
     job_type: 'dataset_generation',
     status: 'running',
@@ -133,7 +134,7 @@ test('authorized list refresh preserves in-memory tracked context and newer prog
     graphScope: 'scope-local',
     snapshot: { scenario_id: 'scenario-1', has_instantiation: true },
     pollError: '',
-  }
+  }, 5)
   const remoteJobs = [
     {
       job_id: 'job-generation',
@@ -151,16 +152,31 @@ test('authorized list refresh preserves in-memory tracked context and newer prog
     { job_id: 'job-doc', job_type: 'document_ingest', status: 'running' },
   ]
 
+  // The list request (sequence 4) was issued before the poll response (5) was applied.
   const restored = reconcileAuthorizedJobs([localTracked], remoteJobs, {
     hasGenerationResult: false,
+    snapshotSeq: 4,
   })
   assert.equal(restored.jobs[0].job_id, 'job-generation')
   assert.equal(restored.jobs[0].status, 'running')
   assert.equal(restored.jobs[0].progress, 70)
   assert.equal(restored.jobs[0].graphScope, 'scope-local')
-  assert.equal(restored.jobs[0].graph_scope, 'scope-server')
+  assert.equal(restored.jobs[0].graph_scope, undefined)
   assert.deepEqual(restored.jobs[0].snapshot, localTracked.snapshot)
+  assert.equal(restored.jobs[0].serverSeq, 5)
   assert.equal(restored.generationJob, null)
+
+  // A snapshot from a later request (6) is newer and replaces the server fields.
+  const refreshed = reconcileAuthorizedJobs([localTracked], remoteJobs, {
+    hasGenerationResult: false,
+    snapshotSeq: 6,
+  })
+  assert.equal(refreshed.jobs[0].status, 'queued')
+  assert.equal(refreshed.jobs[0].progress, 0)
+  assert.equal(refreshed.jobs[0].graph_scope, 'scope-server')
+  assert.equal(refreshed.jobs[0].graphScope, 'scope-local')
+  assert.deepEqual(refreshed.jobs[0].snapshot, localTracked.snapshot)
+  assert.equal(refreshed.jobs[0].serverSeq, 6)
 
   const localOnly = reconcileAuthorizedJobs(
     [{
@@ -173,6 +189,176 @@ test('authorized list refresh preserves in-memory tracked context and newer prog
   )
   assert.deepEqual(localOnly.jobs.map((job) => job.job_id), ['local-only', 'remote-only'])
   assert.equal(localOnly.jobs[0].document_title, 'Doc')
+})
+
+test('server job state replaces stale local state and clears cancellation', () => {
+  const localTracked = {
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    status: 'running',
+    progress: 10,
+    stage: 'generating_answers',
+    cancellation_requested: true,
+    error: 'previous attempt failed',
+    result: null,
+    graphScope: 'scope-local',
+    snapshot: { scenario_id: 'scenario-1', has_instantiation: true },
+    pollError: '',
+  }
+  const remoteJob = {
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    task_id: 'task-1',
+    status: 'succeeded',
+    progress: 100,
+    stage: 'completed',
+    cancellation_requested: false,
+    error: null,
+    result: { task_id: 'task-1', sample_ids: ['sample-1'] },
+    page_numbers: null,
+  }
+
+  const { jobs, generationJob } = reconcileAuthorizedJobs([localTracked], [remoteJob])
+  assert.equal(jobs.length, 1)
+  const [job] = jobs
+  assert.equal(job.status, 'succeeded')
+  assert.equal(job.progress, 100)
+  assert.equal(job.stage, 'completed')
+  assert.equal(job.cancellation_requested, false)
+  assert.equal(job.error, null)
+  assert.equal(job.task_id, 'task-1')
+  assert.equal(job.page_numbers, null)
+  assert.deepEqual(job.result, remoteJob.result)
+  // Only explicit UI context is kept from the local record.
+  assert.equal(job.graphScope, 'scope-local')
+  assert.deepEqual(job.snapshot, localTracked.snapshot)
+  assert.equal(job.pollError, '')
+  // A local generation job still owns the generation view.
+  assert.equal(generationJob, null)
+})
+
+test('explicit server null/false/zero values win while falsy local context is kept', () => {
+  const localTracked = {
+    job_id: 'job-enrichment',
+    job_type: 'page_enrichment',
+    status: 'running',
+    progress: 30,
+    cancellationSaving: false,
+    page_numbers: [1, 2],
+    pollError: '',
+  }
+  const remoteJob = {
+    job_id: 'job-enrichment',
+    job_type: 'page_enrichment',
+    status: 'queued',
+    progress: 0,
+    stage: null,
+    error: null,
+    result: null,
+    cancellation_requested: false,
+    page_numbers: null,
+  }
+
+  const [job] = reconcileAuthorizedJobs([localTracked], [remoteJob]).jobs
+  assert.equal(job.status, 'queued')
+  assert.equal(job.progress, 0)
+  assert.equal(job.stage, null)
+  assert.equal(job.error, null)
+  assert.equal(job.result, null)
+  assert.equal(job.cancellation_requested, false)
+  assert.equal(job.page_numbers, null)
+  // Falsy local context is present context, not a missing value.
+  assert.equal(job.cancellationSaving, false)
+  assert.equal(job.pollError, '')
+})
+
+test('duplicate and out-of-order server records keep one job per job_id', () => {
+  const remoteJobs = [
+    { job_id: 'job-1', job_type: 'document_ingest', status: 'succeeded', progress: 100 },
+    { job_id: 'job-2', job_type: 'document_ingest', status: 'running', progress: 20 },
+    { job_id: 'job-1', job_type: 'document_ingest', status: 'running', progress: 10 },
+  ]
+
+  const fresh = reconcileAuthorizedJobs([], remoteJobs)
+  assert.deepEqual(fresh.jobs.map((job) => job.job_id), ['job-1', 'job-2'])
+  assert.equal(fresh.jobs[0].status, 'succeeded')
+  assert.equal(fresh.jobs[0].progress, 100)
+
+  const merged = reconcileAuthorizedJobs(
+    [{
+      job_id: 'job-1',
+      job_type: 'document_ingest',
+      status: 'running',
+      snapshot: { scenario_id: 'scenario-1' },
+    }],
+    remoteJobs,
+  )
+  assert.deepEqual(merged.jobs.map((job) => job.job_id), ['job-1', 'job-2'])
+  assert.equal(merged.jobs[0].status, 'succeeded')
+  assert.deepEqual(merged.jobs[0].snapshot, { scenario_id: 'scenario-1' })
+})
+
+test('a late old authorized snapshot cannot overwrite newer local server state', () => {
+  const running = {
+    job_id: 'job-1',
+    job_type: 'dataset_generation',
+    status: 'running',
+    progress: 10,
+    cancellation_requested: true,
+  }
+  const succeeded = {
+    job_id: 'job-1',
+    job_type: 'dataset_generation',
+    status: 'succeeded',
+    progress: 100,
+    cancellation_requested: false,
+    result: { task_id: 'task-1', sample_ids: ['sample-1'] },
+  }
+  // A poll response issued at sequence 5 already applied the terminal record.
+  const current = [withServerJobSeq({ ...running, ...succeeded }, 5)]
+
+  // The list request issued at sequence 4 returns its older snapshot late.
+  const late = reconcileAuthorizedJobs(current, [running], { snapshotSeq: 4 })
+  assert.equal(late.jobs.length, 1)
+  assert.equal(late.jobs[0].status, 'succeeded')
+  assert.equal(late.jobs[0].progress, 100)
+  assert.equal(late.jobs[0].cancellation_requested, false)
+  assert.deepEqual(late.jobs[0].result, succeeded.result)
+  assert.equal(late.jobs[0].serverSeq, 5)
+})
+
+test('server snapshots apply in request order regardless of arrival order', () => {
+  const first = reconcileAuthorizedJobs(
+    [],
+    [{ job_id: 'job-1', status: 'running', progress: 10 }],
+    { snapshotSeq: 1 },
+  )
+  const second = reconcileAuthorizedJobs(
+    first.jobs,
+    [{ job_id: 'job-1', status: 'succeeded', progress: 100 }],
+    { snapshotSeq: 2 },
+  )
+  const lateFirst = reconcileAuthorizedJobs(
+    second.jobs,
+    [{ job_id: 'job-1', status: 'running', progress: 10 }],
+    { snapshotSeq: 1 },
+  )
+  assert.equal(lateFirst.jobs[0].status, 'succeeded')
+  assert.equal(lateFirst.jobs[0].progress, 100)
+  assert.equal(lateFirst.jobs[0].serverSeq, 2)
+})
+
+test('out-of-order server updates never replace newer job data', () => {
+  const current = [withServerJobSeq({ job_id: 'job-1', status: 'succeeded', progress: 100 }, 5)]
+  const stale = withServerJobSeq({ job_id: 'job-1', status: 'running', progress: 10 }, 4)
+  const [kept] = updateRecentJob(current, stale)
+  assert.equal(kept.status, 'succeeded')
+  assert.equal(kept.progress, 100)
+
+  const fresh = withServerJobSeq({ job_id: 'job-1', status: 'running', progress: 20 }, 6)
+  const [applied] = updateRecentJob(current, fresh)
+  assert.equal(applied.status, 'running')
+  assert.equal(applied.progress, 20)
 })
 
 test('active job statuses share one definition across session retention and polling', () => {
@@ -398,6 +584,37 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
       /isCurrentSessionEpoch\(epoch, sessionEpoch\.current\)/,
     )
   }
+})
+
+test('job server responses are stamped with request sequences before reconciliation', () => {
+  const listStart = mainSource.indexOf('jobsApi.list({ limit: 100 }).then((remoteJobs) => {')
+  assert.ok(listStart > 0)
+  const listEffectStart = mainSource.lastIndexOf('useEffect(', listStart)
+  const listLead = mainSource.slice(listEffectStart, listStart)
+  assert.match(listLead, /const snapshotSeq = nextServerJobSeq\(\)/)
+  const listEnd = mainSource.indexOf('}, [tokenPresent, identityKey])', listStart)
+  const listBlock = mainSource.slice(listStart, listEnd)
+  assert.match(listBlock, /snapshotSeq,/)
+
+  const pollStart = mainSource.indexOf('async function pollJobs()')
+  const pollEnd = mainSource.indexOf('}, [tokenPresent, activeJobKey])', pollStart)
+  assert.ok(pollStart > 0 && pollEnd > pollStart)
+  const pollBlock = mainSource.slice(pollStart, pollEnd)
+  assert.match(pollBlock, /const requestSeq = nextServerJobSeq\(\)/)
+  assert.match(
+    pollBlock,
+    /withServerJobSeq\(\s*\{ \.\.\.tracked, \.\.\.latest, pollError: '' \},\s*requestSeq,?\s*\)/,
+  )
+
+  const cancelStart = mainSource.indexOf('async function cancelJob(job)')
+  const cancelEnd = mainSource.indexOf('async function refreshDocumentDetails', cancelStart)
+  assert.ok(cancelStart > 0 && cancelEnd > cancelStart)
+  const cancelBlock = mainSource.slice(cancelStart, cancelEnd)
+  assert.match(cancelBlock, /const requestSeq = nextServerJobSeq\(\)/)
+  assert.match(
+    cancelBlock,
+    /withServerJobSeq\(\s*\{ \.\.\.job, \.\.\.latest, cancellationSaving: false, pollError: '' \},\s*requestSeq,?\s*\)/,
+  )
 })
 
 test('unresolved-page ingest confirmation describes extracted-text coverage without a duplicate queue toast', () => {

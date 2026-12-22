@@ -89,9 +89,11 @@ import {
   isActiveJob,
   isCurrentSessionEpoch,
   isCurrentSessionRequest,
+  nextServerJobSeq,
   reconcileAuthorizedJobs,
   retainRecentJobs,
   updateRecentJob,
+  withServerJobSeq,
 } from './job-session-state.js'
 import {
   bindExtractionProfileResponse,
@@ -1327,13 +1329,19 @@ function AppContent({ sessionEpoch }) {
     if (!tokenPresent || !identity) return undefined
     let active = true
     const epoch = sessionEpoch.current
+    // The sequence is captured when the request is issued: any server response
+    // applied while this snapshot is in flight is newer than the snapshot.
+    const snapshotSeq = nextServerJobSeq()
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       if (!Array.isArray(remoteJobs)) return
       const { jobs: mergedJobs, generationJob } = reconcileAuthorizedJobs(
         jobsRef.current,
         remoteJobs,
-        { hasGenerationResult: Boolean(generationResultRef.current) },
+        {
+          hasGenerationResult: Boolean(generationResultRef.current),
+          snapshotSeq,
+        },
       )
       setJobs(mergedJobs)
       if (generationJob) restoreGenerationResult(generationJob)
@@ -1360,9 +1368,13 @@ function AppContent({ sessionEpoch }) {
         const pending = jobsRef.current.filter(isActiveJob)
         await Promise.all(pending.map(async (tracked) => {
           try {
+            const requestSeq = nextServerJobSeq()
             const latest = await jobsApi.get(tracked.job_id)
             if (!isCurrent()) return
-            const updated = { ...tracked, ...latest, pollError: '' }
+            const updated = withServerJobSeq(
+              { ...tracked, ...latest, pollError: '' },
+              requestSeq,
+            )
             setJobs((current) => updateRecentJob(current, updated))
             if (!isActiveJob(updated)) handleTerminalJob(updated)
           } catch (error) {
@@ -1832,7 +1844,7 @@ function AppContent({ sessionEpoch }) {
   }
 
   function trackJob(job, context = {}) {
-    const tracked = { ...job, ...context }
+    const tracked = withServerJobSeq({ ...job, ...context })
     setJobs((current) => retainRecentJobs([tracked, ...current]))
     return tracked
   }
@@ -1843,13 +1855,17 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const requestSeq = nextServerJobSeq()
     setJobs((current) => current.map((item) => item.job_id === job.job_id
       ? { ...item, cancellationSaving: true, pollError: '' }
       : item))
     try {
       const latest = await jobsApi.cancel(job.job_id)
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
-      const updated = { ...job, ...latest, cancellationSaving: false, pollError: '' }
+      const updated = withServerJobSeq(
+        { ...job, ...latest, cancellationSaving: false, pollError: '' },
+        requestSeq,
+      )
       setJobs((current) => updateRecentJob(current, updated))
       if (!isActiveJob(updated)) handleTerminalJob(updated)
     } catch (error) {
