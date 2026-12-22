@@ -1421,7 +1421,34 @@ async def test_metadata_think_marker_is_scoped_to_disabled_think(export_state):
         await formal_export(export_state, export_request(export_state, include_think=False))
 
     assert omitted.invalid_sample_count == 1
-    assert any('metadata.nested.trace' in message for message in omitted.sample_issues[0].errors)
+    assert any("export field 'metadata'" in message for message in omitted.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    response = await formal_export(export_state, export_request(export_state))
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_provenance_think_marker_blocks_omitted_preview_and_export(export_state):
+    think_close = '</' + 'think>'
+    base = approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot)
+    stage = base.provenance.generation_stages['question'].model_copy(
+        update={'parameters': {'trace': f'prefix {think_close} suffix'}}
+    )
+    provenance = base.provenance.model_copy(
+        update={'generation_stages': {**base.provenance.generation_stages, 'question': stage}}
+    )
+    sample = base.model_copy(update={'provenance': provenance})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    omitted = await preview(export_state, export_request(export_state, include_think=False))
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted.invalid_sample_count == 1
+    assert any("export field 'metadata'" in message for message in omitted.sample_issues[0].errors)
     assert error.value.status_code == 422
     assert export_state.exports.list() == []
 

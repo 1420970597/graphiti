@@ -1398,10 +1398,23 @@ def _checked_samples(
     return checked
 
 
+# Canonical think boundary contract for the dataset writers.
+#
+# The canonical writers are SftAlpacaExporter, SftShareGptExporter, DpoExporter,
+# GrpoExporter, and the LLaMA-Factory ZIP exporters built on the Alpaca and DPO
+# writers. ``think`` is explicit structure: with ``include_think=True`` a writer
+# renders exactly one leading think block from the think property and validates
+# every other text field where it is rendered. With ``include_think=False`` the
+# think property is omitted, explicit think metadata keys are scrubbed, and each
+# fully assembled row is scanned once before serialization. The omission scan is
+# marker-only: it matches the reserved boundary markers in exported values, not
+# ordinary angle brackets, and it never inspects unexported sample fields.
+# Readers keep accepting historical artifacts unchanged; this contract adds no
+# reader or schema validation, and arbitrary metadata governance remains out of
+# scope.
 THINK_OPEN_MARKER = '<think>'
 THINK_CLOSE_MARKER = '</think>'
 RESERVED_THINK_MARKERS = (THINK_OPEN_MARKER, THINK_CLOSE_MARKER)
-MAX_REPORTED_MARKER_PATHS = 5
 
 
 def _reserved_think_markers(text: str) -> list[str]:
@@ -1587,13 +1600,18 @@ class SftAlpacaExporter:
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
-        return [
-            {
+        exported: list[dict[str, Any]] = []
+        for sample in records:
+            record = {
                 **_alpaca_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
-            for sample in records
-        ]
+            if not include_think:
+                _reject_exported_think_markers(
+                    record, context=sample.sample_id, format_name='Alpaca SFT'
+                )
+            exported.append(record)
+        return exported
 
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
@@ -1615,13 +1633,18 @@ class SftShareGptExporter:
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
-        return [
-            {
+        exported: list[dict[str, Any]] = []
+        for sample in records:
+            record = {
                 **_sharegpt_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
-            for sample in records
-        ]
+            if not include_think:
+                _reject_exported_think_markers(
+                    record, context=sample.sample_id, format_name='ShareGPT SFT'
+                )
+            exported.append(record)
+        return exported
 
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
@@ -1774,28 +1797,32 @@ class GrpoExporter:
                 sort_keys=True,
                 separators=(',', ':'),
             )
-            rows.append(
-                {
-                    'sample_id': sample.sample_id,
-                    'prompt': _join_input(sample),
-                    'scenario_id': sample.scenario_id,
-                    'scenario_version': sample.scenario_version,
-                    'rubric': sample.rubric.model_dump(mode='json'),
-                    'completions': completions,
-                    'evidence_refs': [
-                        {
-                            **ref.model_dump(mode='json', exclude={'source_locators'}),
-                            'source_locators': [
-                                locator.model_dump(mode='json') for locator in ref.source_locators
-                            ],
-                        }
-                        for ref in sample.evidence
-                    ],
-                    'provenance': provenance,
-                    'status': sample.status.value,
-                    'review_reason': sample.review_reason,
-                }
-            )
+            row = {
+                'sample_id': sample.sample_id,
+                'prompt': _join_input(sample),
+                'scenario_id': sample.scenario_id,
+                'scenario_version': sample.scenario_version,
+                'rubric': sample.rubric.model_dump(mode='json'),
+                'completions': completions,
+                'evidence_refs': [
+                    {
+                        **ref.model_dump(mode='json', exclude={'source_locators'}),
+                        'source_locators': [
+                            locator.model_dump(mode='json') for locator in ref.source_locators
+                        ],
+                    }
+                    for ref in sample.evidence
+                ],
+                'provenance': provenance,
+                'status': sample.status.value,
+                'review_reason': sample.review_reason,
+            }
+            # generation_stages_json is encoded above, so this scan covers
+            # exactly the strings the Parquet writer receives, including the
+            # nested provenance payload.
+            if not include_think:
+                _reject_exported_think_markers(row, context=sample.sample_id, format_name='GRPO')
+            rows.append(row)
         return rows
 
     @classmethod
@@ -1851,12 +1878,13 @@ class DpoExporter:
                 }
                 for completion in sample.completions
             ]
-            result.append(
-                {
-                    **_render_dpo_fields(sample, chosen, rejected, include_think),
-                    'metadata': metadata,
-                }
-            )
+            record = {
+                **_render_dpo_fields(sample, chosen, rejected, include_think),
+                'metadata': metadata,
+            }
+            if not include_think:
+                _reject_exported_think_markers(record, context=sample.sample_id, format_name='DPO')
+            result.append(record)
         return result
 
     @classmethod
@@ -2480,48 +2508,62 @@ def _scrub_think_metadata(value: Any) -> Any:
     return value
 
 
-def _metadata_marker_paths(value: Any, *, path: str, found: list[str]) -> None:
-    if len(found) >= MAX_REPORTED_MARKER_PATHS:
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            _metadata_marker_paths(item, path=f'{path}.{key}', found=found)
-            if len(found) >= MAX_REPORTED_MARKER_PATHS:
-                return
-    elif isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            _metadata_marker_paths(item, path=f'{path}[{index}]', found=found)
-            if len(found) >= MAX_REPORTED_MARKER_PATHS:
-                return
-    elif isinstance(value, str) and _reserved_think_markers(value):
-        found.append(path)
+def _contains_reserved_think_marker(value: Any) -> bool:
+    """Return whether an exported value contains a reserved think marker.
 
-
-def _reject_metadata_think_markers(metadata: Mapping[str, Any], *, context: str) -> None:
-    """Reject think boundaries left in free-form metadata when think is omitted.
-
-    Key-based scrubbing removes explicit think values. This value-level scan
-    covers markers nested in other strings without turning metadata into a
-    whitelist or truncating arbitrary payloads.
+    The walk is iterative and stops at the first match so large or deeply
+    nested payloads cost one pass without building path strings. Mapping keys
+    are not scanned: the contract covers exported values, and nested keys are
+    arbitrary user text that must never be reflected in an error.
     """
 
-    found: list[str] = []
-    _metadata_marker_paths(metadata, path='metadata', found=found)
-    if found:
-        raise DatasetValidationError(
-            f'{context}: metadata contains reserved think boundary markers at '
-            f'{", ".join(found)}; remove those values or export with include_think enabled'
-        )
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any(marker in item for marker in RESERVED_THINK_MARKERS):
+                return True
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return False
+
+
+def _reject_exported_think_markers(
+    record: Mapping[str, Any], *, context: str, format_name: str
+) -> None:
+    """Reject reserved think boundaries in one fully assembled export row.
+
+    Runs only when think content is omitted, after explicit think metadata keys
+    are scrubbed and after every writer-specific field (rubric, rewards,
+    evidence, review state, and encoded provenance) is assembled. Only the
+    writer-defined top-level field name is reported; arbitrary nested keys are
+    never echoed.
+    """
+
+    for field_name, value in record.items():
+        if _contains_reserved_think_marker(value):
+            raise DatasetValidationError(
+                f'{context}: {format_name} export field {field_name!r} contains reserved '
+                'think boundary markers after think omission; remove the marker text or '
+                'export with include_think enabled'
+            )
 
 
 def _metadata(
     sample: DatasetSample, schema_version: str, *, include_think: bool = True
 ) -> dict[str, Any]:
-    if include_think:
-        base_metadata: dict[str, Any] = {**sample.metadata}
-    else:
-        base_metadata = _scrub_think_metadata(sample.metadata)
-        _reject_metadata_think_markers(base_metadata, context=sample.sample_id)
+    """Assemble canonical sample metadata.
+
+    Omission exports scrub explicit think keys here. The canonical writers scan
+    the fully assembled row afterwards because this function cannot see fields
+    the DPO and GRPO writers add later.
+    """
+
+    base_metadata: dict[str, Any] = (
+        {**sample.metadata} if include_think else _scrub_think_metadata(sample.metadata)
+    )
     base_metadata.update(
         {
             'sample_id': sample.sample_id,
