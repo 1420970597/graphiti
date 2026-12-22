@@ -77,13 +77,11 @@ from graph_service.business.jobs import (
     JobStatus,
     LeaseLostError,
     SQLiteJobQueue,
+    generation_task_id,
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.provider_config import validate_queued_provider_config
-from graph_service.business.repository import (
-    GENERATION_OWNED_TASK_STATUSES,
-    BusinessRepository,
-)
+from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
@@ -729,18 +727,13 @@ class BusinessJobWorker:
 
     def _record_cancellation(self, job: Job) -> None:
         if job.job_type == 'dataset_generation':
-            try:
-                task = self.business_repository.get_task(UUID(job.payload['task_id']))
-            except (KeyError, ValueError):
+            task_id = generation_task_id(job)
+            if task_id is None:
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
                 return
-            if task is None or task.status not in GENERATION_OWNED_TASK_STATUSES:
-                return
-            # The pre-check above is advisory; reconcile_generation_task re-reads
-            # the task and job ownership inside one write transaction.
             self.business_repository.reconcile_generation_task(
-                task.task_id,
-                owns_task=lambda: self._generation_task_state_is_current(job, task.task_id),
+                task_id,
+                job_id=job.job_id,
                 task_status=TaskStatus.CANCELLED,
                 error=job.error or 'Cancelled by user',
             )
@@ -750,24 +743,21 @@ class BusinessJobWorker:
                 error=job.error or INGESTION_CANCELLED_ERROR,
             )
 
-    def _generation_task_state_is_current(self, job: Job, task_id: UUID) -> bool:
-        """A terminal reconciliation must not overwrite a newer job's task state."""
-        for other in self.queue.list_generation_jobs(str(task_id)):
-            if other.job_id == job.job_id:
-                continue
-            if (other.created_at, str(other.job_id)) > (job.created_at, str(job.job_id)):
-                return False
-        return True
-
     def _sync_task_failure(self, job: Job, failed: Job) -> None:
         if job.job_type != 'dataset_generation':
             return
         if is_generation_request_conflict_error(failed.error):
             return
+        required_job_status: str | None = None
+        required_job_attempt: int | None = None
         if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
             task_status = TaskStatus.QUEUED
             progress: int | None = 0
             error = None
+            # A retry may be claimed again before this reconciliation runs. Only
+            # reset the task when the stored job is still the attempt that failed.
+            required_job_status = failed.status.value
+            required_job_attempt = failed.attempt
         elif failed.status is JobStatus.FAILED:
             task_status = TaskStatus.FAILED
             progress = None
@@ -781,21 +771,18 @@ class BusinessJobWorker:
             )
         else:
             return
-        try:
-            task = self.business_repository.get_task(UUID(job.payload['task_id']))
-        except (KeyError, ValueError):
+        task_id = generation_task_id(job)
+        if task_id is None:
             logger.warning('could not synchronize failure for job %s', job.job_id)
             return
-        if task is None or task.status not in GENERATION_OWNED_TASK_STATUSES:
-            return
-        # The pre-check above is advisory; reconcile_generation_task re-reads
-        # the task and job ownership inside one write transaction.
         self.business_repository.reconcile_generation_task(
-            task.task_id,
-            owns_task=lambda: self._generation_task_state_is_current(job, task.task_id),
+            task_id,
+            job_id=job.job_id,
             task_status=task_status,
             progress=progress,
             error=error,
+            required_job_status=required_job_status,
+            required_job_attempt=required_job_attempt,
         )
 
 

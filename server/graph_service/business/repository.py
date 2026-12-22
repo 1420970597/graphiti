@@ -4,12 +4,16 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.jobs import (
+    GENERATION_JOB_TYPE,
+    GENERATION_TASK_JOB_QUERY,
+    generation_resource_key,
+)
 from graph_service.business.models import (
     DatasetTask,
     ScenarioInstance,
@@ -1325,22 +1329,29 @@ class BusinessRepository:
         self,
         task_id: UUID,
         *,
-        owns_task: Callable[[], bool],
+        job_id: UUID,
         task_status: TaskStatus,
         progress: int | None = None,
         error: str | None = None,
+        required_job_status: str | None = None,
+        required_job_attempt: int | None = None,
     ) -> DatasetTask | None:
         """Apply one generation job outcome to its task atomically.
 
-        Re-reads the task inside a ``BEGIN IMMEDIATE`` write transaction,
-        requires a generation-owned status and, through ``owns_task``, that the
-        caller's job still owns the task, then updates with a compare-and-set.
-        ``owns_task`` reads queue history on the shared business database while
-        this transaction holds the write lock, so a newer job cannot commit
-        between the check and the update. State that has left generation
-        ownership, such as committed ``review``/``completed`` output, is
-        preserved and returned unchanged. Unexpected database errors propagate
-        so the caller can keep the terminal job unreconciled and retry.
+        Re-reads the task and the generation job history for ``task_id`` on this
+        repository's SQLite connection inside one ``BEGIN IMMEDIATE`` write
+        transaction. ``job_id`` must still be the newest job for the task, so a
+        stale terminal job cannot overwrite newer job progress or committed
+        ``review``/``completed`` output. ``required_job_status`` and
+        ``required_job_attempt`` fence retry-wait synchronization: when a newer
+        attempt of the same job has already been claimed, the stored status or
+        attempt no longer matches and the task is left untouched.
+
+        The queue connection and its mutex are never used here, so ownership is
+        checked without inverting the queue/repository lock order. State that
+        has left generation ownership is preserved and returned unchanged.
+        Unexpected database errors propagate so the caller can keep the job
+        unreconciled and retry.
         """
         if progress is not None and not 0 <= progress <= 100:
             raise ValueError('progress must be between 0 and 100')
@@ -1354,7 +1365,34 @@ class BusinessRepository:
                     self._connection.commit()
                     return None
                 task = self._task_from_row(row)
-                if task.status not in GENERATION_OWNED_TASK_STATUSES or not owns_task():
+                if task.status not in GENERATION_OWNED_TASK_STATUSES:
+                    self._connection.commit()
+                    return task
+                job_rows = self._connection.execute(
+                    GENERATION_TASK_JOB_QUERY,
+                    (
+                        GENERATION_JOB_TYPE,
+                        generation_resource_key(str(task_id)),
+                        str(task_id),
+                    ),
+                ).fetchall()
+                owning_job = next((job for job in job_rows if job['job_id'] == str(job_id)), None)
+                if owning_job is None:
+                    self._connection.commit()
+                    return task
+                if (
+                    required_job_status is not None and owning_job['status'] != required_job_status
+                ) or (
+                    required_job_attempt is not None
+                    and owning_job['attempt'] != required_job_attempt
+                ):
+                    self._connection.commit()
+                    return task
+                if any(
+                    (other['created_at'], other['job_id'])
+                    > (owning_job['created_at'], owning_job['job_id'])
+                    for other in job_rows
+                ):
                     self._connection.commit()
                     return task
                 updated = self._connection.execute(

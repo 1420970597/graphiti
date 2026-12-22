@@ -536,14 +536,54 @@ def test_terminal_reconciliation_requeues_task_for_retry_wait(tmp_path):
     worker, queue, repository = make_worker(tmp_path, user_store=None)
     task = create_task(repository)
     job = _enqueue_generation(queue, task)
+    claimed = queue.claim_next('synthetic-retry-worker')
+    assert claimed is not None and claimed.job_id == job.job_id
+    assert claimed.lease_token is not None
     repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 55)
+    retry_wait = queue.fail(claimed.job_id, claimed.lease_token, 'synthetic retryable failure')
+    assert retry_wait.status is JobStatus.RETRY_WAIT
 
-    worker._sync_task_failure(job, job.model_copy(update={'status': JobStatus.RETRY_WAIT}))
+    worker._sync_task_failure(claimed, retry_wait)
 
     requeued = repository.get_task(task.task_id)
     assert requeued is not None
     assert requeued.status is TaskStatus.QUEUED
     assert requeued.progress == 0
+    queue.close()
+    repository.close()
+
+
+def test_retry_wait_sync_does_not_reset_progress_of_a_newer_attempt(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    first_attempt = queue.claim_next('synthetic-retry-worker')
+    assert first_attempt is not None and first_attempt.attempt == 1
+    assert first_attempt.lease_token is not None
+    repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 55)
+    retry_wait = queue.fail(
+        first_attempt.job_id, first_attempt.lease_token, 'synthetic retryable failure'
+    )
+    assert retry_wait.status is JobStatus.RETRY_WAIT
+    queue._connection.execute(
+        'UPDATE business_jobs SET available_at = ? WHERE job_id = ?',
+        (
+            (datetime.now(UTC) - timedelta(seconds=1)).isoformat(timespec='microseconds'),
+            str(job.job_id),
+        ),
+    )
+    second_attempt = queue.claim_next('synthetic-retry-worker')
+    assert second_attempt is not None
+    assert second_attempt.attempt == 2
+    assert second_attempt.status is JobStatus.RUNNING
+    repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 80)
+
+    worker._sync_task_failure(first_attempt, retry_wait)
+
+    current = repository.get_task(task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.QUESTION_GENERATION
+    assert current.progress == 80
     queue.close()
     repository.close()
 
@@ -648,24 +688,20 @@ def test_terminal_reconciliation_race_preserves_concurrently_committed_output(tm
     repository.close()
 
 
-def test_transient_generation_history_error_defers_terminal_reconciliation(tmp_path, monkeypatch):
+def test_transient_database_failure_defers_terminal_reconciliation(tmp_path):
     worker, queue, repository = make_worker(tmp_path, user_store=None)
     task = create_task(repository)
     job = _enqueue_generation(queue, task)
     assert queue.request_cancel(job.job_id).status is JobStatus.CANCELLED
 
-    original = queue.list_generation_jobs
-    failures: list[str] = []
-
-    def flaky(task_id: str) -> Any:
-        if not failures:
-            failures.append(task_id)
-            raise sqlite3.OperationalError('database is locked')
-        return original(task_id)
-
-    monkeypatch.setattr(queue, 'list_generation_jobs', flaky)
-
-    worker._reconcile_terminal_jobs()
+    blocker = sqlite3.connect(repository.database_path)
+    repository._connection.execute('PRAGMA busy_timeout = 0')
+    try:
+        blocker.execute('BEGIN IMMEDIATE')
+        worker._reconcile_terminal_jobs()
+    finally:
+        blocker.rollback()
+        blocker.close()
 
     pending = queue.get(job.job_id)
     assert pending.domain_reconciled is False

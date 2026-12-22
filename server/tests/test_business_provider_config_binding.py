@@ -958,7 +958,7 @@ async def test_worker_rejects_provider_drift_before_constructing_clients(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    queue = SQLiteJobQueue(':memory:')
+    queue = SQLiteJobQueue(str(tmp_path / 'business.db'))
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     task_id: UUID | None = None
     try:
@@ -1063,7 +1063,7 @@ async def test_worker_rejects_invalid_current_provider_url_as_unverifiable_befor
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    queue = SQLiteJobQueue(':memory:')
+    queue = SQLiteJobQueue(str(tmp_path / 'business.db'))
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     task_id: UUID | None = None
     try:
@@ -1158,7 +1158,7 @@ async def test_worker_rejects_malformed_legacy_provider_payload_as_unverifiable_
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    queue = SQLiteJobQueue(':memory:')
+    queue = SQLiteJobQueue(str(tmp_path / 'business.db'))
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     task_id: UUID | None = None
     malformed_base_url = (
@@ -1496,7 +1496,7 @@ async def test_worker_allows_same_destination_credential_rotation_for_generation
 async def test_worker_rejects_legacy_generation_endpoint_without_fingerprint_or_clients(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    queue = SQLiteJobQueue(':memory:')
+    queue = SQLiteJobQueue(str(tmp_path / 'business.db'))
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
         task, request = _create_generation_task(repository)
