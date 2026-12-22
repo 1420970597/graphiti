@@ -141,6 +141,24 @@ test('only enables download for integer eligible > 0 and integer invalid === 0',
   assert.match(noPreview.description, /运行服务端预检/)
 })
 
+test('blocks truncated selections and oversized artifact estimates', () => {
+  const truncated = resolveDatasetExportAvailability(preview({
+    selection_truncated: true,
+    sample_limit: 2,
+  }))
+  assert.equal(truncated.canDownload, false)
+  assert.match(truncated.title, /样本/)
+  assert.match(truncated.description, /2/)
+
+  const oversized = resolveDatasetExportAvailability(preview({
+    artifact_estimate_exceeds_limit: true,
+    artifact_byte_limit: 1024,
+  }))
+  assert.equal(oversized.canDownload, false)
+  assert.match(oversized.title, /产物/)
+  assert.match(oversized.description, /1024/)
+})
+
 test('guards matching preview before confirm and checks session epoch before download', () => {
   const handlerStart = mainSource.indexOf('async function exportDataset(event)')
   const handlerEnd = mainSource.indexOf('async function previewDatasetExport()', handlerStart)

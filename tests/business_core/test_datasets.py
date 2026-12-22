@@ -2692,6 +2692,25 @@ def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> N
         validate_export_content('llamafactory_unknown', sft_zip)
 
 
+def test_llamafactory_data_member_is_bounded_while_writing(monkeypatch) -> None:
+    sample = _sample()
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes([sample])
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        data_size = archive.getinfo('data.jsonl').file_size
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_size)
+        assert LlamaFactorySftExporter.to_zip_bytes([sample]) == zip_bytes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_size - 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'data\.jsonl exceeds the allowed size',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+
+
 def test_llamafactory_v2_zip_bytes_are_stable_for_equivalent_json_key_orders() -> None:
     def reverse_object_key_order(value: Any) -> Any:
         if isinstance(value, dict):

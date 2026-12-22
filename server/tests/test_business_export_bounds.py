@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+from typing import Any
+
+import pytest
+from business_core.datasets import SftAlpacaExporter
+from fastapi import HTTPException
+from test_business_export_integrity import (
+    export_request,
+    export_state,
+    formal_export,
+    preview,
+)
+from test_business_generation_api import (
+    approved_sample,
+    save_supported_reviews_for_sample,
+)
+
+import graph_service.business.exports as exports_module
+from graph_service.business.exports import (
+    DatasetExportQuotaExceededError,
+    DatasetExportRepository,
+    new_export_manifest,
+)
+from graph_service.business.generation import ExportRequest
+from graph_service.business.generation_router import (
+    ExportArtifactTooLarge,
+    _serialize_export_samples_bounded,
+)
+from graph_service.business.models import utc_now
+from graph_service.business.repository import BusinessRepository
+
+
+@pytest.fixture(autouse=True)
+def configured_code_version(monkeypatch):
+    monkeypatch.setenv('BUSINESS_CODE_VERSION', 'test-code-version')
+    monkeypatch.delenv('VCS_REF', raising=False)
+
+
+def persist_distinct_sample(state, index: int):
+    sample = approved_sample(str(state.task.task_id), snapshot=state.snapshot).model_copy(
+        update={
+            'question': f'模拟问题 {index}？',
+            'answer': f'模拟训练答案 {index}。',
+        }
+    )
+    save_supported_reviews_for_sample(state.repository, sample)
+    state.samples.create_many([sample])
+    return sample
+
+
+def _manifest_kwargs(**overrides: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        'actor': 'exporter-a',
+        'format': 'alpaca',
+        'schema_version': 'alpaca.single-turn.v3',
+        'sample_ids': ['sample-1'],
+        'filters': {'status': 'approved'},
+        'graph_scopes': {'graph-a'},
+        'corpus_ids': {'corpus-a'},
+        'source_document_ids': {'document-a'},
+        'source_document_versions': [],
+        'scenario_snapshot_versions': {'scenario-a:1'},
+        'scenario_snapshot_hashes': [],
+        'template_versions': {'template-a:1'},
+        'code_version': 'test-version',
+        'validation': {'passed': True},
+        'file_name': 'dataset.jsonl',
+        'media_type': 'application/x-ndjson',
+        'content': b'{"instruction":"question","output":"answer"}\n',
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _manifest(**overrides: Any):
+    kwargs = _manifest_kwargs(**overrides)
+    return new_export_manifest(**kwargs), kwargs['content']
+
+
+def test_bounded_jsonl_writer_matches_established_writer_and_enforces_exact_limit(
+    export_state,
+):
+    samples = [
+        approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot).model_copy(
+            update={'question': f'问题 {index}？', 'answer': f'答案 {index}。'}
+        )
+        for index in range(2)
+    ]
+    request = export_request(export_state)
+    expected = SftAlpacaExporter.to_jsonl(samples).encode('utf-8')
+
+    assert _serialize_export_samples_bounded(samples, request) == expected
+    assert _serialize_export_samples_bounded(samples, request, max_bytes=len(expected)) == expected
+    with pytest.raises(ExportArtifactTooLarge, match='exceeds the allowed size'):
+        _serialize_export_samples_bounded(samples, request, max_bytes=len(expected) - 1)
+
+
+@pytest.mark.asyncio
+async def test_filterless_export_selection_is_bounded(export_state, monkeypatch):
+    for index in range(3):
+        persist_distinct_sample(export_state, index)
+    monkeypatch.setattr(
+        'graph_service.business.generation_router.MAX_EXPORT_SAMPLES',
+        2,
+    )
+    request = ExportRequest(format='alpaca')
+
+    result = await preview(export_state, request)
+
+    assert result.selection_truncated is True
+    assert result.matching_approved_sample_count == 2
+    assert any('truncated at the export sample limit' in warning for warning in result.warnings)
+
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert error.value.status_code == 413
+    assert 'sample count' in str(error.value.detail)
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+async def test_export_artifact_bytes_are_bounded_before_persistence(export_state, monkeypatch):
+    sample = persist_distinct_sample(export_state, 0)
+    request = export_request(export_state)
+    content = _serialize_export_samples_bounded([sample], request)
+
+    monkeypatch.setattr(
+        'graph_service.business.generation_router.MAX_EXPORT_ARTIFACT_BYTES',
+        len(content) - 1,
+    )
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+    assert error.value.status_code == 413
+    assert 'allowed size' in str(error.value.detail)
+    assert export_state.exports.list() == []
+
+    monkeypatch.setattr(
+        'graph_service.business.generation_router.MAX_EXPORT_ARTIFACT_BYTES',
+        len(content),
+    )
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    assert response.body == content
+    assert len(export_state.exports.list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_preview_reports_bounded_explicit_estimate(export_state, monkeypatch):
+    sample = persist_distinct_sample(export_state, 0)
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+
+    content = _serialize_export_samples_bounded([sample], request)
+    assert result.artifact_estimate_kind == 'jsonl_exact'
+    assert result.estimated_artifact_bytes == len(content)
+    assert result.artifact_estimate_exceeds_limit is False
+    assert result.artifact_estimate_semantics
+    assert result.sample_limit > 0
+    assert result.artifact_byte_limit > 0
+
+    monkeypatch.setattr(
+        'graph_service.business.generation_router.MAX_EXPORT_ARTIFACT_BYTES',
+        len(content) - 1,
+    )
+    capped = await preview(export_state, request)
+    assert capped.artifact_estimate_exceeds_limit is True
+    assert capped.estimated_artifact_bytes == len(content) - 1
+    assert any('estimated artifact exceeds' in warning for warning in capped.warnings)
+
+
+@pytest.mark.asyncio
+async def test_preview_labels_container_estimate_as_approximation(export_state):
+    persist_distinct_sample(export_state, 0)
+    request = ExportRequest(format='llamafactory_sft', task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+
+    assert result.artifact_estimate_kind == 'container_approximation'
+    assert result.estimated_artifact_bytes > 0
+
+
+def test_export_repository_rejects_oversized_artifacts_and_selections(monkeypatch):
+    repository = BusinessRepository(':memory:')
+    exports = DatasetExportRepository(repository)
+    manifest, content = _manifest()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exports_module, 'MAX_EXPORT_ARTIFACT_BYTES', len(content) - 1)
+        with pytest.raises(ValueError, match='artifact size'):
+            exports.create(manifest, content)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exports_module, 'MAX_EXPORT_SAMPLES', 0)
+        with pytest.raises(ValueError, match='sample count'):
+            exports.create(manifest, content)
+
+    assert exports.list() == []
+    repository.close()
+
+
+def test_export_quota_counts_active_exports_and_free_retries(monkeypatch):
+    repository = BusinessRepository(':memory:')
+    exports = DatasetExportRepository(repository)
+    monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+    first, content = _manifest()
+
+    stored = exports.create(first, content)
+    retry, retry_content = _manifest()
+    assert exports.create(retry, retry_content).export_id == stored.export_id
+
+    second, second_content = _manifest(sample_ids=['sample-2'])
+    with pytest.raises(DatasetExportQuotaExceededError, match='active exports'):
+        exports.create(second, second_content)
+
+    assert len(exports.list()) == 1
+    repository.close()
+
+
+def test_export_quota_bounds_retained_bytes(monkeypatch):
+    repository = BusinessRepository(':memory:')
+    exports = DatasetExportRepository(repository)
+    first, content = _manifest()
+    monkeypatch.setattr(exports_module, 'MAX_RETAINED_EXPORT_BYTES_PER_ACTOR', len(content) + 1)
+
+    exports.create(first, content)
+    second, second_content = _manifest(sample_ids=['sample-2'])
+    with pytest.raises(DatasetExportQuotaExceededError, match='retained bytes'):
+        exports.create(second, second_content)
+
+    repository.close()
+
+
+def test_export_quota_releases_revoked_exports(monkeypatch):
+    repository = BusinessRepository(':memory:')
+    exports = DatasetExportRepository(repository)
+    monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+    first, content = _manifest()
+    stored = exports.create(first, content)
+    exports.revoke(stored.export_id, actor='exporter-a', reason='synthetic revoke')
+
+    second, second_content = _manifest(sample_ids=['sample-2'])
+    assert exports.create(second, second_content).sample_ids == ['sample-2']
+
+    repository.close()
+
+
+def test_export_quota_releases_expired_exports(monkeypatch):
+    repository = BusinessRepository(':memory:')
+    exports = DatasetExportRepository(repository)
+    monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+    first, content = _manifest()
+    stored = exports.create(first, content)
+    expired = stored.model_copy(update={'expires_at': utc_now() - timedelta(seconds=1)})
+    repository._connection.execute(
+        'UPDATE dataset_exports SET payload = ? WHERE export_id = ?',
+        (expired.model_dump_json(), str(stored.export_id)),
+    )
+    repository._connection.commit()
+
+    second, second_content = _manifest(sample_ids=['sample-2'])
+    assert exports.create(second, second_content).sample_ids == ['sample-2']
+
+    repository.close()
+
+
+def test_export_quota_admits_atomically_across_concurrent_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+    database_path = str(tmp_path / 'exports.db')
+    repositories = [BusinessRepository(database_path), BusinessRepository(database_path)]
+    exporters = [DatasetExportRepository(repository) for repository in repositories]
+    requests = [
+        _manifest(actor='shared-account', sample_ids=['sample-1']),
+        _manifest(actor='shared-account', sample_ids=['sample-2']),
+    ]
+    barrier = Barrier(2)
+
+    def create(export_repository, request):
+        manifest, content = request
+        barrier.wait()
+        try:
+            stored = export_repository.create(manifest, content)
+        except DatasetExportQuotaExceededError as error:
+            return ('quota', str(error))
+        return ('created', str(stored.export_id))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, exporters, requests))
+
+    outcomes = sorted(kind for kind, _ in results)
+    assert outcomes == ['created', 'quota']
+    assert len(exporters[0].list()) == 1
+    for repository in repositories:
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_export_quota_maps_to_429(export_state, monkeypatch):
+    monkeypatch.setattr(exports_module, 'MAX_ACTIVE_EXPORTS_PER_ACTOR', 1)
+    filler, filler_content = _manifest(
+        actor=export_state.principal.subject, sample_ids=['quota-filler']
+    )
+    export_state.exports.create(filler, filler_content)
+    persist_distinct_sample(export_state, 0)
+
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state))
+
+    assert error.value.status_code == 429
+    assert 'quota exceeded' in str(error.value.detail)

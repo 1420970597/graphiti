@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
@@ -1398,6 +1398,32 @@ def _checked_samples(
     return checked
 
 
+def iter_jsonl_export_records(
+    exporter: Any,
+    samples: Iterable[DatasetSample],
+    *,
+    include_think: bool = True,
+    require_approved: bool = True,
+) -> Iterator[str]:
+    """Yield one strict JSONL record text at a time from an established writer.
+
+    ``exporter`` is a JSONL writer class (``SftAlpacaExporter``,
+    ``SftShareGptExporter`` or ``DpoExporter``). Each record is rendered from a
+    single sample through the exporter's own ``to_records`` logic and encoded
+    exactly as ``to_jsonl`` does, so joined output is byte-identical while a
+    caller can enforce a byte budget before the whole artifact exists.
+    """
+
+    for sample in _checked_samples(samples, require_approved=require_approved):
+        records = exporter.to_records(
+            [sample], include_think=include_think, require_approved=require_approved
+        )
+        for record in records:
+            yield _strict_json_dumps(
+                record, context=f'{exporter.__name__} export', ensure_ascii=False
+            )
+
+
 # Canonical think boundary contract for the dataset writers.
 #
 # The canonical writers are SftAlpacaExporter, SftShareGptExporter, DpoExporter,
@@ -1973,6 +1999,39 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
     return result
 
 
+def _llamafactory_data_bytes(
+    records: Iterable[dict[str, Any]], *, dpo: bool, format_name: str
+) -> bytes:
+    """Render the ``data.jsonl`` member incrementally under its established cap.
+
+    Each record is converted to its v2 payload and serialized on its own, so an
+    oversized package fails at the first record beyond ``LLAMAFACTORY_MAX_DATA_BYTES``
+    instead of after joining the whole member in memory.
+    """
+
+    buffer = bytearray()
+    total = 0
+    for record in records:
+        payload = _llamafactory_v2_records([record], dpo=dpo)[0]
+        encoded = _strict_json_dumps(
+            payload,
+            context=f'{format_name} JSONL export',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        total += len(encoded) + (1 if buffer else 0)
+        if total > LLAMAFACTORY_MAX_DATA_BYTES:
+            raise DatasetValidationError(
+                f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} '
+                'exceeds the allowed size'
+            )
+        if buffer:
+            buffer += b'\n'
+        buffer += encoded
+    return bytes(buffer)
+
+
 def _llamafactory_zip_bytes(
     data: bytes, dataset_info: dict[str, Any], *, format_name: str = 'LLaMA-Factory'
 ) -> bytes:
@@ -2031,11 +2090,14 @@ class LlamaFactorySftExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = SftAlpacaExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            SftAlpacaExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=False)),
+            _llamafactory_data_bytes(records, dpo=False, format_name='LLaMA-Factory SFT'),
             cls.dataset_info(),
             format_name='LLaMA-Factory SFT',
         )
@@ -2059,11 +2121,14 @@ class LlamaFactoryDpoExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = DpoExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            DpoExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=True)),
+            _llamafactory_data_bytes(records, dpo=True, format_name='LLaMA-Factory DPO'),
             cls.dataset_info(),
             format_name='LLaMA-Factory DPO',
         )

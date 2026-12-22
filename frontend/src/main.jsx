@@ -720,6 +720,20 @@ export function resolveDatasetExportAvailability(preview) {
       description: '服务端预检结果缺少有效的样本计数，无法确认并下载。请重新运行预检或调整筛选范围。',
     }
   }
+  if (preview.selection_truncated) {
+    return {
+      canDownload: false,
+      title: '匹配样本超出导出上限',
+      description: `当前筛选匹配的样本超过单次导出上限（${preview.sample_limit ?? '服务端配置'} 条），服务端只会检查其中一部分。请收窄筛选范围后重新预检。`,
+    }
+  }
+  if (preview.artifact_estimate_exceeds_limit) {
+    return {
+      canDownload: false,
+      title: '预计产物超出上限',
+      description: `预计产物体积超过单次导出上限（${preview.artifact_byte_limit ?? '服务端配置'} 字节）。请减少样本、调整 think 策略或更换格式后重新预检。`,
+    }
+  }
   if (eligible === 0) {
     if (preview.matching_approved_sample_count === 0) {
       return {
@@ -4430,7 +4444,7 @@ function AppContent({ sessionEpoch }) {
           {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
           {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
           {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
-          <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
+          <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? '（已达上限）' : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
           {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
           {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}

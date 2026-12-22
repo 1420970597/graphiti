@@ -934,7 +934,13 @@ class DatasetSampleRepository:
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[DatasetSample]:
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
         if sample_ids is not None and not sample_ids:
             return []
         if coverage_units is not None and not coverage_units:
@@ -1066,11 +1072,17 @@ class DatasetSampleRepository:
             )
             values.extend(json_values)
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        rows = self.connection.execute(
+        query = (
             f'SELECT payload FROM dataset_samples AS sample_record{where} '
-            'ORDER BY created_at, sample_id',
-            values,
-        ).fetchall()
+            'ORDER BY created_at, sample_id'
+        )
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            values.append(offset)
+        rows = self.connection.execute(query, values).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 
     def update_review(

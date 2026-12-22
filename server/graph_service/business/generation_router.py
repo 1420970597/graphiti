@@ -20,6 +20,7 @@ from business_core.datasets import (
     SftShareGptExporter,
     duplicate_training_content_groups,
     duplicate_training_content_message,
+    iter_jsonl_export_records,
     validate_dpo_preference,
     validate_export_content,
     validate_sample,
@@ -39,8 +40,14 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.export_limits import (
+    EXPORT_SELECTION_BATCH_SIZE,
+    MAX_EXPORT_ARTIFACT_BYTES,
+    MAX_EXPORT_SAMPLES,
+)
 from graph_service.business.exports import (
     DatasetExportManifest,
+    DatasetExportQuotaExceededError,
     DatasetExportRepository,
     new_export_manifest,
 )
@@ -142,6 +149,12 @@ DatasetExportRepositoryDep = Annotated[
 
 SAMPLE_READ_ROLES = ('reviewer', 'data_preparer', 'data_admin', 'system_admin', 'read_only')
 MAX_EXPORT_PREVIEW_ISSUES = 100
+EXPORT_ESTIMATE_SEMANTICS = (
+    'Bytes are estimated from each eligible sample serialized on its own, plus JSONL '
+    'line separators. JSONL estimates equal the artifact size; ZIP and Parquet estimates '
+    'sum per-sample containers, so they differ from one shared container. The value is '
+    'capped at the artifact byte limit and the formal export re-measures the real artifact.'
+)
 
 
 class DatasetExportSampleIssue(BaseModel):
@@ -159,9 +172,20 @@ class DatasetExportPreview(BaseModel):
     sample_issues: list[DatasetExportSampleIssue] = Field(default_factory=list, max_length=100)
     sample_issues_truncated: bool = False
     warnings: list[str] = Field(default_factory=list, max_length=20)
+    sample_limit: int = MAX_EXPORT_SAMPLES
+    artifact_byte_limit: int = MAX_EXPORT_ARTIFACT_BYTES
+    selection_truncated: bool = False
+    estimated_artifact_bytes: int = 0
+    artifact_estimate_exceeds_limit: bool = False
+    artifact_estimate_kind: Literal['jsonl_exact', 'container_approximation'] = 'jsonl_exact'
+    artifact_estimate_semantics: str = EXPORT_ESTIMATE_SEMANTICS
 
 
 class ExportPreflightUnavailable(RuntimeError):
+    pass
+
+
+class ExportArtifactTooLarge(RuntimeError):
     pass
 
 
@@ -266,7 +290,18 @@ async def _matching_export_samples(
     document_store: DocumentStore,
     principal: BusinessPrincipal,
     graphiti: ZepGraphitiDep,
-) -> list[DatasetSample]:
+    max_samples: int | None = None,
+) -> tuple[list[DatasetSample], bool]:
+    """Select authorized approved samples in bounded pages.
+
+    Returns the visible samples, at most ``max_samples`` of them, and whether
+    more matching samples were left out. A filterless request pages through the
+    sample table with ``EXPORT_SELECTION_BATCH_SIZE`` rows per query, so memory
+    stays bounded no matter how many approved samples exist.
+    """
+
+    if max_samples is not None and max_samples < 1:
+        raise ValueError('max_samples must be positive')
     del graphiti
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
@@ -285,55 +320,67 @@ async def _matching_export_samples(
             if document_corpus_ids is None
             else document_corpus_ids.intersection(requested_corpora)
         )
-    samples = repository.list(
-        task_id=request.task_id,
-        status=DatasetStatus.APPROVED,
-        sample_ids=request.sample_ids or None,
-        scenario_id=str(request.scenario_id) if request.scenario_id is not None else None,
-        scenario_version=(
-            str(request.scenario_snapshot_version)
-            if request.scenario_snapshot_version is not None
-            else None
-        ),
-        coverage_units=set(request.coverage_units) if request.coverage_units else None,
-        graph_scopes=requested_graph_scopes or None,
-        allowed_graph_scopes=allowed_graph_scopes,
-        allowed_corpus_ids=document_corpus_ids,
-        filter_document_sources=document_sources_share_sqlite(document_store, business_repository),
-        require_graph_scope=True,
-        require_evidence=True,
-    )
-    if sample_ids:
-        samples = [sample for sample in samples if sample.sample_id in sample_ids]
-    if requested_graph_scopes:
-        samples = [
-            sample
-            for sample in samples
-            if sample.metadata.get('graph_scope') in requested_graph_scopes
-        ]
-    if request.scenario_id is not None:
-        samples = [sample for sample in samples if sample.scenario_id == str(request.scenario_id)]
-    if request.scenario_snapshot_version is not None:
-        samples = [
-            sample
-            for sample in samples
-            if sample.scenario_version == str(request.scenario_snapshot_version)
-        ]
-    if request.coverage_units:
-        requested_units = set(request.coverage_units)
-        samples = [
-            sample for sample in samples if requested_units.intersection(sample.coverage_units)
-        ]
-    visible: list[DatasetSample] = []
-    for sample in samples:
-        if not _sample_export_visible(sample, principal, document_store, business_repository):
-            continue
-        if not _sample_matches_corpora(
-            sample, requested_corpora, document_store, business_repository
+    requested_units = set(request.coverage_units)
+    filter_document_sources = document_sources_share_sqlite(document_store, business_repository)
+
+    def matches_post_filters(sample: DatasetSample) -> bool:
+        if sample_ids and sample.sample_id not in sample_ids:
+            return False
+        if requested_graph_scopes and sample.metadata.get('graph_scope') not in (
+            requested_graph_scopes
         ):
-            continue
-        visible.append(sample)
-    return visible
+            return False
+        if request.scenario_id is not None and sample.scenario_id != str(request.scenario_id):
+            return False
+        if request.scenario_snapshot_version is not None and sample.scenario_version != str(
+            request.scenario_snapshot_version
+        ):
+            return False
+        if requested_units and not requested_units.intersection(sample.coverage_units):
+            return False
+        if not _sample_export_visible(sample, principal, document_store, business_repository):
+            return False
+        return _sample_matches_corpora(
+            sample, requested_corpora, document_store, business_repository
+        )
+
+    selected: list[DatasetSample] = []
+    offset = 0
+    truncated = False
+    while True:
+        batch = repository.list(
+            task_id=request.task_id,
+            status=DatasetStatus.APPROVED,
+            sample_ids=request.sample_ids or None,
+            scenario_id=str(request.scenario_id) if request.scenario_id is not None else None,
+            scenario_version=(
+                str(request.scenario_snapshot_version)
+                if request.scenario_snapshot_version is not None
+                else None
+            ),
+            coverage_units=set(request.coverage_units) if request.coverage_units else None,
+            graph_scopes=requested_graph_scopes or None,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=document_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_graph_scope=True,
+            require_evidence=True,
+            limit=EXPORT_SELECTION_BATCH_SIZE,
+            offset=offset,
+        )
+        if not batch:
+            break
+        offset += len(batch)
+        for sample in batch:
+            if not matches_post_filters(sample):
+                continue
+            if max_samples is not None and len(selected) >= max_samples:
+                truncated = True
+                break
+            selected.append(sample)
+        if truncated or len(batch) < EXPORT_SELECTION_BATCH_SIZE:
+            break
+    return selected, truncated
 
 
 def _production_code_version() -> tuple[str | None, str | None]:
@@ -784,12 +831,22 @@ def _sample_export_filter_errors(
     return errors
 
 
-def _serialize_export_samples(samples: list[DatasetSample], request: ExportRequest) -> bytes:
+_JSONL_EXPORTERS = {
+    'alpaca': SftAlpacaExporter,
+    'sharegpt': SftShareGptExporter,
+    'dpo': DpoExporter,
+}
+
+
+def _ensure_unique_training_content(samples: list[DatasetSample], request: ExportRequest) -> None:
     duplicates = duplicate_training_content_groups(
         samples, format_name=request.format, include_think=request.include_think
     )
     if duplicates:
         raise DatasetValidationError(duplicate_training_content_message(duplicates))
+
+
+def _serialize_export_samples(samples: list[DatasetSample], request: ExportRequest) -> bytes:
     if request.format == 'alpaca':
         content: str | bytes = SftAlpacaExporter.to_jsonl(
             samples, include_think=request.include_think
@@ -807,12 +864,61 @@ def _serialize_export_samples(samples: list[DatasetSample], request: ExportReque
     return content.encode('utf-8') if isinstance(content, str) else content
 
 
-def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRequest) -> list[str]:
+def _serialize_export_samples_bounded(
+    samples: list[DatasetSample],
+    request: ExportRequest,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Serialize one export and enforce the artifact byte budget while writing.
+
+    JSONL formats are written one record at a time into a single buffer capped
+    at ``max_bytes``, so an oversized export fails before the whole artifact
+    exists. Parquet and ZIP formats reuse their established writers, whose
+    member budgets already bound the package, and the finished artifact is
+    checked against ``max_bytes`` before it can be retained or returned.
+    """
+
+    limit = MAX_EXPORT_ARTIFACT_BYTES if max_bytes is None else max_bytes
+    _ensure_unique_training_content(samples, request)
+    exporter = _JSONL_EXPORTERS.get(request.format)
+    if exporter is not None:
+        buffer = bytearray()
+        for index, record in enumerate(
+            iter_jsonl_export_records(exporter, samples, include_think=request.include_think)
+        ):
+            encoded = record.encode('utf-8')
+            required = len(encoded) + (1 if index else 0)
+            if len(buffer) + required > limit:
+                raise ExportArtifactTooLarge(
+                    f'export artifact exceeds the allowed size of {limit} bytes'
+                )
+            if index:
+                buffer += b'\n'
+            buffer += encoded
+        return bytes(buffer)
+    content = _serialize_export_samples(samples, request)
+    if len(content) > limit:
+        raise ExportArtifactTooLarge(f'export artifact exceeds the allowed size of {limit} bytes')
+    return content
+
+
+def _validate_export_sample_for_preview(
+    sample: DatasetSample, request: ExportRequest
+) -> tuple[list[str], int]:
+    """Validate one sample for preview and report its serialized size.
+
+    Returns the bounded error list and the number of bytes the sample's own
+    artifact occupies. The size is zero when serialization could not complete.
+    """
+
     errors: list[str] = []
+    serialized_bytes = 0
     try:
         validate_sample(sample)
         content = _serialize_export_samples([sample], request)
         validate_export_content(request.format, content)
+        serialized_bytes = len(content)
     except DatasetValidationError as error:
         errors.append(str(error)[:500])
     except ImportError as error:
@@ -821,6 +927,23 @@ def _validate_export_sample_for_preview(sample: DatasetSample, request: ExportRe
         if 'optional pyarrow dependency' in str(error):
             raise ExportPreflightUnavailable(str(error)) from error
         raise
+    errors.extend(_stage_source_validation_errors(sample))
+    return errors[:20], serialized_bytes
+
+
+def _export_sample_validation_errors(sample: DatasetSample) -> list[str]:
+    """Validate one sample before its artifact is written.
+
+    Format correctness is validated once on the finished artifact by the target
+    reader, so this only runs the shared sample checks and the stage source
+    provenance checks that the reader cannot see.
+    """
+
+    errors: list[str] = []
+    try:
+        validate_sample(sample)
+    except DatasetValidationError as error:
+        errors.append(str(error)[:500])
     errors.extend(_stage_source_validation_errors(sample))
     return errors[:20]
 
@@ -1083,20 +1206,22 @@ async def preview_dataset_export(
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
 ) -> DatasetExportPreview:
-    samples = await _matching_export_samples(
+    samples, selection_truncated = await _matching_export_samples(
         request,
         repository=repository,
         business_repository=business_repository,
         document_store=document_store,
         principal=principal,
         graphiti=graphiti,
+        max_samples=MAX_EXPORT_SAMPLES,
     )
     issues_by_sample: dict[str, DatasetExportSampleIssue] = {}
     eligible_samples: list[DatasetSample] = []
+    eligible_serialized_bytes: list[int] = []
     invalid_count = 0
     for sample in samples:
         try:
-            errors = _validate_export_sample_for_preview(sample, request)
+            errors, serialized_bytes = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
         errors.extend(_export_sample_binding_errors(sample, business_repository))
@@ -1111,18 +1236,21 @@ async def preview_dataset_export(
             invalid_count += 1
         else:
             eligible_samples.append(sample)
+            eligible_serialized_bytes.append(serialized_bytes)
         if errors or sample_warnings:
             issues_by_sample[sample.sample_id] = DatasetExportSampleIssue(
                 sample_id=sample.sample_id,
                 errors=errors,
                 warnings=sample_warnings,
             )
+    duplicated_sample_ids: set[str] = set()
     for digest, duplicate_ids in duplicate_training_content_groups(
         eligible_samples, format_name=request.format, include_think=request.include_think
     ):
         first_sample_id = duplicate_ids[0]
         for sample_id in duplicate_ids[1:]:
             invalid_count += 1
+            duplicated_sample_ids.add(sample_id)
             issue = issues_by_sample.get(sample_id)
             if issue is None:
                 issue = DatasetExportSampleIssue(sample_id=sample_id)
@@ -1132,6 +1260,16 @@ async def preview_dataset_export(
                     f'duplicate training content with sample {first_sample_id!r} (sha256 {digest})'
                 )
     eligible_count = len(samples) - invalid_count
+    estimated_bytes = sum(
+        size
+        for sample, size in zip(eligible_samples, eligible_serialized_bytes)
+        if sample.sample_id not in duplicated_sample_ids
+    )
+    if request.format in _JSONL_EXPORTERS and eligible_count > 0:
+        # JSONL joins records with one newline, so the estimate is the exact
+        # artifact size unless a later reader check rejects the content.
+        estimated_bytes += eligible_count - 1
+    estimate_exceeds_limit = estimated_bytes > MAX_EXPORT_ARTIFACT_BYTES
     issues = [
         issues_by_sample[sample.sample_id]
         for sample in samples
@@ -1141,6 +1279,16 @@ async def preview_dataset_export(
     issues = issues[:MAX_EXPORT_PREVIEW_ISSUES]
     _, code_version_issue = _production_code_version()
     warnings = ['Only approved samples within the caller’s accessible scopes are considered.']
+    if selection_truncated:
+        warnings.append(
+            'Matching samples were truncated at the export sample limit '
+            f'({MAX_EXPORT_SAMPLES}); narrow the filters to preview every match.'
+        )
+    if estimate_exceeds_limit:
+        warnings.append(
+            'The estimated artifact exceeds the export byte limit '
+            f'({MAX_EXPORT_ARTIFACT_BYTES}); narrow the filters or choose a smaller format.'
+        )
     if code_version_issue:
         warnings.append(code_version_issue)
     return DatasetExportPreview(
@@ -1152,6 +1300,14 @@ async def preview_dataset_export(
         sample_issues=issues[:MAX_EXPORT_PREVIEW_ISSUES],
         sample_issues_truncated=issues_truncated,
         warnings=warnings,
+        sample_limit=MAX_EXPORT_SAMPLES,
+        artifact_byte_limit=MAX_EXPORT_ARTIFACT_BYTES,
+        selection_truncated=selection_truncated,
+        estimated_artifact_bytes=min(estimated_bytes, MAX_EXPORT_ARTIFACT_BYTES),
+        artifact_estimate_exceeds_limit=estimate_exceeds_limit,
+        artifact_estimate_kind=(
+            'jsonl_exact' if request.format in _JSONL_EXPORTERS else 'container_approximation'
+        ),
     )
 
 
@@ -1545,23 +1701,29 @@ async def export_dataset(
     code_version, code_version_issue = _production_code_version()
     if code_version_issue:
         raise HTTPException(status_code=422, detail=code_version_issue)
-    samples = await _matching_export_samples(
+    samples, selection_truncated = await _matching_export_samples(
         request,
         repository=repository,
         business_repository=business_repository,
         document_store=document_store,
         principal=principal,
         graphiti=graphiti,
+        max_samples=MAX_EXPORT_SAMPLES,
     )
+    if selection_truncated:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                'export selection exceeds the allowed sample count of '
+                f'{MAX_EXPORT_SAMPLES}; narrow the export filters'
+            ),
+        )
     if not samples:
         raise HTTPException(status_code=422, detail='no approved samples match the export filter')
     sample_failures = []
     export_samples: list[DatasetSample] = []
     for sample in samples:
-        try:
-            failures = _validate_export_sample_for_preview(sample, request)
-        except ExportPreflightUnavailable as error:
-            raise HTTPException(status_code=501, detail=str(error)) from error
+        failures = _export_sample_validation_errors(sample)
         failures.extend(_export_sample_binding_errors(sample, business_repository))
         failures.extend(
             _sample_scope_errors(sample, principal, document_store, business_repository)
@@ -1580,17 +1742,19 @@ async def export_dataset(
                 f'{sample_id}: {failures[0]}' for sample_id, failures in sample_failures[:10]
             ),
         )
+    media_type, extension = {
+        'alpaca': ('application/x-ndjson', 'jsonl'),
+        'sharegpt': ('application/x-ndjson', 'jsonl'),
+        'grpo': ('application/vnd.apache.parquet', 'parquet'),
+        'dpo': ('application/x-ndjson', 'jsonl'),
+        'llamafactory_sft': ('application/zip', 'zip'),
+        'llamafactory_dpo': ('application/zip', 'zip'),
+    }[request.format]
+    schema_version = _dataset_schema_version(request.format)
     try:
-        content = _serialize_export_samples(export_samples, request)
-        media_type, extension = {
-            'alpaca': ('application/x-ndjson', 'jsonl'),
-            'sharegpt': ('application/x-ndjson', 'jsonl'),
-            'grpo': ('application/vnd.apache.parquet', 'parquet'),
-            'dpo': ('application/x-ndjson', 'jsonl'),
-            'llamafactory_sft': ('application/zip', 'zip'),
-            'llamafactory_dpo': ('application/zip', 'zip'),
-        }[request.format]
-        schema_version = _dataset_schema_version(request.format)
+        content = _serialize_export_samples_bounded(export_samples, request)
+    except ExportArtifactTooLarge as error:
+        raise HTTPException(status_code=413, detail=str(error)) from error
     except DatasetValidationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except RuntimeError as error:
@@ -1600,8 +1764,6 @@ async def export_dataset(
             ) from error
         raise
 
-    if isinstance(content, str):
-        content = content.encode('utf-8')
     try:
         validate_export_content(request.format, content)
     except DatasetValidationError as error:
@@ -1738,10 +1900,7 @@ async def export_dataset(
             current = repository.get(expected.sample_id)
             if current is None or current.status is not DatasetStatus.APPROVED:
                 raise ValueError('dataset sample changed during export; retry export')
-            try:
-                validation_errors = _validate_export_sample_for_preview(current, request)
-            except ExportPreflightUnavailable as error:
-                raise ValueError(str(error)) from error
+            validation_errors = _export_sample_validation_errors(current)
             if validation_errors:
                 raise ValueError(validation_errors[0])
             if current.model_dump() != expected.model_dump():
@@ -1775,6 +1934,8 @@ async def export_dataset(
 
     try:
         stored_manifest = export_repository.create(manifest, content, before_persist=before_persist)
+    except DatasetExportQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return Response(
