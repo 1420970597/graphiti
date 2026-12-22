@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+import idna
+
 DEFAULT_PROVIDER_BASE_URL = 'https://api.openai.com/v1'
 PROVIDER_CONFIG_FINGERPRINT_KEY = 'provider_config_fingerprint'
 _PROVIDER_CONFIG_FINGERPRINT_VERSION = 'provider-config.v1'
@@ -81,6 +83,8 @@ def _canonical_host_literal(netloc: str) -> str | None:
         if remainder and not remainder.startswith(':'):
             return None
         raw_port = remainder[1:] if remainder else None
+        if '%' in host_text:
+            return None
         try:
             ipaddress.IPv6Address(host_text)
         except ValueError:
@@ -104,13 +108,19 @@ def _canonical_host_literal(netloc: str) -> str | None:
                 ipaddress.IPv4Address(host_text)
             except ValueError:
                 return None
-        if not any(character.isalnum() for character in host_text):
-            return None
-        host_literal = host_text.lower()
+            host_literal = host_text
+        else:
+            try:
+                host_literal = idna.encode(host_text, uts46=True, std3_rules=True).decode('ascii')
+            except UnicodeError:
+                return None
     if raw_port is not None:
-        if not raw_port.isascii() or not raw_port.isdigit():
+        if not raw_port.isascii() or not raw_port.isdigit() or len(raw_port) > 5:
             return None
-        port = int(raw_port)
+        try:
+            port = int(raw_port)
+        except ValueError:
+            return None
         if not 1 <= port <= 65535:
             return None
         host_literal = f'{host_literal}:{port}'
@@ -120,10 +130,11 @@ def _canonical_host_literal(netloc: str) -> str | None:
 def canonical_provider_base_url(value: Any) -> str | None:
     """Resolve and validate the effective HTTP(S) base URL, including the default.
 
-    Explicit HTTP/HTTPS scheme, path, and port are preserved while scheme and host
-    casing, outer spaces, and trailing slashes normalize for endpoint equivalence.
-    Credentials, query/fragment delimiters, controls, and internal whitespace are
-    rejected instead of being copied or silently stripped.
+    Explicit HTTP/HTTPS scheme, path, and port are preserved while scheme, IDNA host
+    name, outer spaces, and trailing slashes normalize for endpoint equivalence.
+    Credentials, query/fragment delimiters, controls, internal whitespace, malformed
+    DNS labels/ports, and scoped IPv6 literals are rejected instead of being copied
+    or silently stripped.
     """
 
     if value is None:

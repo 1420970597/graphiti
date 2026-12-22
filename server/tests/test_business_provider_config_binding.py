@@ -259,6 +259,13 @@ def test_provider_config_url_validation_rejects_unsafe_or_malformed_endpoints() 
     assert canonical_provider_base_url('http://[2001:DB8::1]:8080/v1/') == (
         'http://[2001:db8::1]:8080/v1'
     )
+    assert canonical_provider_base_url('http://api:8000/v1') == 'http://api:8000/v1'
+    assert canonical_provider_base_url('https://BÜCHER.example/v1') == (
+        'https://xn--bcher-kva.example/v1'
+    )
+    assert canonical_provider_base_url('https://provider.invalid./v1') == (
+        'https://provider.invalid./v1'
+    )
 
     invalid_urls = [
         '',
@@ -283,8 +290,16 @@ def test_provider_config_url_validation_rejects_unsafe_or_malformed_endpoints() 
         'https://provider.invalid:abc/v1',
         'https://provider.invalid:/v1',
         'https://provider.invalid:80:90/v1',
+        'https://provider.invalid:' + '1' * 5000 + '/v1',
         'https://[not-an-ipv6]/v1',
+        'https://[fe80::1%25eth0]/v1',
         'https://256.256.256.256/v1',
+        'https://provider..invalid/v1',
+        'https://.provider.invalid/v1',
+        'https://-provider.invalid/v1',
+        'https://provider-.invalid/v1',
+        'https://provider$invalid/v1',
+        'https://bad_host.example/v1',
         'https://provider.invalid\\v1',
     ]
     for invalid_url in invalid_urls:
@@ -310,6 +325,15 @@ def test_provider_config_url_validation_rejects_unsafe_or_malformed_endpoints() 
         OLD_SECRET,
     ):
         assert sentinel not in str(error.value)
+    with pytest.raises(ProviderConfigInvalidError) as long_port_error:
+        bind_provider_config(
+            _settings(
+                base_url='https://provider.invalid:' + '1' * 5000 + '/v1',
+                model_name=VISION_MODEL,
+                api_key=OLD_SECRET,
+            )
+        )
+    assert str(long_port_error.value) == PROVIDER_CONFIG_INVALID_ERROR
 
 
 def test_provider_config_validation_policy_for_bound_and_legacy_payloads() -> None:
@@ -447,6 +471,8 @@ async def test_routes_persist_effective_provider_binding_without_secrets() -> No
             'https://synthetic-user:synthetic-password@provider.invalid/v1'
             '?token=synthetic-query#synthetic-fragment'
         ),
+        'https://provider..invalid/v1',
+        'https://provider.invalid:' + '1' * 5000 + '/v1',
     ],
 )
 async def test_routes_map_invalid_provider_config_to_sanitized_503_without_queue_writes(
@@ -1026,6 +1052,8 @@ async def test_worker_rejects_provider_drift_before_constructing_clients(
             'https://synthetic-user:synthetic-url-password@provider.invalid/v1'
             '?token=synthetic-query#synthetic-fragment'
         ),
+        'https://provider..invalid/v1',
+        'https://provider.invalid:' + '1' * 5000 + '/v1',
     ],
 )
 async def test_worker_rejects_invalid_current_provider_url_as_unverifiable_before_clients(
