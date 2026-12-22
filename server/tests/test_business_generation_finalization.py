@@ -589,10 +589,10 @@ async def test_failed_job_with_invalid_raw_result_is_queryable_and_queue_continu
     worker = _recovery_worker(queue, repository, document_store)
     original_dispatch = worker._dispatch
 
-    async def dispatch(job, cancelled):
+    async def dispatch(job, cancelled, watch):
         if job.job_type == 'follow_up':
             return {'value': job.payload['value']}
-        return await original_dispatch(job, cancelled)
+        return await original_dispatch(job, cancelled, watch)
 
     monkeypatch.setattr(worker, '_dispatch', dispatch)
     try:

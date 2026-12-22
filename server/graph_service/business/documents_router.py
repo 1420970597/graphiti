@@ -1008,6 +1008,9 @@ async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     corpus_id: str | None = Query(default=None, max_length=200),
+    search: str | None = Query(default=None, max_length=200),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
     if corpus_id is not None:
         require_corpus_scope(principal, corpus_id)
@@ -1023,17 +1026,11 @@ async def list_documents(
         corpus_id,
         corpus_ids=corpus_ids,
         group_ids=group_ids,
+        search=search.strip() if search else None,
+        limit=limit,
+        offset=offset,
     )
-    documents = [DocumentSummary.model_validate(summary) for summary in summaries]
-    if not principal.can_access_all_scopes:
-        allowed_corpora = set(principal.corpus_ids or set())
-        allowed_graph_scopes = set(principal.graph_scopes or set())
-        documents = [
-            document
-            for document in documents
-            if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
-        ]
-    return documents
+    return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
 @router.get('/documents/{document_id}', response_model=DocumentResponse)
@@ -1535,7 +1532,9 @@ async def enrich_document_pages_work(
         raise ValueError('page number is outside the document range')
 
     try:
-        pdf_bytes = await run_in_threadpool(_read_verified_pdf_bytes, repository, document)
+        pdf_bytes = await _await_owned_work(
+            run_in_threadpool(_read_verified_pdf_bytes, repository, document)
+        )
     except (_StoredPdfMissingError, _StoredPdfIntegrityError) as error:
         raise ValueError(str(error)) from error
     parser = PyMuPdfPageParser()
@@ -1557,17 +1556,19 @@ async def enrich_document_pages_work(
             return _PageEnrichmentOutcome(page_number=page_number, state='skipped')
 
         try:
-            extracted_text, page_png, has_embedded_images = await run_in_threadpool(
-                parser.render_page, pdf_bytes, page_number
+            extracted_text, page_png, has_embedded_images = await _await_owned_work(
+                run_in_threadpool(parser.render_page, pdf_bytes, page_number)
             )
             check_cancelled()
-            result = await run_in_threadpool(
-                enricher.enrich,
-                document_id=document_id,
-                page_number=page_number,
-                extracted_text=extracted_text,
-                page_png=page_png,
-                has_embedded_images=has_embedded_images or not extracted_text.strip(),
+            result = await _await_owned_work(
+                run_in_threadpool(
+                    enricher.enrich,
+                    document_id=document_id,
+                    page_number=page_number,
+                    extracted_text=extracted_text,
+                    page_png=page_png,
+                    has_embedded_images=has_embedded_images or not extracted_text.strip(),
+                )
             )
             if result.document_id != document_id or result.page_number != page_number:
                 raise ValueError('vision result does not match the requested document page')
@@ -1630,6 +1631,11 @@ async def enrich_document_pages_work(
         except BaseException:
             for task in tasks:
                 task.cancel()
+            # Each page task owns its thread-pool calls through _await_owned_work, so
+            # cancelling it waits for an already-running native render or SDK call
+            # instead of releasing the coroutine while the thread still runs. This local
+            # drain is intentionally unbounded; the worker's bounded supervisor drain
+            # retains the whole task subtree when it cannot stop in time.
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 

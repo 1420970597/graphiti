@@ -1153,6 +1153,7 @@ class DocumentStore:
         *,
         corpus_ids: set[str] | None,
         group_ids: set[str] | None,
+        search: str | None = None,
     ) -> tuple[str, list[object]] | None:
         clauses: list[str] = [_VALID_DOCUMENT_PAYLOAD_SQL]
         parameters: list[object] = []
@@ -1171,6 +1172,22 @@ class DocumentStore:
                 return None
             clauses.append(f'{group_payload} IN (SELECT value FROM json_each(?))')
             parameters.append(json.dumps(sorted(group_ids)))
+        if search:
+            # Match the same fields the workspace search used to filter on the
+            # loaded page, but over the full authorized row set.
+            searchable = [
+                _document_payload_text_sql(field)
+                for field in ('title', 'file_name', 'corpus_id', 'group_id')
+            ]
+            clauses.append(
+                '('
+                + ' OR '.join(
+                    f"instr(lower(COALESCE({expression}, '')), lower(?)) > 0"
+                    for expression in searchable
+                )
+                + ')'
+            )
+            parameters.extend([search] * len(searchable))
         where = f' WHERE {" AND ".join(clauses)}'
         return where, parameters
 
@@ -1195,26 +1212,69 @@ class DocumentStore:
             ).fetchall()
             return [StoredDocument.model_validate_json(row['payload']) for row in rows]
 
+    def count_summaries(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+        search: str | None = None,
+    ) -> int:
+        """Count rows with the same predicates as :meth:`list_summaries`."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids, search=search
+        )
+        if filter_sql is None:
+            return 0
+        where, parameters = filter_sql
+        with self._lock:
+            row = self._connection.execute(
+                f'SELECT COUNT(*) AS document_count FROM business_documents{where}',
+                parameters,
+            ).fetchone()
+        return int(row['document_count']) if row is not None else 0
+
     def list_summaries(
         self,
         corpus_id: str | None = None,
         *,
         corpus_ids: set[str] | None = None,
         group_ids: set[str] | None = None,
+        search: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Project list summaries in SQL without hydrating full document payloads."""
 
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
         filter_sql = self._document_scope_filter(
-            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids, search=search
         )
         if filter_sql is None:
             return []
         where, parameters = filter_sql
         with self._lock:
-            rows = self._connection.execute(
-                f'{self._DOCUMENT_SUMMARY_SQL}{where} ORDER BY created_at DESC, document_id DESC',
-                parameters,
-            ).fetchall()
+            if limit is None and not offset:
+                rows = self._connection.execute(
+                    f'{self._DOCUMENT_SUMMARY_SQL}{where} '
+                    'ORDER BY created_at DESC, document_id DESC',
+                    parameters,
+                ).fetchall()
+            else:
+                # Select the page's row ids first so SQLite never projects the
+                # summary expressions for rows outside the requested page.
+                rows = self._connection.execute(
+                    f'{self._DOCUMENT_SUMMARY_SQL} '
+                    'WHERE rowid IN ('
+                    f'SELECT rowid FROM business_documents{where} '
+                    'ORDER BY created_at DESC, document_id DESC LIMIT ? OFFSET ?'
+                    ') ORDER BY created_at DESC, document_id DESC',
+                    [*parameters, limit if limit is not None else -1, offset],
+                ).fetchall()
         summaries: list[dict[str, Any]] = []
         for row in rows:
             report_payload = row['integrity_report']
