@@ -114,8 +114,8 @@ env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
     -f docker-compose.business.yml config --format json > "$work/shell.json"
 count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
 count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
-# An explicit 0 disables read sampling only for the API that serves the
-# allowlisted endpoint; the unset default above stays full audit.
+# An explicit 0 skips eligible read audits on the API's allowlisted endpoint.
+# The unset default above keeps full audit coverage.
 count_config "$work/shell.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "0"'
 
 # The tracked example is intentionally incomplete: secrets and first-run admin

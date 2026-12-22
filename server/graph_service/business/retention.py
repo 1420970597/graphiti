@@ -319,29 +319,14 @@ def _fsync_directory(directory: Path) -> None:
 
 
 def _ensure_directory(directory: Path) -> None:
-    """Create a directory chain and make every new entry durable.
+    """Flush the archive directory chain, including entries left by a retry."""
 
-    Only the leaf used to be fsynced by the later file renames, so a crash
-    could lose the entries linking a freshly created archive directory from an
-    existing parent. Each newly created directory is linked into its parent
-    durably before anything is written inside it.
-    """
-
-    missing: list[Path] = []
-    current = directory
-    while not current.exists():
-        missing.append(current)
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    for path in reversed(missing):
-        try:
-            path.mkdir()
-        except FileExistsError:
-            continue
-        _fsync_directory(path.parent)
-        _fsync_directory(path)
+    directory.mkdir(parents=True, exist_ok=True)
+    # An existing directory can come from a previous mkdir followed by a
+    # failed fsync. Recheck its parent entry before clearing any source rows.
+    for parent in reversed(directory.parents):
+        _fsync_directory(parent)
+    _fsync_directory(directory)
 
 
 def _remove_publication(publication: ArchivePublication) -> None:
@@ -426,15 +411,20 @@ def _export_manifest_cursor(value: object) -> tuple[datetime | None, tuple[str, 
 
 def _session_cursor(
     value: object,
-) -> tuple[datetime | None, tuple[str, str] | None, tuple[str, str] | None]:
+) -> tuple[datetime | None, datetime | None, tuple[str, str] | None, tuple[str, str] | None]:
     if value is None:
-        return None, None, None
+        return None, None, None, None
     if not isinstance(value, dict):
         raise ValueError('sessions cursor must be an object')
     cutoff = _cursor_cutoff(value)
+    requested_cutoff = (
+        parse_timestamp(value['requested_cutoff']) if 'requested_cutoff' in value else cutoff
+    )
+    if requested_cutoff is None:
+        raise ValueError('sessions cursor requested cutoff is not a valid timestamp')
     expires = _cursor_pair(value.get('expires'), 'sessions expires')
     revoked = _cursor_pair(value.get('revoked'), 'sessions revoked')
-    return cutoff, expires, revoked
+    return cutoff, requested_cutoff, expires, revoked
 
 
 class BusinessRetention:
@@ -512,7 +502,7 @@ class BusinessRetention:
         deleted. ``after_event_id`` continues a previous bounded export instead
         of re-reading its first prefix, so repeated calls walk the whole chain.
         The published file is the largest prefix that fits the archive byte
-        bound. ``next_after_event_id`` names the last event examined so the
+        bound. ``next_after_event_id`` names the last archived or deferred event so the
         continuation never repeats a prefix, ``has_more`` says whether more
         events may remain, and an event too large for any archive is left in
         place and named in ``deferred_event_ids`` instead of being lost.
@@ -558,12 +548,12 @@ class BusinessRetention:
                     for row in rows:
                         examined += 1
                         event_id = int(row['event_id'])
-                        last_event_id = event_id
                         if int(row['details_bytes']) > MAX_ARCHIVE_RECORD_BYTES:
                             # The oversized text never reaches Python; the row
                             # stays intact and is named in the report.
                             result.deferred += 1
                             result.deferred_event_ids.append(event_id)
+                            last_event_id = event_id
                             continue
                         record = {
                             'event_id': event_id,
@@ -588,10 +578,9 @@ class BusinessRetention:
                         else:
                             stopped = True
                             break
+                        last_event_id = event_id
                 finally:
                     rows.close()
-                if stopped and records:
-                    last_event_id = int(records[-1]['event_id'])
                 if records:
                     publication = self._publish_archive(
                         'audit_events', cutoff, records, now, archive_id=archive_id
@@ -693,14 +682,16 @@ class BusinessRetention:
     def _run_sessions(
         self, now: datetime, *, dry_run: bool, cursor: object = None
     ) -> RetentionKindResult:
-        cutoff = now - self.policy.session_retention
+        requested_cutoff = now - self.policy.session_retention
         # A future --now must never retire a session that is still usable.
-        cutoff = min(cutoff, utc_now())
-        cursor_cutoff, expires_cursor, revoked_cursor = _session_cursor(cursor)
-        if cursor_cutoff is not None and cursor_cutoff != cutoff:
-            raise ValueError(
-                'sessions cursor cutoff does not match this run; repeat the original --now'
-            )
+        cutoff = min(requested_cutoff, utc_now())
+        cursor_cutoff, cursor_requested, expires_cursor, revoked_cursor = _session_cursor(cursor)
+        if cursor_cutoff is not None:
+            if cursor_requested != requested_cutoff or cursor_cutoff > cutoff:
+                raise ValueError(
+                    'sessions cursor cutoff does not match this run; repeat the original --now'
+                )
+            cutoff = cursor_cutoff
         result = RetentionKindResult(kind='sessions', cutoff=_cutoff_text(cutoff), dry_run=dry_run)
         for _ in range(self.policy.max_batches):
             cleared, skipped, has_more, expires_cursor, revoked_cursor = self._session_batch(
@@ -717,6 +708,7 @@ class BusinessRetention:
         result.has_more = True
         result.next_cursor = {
             'cutoff': _cutoff_text(cutoff),
+            'requested_cutoff': _cutoff_text(requested_cutoff),
             'expires': list(expires_cursor) if expires_cursor is not None else None,
             'revoked': list(revoked_cursor) if revoked_cursor is not None else None,
         }
@@ -903,7 +895,7 @@ class BusinessRetention:
                     for row in rows:
                         examined += 1
                         key = (str(row['occurred_at']), int(row['event_id']))
-                        last_key = key
+                        previous_key, last_key = last_key, key
                         occurred = parse_timestamp(row['occurred_at'])
                         if occurred is None or occurred > cutoff:
                             outcome.skipped += 1
@@ -933,14 +925,14 @@ class BusinessRetention:
                         elif decision == 'defer':
                             outcome.deferred += 1
                         else:
+                            last_key = previous_key
                             stopped = True
                             break
                 finally:
                     rows.close()
-                if stopped and records:
-                    last_key = (str(records[-1]['occurred_at']), int(records[-1]['event_id']))
                 outcome.cursor = last_key
                 outcome.has_more = stopped or examined >= self.policy.batch_size
+                outcome.archived = outcome.cleared = len(records)
                 if records and not dry_run:
                     publication = self._publish_archive(
                         'job_events', cutoff, records, now, archive_id=archive_id
@@ -963,8 +955,6 @@ class BusinessRetention:
                         (*event_ids, *TERMINAL_JOB_STATUSES),
                     )
                     self._record_maintenance_audit(publication)
-                    outcome.archived = len(event_ids)
-                    outcome.cleared = outcome.archived
                 if not dry_run:
                     commit_attempted = True
                     self.connection.commit()
@@ -1062,7 +1052,7 @@ class BusinessRetention:
                     for row in rows:
                         examined += 1
                         key = (str(row['archived_at']), str(row['export_id']))
-                        last_key = key
+                        previous_key, last_key = last_key, key
                         archived_at = parse_timestamp(row['archived_at'])
                         if archived_at is None or archived_at > cutoff:
                             outcome.skipped += 1
@@ -1107,17 +1097,14 @@ class BusinessRetention:
                         elif decision == 'defer':
                             outcome.deferred += 1
                         else:
+                            last_key = previous_key
                             stopped = True
                             break
                 finally:
                     rows.close()
-                if stopped and selected:
-                    last_key = (
-                        str(selected[-1][0]['archived_at']),
-                        str(selected[-1][0]['export_id']),
-                    )
                 outcome.cursor = last_key
                 outcome.has_more = stopped or examined >= self.policy.batch_size
+                outcome.archived = outcome.cleared = len(records)
                 if records and not dry_run:
                     publication = self._publish_archive(
                         'export_manifests', cutoff, records, now, archive_id=archive_id
@@ -1150,8 +1137,6 @@ class BusinessRetention:
                             (str(row['export_id']), row['archived_at'], row['payload']),
                         )
                     self._record_maintenance_audit(publication)
-                    outcome.archived = len(records)
-                    outcome.cleared = outcome.archived
                 if not dry_run:
                     commit_attempted = True
                     self.connection.commit()

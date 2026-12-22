@@ -23,7 +23,6 @@ from graph_service.business.exports import (
 )
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import SQLiteJobQueue
-from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.retention import (
     BusinessRetention,
@@ -443,6 +442,11 @@ def test_job_event_retention_archives_and_restores_verified_history(queue_databa
     retention = BusinessRetention(
         repository, archive_dir=repository_archive_dir(queue.database_path)
     )
+    planned = retention.run(now=NOW, kinds=('job_events',), dry_run=True).results['job_events']
+    assert (planned.archived, planned.cleared) == (2, 2)
+    assert planned.archive_ids == []
+    assert not retention.archive_dir.exists()
+    assert _event_ids(connection, 'job-a') == archived_events
     result = retention.run(now=NOW, kinds=('job_events',)).results['job_events']
 
     assert result.archived == 2
@@ -573,6 +577,13 @@ def test_export_manifest_archive_restore_returns_history(tmp_path) -> None:
         before = _export_row(repository, export.export_id)
 
         retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        planned = retention.run(now=NOW, kinds=('export_manifests',), dry_run=True).results[
+            'export_manifests'
+        ]
+        assert (planned.archived, planned.cleared) == (1, 1)
+        assert planned.archive_ids == []
+        assert not retention.archive_dir.exists()
+        assert _export_row(repository, export.export_id) == before
         result = retention.run(now=NOW, kinds=('export_manifests',)).results['export_manifests']
         assert result.archived == 1
         restore = retention.restore(result.archive_ids[0])
@@ -1020,19 +1031,36 @@ def test_retention_progresses_past_malformed_rows_at_the_head(tmp_path) -> None:
         repository.close()
 
 
-def test_future_now_cannot_clear_a_currently_usable_session(tmp_path) -> None:
+def test_future_now_cursor_keeps_its_cutoff_and_protects_usable_sessions(
+    tmp_path, monkeypatch
+) -> None:
     repository = BusinessRepository(str(tmp_path / 'future-now.db'))
     try:
         store = _session_store(repository)
         connection = store._connection
         _insert_user(connection)
-        usable = _insert_session(connection, expires_at=_iso(utc_now() + timedelta(days=1)))
+        usable = _insert_session(connection, expires_at=_iso(NOW + timedelta(days=1)))
+        for _ in range(2):
+            _insert_session(connection, expires_at=_iso(NOW - timedelta(days=1)))
         connection.commit()
-        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        retention = BusinessRetention(
+            repository,
+            archive_dir=tmp_path / 'archive',
+            policy=RetentionPolicy(batch_size=1, max_batches=1),
+        )
+        future_now = NOW + timedelta(days=365)
+        monkeypatch.setattr(retention_module, 'utc_now', lambda: NOW)
+        first = retention.run(now=future_now, kinds=('sessions',)).results['sessions']
+        assert first.cleared == 1
+        assert first.next_cursor is not None
 
-        retention.run(now=utc_now() + timedelta(days=365), kinds=('sessions',))
-
-        assert usable in _session_hashes(connection)
+        monkeypatch.setattr(retention_module, 'utc_now', lambda: NOW + timedelta(seconds=1))
+        resumed = retention.run(
+            now=future_now, kinds=('sessions',), cursors={'sessions': first.next_cursor}
+        ).results['sessions']
+        assert resumed.cleared == 1
+        assert resumed.cutoff == first.cutoff
+        assert _session_hashes(connection) == {usable}
     finally:
         repository.close()
 
@@ -1752,6 +1780,37 @@ def test_archive_publication_fsyncs_new_ancestor_entries(
         assert created.parent in synced
 
 
+def test_audit_archive_byte_boundary_does_not_repeat_deferred_events(tmp_path, monkeypatch) -> None:
+    repository = BusinessRepository(str(tmp_path / 'audit-resume.db'))
+    try:
+        for index, size in enumerate((0, 5000, 0)):
+            repository.record_audit(
+                actor='synthetic',
+                action='synthetic_read',
+                object_ref=f'/api/v1/objects/{index}',
+                method='GET',
+                status_code=200,
+                details={'text': 'x' * size},
+            )
+        event_ids = [row['event_id'] for row in _audit_rows(repository)]
+        retention = BusinessRetention(repository, archive_dir=tmp_path / 'archive')
+        monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_BYTES', 800)
+        monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 1024)
+
+        first = retention.archive_audit_events()
+        assert first.archived == 1
+        assert first.has_more is True
+        assert first.deferred_event_ids == [event_ids[1]]
+        assert first.next_after_event_id == event_ids[1]
+
+        second = retention.archive_audit_events(after_event_id=first.next_after_event_id)
+        assert second.archived == 1
+        assert second.next_after_event_id == event_ids[2]
+        assert second.deferred_event_ids == []
+    finally:
+        repository.close()
+
+
 def test_ancestor_directory_fsync_failure_rolls_back_before_clear(
     queue_database, monkeypatch, tmp_path
 ) -> None:
@@ -1768,7 +1827,7 @@ def test_ancestor_directory_fsync_failure_rolls_back_before_clear(
     archive_dir = tmp_path / 'fresh-parent' / 'archive'
     retention = BusinessRetention(repository, archive_dir=archive_dir)
     real = retention_module._fsync_directory
-    target = tmp_path / 'fresh-parent'
+    target = tmp_path
 
     def fail_ancestor(directory):
         if Path(directory) == target:
@@ -1776,10 +1835,11 @@ def test_ancestor_directory_fsync_failure_rolls_back_before_clear(
         real(directory)
 
     monkeypatch.setattr(retention_module, '_fsync_directory', fail_ancestor)
-    with pytest.raises(OSError, match='synthetic ancestor fsync failure'):
-        retention.run(now=NOW, kinds=('job_events',))
+    for _ in range(2):
+        with pytest.raises(OSError, match='synthetic ancestor fsync failure'):
+            retention.run(now=NOW, kinds=('job_events',))
+        assert _event_ids(connection, 'job-ancestor') == [event, latest]
 
-    assert _event_ids(connection, 'job-ancestor') == [event, latest]
     assert len(_audit_rows(repository)) == audit_before
     assert repository._connection.in_transaction is False
     assert not list(archive_dir.glob('*'))
@@ -1789,6 +1849,8 @@ def test_ancestor_directory_fsync_failure_rolls_back_before_clear(
         ).fetchone()[0]
         == 0
     )
+    monkeypatch.setattr(retention_module, '_fsync_directory', real)
+    assert retention.run(now=NOW, kinds=('job_events',)).results['job_events'].cleared == 1
 
 
 def test_audit_archive_metadata_failure_removes_published_files(tmp_path, monkeypatch) -> None:
