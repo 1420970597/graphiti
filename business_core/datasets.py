@@ -2148,6 +2148,55 @@ def read_llamafactory_dpo_zip(
     return validated
 
 
+LLAMAFACTORY_TRAINER_PROJECTION_FORMATS = frozenset({'llamafactory_sft', 'llamafactory_dpo'})
+
+
+def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> bytes:
+    """Return an opt-in trainer-only copy of a canonical LLaMA-Factory ZIP export.
+
+    The source must first pass the same reader used by ``validate_export_content``.
+    The result keeps ``dataset_info.json`` and every training field value, and removes
+    only the non-training ``metadata_json`` column. It is not a canonical export:
+    ``read_llamafactory_*_zip`` still requires ``metadata_json`` for provenance and
+    approval validation, so this projection is loader-ready only and must never
+    replace the authoritative archive.
+
+    Removing ``metadata_json`` does not redact training text. Content that also
+    appears in the training fields remains, and the metadata column may itself
+    repeat training content.
+    """
+
+    if format_name == 'llamafactory_sft':
+        dpo = False
+        reader_format = 'LLaMA-Factory SFT'
+        dataset_info = _llamafactory_sft_dataset_info(LLAMAFACTORY_DATA_FILE)
+    elif format_name == 'llamafactory_dpo':
+        dpo = True
+        reader_format = 'LLaMA-Factory DPO'
+        dataset_info = _llamafactory_dpo_dataset_info(LLAMAFACTORY_DATA_FILE)
+    else:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+
+    validate_export_content(format_name, content)
+    records, legacy = _read_llamafactory_zip_documents(content, format_name=reader_format, dpo=dpo)
+    if legacy:
+        raise DatasetValidationError(
+            f'{reader_format} trainer-only projection requires the canonical '
+            f'{LLAMAFACTORY_DATA_FILE} package; legacy {LLAMAFACTORY_LEGACY_DATA_FILE} '
+            'packages are not projected'
+        )
+    _reconstruct_llamafactory_v2_records(records, format_name=reader_format, dpo=dpo)
+    projected = [
+        {key: value for key, value in record.items() if key != 'metadata_json'}
+        for record in records
+    ]
+    return _llamafactory_zip_bytes(
+        _llamafactory_jsonl_bytes(projected),
+        dataset_info,
+        format_name=f'{reader_format} trainer-only projection',
+    )
+
+
 def _join_input(sample: DatasetSample) -> str:
     if sample.scenario_context:
         return f'{sample.scenario_context}\n\n问题：{sample.question}'
