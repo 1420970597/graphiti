@@ -262,6 +262,8 @@ test('locator formatting preserves raw coordinates, zero values, types, pages, a
   assert.equal(validPageRange(4, 4).label, '第 4 页')
   assert.equal(validPageRange(4, 6).label, '第 4-6 页')
   assert.equal(validPageRange(0, 1), null)
+  assert.equal(validPageRange(1, Number.MAX_SAFE_INTEGER + 1), null)
+  assert.equal(validPageRange(Number.MAX_SAFE_INTEGER + 1, null), null)
   assert.equal(formatBlockRangeLabel(0, 0), '块 1')
   assert.equal(formatBlockRangeLabel(0, 2), '块 1-3')
   assert.equal(formatTableRowLabel(0, 0), '表 1 · 行 1')
