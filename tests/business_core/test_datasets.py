@@ -1,10 +1,16 @@
 import copy
+import importlib.util
 import json
+import os
+import stat
+import subprocess
+import sys
 import warnings
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
@@ -27,6 +33,7 @@ from business_core.datasets import (
     Rubric,
     SftAlpacaExporter,
     SftShareGptExporter,
+    project_llamafactory_trainer_zip,
     read_alpaca_jsonl,
     read_dpo_jsonl,
     read_grpo_parquet,
@@ -3420,6 +3427,368 @@ def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessi
         assert set(record) - mapped_dpo_columns == {'metadata_json'}
         assert isinstance(record['metadata_json'], str)
         assert isinstance(json.loads(record['metadata_json']), dict)
+
+
+def test_llamafactory_sft_prompt_and_dpo_sharegpt_system_mapping_is_explicit() -> None:
+    """The same sample instruction is an SFT prompt but a ShareGPT/DPO system turn."""
+
+    instruction = '统一指令。'
+    sample = _sample(instruction=instruction)
+    dpo_sample = _dpo_sample(instruction=instruction)
+
+    sft_record = SftAlpacaExporter.to_records([sample])[0]
+    assert sft_record['instruction'] == instruction
+    assert 'system' not in sft_record
+    raw_sft = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sample]))['data.jsonl']
+    )[0]
+    assert raw_sft['instruction'] == instruction
+    assert 'system' not in raw_sft
+
+    sharegpt = SftShareGptExporter.to_records([sample])[0]
+    assert sharegpt['conversations'][0] == {'from': 'system', 'value': instruction}
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    assert dpo_record['system'] == instruction
+    raw_dpo = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]))['data.jsonl']
+    )[0]
+    assert raw_dpo['system'] == instruction
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'format_name', 'dpo', 'training_fields'),
+    [
+        (
+            LlamaFactorySftExporter,
+            read_llamafactory_sft_zip,
+            'llamafactory_sft',
+            False,
+            ('instruction', 'input', 'output'),
+        ),
+        (
+            LlamaFactoryDpoExporter,
+            read_llamafactory_dpo_zip,
+            'llamafactory_dpo',
+            True,
+            ('prompt', 'chosen', 'rejected', 'system'),
+        ),
+    ],
+)
+def test_llamafactory_trainer_projection_removes_only_metadata_json(
+    exporter: Any,
+    reader: Callable[..., list[dict[str, Any]]],
+    format_name: str,
+    dpo: bool,
+    training_fields: tuple[str, ...],
+) -> None:
+    sample = _dpo_sample() if dpo else _sample()
+    canonical = exporter.to_zip_bytes([sample])
+    source_payloads = _llamafactory_payloads(canonical)
+    source_records = _llamafactory_jsonl_records(source_payloads['data.jsonl'])
+
+    projected = project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    assert projected == project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    projected_payloads = _llamafactory_payloads(projected)
+    assert projected_payloads['dataset_info.json'] == source_payloads['dataset_info.json']
+    projected_records = _llamafactory_jsonl_records(projected_payloads['data.jsonl'])
+    assert len(projected_records) == len(source_records)
+    for source, result in zip(source_records, projected_records, strict=True):
+        assert set(source) == set(training_fields) | {'metadata_json'}
+        assert result == {field: source[field] for field in training_fields}
+        assert all(isinstance(result[field], str) for field in training_fields)
+
+    assert canonical != projected
+    assert reader(canonical)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        reader(projected)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        project_llamafactory_trainer_zip(projected, format_name=format_name)
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_is_arrow_readable_without_metadata_column(
+    exporter: Any, format_name: str
+) -> None:
+    pa_json = pytest.importorskip('pyarrow.json')
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    projected = project_llamafactory_trainer_zip(
+        exporter.to_zip_bytes([sample]), format_name=format_name
+    )
+    table = pa_json.read_json(BytesIO(_llamafactory_payloads(projected)['data.jsonl']))
+    assert table.num_rows == 1
+    assert 'metadata_json' not in table.column_names
+
+
+def test_llamafactory_trainer_projection_requires_canonical_validation() -> None:
+    payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['status'] = 'draft'
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+    tampered = _llamafactory_v2_zip(records, info)
+    with pytest.raises(DatasetValidationError, match='must have approved status'):
+        project_llamafactory_trainer_zip(tampered, format_name='llamafactory_sft')
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'dpo'),
+    [('llamafactory_sft', False), ('llamafactory_dpo', True)],
+)
+def test_llamafactory_trainer_projection_rejects_legacy_packages(
+    format_name: str, dpo: bool
+) -> None:
+    records = (
+        DpoExporter.to_records([_dpo_sample()])
+        if dpo
+        else SftAlpacaExporter.to_records([_sample()])
+    )
+    legacy = _llamafactory_v1_zip(records, dpo=dpo)
+    assert read_llamafactory_dpo_zip(legacy) if dpo else read_llamafactory_sft_zip(legacy)
+    with pytest.raises(
+        DatasetValidationError,
+        match=r'legacy data\.json packages are not projected',
+    ):
+        project_llamafactory_trainer_zip(legacy, format_name=format_name)
+
+
+def test_llamafactory_trainer_projection_rejects_unknown_format() -> None:
+    with pytest.raises(DatasetValidationError, match='unsupported dataset export format'):
+        project_llamafactory_trainer_zip(
+            LlamaFactorySftExporter.to_zip_bytes([_sample()]),
+            format_name='llamafactory_unknown',
+        )
+
+
+def test_llamafactory_trainer_projection_reuses_archive_budgets(monkeypatch) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package member data\.jsonl '
+            r'exceeds the allowed size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', len(canonical) - 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package exceeds the allowed input size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+
+
+def test_llamafactory_trainer_projection_cli_writes_copy_without_replacing_input(
+    tmp_path: Path,
+) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(canonical)
+    destination = tmp_path / 'trainer-only.zip'
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / 'scripts' / 'project_llamafactory_trainer.py'
+    env = {
+        **os.environ,
+        'PYTHONPATH': os.pathsep.join(filter(None, [str(repo_root), os.environ.get('PYTHONPATH')])),
+    }
+    command = [
+        sys.executable,
+        str(script),
+        str(source),
+        '--format',
+        'llamafactory_sft',
+        '--output',
+        str(destination),
+    ]
+    completed = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert destination.read_bytes() == project_llamafactory_trainer_zip(
+        canonical, format_name='llamafactory_sft'
+    )
+    assert source.read_bytes() == canonical
+
+    existing = destination.read_bytes()
+    repeated = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert repeated.returncode == 2
+    assert 'output already exists' in repeated.stderr
+    assert destination.read_bytes() == existing
+
+    fifo = tmp_path / 'fifo.zip'
+    os.mkfifo(fifo)
+    fifo_output = tmp_path / 'fifo-output.zip'
+    nonregular = subprocess.run(
+        [
+            command[0],
+            command[1],
+            str(fifo),
+            '--format',
+            'llamafactory_sft',
+            '--output',
+            str(fifo_output),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert nonregular.returncode == 1
+    assert 'input must be a regular file' in nonregular.stderr
+    assert not fifo_output.exists()
+
+    refused = subprocess.run(
+        [*command[:-1], str(source)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in refused.stderr
+    assert source.read_bytes() == canonical
+
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    linked_refused = subprocess.run(
+        [*command[:-1], str(hardlink)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert linked_refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in linked_refused.stderr
+    assert source.read_bytes() == canonical
+
+
+def _load_projection_script():
+    path = Path(__file__).resolve().parents[2] / 'scripts' / 'project_llamafactory_trainer.py'
+    spec = importlib.util.spec_from_file_location('graphiti_llamafactory_projection', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_reads_zip_and_metadata_once(
+    monkeypatch, exporter: Any, format_name: str
+) -> None:
+    counts = {'zip_reads': 0, 'metadata_decodes': 0}
+    original_read = datasets_module._read_llamafactory_zip_documents
+    original_metadata = datasets_module._parse_llamafactory_metadata_json
+
+    def counting_read(*args: Any, **kwargs: Any) -> Any:
+        counts['zip_reads'] += 1
+        return original_read(*args, **kwargs)
+
+    def counting_metadata(*args: Any, **kwargs: Any) -> Any:
+        counts['metadata_decodes'] += 1
+        return original_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_module, '_read_llamafactory_zip_documents', counting_read)
+    monkeypatch.setattr(datasets_module, '_parse_llamafactory_metadata_json', counting_metadata)
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    project_llamafactory_trainer_zip(exporter.to_zip_bytes([sample]), format_name=format_name)
+    assert counts == {'zip_reads': 1, 'metadata_decodes': 1}
+
+
+def test_llamafactory_trainer_read_is_bounded_on_one_handle(monkeypatch, tmp_path: Path) -> None:
+    script = _load_projection_script()
+    source = tmp_path / 'source.zip'
+    source.write_bytes(b'12345')
+    monkeypatch.setattr(script, 'LLAMAFACTORY_MAX_INPUT_BYTES', 4)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+    class _UnderreportedStatus:
+        st_mode = stat.S_IFREG | 0o600
+        st_size = 0
+
+    monkeypatch.setattr(script.os, 'fstat', lambda descriptor: _UnderreportedStatus())
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+
+def test_llamafactory_trainer_publish_never_replaces_existing_destination(
+    tmp_path: Path,
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+    destination.write_bytes(b'authoritative')
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(destination, b'projected')
+    assert destination.read_bytes() == b'authoritative'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    target = tmp_path / 'target.zip'
+    target.write_bytes(b'target')
+    symlink = tmp_path / 'symlink.zip'
+    symlink.symlink_to(target)
+    dangling = tmp_path / 'dangling.zip'
+    dangling.symlink_to(tmp_path / 'missing.zip')
+    for linked in (symlink, dangling):
+        with pytest.raises(FileExistsError):
+            script._publish_exclusive(linked, b'projected')
+    assert symlink.is_symlink() and target.read_bytes() == b'target'
+    assert dangling.is_symlink() and not dangling.exists()
+
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(b'canonical')
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(hardlink, b'projected')
+    assert source.read_bytes() == b'canonical'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+
+def test_llamafactory_trainer_publish_cleans_staging_after_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+
+    def failing_fsync(descriptor: int) -> None:
+        raise OSError('injected staging failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'fsync', failing_fsync)
+        with pytest.raises(OSError, match='injected staging failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    def failing_link(source: object, target: object) -> None:
+        raise OSError('injected publication failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'link', failing_link)
+        with pytest.raises(OSError, match='injected publication failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
 
 
 def _llamafactory_budget_fixture(kind: str, legacy: bool) -> tuple:

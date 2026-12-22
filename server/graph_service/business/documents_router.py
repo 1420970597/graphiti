@@ -36,6 +36,7 @@ from business_core.documents import (
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    effective_chunk_overlap,
     sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
@@ -383,6 +384,7 @@ class ChunkProfilePreview(BaseModel):
     chunk_min_characters: int
     chunk_max_characters: int
     chunk_overlap_characters: int
+    effective_overlap_characters: int = Field(ge=0)
     chunking_strategy_version: str
     chunks: list[DocumentChunk]
     diagnostics: ChunkDiagnostics
@@ -871,6 +873,9 @@ async def preview_document_chunks(
         chunk_min_characters=request.chunk_min_characters,
         chunk_max_characters=request.chunk_max_characters,
         chunk_overlap_characters=request.chunk_overlap_characters,
+        effective_overlap_characters=effective_chunk_overlap(
+            request.chunk_overlap_characters, request.chunk_max_characters
+        ),
         chunking_strategy_version=resolved_strategy_version,
         chunks=chunks,
         diagnostics=diagnostics,

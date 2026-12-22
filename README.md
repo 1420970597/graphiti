@@ -97,6 +97,15 @@ queue and worker.
   after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
   reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
   exports remain readable.
+  To produce a separate trainer-only copy without the unmapped `metadata_json` column, run
+  `docker compose -f docker-compose.dev.yml run --rm app-dev uv run python scripts/project_llamafactory_trainer.py /workspace/export/canonical-sft.zip --format llamafactory_sft --output /workspace/export/trainer-only-sft.zip`
+  (or `--format llamafactory_dpo`). The output path must be new: the copy is staged in a sibling temporary
+  file and published atomically without replacing an existing file, hardlink, or symlink, and a failure
+  leaves no partial output. Unpack it and point LLaMA-Factory at the extracted directory, for example
+  `dataset_dir: /workspace/export/trainer-only-sft` with `dataset: graphiti_sft` (or `graphiti_dpo`) in the
+  training config; `dataset_info.json` keeps its column mapping. Removing `metadata_json` does not redact
+  training text, and the canonical ZIP stays authoritative because the project readers still require
+  `metadata_json`.
   Exports revalidate schema, approval, evidence, reviews,
   dependencies, and source policy; archive downloads check manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. When generation produces no supported samples, the
@@ -116,6 +125,18 @@ queue and worker.
   `POST /api/v1/documents/{document_id}/chunk-preview` before graph ingestion starts to preview a proposed profile, then
   `PUT /api/v1/documents/{document_id}/chunk-profile` to apply it; parameter, strategy, or source changes and ingestion
   start invalidate previews.
+- **Overlap budget and boundary alignment:** the effective profile overlap target is capped at
+  `(chunk_max_characters - 1) // 3`, so a full core keeps at least twice as many new characters as repeated ones; section
+  prefixes, synthetic table headers, and short source fragments may reduce a chunk's measured
+  `overlap_characters` further. Chunk diagnostics and previews keep the configured `overlap_characters` target alongside
+  `effective_overlap_characters`, and the UI labels configured target, effective cap, measured range, and impact
+  separately. Saved profiles keep their configured values and remain readable and replayable. A saved result that
+  predates `effective_overlap_characters` does not get a newly derived cap: the UI shows only a recorded value, while a
+  fresh preview, report, or explicitly marked re-cut prediction may show the current rule's cap. Source splitting and
+  overlap truncation use the Unicode extended-grapheme-cluster rules (UAX #29) from the `regex` package, declared as a
+  direct dependency with the locked `>=2025.11.3,<2026` range (currently resolved to 2025.11.3), and prefer legal word
+  boundaries before clusters; when one word or cluster cannot fit the hard maximum, a deterministic code-point
+  fallback still preserves bounded non-empty chunks, exact source locators, and hashes.
 - **Ingestion snapshot and resubmission:** queueing `POST /api/v1/documents/{document_id}/ingest` pins
   `source_snapshot_sha256` (plus the embedding and extraction profiles). While the document remains `not_started`
   (queued but not yet claimed), changing a chunk profile or enriching pages is still allowed, but it invalidates that
@@ -739,6 +760,16 @@ Please see the [server README](server/README.md) for more information.
 In addition to the Neo4j and OpenAi-compatible credentials, Graphiti also has a few optional environment variables.
 If you are using one of our supported models, such as Anthropic or Voyage models, the necessary environment variables
 must be set.
+
+### Neo4j fulltext candidate limit
+
+`GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` optionally caps how many hits Neo4j's
+fulltext index returns per search before Graphiti applies search filters,
+ordering and the final limit. It is unset by default, which keeps exact recall.
+Use it to bound hot-term queries on large graphs, accepting that filtered-out
+top hits can hide valid lower-ranked results. See
+[docs/neo4j-fulltext-candidate-limit.md](docs/neo4j-fulltext-candidate-limit.md)
+for semantics, the Neo4j 5.26 analysis and the synthetic benchmark.
 
 ### Database Configuration
 
