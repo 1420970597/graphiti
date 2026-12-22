@@ -24,6 +24,11 @@ a { color: inherit; text-decoration: none; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .56; }
 
+.auth-gate { display: grid; min-height: 100vh; min-height: 100dvh; place-items: center; padding: 20px; background: #f2f5f3; }
+.auth-loading { display: grid; justify-items: center; gap: 10px; color: var(--muted); font-size: 13px; text-align: center; }
+.auth-loading-status { display: grid; justify-items: center; gap: 10px; }
+.auth-loading .brand-mark { width: 38px; height: 38px; font-size: 19px; }
+.auth-relogin-action:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 .app-shell { min-height: 100vh; }
 .sidebar { position: fixed; z-index: 3; inset: 0 auto 0 0; display: flex; width: 236px; flex-direction: column; padding: 19px 13px 12px; border-right: 1px solid var(--line); background: #fff; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 1px 9px 19px; }
@@ -489,6 +494,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 }
 
 @media (max-width: 760px) {
+  .auth-gate { padding: 14px; }
   .document-detail-modal { top: 0; right: 0; bottom: 0; left: 0; width: 100vw; height: 100vh; height: 100dvh; padding: 13px; }
   .document-page-workspace { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .page-selector-list { max-height: 250px; }
