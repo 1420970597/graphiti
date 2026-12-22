@@ -25,10 +25,16 @@ from business_core.documents import DocumentSourceBlock, SourceFormat, SourceLoc
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
 _DOCX_MAIN_DOCUMENT = 'word/document.xml'
+_DOCX_FOOTNOTES_PART = 'word/footnotes.xml'
+_DOCX_ENDNOTES_PART = 'word/endnotes.xml'
+_DOCX_HEADER_PART_RE = re.compile(r'word/header([1-9][0-9]*)\.xml')
+_DOCX_FOOTER_PART_RE = re.compile(r'word/footer([1-9][0-9]*)\.xml')
+_DOCX_HEADING_STYLE_RE = re.compile(r'heading[ \t]*([1-9])', re.IGNORECASE)
 _DOCX_MAX_MEMBERS = 2_000
 _DOCX_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 _DOCX_MAX_XML_BYTES = 64 * 1024 * 1024
 _DOCX_ENCRYPTED_FLAGS = 0x1 | 0x40
+_DocxPartRole = Literal['header', 'footer', 'footnote', 'endnote']
 _DOC_MAX_INPUT_BYTES = 128 * 1024 * 1024
 _DOC_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _DOC_TIMEOUT_SECONDS = 30
@@ -83,6 +89,8 @@ class _HeadingOutline:
         self._entries: list[tuple[int, str]] = []
 
     def push(self, level: int, title: str) -> None:
+        if level < 1 or level > 9:
+            return
         while self._entries and self._entries[-1][0] >= level:
             self._entries.pop()
         self._entries.append((level, title))
@@ -1444,41 +1452,181 @@ def _open_docx_archive(source: BytesIO | Path) -> zipfile.ZipFile:
         raise
 
 
-def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> ParsedTextDocument:
-    xml_bytes = _read_docx_document_xml(archive)
-    if len(xml_bytes) > _DOCX_MAX_XML_BYTES:
-        raise DocumentParseError('DOCX main document content is too large')
+def _validate_docx_archive(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    members = archive.infolist()
+    if len(members) > _DOCX_MAX_MEMBERS:
+        raise DocumentParseError('DOCX package contains too many members')
+    if len({item.filename for item in members}) != len(members):
+        raise DocumentParseError('DOCX package contains duplicate member names')
+    if any(item.flag_bits & _DOCX_ENCRYPTED_FLAGS for item in members):
+        raise DocumentParseError('DOCX package contains encrypted content')
+    total_size = sum(item.file_size for item in members)
+    if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
+        raise DocumentParseError('DOCX package expands beyond the allowed size')
+    if any(
+        item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
+        for item in members
+    ):
+        raise DocumentParseError('DOCX package has a suspicious compression ratio')
+    return {item.filename: item for item in members}
+
+
+def _read_docx_xml_member(
+    archive: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    *,
+    missing_message: str,
+    too_large_message: str,
+) -> bytes:
+    if member.file_size > _DOCX_MAX_XML_BYTES:
+        raise DocumentParseError(too_large_message)
+    try:
+        content = archive.read(member.filename)
+    except KeyError as error:
+        raise DocumentParseError(missing_message) from error
+    except (UnicodeDecodeError, zipfile.BadZipFile) as error:
+        raise DocumentParseError('DOCX package member is corrupted') from error
+    except NotImplementedError as error:
+        detail = str(error).lower()
+        if 'encrypt' in detail or 'password' in detail:
+            raise DocumentParseError('DOCX package contains encrypted content') from error
+        raise DocumentParseError('DOCX package member uses unsupported compression') from error
+    except (EOFError, lzma.LZMAError, zlib.error) as error:
+        raise DocumentParseError('DOCX package member is corrupted') from error
+    except RuntimeError as error:
+        detail = str(error).lower()
+        if 'encrypt' in detail or 'password' in detail:
+            raise DocumentParseError('DOCX package contains encrypted content') from error
+        if 'compression requires the (missing)' in detail:
+            raise
+        raise DocumentParseError('DOCX package member cannot be read') from error
+    if len(content) > _DOCX_MAX_XML_BYTES:
+        raise DocumentParseError(too_large_message)
+    return content
+
+
+def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Element:
     if b'<!DOCTYPE' in xml_bytes.upper() or b'<!ENTITY' in xml_bytes.upper():
         raise DocumentParseError('DOCX XML declarations are not accepted')
     try:
-        root = ElementTree.fromstring(xml_bytes)
+        return ElementTree.fromstring(xml_bytes)
     except ElementTree.ParseError as error:
-        raise DocumentParseError('DOCX main document XML is invalid') from error
+        raise DocumentParseError(f'DOCX {description} XML is invalid') from error
 
+
+def _docx_auxiliary_parts(
+    members: dict[str, zipfile.ZipInfo],
+) -> list[tuple[str, _DocxPartRole]]:
+    headers: list[tuple[int, str]] = []
+    footers: list[tuple[int, str]] = []
+    for name in members:
+        header_match = _DOCX_HEADER_PART_RE.fullmatch(name)
+        if header_match is not None:
+            headers.append((int(header_match.group(1)), name))
+            continue
+        footer_match = _DOCX_FOOTER_PART_RE.fullmatch(name)
+        if footer_match is not None:
+            footers.append((int(footer_match.group(1)), name))
+    parts: list[tuple[str, _DocxPartRole]] = [(name, 'header') for _, name in sorted(headers)]
+    parts.extend((name, 'footer') for _, name in sorted(footers))
+    if _DOCX_FOOTNOTES_PART in members:
+        parts.append((_DOCX_FOOTNOTES_PART, 'footnote'))
+    if _DOCX_ENDNOTES_PART in members:
+        parts.append((_DOCX_ENDNOTES_PART, 'endnote'))
+    return parts
+
+
+def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> ParsedTextDocument:
+    members = _validate_docx_archive(archive)
+    main_member = members.get(_DOCX_MAIN_DOCUMENT)
+    if main_member is None:
+        raise DocumentParseError('DOCX package has no main document content')
+    xml_bytes = _read_docx_xml_member(
+        archive,
+        main_member,
+        missing_message='DOCX package has no main document content',
+        too_large_message='DOCX main document content is too large',
+    )
+    root = _parse_docx_xml(xml_bytes, description='main document')
     body = root.find('w:body', _NS)
     if body is None:
         raise DocumentParseError('DOCX has no document body')
     blocks: list[DocumentSourceBlock] = []
+    table_index = _append_docx_blocks(
+        body,
+        document_id=document_id,
+        blocks=blocks,
+        table_index=0,
+    )
+    for part_path, part_role in _docx_auxiliary_parts(members):
+        part_xml = _read_docx_xml_member(
+            archive,
+            members[part_path],
+            missing_message='DOCX package part is missing',
+            too_large_message='DOCX package part content is too large',
+        )
+        part_root = _parse_docx_xml(part_xml, description=f'{part_role} part')
+        table_index = _append_docx_auxiliary_part(
+            part_path,
+            part_role,
+            part_root,
+            document_id=document_id,
+            blocks=blocks,
+            table_index=table_index,
+        )
+    return ParsedTextDocument(
+        source_format='docx',
+        content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        parser_version='docx-structure-v1',
+        source_blocks=tuple(blocks),
+    )
+
+
+def _docx_style_value(element: ElementTree.Element) -> str:
+    style_element = element.find('w:pPr/w:pStyle', _NS)
+    if style_element is None:
+        return ''
+    return style_element.get(f'{{{_W_NS}}}val', '')
+
+
+def _docx_heading_level(element: ElementTree.Element) -> int | None:
+    style = _docx_style_value(element)
+    if style:
+        heading_match = _DOCX_HEADING_STYLE_RE.fullmatch(style)
+        if heading_match is not None:
+            return int(heading_match.group(1))
+    outline_element = element.find('w:pPr/w:outlineLvl', _NS)
+    if outline_element is None:
+        return None
+    raw_value = outline_element.get(f'{{{_W_NS}}}val')
+    if raw_value is None:
+        return None
+    try:
+        outline_level = int(raw_value)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= outline_level <= 8:
+        return outline_level + 1
+    return None
+
+
+def _append_docx_blocks(
+    container: ElementTree.Element,
+    *,
+    document_id: str,
+    blocks: list[DocumentSourceBlock],
+    table_index: int,
+    part_path: str | None = None,
+    part_role: _DocxPartRole | None = None,
+) -> int:
     heading_outline = _HeadingOutline()
-    table_index = 0
-    for element in body:
+    for element in container:
         if element.tag == f'{{{_W_NS}}}p':
             value = _docx_paragraph_text(element)
             if not value:
                 continue
-            style_element = element.find('w:pPr/w:pStyle', _NS)
-            style = style_element.get(f'{{{_W_NS}}}val', '') if style_element is not None else ''
-            heading_match = re.search(r'heading\s*([1-9])', style, re.IGNORECASE)
-            outline_element = element.find('w:pPr/w:outlineLvl', _NS)
-            if heading_match:
-                level = int(heading_match.group(1))
-            elif outline_element is not None:
-                try:
-                    level = min(int(outline_element.get(f'{{{_W_NS}}}val', '0')) + 1, 9)
-                except ValueError:
-                    level = 1
-            else:
-                level = None
+            style = _docx_style_value(element)
+            level = _docx_heading_level(element)
             if level is not None:
                 heading_outline.push(level, value)
                 block_type: Literal['paragraph', 'heading', 'list_item'] = 'heading'
@@ -1496,6 +1644,8 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
                     char_start=0,
                     char_end=len(value),
                     section_path=heading_outline.section_path(),
+                    part_path=part_path,
+                    part_role=part_role,
                 )
             )
         elif element.tag == f'{{{_W_NS}}}tbl':
@@ -1526,60 +1676,52 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
                         section_path=heading_outline.section_path(),
                         table_index=table_index,
                         row_index=row_index,
+                        part_path=part_path,
+                        part_role=part_role,
                     )
                 )
             table_index += 1
+    return table_index
 
-    return ParsedTextDocument(
-        source_format='docx',
-        content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        parser_version='docx-structure-v1',
-        source_blocks=tuple(blocks),
+
+def _append_docx_auxiliary_part(
+    part_path: str,
+    part_role: _DocxPartRole,
+    root: ElementTree.Element,
+    *,
+    document_id: str,
+    blocks: list[DocumentSourceBlock],
+    table_index: int,
+) -> int:
+    expected_root_tags: dict[_DocxPartRole, str] = {
+        'header': f'{{{_W_NS}}}hdr',
+        'footer': f'{{{_W_NS}}}ftr',
+        'footnote': f'{{{_W_NS}}}footnotes',
+        'endnote': f'{{{_W_NS}}}endnotes',
+    }
+    if root.tag != expected_root_tags[part_role]:
+        raise DocumentParseError(f'DOCX {part_role} part XML root is invalid')
+    if part_role in {'footnote', 'endnote'}:
+        note_tag = f'{{{_W_NS}}}{"footnote" if part_role == "footnote" else "endnote"}'
+        for note in root:
+            if note.tag == note_tag:
+                table_index = _append_docx_blocks(
+                    note,
+                    document_id=document_id,
+                    blocks=blocks,
+                    table_index=table_index,
+                    part_path=part_path,
+                    part_role=part_role,
+                )
+        return table_index
+    return _append_docx_blocks(
+        root,
+        document_id=document_id,
+        blocks=blocks,
+        table_index=table_index,
+        part_path=part_path,
+        part_role=part_role,
     )
-
-
-def _read_docx_document_xml(archive: zipfile.ZipFile) -> bytes:
-    members = archive.infolist()
-    if len(members) > _DOCX_MAX_MEMBERS:
-        raise DocumentParseError('DOCX package contains too many members')
-    if len({item.filename for item in members}) != len(members):
-        raise DocumentParseError('DOCX package contains duplicate member names')
-    if any(item.flag_bits & _DOCX_ENCRYPTED_FLAGS for item in members):
-        raise DocumentParseError('DOCX package contains encrypted content')
-    total_size = sum(item.file_size for item in members)
-    if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
-        raise DocumentParseError('DOCX package expands beyond the allowed size')
-    if any(
-        item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
-        for item in members
-    ):
-        raise DocumentParseError('DOCX package has a suspicious compression ratio')
-    try:
-        document_member = archive.getinfo(_DOCX_MAIN_DOCUMENT)
-    except KeyError as error:
-        raise DocumentParseError('DOCX package has no main document content') from error
-    if document_member.file_size > _DOCX_MAX_XML_BYTES:
-        raise DocumentParseError('DOCX main document content is too large')
-    try:
-        return archive.read(_DOCX_MAIN_DOCUMENT)
-    except KeyError as error:
-        raise DocumentParseError('DOCX package has no main document content') from error
-    except (UnicodeDecodeError, zipfile.BadZipFile) as error:
-        raise DocumentParseError('DOCX package member is corrupted') from error
-    except NotImplementedError as error:
-        detail = str(error).lower()
-        if 'encrypt' in detail or 'password' in detail:
-            raise DocumentParseError('DOCX package contains encrypted content') from error
-        raise DocumentParseError('DOCX package member uses unsupported compression') from error
-    except (EOFError, lzma.LZMAError, zlib.error) as error:
-        raise DocumentParseError('DOCX package member is corrupted') from error
-    except RuntimeError as error:
-        detail = str(error).lower()
-        if 'encrypt' in detail or 'password' in detail:
-            raise DocumentParseError('DOCX package contains encrypted content') from error
-        if 'compression requires the (missing)' in detail:
-            raise
-        raise DocumentParseError('DOCX package member cannot be read') from error
 
 
 def _docx_paragraph_text(element: ElementTree.Element) -> str:
@@ -1744,6 +1886,8 @@ def _block(
     section_path: tuple[str, ...] = (),
     table_index: int | None = None,
     row_index: int | None = None,
+    part_path: str | None = None,
+    part_role: _DocxPartRole | None = None,
 ) -> DocumentSourceBlock:
     locator_kind: Literal[
         'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
@@ -1764,6 +1908,8 @@ def _block(
             section_path=section_path,
             table_index=table_index,
             row_index=row_index,
+            part_path=part_path,
+            part_role=part_role,
         ),
     )
 

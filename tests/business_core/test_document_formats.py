@@ -67,6 +67,36 @@ def _docx_with_body(body_xml: str) -> bytes:
     return buffer.getvalue()
 
 
+def _docx_package_with_parts(
+    body_xml: str,
+    parts: list[tuple[str, bytes]],
+    *,
+    document_attributes: str = '',
+) -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        f'{document_attributes}>'
+        f'<w:body>{body_xml}<w:sectPr/></w:body>'
+        '</w:document>'
+    ).encode()
+    return _zip_package(
+        [
+            ('[Content_Types].xml', b'<Types/>'),
+            ('word/document.xml', document_xml),
+            *parts,
+        ]
+    )
+
+
+def _docx_part_xml(root_tag: str, inner_xml: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:{root_tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'{inner_xml}</w:{root_tag}>'
+    ).encode()
+
+
 def _docx_paragraph(
     text: str,
     *,
@@ -2171,6 +2201,480 @@ def test_heading_jump_chunks_retain_actual_section_and_source_paths(
             assert 0 <= locator.char_start <= locator.char_end <= len(block.text)
 
 
+def test_docx_heading_styles_require_supported_paragraph_style_names() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Chapter', style='Heading1'),
+            _docx_paragraph('Character style body.', style='Heading1Char'),
+            _docx_paragraph('Suffix body.', style='Heading1Extra'),
+            _docx_paragraph('Prefixed body.', style='NotHeading1'),
+            _docx_paragraph('Out of range body.', style='Heading10'),
+            _docx_paragraph('Zero body.', style='Heading0'),
+            _docx_paragraph('Subheading', style='Heading 2'),
+            _docx_paragraph('Section body.', style='Heading1Char'),
+        ]
+    )
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Chapter', ('Chapter',)),
+        ('paragraph', 'Character style body.', ('Chapter',)),
+        ('paragraph', 'Suffix body.', ('Chapter',)),
+        ('paragraph', 'Prefixed body.', ('Chapter',)),
+        ('paragraph', 'Out of range body.', ('Chapter',)),
+        ('paragraph', 'Zero body.', ('Chapter',)),
+        ('heading', 'Subheading', ('Chapter', 'Subheading')),
+        ('paragraph', 'Section body.', ('Chapter', 'Subheading')),
+    ]
+
+
+@pytest.mark.parametrize('level', range(1, 10))
+def test_docx_heading_styles_accept_levels_one_through_nine(level: int) -> None:
+    parsed = parse_text_document(
+        'source.docx',
+        _docx_with_body(_docx_paragraph(f'Title {level}', style=f'Heading{level}')),
+        document_id='book',
+    )
+
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'heading'
+    assert block.section_path == (f'Title {level}',)
+
+
+def test_docx_outline_levels_map_zero_to_eight_and_ignore_body_or_invalid_values() -> None:
+    bad_outline = (
+        '<w:p><w:pPr><w:outlineLvl w:val="bad"/></w:pPr>'
+        '<w:r><w:t>Outline bad text.</w:t></w:r></w:p>'
+    )
+    missing_outline = (
+        '<w:p><w:pPr><w:outlineLvl/></w:pPr><w:r><w:t>Missing outline value.</w:t></w:r></w:p>'
+    )
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Outline one', outline_level=0),
+            _docx_paragraph('Outline one body.'),
+            _docx_paragraph('Outline two', outline_level=1),
+            _docx_paragraph('Outline nine', outline_level=8),
+            _docx_paragraph('Outline body nine', outline_level=9),
+            _docx_paragraph('Outline negative', outline_level=-1),
+            _docx_paragraph('Outline too deep', outline_level=10),
+            bad_outline,
+            missing_outline,
+            _docx_paragraph('Next heading', outline_level=0),
+            _docx_paragraph('Next body.'),
+        ]
+    )
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outline one', ('Outline one',)),
+        ('paragraph', 'Outline one body.', ('Outline one',)),
+        ('heading', 'Outline two', ('Outline one', 'Outline two')),
+        (
+            'heading',
+            'Outline nine',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline body nine',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline negative',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline too deep',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline bad text.',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Missing outline value.',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        ('heading', 'Next heading', ('Next heading',)),
+        ('paragraph', 'Next body.', ('Next heading',)),
+    ]
+
+
+def test_docx_preserves_body_order_and_marks_canonical_auxiliary_parts() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Fleet', style='Heading1'),
+            _docx_paragraph('Body paragraph.'),
+            _docx_paragraph('Body item.', style='ListParagraph'),
+            _docx_table(('Unit', 'Role'), ('Alpha', 'Screening')),
+        ]
+    )
+    header_one = _docx_part_xml(
+        'hdr',
+        ''.join(
+            [
+                _docx_paragraph('Running title', style='Heading1'),
+                _docx_paragraph('Header body.'),
+                _docx_table(('Code', 'Meaning'), ('H1', 'Header')),
+            ]
+        ),
+    )
+    header_two = _docx_part_xml('hdr', _docx_paragraph('Header two.'))
+    header_ten = _docx_part_xml('hdr', _docx_paragraph('Header ten.'))
+    footer_one = _docx_part_xml('ftr', _docx_paragraph('Footer note.'))
+    footnotes = _docx_part_xml(
+        'footnotes',
+        ''.join(
+            [
+                '<w:footnote w:id="-1" w:type="separator"><w:separator/></w:footnote>',
+                f'<w:footnote w:id="1">{_docx_paragraph("First footnote.")}</w:footnote>',
+                f'<w:footnote w:id="2">{_docx_paragraph("Second footnote.")}</w:footnote>',
+            ]
+        ),
+    )
+    endnotes = _docx_part_xml(
+        'endnotes',
+        f'<w:endnote w:id="1">{_docx_paragraph("Endnote text.")}</w:endnote>',
+    )
+    content = _docx_package_with_parts(
+        body_xml,
+        [
+            ('word/footer1.xml', footer_one),
+            ('word/header10.xml', header_ten),
+            ('word/footnotes.xml', footnotes),
+            ('word/header2.xml', header_two),
+            ('word/endnotes.xml', endnotes),
+            ('word/header1.xml', header_one),
+        ],
+    )
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet', ('Fleet',)),
+        ('paragraph', 'Body paragraph.', ('Fleet',)),
+        ('list_item', 'Body item.', ('Fleet',)),
+        ('table_row', 'Unit | Role', ('Fleet',)),
+        ('table_row', 'Unit: Alpha | Role: Screening', ('Fleet',)),
+        ('heading', 'Running title', ('Running title',)),
+        ('paragraph', 'Header body.', ('Running title',)),
+        ('table_row', 'Code | Meaning', ('Running title',)),
+        ('table_row', 'Code: H1 | Meaning: Header', ('Running title',)),
+        ('paragraph', 'Header two.', ()),
+        ('paragraph', 'Header ten.', ()),
+        ('paragraph', 'Footer note.', ()),
+        ('paragraph', 'First footnote.', ()),
+        ('paragraph', 'Second footnote.', ()),
+        ('paragraph', 'Endnote text.', ()),
+    ]
+    expected_parts: list[tuple[str | None, str | None]] = [
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header2.xml', 'header'),
+        ('word/header10.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/endnotes.xml', 'endnote'),
+    ]
+    assert [
+        (block.locator.part_path, block.locator.part_role) for block in parsed.source_blocks
+    ] == expected_parts
+    assert [block.locator.table_index for block in parsed.source_blocks[:5]] == [
+        None,
+        None,
+        None,
+        0,
+        0,
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks[5:9]] == [
+        None,
+        None,
+        1,
+        1,
+    ]
+    for index, block in enumerate(parsed.source_blocks):
+        assert block.sequence == index
+        assert block.locator.block_start == block.locator.block_end == index
+        assert block.locator.char_start == 0
+        assert block.locator.char_end == len(block.text)
+        assert block.locator.page_start is None and block.locator.page_end is None
+        assert block.locator.section_path == block.section_path
+        dumped = block.locator.model_dump(mode='json')
+        if block.locator.part_path is None:
+            assert 'part_path' not in dumped and 'part_role' not in dumped
+        else:
+            assert dumped['part_path'] == block.locator.part_path
+            assert dumped['part_role'] == block.locator.part_role
+
+
+def test_docx_auxiliary_parts_are_extracted_once_regardless_of_relationship_duplicates() -> None:
+    body_xml = (
+        '<w:p><w:pPr><w:sectPr>'
+        '<w:headerReference w:type="default" r:id="rId1"/>'
+        '<w:headerReference w:type="first" r:id="rId1"/>'
+        '<w:footerReference w:type="default" r:id="rId2"/>'
+        '<w:footerReference w:type="even" r:id="rId2"/>'
+        '</w:sectPr></w:pPr>'
+        '<w:r><w:t>Body with repeated references.</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>Second body.</w:t></w:r>'
+        '<w:r><w:footnoteReference w:id="1"/></w:r>'
+        '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+    )
+    rels = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="header1.xml"/>'
+        b'<Relationship Id="rId1" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="header1.xml"/>'
+        b'<Relationship Id="rId2" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" '
+        b'Target="footer1.xml"/>'
+        b'<Relationship Id="rId3" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="https://example.invalid/header.xml" TargetMode="External"/>'
+        b'<Relationship Id="rId4" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" '
+        b'Target="../outside.xml"/>'
+        b'</Relationships>'
+    )
+    parts = [
+        (
+            'word/header1.xml',
+            _docx_part_xml('hdr', _docx_paragraph('Header content.')),
+        ),
+        (
+            'word/footer1.xml',
+            _docx_part_xml('ftr', _docx_paragraph('Footer content.')),
+        ),
+        (
+            'word/footnotes.xml',
+            _docx_part_xml(
+                'footnotes',
+                f'<w:footnote w:id="1">{_docx_paragraph("Footnote content.")}</w:footnote>',
+            ),
+        ),
+    ]
+    attributes = ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    content_with_rels = _docx_package_with_parts(
+        body_xml,
+        [*parts, ('word/_rels/document.xml.rels', rels)],
+        document_attributes=attributes,
+    )
+    content_without_rels = _docx_package_with_parts(
+        body_xml,
+        parts,
+        document_attributes=attributes,
+    )
+
+    parsed_with_rels = parse_text_document('source.docx', content_with_rels, document_id='book')
+    parsed_without_rels = parse_text_document(
+        'source.docx', content_without_rels, document_id='book'
+    )
+
+    assert parsed_with_rels == parsed_without_rels
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed_with_rels.source_blocks
+    ] == [
+        ('Body with repeated references.', None, None),
+        ('Second body.', None, None),
+        ('Header content.', 'word/header1.xml', 'header'),
+        ('Footer content.', 'word/footer1.xml', 'footer'),
+        ('Footnote content.', 'word/footnotes.xml', 'footnote'),
+    ]
+
+
+def test_docx_header_only_package_chunks_with_part_provenance_without_pages() -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header only content.')),
+            )
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'paragraph'
+    assert block.text == 'Header only content.'
+    assert block.locator.part_path == 'word/header1.xml'
+    assert block.locator.part_role == 'header'
+    assert block.locator.page_start is None and block.locator.page_end is None
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'Header only content.'
+    assert chunks[0].page_start is None and chunks[0].page_end is None
+    locator = chunks[0].source_locators[0]
+    assert locator.part_path == 'word/header1.xml'
+    assert locator.part_role == 'header'
+    assert locator.block_start == locator.block_end == 0
+    assert locator.char_start == 0 and locator.char_end == len('Header only content.')
+
+
+def test_docx_part_chunks_do_not_merge_or_overlap_across_part_boundaries() -> None:
+    content = _docx_package_with_parts(
+        _docx_paragraph('Body text.'),
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header text.')),
+            ),
+            (
+                'word/footer1.xml',
+                _docx_part_xml('ftr', _docx_paragraph('Footer text.')),
+            ),
+            (
+                'word/footnotes.xml',
+                _docx_part_xml(
+                    'footnotes',
+                    f'<w:footnote w:id="1">{_docx_paragraph("Footnote text.")}</w:footnote>',
+                ),
+            ),
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert [chunk.text for chunk in chunks] == [
+        'Body text.',
+        'Header text.',
+        'Footer text.',
+        'Footnote text.',
+    ]
+    expected_parts = [
+        (None, None),
+        ('word/header1.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+    ]
+    for chunk, (part_path, part_role) in zip(chunks, expected_parts, strict=True):
+        assert chunk.page_start is None and chunk.page_end is None
+        assert all(
+            locator.part_path == part_path and locator.part_role == part_role
+            for locator in chunk.source_locators
+        )
+        assert all(
+            locator.page_start is None and locator.page_end is None
+            for locator in chunk.source_locators
+        )
+
+
+def test_docx_rejects_unsafe_or_invalid_auxiliary_xml(monkeypatch) -> None:
+    unsafe_header = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE w:hdr [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'
+    )
+    with pytest.raises(DocumentParseError, match='XML declarations'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', unsafe_header)]),
+            document_id='book',
+        )
+
+    malformed_header = (
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Unclosed</w:t></w:r></w:p>'
+    )
+    with pytest.raises(DocumentParseError, match='header part XML is invalid'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', malformed_header)]),
+            document_id='book',
+        )
+
+    wrong_root = _docx_part_xml('ftr', _docx_paragraph('Wrong root.'))
+    with pytest.raises(DocumentParseError, match='header part XML root is invalid'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', wrong_root)]),
+            document_id='book',
+        )
+
+    oversized_header = _docx_part_xml('hdr', _docx_paragraph('x' * 600))
+    monkeypatch.setattr(document_formats, '_DOCX_MAX_XML_BYTES', 512)
+    with pytest.raises(DocumentParseError, match='part content is too large'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', oversized_header)]),
+            document_id='book',
+        )
+
+
+@pytest.mark.parametrize(
+    ('failure', 'detail'),
+    [
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
+        (
+            RuntimeError("File 'word/header1.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+    ],
+)
+def test_docx_wraps_auxiliary_member_read_failures(monkeypatch, failure, detail) -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header content.')),
+            )
+        ],
+    )
+    real_read = ZipFile.read
+
+    def fail_read(self, name, *args, **kwargs):
+        if name == 'word/header1.xml':
+            raise failure
+        return real_read(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(DocumentParseError, match=detail):
+        parse_text_document('source.docx', content, document_id='book')
+
+
 def test_docx_rejects_invalid_package_and_oversized_member_count() -> None:
     with pytest.raises(DocumentParseError, match='ZIP package'):
         parse_text_document('source.docx', b'not a docx', document_id='book')
@@ -2220,6 +2724,7 @@ def test_docx_rejects_duplicate_member_names() -> None:
         b'</w:document>'
     )
     second_xml = document_xml.replace(b'First copy.', b'Second copy.')
+    header_xml = _docx_part_xml('hdr', _docx_paragraph('Duplicate header.'))
     packages = (
         _zip_package([('word/document.xml', document_xml), ('word/document.xml', second_xml)]),
         _zip_package(
@@ -2227,6 +2732,13 @@ def test_docx_rejects_duplicate_member_names() -> None:
                 ('word/document.xml', document_xml),
                 ('word/styles.xml', b'<styles/>'),
                 ('word/styles.xml', b'<styles />'),
+            ]
+        ),
+        _zip_package(
+            [
+                ('word/document.xml', document_xml),
+                ('word/header1.xml', header_xml),
+                ('word/header1.xml', header_xml),
             ]
         ),
     )

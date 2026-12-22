@@ -603,6 +603,138 @@ def test_validate_document_source_accepts_parsed_text_document_chunks(
     assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
 
 
+def test_validate_document_source_accepts_docx_part_locators_and_legacy_locator_payloads() -> None:
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Body paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    header_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Header paragraph.</w:t></w:r></w:p></w:hdr>'
+    )
+    footer_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Footer paragraph.</w:t></w:r></w:p></w:ftr>'
+    )
+    footnotes_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:footnote w:id="1"><w:p><w:r><w:t>Footnote paragraph.</w:t></w:r></w:p>'
+        b'</w:footnote></w:footnotes>'
+    )
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+        archive.writestr('word/header1.xml', header_xml)
+        archive.writestr('word/footer1.xml', footer_xml)
+        archive.writestr('word/footnotes.xml', footnotes_xml)
+    parsed = parse_text_document('source.docx', buffer.getvalue(), document_id='document')
+
+    assert parsed.source_format == 'docx'
+    source_blocks = tuple(parsed.source_blocks)
+    chunks = tuple(
+        chunk_source_blocks(
+            list(source_blocks),
+            scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+            parser_version=parsed.parser_version,
+            max_characters=256,
+            overlap_characters=32,
+        )
+    )
+    assert [block.locator.part_role for block in source_blocks] == [
+        None,
+        'header',
+        'footer',
+        'footnote',
+    ]
+    assert all(chunk.page_start is None and chunk.page_end is None for chunk in chunks)
+    assert {locator.part_path for chunk in chunks for locator in chunk.source_locators} == {
+        None,
+        'word/header1.xml',
+        'word/footer1.xml',
+        'word/footnotes.xml',
+    }
+    document = _document(
+        source_blocks=source_blocks,
+        chunks=chunks,
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+
+    snapshot = validate_document_source(document)
+    assert snapshot is not None and len(snapshot) == 64
+    assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
+
+    mismatched_chunk = next(
+        chunk
+        for chunk in chunks
+        if any(locator.part_role == 'header' for locator in chunk.source_locators)
+    )
+    mismatched_locators = tuple(
+        locator.model_copy(update={'part_role': 'footer'})
+        if locator.part_role == 'header'
+        else locator
+        for locator in mismatched_chunk.source_locators
+    )
+    mismatched_chunks = tuple(
+        chunk.model_copy(update={'source_locators': mismatched_locators})
+        if chunk.chunk_id == mismatched_chunk.chunk_id
+        else chunk
+        for chunk in chunks
+    )
+    mismatched_document = _document(
+        source_blocks=source_blocks,
+        chunks=mismatched_chunks,
+        page_count=0,
+        parser_version=parsed.parser_version,
+        chunking_strategy_version=chunks[0].chunking_strategy_version,
+    )
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(mismatched_document)
+
+    legacy_payload = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(TEXT),
+    ).model_dump(mode='json')
+    assert 'part_path' not in legacy_payload and 'part_role' not in legacy_payload
+    assert SourceLocator.model_validate(legacy_payload).model_dump(mode='json') == legacy_payload
+    header_locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len('Header'),
+        part_path='word/header1.xml',
+        part_role='header',
+    )
+    assert header_locator.model_dump(mode='json')['part_path'] == 'word/header1.xml'
+    assert header_locator.model_dump(mode='json')['part_role'] == 'header'
+    with pytest.raises(ValueError):
+        SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            part_path='word/header1.xml',
+        )
+    with pytest.raises(ValueError):
+        SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            part_path='word/header1.xml',
+            part_role='footer',
+        )
+
+
 def test_validate_document_source_accepts_parsed_pdf_heading_chunks() -> None:
     pages = (
         PageContent(

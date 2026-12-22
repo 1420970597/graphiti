@@ -10,15 +10,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -32,6 +34,12 @@ ChunkingStrategyVersion = Literal[
 CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
 SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
+_SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
+    'header': re.compile(r'word/header[1-9][0-9]*\.xml'),
+    'footer': re.compile(r'word/footer[1-9][0-9]*\.xml'),
+    'footnote': re.compile(r'word/footnotes\.xml'),
+    'endnote': re.compile(r'word/endnotes\.xml'),
+}
 
 
 def sha256_bytes(content: bytes) -> str:
@@ -260,6 +268,12 @@ class SourceLocator(BaseModel):
     char_end - block.locator.char_start]`` recovers the fragment. Heading-kind
     chunk locators may be retained as section context and are not required to
     appear verbatim in the rendered chunk text.
+
+    Non-body DOCX blocks extracted from canonical header, footer, footnote or
+    endnote parts keep normalized block-local offsets and record the actual
+    package part in ``part_path`` plus its purpose in ``part_role``. Body blocks
+    and legacy stored locators leave both fields unset and serialize without
+    them, preserving prior source snapshots.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -277,9 +291,27 @@ class SourceLocator(BaseModel):
     table_index: int | None = Field(default=None, ge=0)
     row_index: int | None = Field(default=None, ge=0)
     enrichment_model_ids: tuple[str, ...] = ()
+    part_path: str | None = Field(default=None, min_length=1, max_length=200)
+    part_role: Literal['header', 'footer', 'footnote', 'endnote'] | None = None
+
+    @model_serializer(mode='wrap')
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.part_path is None:
+                data.pop('part_path', None)
+            if self.part_role is None:
+                data.pop('part_role', None)
+        return data
 
     @model_validator(mode='after')
     def validate_bounds(self) -> SourceLocator:
+        if (self.part_path is None) != (self.part_role is None):
+            raise ValueError('part_path and part_role must be provided together')
+        if self.part_path is not None and self.part_role is not None:
+            pattern = _SOURCE_PART_PATH_PATTERNS.get(self.part_role)
+            if pattern is None or pattern.fullmatch(self.part_path) is None:
+                raise ValueError('part_path must match the canonical part for part_role')
         if (self.block_start is None) != (self.block_end is None):
             raise ValueError('block_start and block_end must be provided together')
         if (self.char_start is None) != (self.char_end is None):
@@ -445,11 +477,12 @@ def _same_chunk_section(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
 
 
 def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
+    part_prefix = f'part:{locator.part_path}:' if locator.part_path is not None else ''
     if locator.table_index is not None:
-        return 'table', locator.table_index
+        return f'{part_prefix}table', locator.table_index
     if locator.kind == 'code_block':
-        return 'code', locator.block_start
-    return 'prose', None
+        return f'{part_prefix}code', locator.block_start
+    return f'{part_prefix}prose', None
 
 
 def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlock]:
