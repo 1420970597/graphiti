@@ -329,7 +329,7 @@ async def test_queued_job_rejects_mutated_source_before_model_or_graph(
     graph_calls = {'created': 0}
     graph = SimpleNamespace(clients=None, close=AsyncMock())
 
-    def create_graph(_settings: Any) -> Any:
+    def create_graph(_settings: Any, **_kwargs: Any) -> Any:
         graph_calls['created'] += 1
         return graph
 
@@ -449,7 +449,9 @@ async def test_worker_legacy_payload_corrupted_chunks_preserves_state_without_pr
     )
     calls = await _patch_ingest_external_calls(monkeypatch)
     graph = SimpleNamespace(clients=None, close=AsyncMock())
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     worker = _worker(queue=job_queue, repository=repository, store=document_store)
     assert await worker.run_once() is True
 
@@ -610,7 +612,7 @@ async def test_explicit_empty_or_malformed_snapshot_is_not_treated_as_legacy(
     calls = await _patch_ingest_external_calls(monkeypatch)
     graph_calls = {'created': 0}
 
-    def create_graph(_settings: Any) -> Any:
+    def create_graph(_settings: Any, **_kwargs: Any) -> Any:
         graph_calls['created'] += 1
         return SimpleNamespace(clients=None, close=AsyncMock())
 
@@ -717,7 +719,7 @@ async def test_worker_ingest_rejects_misbound_document_id_without_substituting_o
     )
     graph_calls = {'created': 0}
 
-    def create_graph(_settings: Any) -> Any:
+    def create_graph(_settings: Any, **_kwargs: Any) -> Any:
         graph_calls['created'] += 1
         return SimpleNamespace(clients=None, close=AsyncMock())
 

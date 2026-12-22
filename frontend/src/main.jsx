@@ -51,6 +51,11 @@ import {
   selectGraphScope,
 } from './graph-search-state.js'
 import { describeRecentJob } from './recent-job-display.js'
+import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
+import {
+  INGESTION_STAGE_LABELS,
+  resolveIngestionDiagnostic,
+} from './ingestion-diagnostics.js'
 import {
   clearLegacyJobStorage,
   clearSessionBrowserData,
@@ -670,12 +675,15 @@ function describeJobEvent(event) {
     : detail.page_number
       ? `第 ${detail.page_number} 页`
       : ''
+  const failureLabel = detail.error_code
+    ? ` · ${detail.error_code} · ${INGESTION_STAGE_LABELS[detail.failure_stage] ?? detail.failure_stage ?? '入图处理'}`
+    : ''
 
   if (detail.chunk_status) {
     const counts = detail.chunk_entity_count !== undefined
       ? ` · ${detail.chunk_entity_count} 实体 / ${detail.chunk_relationship_count ?? 0} 关系`
       : ''
-    return `${statusLabels[detail.chunk_status] ?? detail.chunk_status}${pageRange ? ` · ${pageRange}` : ''}${counts}`
+    return `${statusLabels[detail.chunk_status] ?? detail.chunk_status}${pageRange ? ` · ${pageRange}` : ''}${counts}${detail.chunk_status === 'failed' ? failureLabel : ''}`
   }
   if (detail.page_status) {
     return `${statusLabels[detail.page_status] ?? detail.page_status}${pageRange ? ` · ${pageRange}` : ''}`
@@ -683,7 +691,7 @@ function describeJobEvent(event) {
   if (detail.completed_chunks !== undefined) {
     return `${detail.completed_chunks}/${detail.total_chunks ?? '?'} 分块 · ${detail.entity_count ?? 0} 实体 / ${detail.relationship_count ?? 0} 关系（本次尝试）`
   }
-  return statusLabels[event.event_type] ?? event.stage ?? event.event_type
+  return `${statusLabels[event.event_type] ?? event.stage ?? event.event_type}${failureLabel}`
 }
 
 function JobEventDetails({ job }) {
@@ -727,7 +735,7 @@ function JobEventDetails({ job }) {
   }, [isOpen, job.job_id, job.status])
 
   return <details className="job-event-details" onToggle={(event) => setIsOpen(event.currentTarget.open)}>
-    <summary>处理记录</summary>
+    <summary>查看处理记录 / 查看日志</summary>
     {loading && events.length === 0 && <div className="job-event-state">正在读取…</div>}
     {error && <div className="job-event-state job-event-error">读取失败：{error}</div>}
     {!loading && !error && events.length === 0 && <div className="job-event-state">暂无记录</div>}
@@ -743,14 +751,23 @@ function JobEventDetails({ job }) {
   </details>
 }
 
-function JobProgress({ job, onCancel, canCancel = true }) {
+function JobProgress({ job, document = null, onCancel, canCancel = true }) {
+  const ingestionDiagnostic = job.job_type === 'document_ingest' && job.error
+    ? resolveIngestionDiagnostic({ document, job })
+    : null
   return <div className="job-progress">
     <div className="job-progress-heading">
       <div><StatusTag status={job.status} /><span>{describeJobStage(job)}</span></div>
       <strong>{Math.max(0, Math.min(100, job.progress ?? 0))}%</strong>
     </div>
     <progress max="100" value={Math.max(0, Math.min(100, job.progress ?? 0))} />
-    {(job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
+    {ingestionDiagnostic && <IngestionFailureDiagnostics
+      diagnostic={ingestionDiagnostic}
+      documentId={job.document_id || document?.document_id || ''}
+      jobId={job.job_id}
+      compact
+    />}
+    {!ingestionDiagnostic && (job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
     {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
     {isActiveJob(job) && canCancel && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
   </div>
@@ -801,6 +818,16 @@ export function DocumentListRow({
   ))
   const activeIngestJob = documentJobs.find(isActiveJob)
   const terminalIngestJob = documentJobs.find((job) => !isActiveJob(job))
+  const terminalJobDiagnosticApplies = !activeIngestJob
+    && document.ingest_status !== 'completed'
+    && document.ingest_status !== 'failed'
+  const ingestionDiagnostic = !activeIngestJob && document.ingest_status !== 'completed'
+    ? resolveIngestionDiagnostic({
+        document,
+        job: terminalJobDiagnosticApplies ? terminalIngestJob : null,
+      })
+    : null
+  const ingestionDiagnosticJob = terminalJobDiagnosticApplies ? terminalIngestJob : null
   const status = documentDisplayStatus(document, jobs)
   const title = String(document.title ?? '').trim()
   const fileName = String(document.file_name ?? '')
@@ -811,7 +838,9 @@ export function DocumentListRow({
     <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
     <TableCell>{document.source_format.toUpperCase()}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
     <TableCell>{document.chunk_count}</TableCell>
-    <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
+    <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
+      ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={ingestionDiagnosticJob?.job_id} />
+      : document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
     <TableCell className="row-actions">
       <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => onOpenDetails(document.document_id)}>查看详情</Button>
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
@@ -4995,6 +5024,7 @@ export function DocumentDetailView({
     if (firstPage) onSelectedPageChange(firstPage.page_number)
   }
 
+  const ingestionDiagnostic = resolveIngestionDiagnostic({ document })
   return <div className="document-detail-content">
     <div className="document-detail-toolbar">
       <div className="document-detail-meta">
@@ -5018,6 +5048,7 @@ export function DocumentDetailView({
       <div><strong>用途说明</strong><span>{document.usage_note || '未登记'}</span></div>
       <div><strong>SHA-256</strong><span>{document.file_sha256}</span></div>
     </div>
+    {ingestionDiagnostic && <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} />}
     <DocumentExportPolicy
       documentId={document.document_id}
       document={document}

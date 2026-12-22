@@ -56,7 +56,9 @@ def patch_graphiti_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(zep_graphiti, 'OpenAICompatibleEmbedder', lambda **_kwargs: object())
     monkeypatch.setattr(zep_graphiti, 'Neo4jDriver', lambda **_kwargs: FakeDriver())
     monkeypatch.setattr(zep_graphiti, 'OpenAIRerankerClient', lambda **_kwargs: object())
-    monkeypatch.setattr(zep_graphiti, '_create_llm_runtime', lambda _settings: FakeRuntime())
+    monkeypatch.setattr(
+        zep_graphiti, '_create_llm_runtime', lambda _settings, **_kwargs: FakeRuntime()
+    )
     monkeypatch.setattr(zep_graphiti, 'ZepGraphiti', CapturingGraphitiClient)
 
 

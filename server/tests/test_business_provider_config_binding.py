@@ -997,7 +997,7 @@ async def test_worker_rejects_provider_drift_before_constructing_clients(
             def unexpected_generator(**_kwargs: Any) -> Any:
                 raise AssertionError('generator must not be constructed after drift')
 
-            def unexpected_graphiti(_settings: Any) -> Any:
+            def unexpected_graphiti(_settings: Any, **_kwargs: Any) -> Any:
                 raise AssertionError('graph client must not be constructed after drift')
 
             monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
@@ -1098,7 +1098,7 @@ async def test_worker_rejects_invalid_current_provider_url_as_unverifiable_befor
             def unexpected_generator(**_kwargs: Any) -> Any:
                 raise AssertionError('generator must not be constructed after invalid config')
 
-            def unexpected_graphiti(_settings: Any) -> Any:
+            def unexpected_graphiti(_settings: Any, **_kwargs: Any) -> Any:
                 raise AssertionError('graph client must not be constructed after invalid config')
 
             monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
@@ -1202,7 +1202,7 @@ async def test_worker_rejects_malformed_legacy_provider_payload_as_unverifiable_
             def unexpected_generator(**_kwargs: Any) -> Any:
                 raise AssertionError('generator must not be constructed for malformed legacy')
 
-            def unexpected_graphiti(_settings: Any) -> Any:
+            def unexpected_graphiti(_settings: Any, **_kwargs: Any) -> Any:
                 raise AssertionError('graph client must not be constructed for malformed legacy')
 
             monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
@@ -1465,7 +1465,7 @@ async def test_worker_allows_same_destination_credential_rotation_for_generation
 
         monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', CaptureGenerator)
         monkeypatch.setattr(
-            worker_module, '_create_graphiti_client', lambda _settings: ClosingGraph()
+            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: ClosingGraph()
         )
         monkeypatch.setattr(worker_module, 'GenerationService', CaptureGenerationService)
         worker = BusinessJobWorker(
