@@ -8,6 +8,7 @@ Graphiti ingestion share the same stable identifiers and source references.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 from typing import Annotated, Literal
@@ -973,6 +974,26 @@ def chunk_source_blocks(
         ) -> bool:
             return locator.kind == 'heading' or locator.block_start in heading_starts
 
+        def matches_table_header(
+            locator: SourceLocator,
+            header_block: DocumentSourceBlock,
+            header_blocks: dict[int, DocumentSourceBlock] = table_header_blocks,
+        ) -> bool:
+            header_locator = header_block.locator
+            if (
+                locator.block_start is not None
+                and header_locator.block_start is not None
+                and locator.block_start == header_locator.block_start
+            ):
+                return True
+            if locator.kind != 'table_row' or locator.table_index is None or locator.row_index != 0:
+                return False
+            candidate = header_blocks.get(locator.table_index)
+            return (
+                candidate is not None
+                and candidate.locator.block_start == header_locator.block_start
+            )
+
         def is_header_only_group(parts: list[tuple[str, SourceLocator]]) -> bool:
             return bool(parts) and all(is_source_heading(locator) for _, locator in parts)
 
@@ -1276,47 +1297,104 @@ def chunk_source_blocks(
         # Fold orphan heading-only groups into adjacent content in the same top-level
         # section when the rendered provenance and size still fit. Any genuinely
         # unplaceable heading material is dropped from chunks and reported separately.
-        changed = True
-        while changed:
-            changed = False
-            for index, (orphan_section, orphan_parts, _overlap, _budget) in enumerate(groups):
+        # Keep a stable source-order priority with a linked list and candidate heap so
+        # successful merges do not rescan the list or pop from its middle.
+        alive = [True] * len(groups)
+        if groups:
+            previous_index = [index - 1 for index in range(len(groups))]
+            next_index = [index + 1 for index in range(len(groups))]
+            next_index[-1] = -1
+            candidates = [
+                index
+                for index, (_, parts, _, _) in enumerate(groups)
+                if is_header_only_group(parts)
+            ]
+            heapq.heapify(candidates)
+            queued = [False] * len(groups)
+            for index in candidates:
+                queued[index] = True
+
+            while candidates:
+                index = heapq.heappop(candidates)
+                queued[index] = False
+                if not alive[index]:
+                    continue
+                orphan_section, orphan_parts, _overlap, _budget = groups[index]
                 if not is_header_only_group(orphan_parts):
                     continue
-                if index + 1 < len(groups):
-                    next_section, next_parts, next_overlap, next_budget = groups[index + 1]
+                next_candidate = next_index[index]
+                if next_candidate != -1:
+                    next_section, next_parts, next_overlap, next_budget = groups[next_candidate]
                     if next_parts and _same_chunk_section(orphan_section, next_section):
                         combined_parts = orphan_parts + next_parts
                         if len(render(combined_parts)) <= next_budget:
-                            groups[index + 1] = (
+                            groups[next_candidate] = (
                                 next_section,
                                 combined_parts,
                                 next_overlap,
                                 next_budget,
                             )
-                            groups.pop(index)
-                            changed = True
-                            break
-                if index > 0:
+                            previous = previous_index[index]
+                            previous_index[next_candidate] = previous
+                            if previous != -1:
+                                next_index[previous] = next_candidate
+                            alive[index] = False
+                            for candidate_index in (next_candidate, previous):
+                                if (
+                                    candidate_index != -1
+                                    and alive[candidate_index]
+                                    and not queued[candidate_index]
+                                    and is_header_only_group(groups[candidate_index][1])
+                                ):
+                                    queued[candidate_index] = True
+                                    heapq.heappush(candidates, candidate_index)
+                            continue
+                previous_candidate = previous_index[index]
+                if previous_candidate != -1:
                     previous_section, previous_parts, previous_overlap, previous_budget = groups[
-                        index - 1
+                        previous_candidate
                     ]
                     if previous_parts and _same_chunk_section(previous_section, orphan_section):
                         combined_parts = previous_parts + orphan_parts
                         if len(render(combined_parts)) <= previous_budget:
-                            groups[index - 1] = (
+                            groups[previous_candidate] = (
                                 previous_section,
                                 combined_parts,
                                 previous_overlap,
                                 previous_budget,
                             )
-                            groups.pop(index)
-                            changed = True
-                            break
-        groups = [group for group in groups if not is_header_only_group(group[1])]
+                            following = next_index[index]
+                            next_index[previous_candidate] = following
+                            if following != -1:
+                                previous_index[following] = previous_candidate
+                            alive[index] = False
+                            for candidate_index in (previous_candidate, following):
+                                if (
+                                    candidate_index != -1
+                                    and alive[candidate_index]
+                                    and not queued[candidate_index]
+                                    and is_header_only_group(groups[candidate_index][1])
+                                ):
+                                    queued[candidate_index] = True
+                                    heapq.heappush(candidates, candidate_index)
+                            continue
+        groups = [
+            group
+            for index, group in enumerate(groups)
+            if alive[index] and not is_header_only_group(group[1])
+        ]
 
         def overlap_suffix(
-            parts: list[tuple[str, SourceLocator]], limit: int
+            parts: list[tuple[str, SourceLocator]],
+            limit: int,
+            header_block: DocumentSourceBlock | None = None,
         ) -> tuple[str, list[SourceLocator]]:
+            if header_block is not None:
+                parts = [
+                    (text, locator)
+                    for text, locator in parts
+                    if not matches_table_header(locator, header_block)
+                ]
             content = body(parts)
             if limit == 0 or not content:
                 return '', []
@@ -1350,15 +1428,6 @@ def chunk_source_blocks(
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
             core_body = body(parts)
-            if (
-                previous_group is not None
-                and _same_chunk_section(previous_group[0], section)
-                and previous_group[1]
-                and parts
-                and parts_end_structure(previous_group[1]) == parts_start_structure(parts)
-            ):
-                overlap_limit = min(overlap, len(core_body) // 2)
-                overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap_limit)
             base_budget = max_characters - overlap - (1 if overlap else 0)
             reserved_header_cost = base_budget - budget
             table_header_block: DocumentSourceBlock | None = None
@@ -1375,6 +1444,17 @@ def chunk_source_blocks(
                         and reserved_header_cost == len(candidate_header.text) + 1
                     ):
                         table_header_block = candidate_header
+            if (
+                previous_group is not None
+                and _same_chunk_section(previous_group[0], section)
+                and previous_group[1]
+                and parts
+                and parts_end_structure(previous_group[1]) == parts_start_structure(parts)
+            ):
+                overlap_limit = min(overlap, len(core_body) // 2)
+                overlap_text, overlap_locators = overlap_suffix(
+                    previous_group[1], overlap_limit, table_header_block
+                )
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
             if table_header_block is not None:
                 content = (
@@ -1386,11 +1466,9 @@ def chunk_source_blocks(
                     f'chunk exceeds max_characters after rendering ({len(text)} > {max_characters})'
                 )
             core_locators = [locator for _, locator in parts]
-            body_locators = overlap_locators + core_locators
-            if table_header_block is not None:
-                header_locator = table_header_block.locator
-                if header_locator not in body_locators:
-                    body_locators.append(header_locator)
+            body_locators = ([table_header_block.locator] if table_header_block else []) + (
+                overlap_locators + core_locators
+            )
             heading_locators = [
                 heading_locator
                 for locator in body_locators
@@ -1489,34 +1567,44 @@ def build_chunk_diagnostics(
             continue
         blocks_by_document.setdefault(block.document_id, []).append(block)
 
+    block_locator_spans: dict[tuple[str, int], list[tuple[int, int] | None]] = {}
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            if locator.block_start is None:
+                continue
+            spans = block_locator_spans.setdefault((chunk.document_id, locator.block_start), [])
+            if locator.char_start is None or locator.char_end is None:
+                spans.append(None)
+            else:
+                spans.append((locator.char_start, locator.char_end))
+
     below_min_chunks: list[ChunkBelowMinDiagnostic] = []
     if min_characters > 0:
         for document_id in sorted(chunks_by_document):
             ordered_chunks = chunks_by_document[document_id]
+            structure_keys = [_diagnostic_chunk_structure_key(chunk) for chunk in ordered_chunks]
+            section_counts: dict[tuple[str, ...], int] = {}
+            for chunk in ordered_chunks:
+                section = chunk.section_path[:1]
+                section_counts[section] = section_counts.get(section, 0) + 1
             for index, chunk in enumerate(ordered_chunks):
                 length = len(chunk.text)
                 if length >= min_characters:
                     continue
                 section = chunk.section_path[:1]
-                structure = _diagnostic_chunk_structure_key(chunk)
-                same_section_neighbors = [
-                    ordered_chunks[neighbor_index]
+                structure = structure_keys[index]
+                neighbor_keys = [
+                    structure_keys[neighbor_index]
                     for neighbor_index in (index - 1, index + 1)
                     if 0 <= neighbor_index < len(ordered_chunks)
                     and ordered_chunks[neighbor_index].section_path[:1] == section
                 ]
-                if same_section_neighbors:
-                    if any(
-                        _diagnostic_chunk_structure_key(neighbor) == structure
-                        for neighbor in same_section_neighbors
-                    ):
+                if neighbor_keys:
+                    if structure in neighbor_keys:
                         reason: ChunkBelowMinReason = 'max_characters_budget'
                     else:
                         reason = 'structure_boundary'
-                elif any(
-                    other_index != index and other_chunk.section_path[:1] == section
-                    for other_index, other_chunk in enumerate(ordered_chunks)
-                ):
+                elif section_counts[section] > 1:
                     reason = 'section_boundary'
                 elif len(ordered_chunks) == 1:
                     reason = 'source_shorter_than_min'
@@ -1547,38 +1635,40 @@ def build_chunk_diagnostics(
             block_end = (
                 block.locator.block_end if block.locator.block_end is not None else block_start
             )
+            spans = block_locator_spans.get((document_id, block_start), [])
+            if any(span is None for span in spans):
+                continue
             text_length = len(block.text)
-            covered = bytearray(text_length)
-            for chunk in document_chunks:
-                for locator in chunk.source_locators:
-                    if locator.block_start != block_start:
-                        continue
-                    if locator.char_start is None or locator.char_end is None:
-                        covered = bytearray(b'\x01' * text_length)
-                        break
-                    origin = block.locator.char_start if block.locator.char_start is not None else 0
-                    relative_start = max(0, locator.char_start - origin)
-                    relative_end = min(text_length, locator.char_end - origin)
-                    if relative_start < relative_end:
-                        covered[relative_start:relative_end] = b'\x01' * (
-                            relative_end - relative_start
-                        )
-                if all(covered):
-                    break
+            origin = block.locator.char_start if block.locator.char_start is not None else 0
+            intervals: list[tuple[int, int]] = []
+            for span in spans:
+                if span is None:
+                    continue
+                relative_start = max(0, span[0] - origin)
+                relative_end = min(text_length, span[1] - origin)
+                if relative_start < relative_end:
+                    intervals.append((relative_start, relative_end))
+            intervals.sort()
+            merged_intervals: list[tuple[int, int]] = []
+            for interval_start, interval_end in intervals:
+                if merged_intervals and interval_start <= merged_intervals[-1][1]:
+                    merged_start, merged_end = merged_intervals[-1]
+                    merged_intervals[-1] = (merged_start, max(merged_end, interval_end))
+                else:
+                    merged_intervals.append((interval_start, interval_end))
+            gaps: list[tuple[int, int]] = []
+            cursor = 0
+            for interval_start, interval_end in merged_intervals:
+                if cursor < interval_start:
+                    gaps.append((cursor, interval_start))
+                cursor = max(cursor, interval_end)
+            if cursor < text_length:
+                gaps.append((cursor, text_length))
             heading_section = (block.section_path or block.locator.section_path)[:1]
             drop_reason: DroppedHeaderOnlyReason = (
                 'size_limit' if heading_section in chunk_sections else 'no_adjacent_content'
             )
-            origin = block.locator.char_start if block.locator.char_start is not None else 0
-            cursor = 0
-            while cursor < text_length:
-                if covered[cursor]:
-                    cursor += 1
-                    continue
-                run_start = cursor
-                while cursor < text_length and not covered[cursor]:
-                    cursor += 1
-                run_end = cursor
+            for run_start, run_end in gaps:
                 fragment = block.text[run_start:run_end]
                 if not fragment.strip():
                     continue

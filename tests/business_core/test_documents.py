@@ -4,6 +4,7 @@ from business_core.document_formats import parse_text_document
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
     CorpusScope,
+    DocumentChunk,
     DocumentSourceBlock,
     PageContent,
     SourceLocator,
@@ -1561,6 +1562,300 @@ def test_chunk_source_blocks_folds_orphan_heading_and_keeps_table_header_context
         max_characters=256,
         overlap_characters=32,
     )
+
+
+def test_markdown_table_continuation_overlap_and_locator_order() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    source = '| A | B |\n| - | - |\n| x | y |\n| z | ' + 't' * 400 + ' |'
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+    blocks_by_start = {block.locator.block_start: block for block in blocks}
+    header, first_row, long_row = blocks
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=33,
+        min_characters=0,
+    )
+
+    assert len(chunks) == 3
+    continuation = chunks[1]
+    assert continuation.text.startswith('A | B\nA: x | B: y\nA: z | B: ')
+    assert continuation.text.count('A | B') == 1
+    assert continuation.overlap_characters == len(first_row.text)
+    assert continuation.text_sha256 == sha256_bytes(continuation.text.encode())
+    assert [
+        (locator.block_start, locator.row_index) for locator in continuation.source_locators
+    ] == [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+    ]
+    assert continuation.source_locators[0] == header.locator
+
+    for chunk in chunks:
+        assert len(chunk.text) <= 256
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            assert (
+                _recover_locator_fragment(blocks_by_start[locator.block_start], locator)
+                in chunk.text
+            )
+
+    no_overlap_chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=0,
+    )
+    assert len(no_overlap_chunks) == 2
+    no_overlap_continuation = no_overlap_chunks[1]
+    assert no_overlap_continuation.overlap_characters == 0
+    assert no_overlap_continuation.text.startswith('A | B\n')
+    assert [
+        (locator.block_start, locator.row_index)
+        for locator in no_overlap_continuation.source_locators
+    ] == [(0, 0), (2, 2)]
+    assert no_overlap_continuation.source_locators[0] == header.locator
+    assert _recover_locator_fragment(long_row, no_overlap_continuation.source_locators[1])
+
+
+def test_markdown_table_continuation_overlap_filters_partial_header() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    source = '| LongHeaderA | LongHeaderB |\n| - | - |\n| x | y |\n| z | ' + 't' * 400 + ' |'
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+    blocks_by_start = {block.locator.block_start: block for block in blocks}
+    header, first_row, _long_row = blocks
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=33,
+        min_characters=0,
+    )
+
+    assert len(chunks) == 4
+    continuation = chunks[1]
+    assert continuation.text.startswith(
+        'LongHeaderA | LongHeaderB\nLongHeaderA: x | LongHeaderB: y\nLongHeaderA: z | '
+    )
+    assert continuation.text.count('LongHeaderA | LongHeaderB') == 1
+    assert continuation.overlap_characters == len(first_row.text)
+    assert continuation.source_locators[0] == header.locator
+    assert any(
+        locator.block_start == first_row.locator.block_start
+        and locator.char_start == first_row.locator.char_start
+        and locator.char_end == first_row.locator.char_end
+        for locator in continuation.source_locators
+    )
+    for chunk in chunks:
+        assert len(chunk.text) <= 256
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            assert (
+                _recover_locator_fragment(blocks_by_start[locator.block_start], locator)
+                in chunk.text
+            )
+
+
+def test_chunk_diagnostics_unions_heading_locator_spans_and_skips_whitespace_gaps() -> None:
+    heading_section = ('Section',)
+    heading_text = 'A B\tC'
+    heading = DocumentSourceBlock(
+        block_id='book:md:0',
+        document_id='book',
+        block_type='heading',
+        text=heading_text,
+        sequence=0,
+        section_path=heading_section,
+        locator=SourceLocator(
+            kind='heading',
+            block_start=0,
+            block_end=0,
+            char_start=10,
+            char_end=10 + len(heading_text),
+            section_path=heading_section,
+        ),
+    )
+    whitespace_heading = DocumentSourceBlock(
+        block_id='book:md:1',
+        document_id='book',
+        block_type='heading',
+        text='Left Right',
+        sequence=1,
+        section_path=('Whitespace',),
+        locator=SourceLocator(
+            kind='heading',
+            block_start=1,
+            block_end=1,
+            char_start=50,
+            char_end=60,
+            section_path=('Whitespace',),
+        ),
+    )
+    covered_heading = DocumentSourceBlock(
+        block_id='book:md:2',
+        document_id='book',
+        block_type='heading',
+        text='Fully covered',
+        sequence=2,
+        section_path=('Covered',),
+        locator=SourceLocator(
+            kind='heading',
+            block_start=2,
+            block_end=2,
+            char_start=70,
+            char_end=83,
+            section_path=('Covered',),
+        ),
+    )
+    other_document_heading = DocumentSourceBlock(
+        block_id='other:md:0',
+        document_id='other',
+        block_type='heading',
+        text='Other',
+        sequence=0,
+        section_path=('Other',),
+        locator=SourceLocator(
+            kind='heading',
+            block_start=0,
+            block_end=0,
+            char_start=0,
+            char_end=5,
+            section_path=('Other',),
+        ),
+    )
+
+    def diagnostic_chunk(
+        sequence: int, section: tuple[str, ...], locator: SourceLocator
+    ) -> DocumentChunk:
+        return DocumentChunk(
+            chunk_id=f'corpus:book:{sequence}',
+            document_id='book',
+            corpus_id='corpus',
+            group_id='graph',
+            text='x',
+            section_path=section,
+            source_locators=(locator,),
+            sequence=sequence,
+            text_sha256=sha256_bytes(b'x'),
+            parser_version='markdown-structure-v2',
+        )
+
+    chunks = [
+        diagnostic_chunk(
+            0,
+            heading_section,
+            SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=10,
+                char_end=12,
+                section_path=heading_section,
+            ),
+        ),
+        diagnostic_chunk(
+            1,
+            heading_section,
+            SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=14,
+                char_end=15,
+                section_path=heading_section,
+            ),
+        ),
+        diagnostic_chunk(
+            2,
+            heading_section,
+            SourceLocator(
+                kind='heading',
+                block_start=0,
+                block_end=0,
+                char_start=11,
+                char_end=12,
+                section_path=heading_section,
+            ),
+        ),
+        diagnostic_chunk(
+            3,
+            ('Whitespace',),
+            SourceLocator(
+                kind='heading',
+                block_start=1,
+                block_end=1,
+                char_start=50,
+                char_end=54,
+                section_path=('Whitespace',),
+            ),
+        ),
+        diagnostic_chunk(
+            4,
+            ('Whitespace',),
+            SourceLocator(
+                kind='heading',
+                block_start=1,
+                block_end=1,
+                char_start=55,
+                char_end=60,
+                section_path=('Whitespace',),
+            ),
+        ),
+        diagnostic_chunk(
+            5,
+            ('Covered',),
+            SourceLocator(
+                kind='heading',
+                block_start=2,
+                block_end=2,
+                section_path=('Covered',),
+            ),
+        ),
+    ]
+
+    diagnostics = build_chunk_diagnostics(
+        [heading, whitespace_heading, covered_heading, other_document_heading],
+        chunks,
+        min_characters=0,
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert diagnostics.below_min_chunks == []
+    assert len(diagnostics.dropped_header_only_blocks) == 2
+    book_dropped = diagnostics.dropped_header_only_blocks[0]
+    assert (
+        book_dropped.document_id,
+        book_dropped.sequence,
+        book_dropped.block_start,
+        book_dropped.kind,
+        book_dropped.char_start,
+        book_dropped.char_end,
+        book_dropped.length,
+        book_dropped.reason,
+    ) == ('book', 0, 0, 'heading', 12, 14, 2, 'size_limit')
+    other_dropped = diagnostics.dropped_header_only_blocks[1]
+    assert (
+        other_dropped.document_id,
+        other_dropped.sequence,
+        other_dropped.block_start,
+        other_dropped.char_start,
+        other_dropped.char_end,
+        other_dropped.length,
+        other_dropped.reason,
+    ) == ('other', 0, 0, 0, 5, 5, 'no_adjacent_content')
 
 
 def test_markdown_and_html_table_continuation_chunks_retain_source_header() -> None:

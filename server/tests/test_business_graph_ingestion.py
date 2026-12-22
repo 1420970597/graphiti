@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from business_core.documents import DocumentChunk, SourceLocator
+from business_core.document_formats import parse_text_document
+from business_core.documents import CorpusScope, DocumentChunk, SourceLocator, chunk_source_blocks
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
 
@@ -122,6 +123,50 @@ async def test_ingestion_retry_persists_job_and_source_provenance() -> None:
         'business_ingestion_status': 'completed',
         'ingest_job_id': 'ingest-job-retry',
     }
+
+
+@pytest.mark.asyncio
+async def test_ingestion_source_description_uses_effective_source_block_span() -> None:
+    graphiti = FakeGraphiti()
+    graphiti.fail_next_add = False
+    scope = CorpusScope(
+        corpus_id='public-books',
+        group_id='public-books-graph',
+        display_name='Public books',
+    )
+    source = '# Fleet\n\n| A | B |\n| - | - |\n| x | y |\n| z | ' + 't' * 400 + ' |'
+    parsed = parse_text_document('table.md', source.encode(), document_id='public-book-1')
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=0,
+    )
+    assert len(chunks) == 2
+    continuation = chunks[1]
+    assert continuation.page_start is None and continuation.page_end is None
+    assert continuation.source_locators[0].row_index == 0
+    assert continuation.source_locators[-1].kind == 'heading'
+    document = SimpleNamespace(
+        document_id='public-book-1',
+        file_name='table.md',
+        title='Public book',
+        file_sha256='a' * 64,
+    )
+
+    result = await ingest_document_chunk(
+        cast(ZepGraphiti, graphiti),
+        cast(StoredDocument, document),
+        continuation,
+    )
+
+    assert result is not None
+    episode = graphiti.episode_store.episodes[result[0]]
+    assert 'blocks=0-3;' in episode.source_description
+    assert 'blocks=1-0' not in episode.source_description
+    assert graphiti.add_episode_arguments['source_description'] == episode.source_description
 
 
 @pytest.mark.asyncio
