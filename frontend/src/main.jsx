@@ -5,7 +5,7 @@ import {
   Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronLeft, ChevronRight, CircleHelp,
   ClipboardCheck, Eye, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
   Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
-  Upload, X,
+  Upload, UserRound, X,
 } from 'lucide-react'
 import { Button } from '@openuidev/react-ui/Button'
 import { Callout } from '@openuidev/react-ui/Callout'
@@ -23,7 +23,7 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
 import {
-  authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi,
+  accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi,
   registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
@@ -63,6 +63,7 @@ import {
   normalizeRoleList,
   normalizeSample,
   normalizeSampleList,
+  normalizeSessionList,
   normalizeUserList,
   readUserScopeField,
 } from './api-data.js'
@@ -235,6 +236,7 @@ const navigation = [
   { id: 'generation', label: '数据生成', icon: Sparkles },
   { id: 'review', label: '审核与评分', icon: ClipboardCheck },
   { id: 'exports', label: '数据集导出', icon: PackageOpen },
+  { id: 'account', label: '账户', icon: UserRound },
   { id: 'settings', label: '系统设置', icon: Settings },
   { id: 'help', label: '帮助手册', icon: CircleHelp },
 ]
@@ -337,6 +339,12 @@ export function shouldLoadSettingsUsers({ page, tokenPresent, identity }) {
   return page === 'settings'
     && Boolean(tokenPresent)
     && resolveSettingsAccess(identity) === 'granted'
+}
+
+// Self-service account data belongs to every authenticated role; it must not
+// inherit the administrator-only settings gate.
+export function shouldLoadAccountSessions({ page, tokenPresent }) {
+  return page === 'account' && Boolean(tokenPresent)
 }
 
 export function resolveAuthView({
@@ -1186,6 +1194,10 @@ function AppContent({ sessionEpoch }) {
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
   const [userError, setUserError] = useState('')
+  const [sessions, setSessions] = useState([])
+  const [sessionsState, setSessionsState] = useState({ loading: false, error: '' })
+  const [sessionAction, setSessionAction] = useState('')
+  const [passwordState, setPasswordState] = useState({ saving: false, error: '', success: '' })
   const [publishedTemplates, setPublishedTemplates] = useState([])
   const [generationTemplateKey, setGenerationTemplateKey] = useState('')
   const [templateState, setTemplateState] = useState({ loading: false, error: '' })
@@ -1699,6 +1711,24 @@ function AppContent({ sessionEpoch }) {
     return () => { active = false }
   }, [page, tokenPresent, identity])
 
+  useEffect(() => {
+    if (!shouldLoadAccountSessions({ page, tokenPresent })) {
+      setSessions([])
+      setSessionsState({ loading: false, error: '' })
+      return undefined
+    }
+    let active = true
+    setSessionsState({ loading: true, error: '' })
+    accountApi.listSessions().then((result) => {
+      if (!active) return
+      setSessions(normalizeSessionList(result))
+      setSessionsState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (active) setSessionsState({ loading: false, error: error.message })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent])
+
   function notify(variant, text) {
     toastSequence.current += 1
     setToast({ id: toastSequence.current, variant, text })
@@ -1760,6 +1790,77 @@ function AppContent({ sessionEpoch }) {
     }).catch((error) => {
       if (sessionEpoch.current === epoch) setUsersState({ loading: false, error: error.message })
     })
+  }
+
+  function reloadSessions() {
+    if (!shouldLoadAccountSessions({ page: pageRef.current, tokenPresent })) {
+      setSessions([])
+      return
+    }
+    const epoch = sessionEpoch.current
+    setSessionsState({ loading: true, error: '' })
+    accountApi.listSessions().then((result) => {
+      if (sessionEpoch.current !== epoch) return
+      setSessions(normalizeSessionList(result))
+      setSessionsState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (sessionEpoch.current === epoch) {
+        setSessionsState({ loading: false, error: error.message })
+      }
+    })
+  }
+
+  async function revokeOwnSession(session) {
+    const sessionId = session?.session_id
+    if (!sessionId || sessionAction) return
+    setSessionAction(sessionId)
+    try {
+      await accountApi.revokeSession(sessionId)
+      if (session.current) {
+        logout()
+        return
+      }
+      reloadSessions()
+    } catch (error) {
+      notify('danger', `撤销会话失败：${error.message}`)
+    } finally {
+      setSessionAction('')
+    }
+  }
+
+  async function revokeOtherSessions() {
+    if (sessionAction) return
+    setSessionAction('others')
+    try {
+      await accountApi.revokeOtherSessions()
+      reloadSessions()
+    } catch (error) {
+      notify('danger', `撤销其他会话失败：${error.message}`)
+    } finally {
+      setSessionAction('')
+    }
+  }
+
+  async function changeOwnPassword(event) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const formData = new FormData(form)
+    const currentPassword = String(formData.get('current_password') ?? '')
+    const newPassword = String(formData.get('new_password') ?? '')
+    const confirmPassword = String(formData.get('confirm_password') ?? '')
+    if (newPassword !== confirmPassword) {
+      setPasswordState({ saving: false, error: '两次输入的新密码不一致。', success: '' })
+      return
+    }
+    setPasswordState({ saving: true, error: '', success: '' })
+    try {
+      await accountApi.changePassword(currentPassword, newPassword)
+      form.reset()
+      setPasswordState({ saving: false, error: '', success: '密码已更新，其他会话已撤销。' })
+      reloadSessions()
+    } catch (error) {
+      setPasswordState({ saving: false, error: error.message, success: '' })
+    }
   }
 
   async function reloadGenerationTemplates() {
@@ -3656,6 +3757,10 @@ function AppContent({ sessionEpoch }) {
     setUserDialog(null)
     setUserSaving(false)
     setUserError('')
+    setSessions([])
+    setSessionsState({ loading: false, error: '' })
+    setSessionAction('')
+    setPasswordState({ saving: false, error: '', success: '' })
     setPublishedTemplates([])
     setGenerationTemplateKey('')
     setTemplateState({ loading: false, error: '' })
@@ -4623,6 +4728,57 @@ function AppContent({ sessionEpoch }) {
     </>
   }
 
+  function renderAccount() {
+    const roleLabels = normalizeRoleList(identity?.roles)
+      .map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role)
+      .join(' · ')
+    return <>
+      <PageHeader eyebrow="个人中心" title="账户" />
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>当前身份</h2></div></div>
+        <dl className="account-identity">
+          <div><dt>用户名</dt><dd>{identity?.subject || '未知'}</dd></div>
+          <div><dt>角色</dt><dd>{roleLabels || '未分配'}</dd></div>
+          <div><dt>语料范围</dt><dd>{identity?.corpus_ids?.join(' · ') || '未分配'}</dd></div>
+          <div><dt>图谱范围</dt><dd>{identity?.graph_scopes?.join(' · ') || '未分配'}</dd></div>
+        </dl>
+      </section>
+      <section className="panel page-panel">
+        <div className="panel-heading">
+          <div><h2>登录会话</h2><p className="secondary-text">每个账户最多保留有限数量的有效会话；新登录会自动撤销最早的有效会话。已过期或已撤销的会话不占名额。</p></div>
+          <div className="page-actions">
+            <IconButton icon={<RefreshCw size={15} />} aria-label="刷新会话" title="刷新会话" variant="secondary" disabled={sessionsState.loading} onClick={reloadSessions} />
+            <Button variant="secondary" size="small" disabled={Boolean(sessionAction) || sessionsState.loading} onClick={revokeOtherSessions}>{sessionAction === 'others' ? '正在撤销…' : '撤销其他会话'}</Button>
+          </div>
+        </div>
+        {sessionsState.error && <div className="graph-feedback"><Callout variant="danger" title="会话读取失败" description={sessionsState.error} /></div>}
+        <DataTable headers={['创建时间', '到期时间', '状态', '操作']}>
+          {sessionsState.loading && <EmptyRow colSpan={4}>正在读取会话…</EmptyRow>}
+          {!sessionsState.loading && sessions.map((item) => <TableRow key={item.session_id}>
+            <TableCell>{formatDisplayDateTime(item.created_at)}</TableCell>
+            <TableCell>{formatDisplayDateTime(item.expires_at)}</TableCell>
+            <TableCell>{item.current ? <Tag size="sm" variant="success" text="当前会话" /> : <Tag size="sm" variant="neutral" text="其他会话" />}</TableCell>
+            <TableCell className="row-actions">
+              <Button variant="tertiary" size="small" disabled={Boolean(sessionAction)} onClick={() => revokeOwnSession(item)}>{item.current ? '退出此会话' : '撤销'}</Button>
+            </TableCell>
+          </TableRow>)}
+          {!sessionsState.loading && !sessionsState.error && !sessions.length && <EmptyRow colSpan={4}>暂无有效会话</EmptyRow>}
+        </DataTable>
+      </section>
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>修改密码</h2><p className="secondary-text">需要验证当前密码。修改成功后，本会话保留，其他会话立即失效。</p></div></div>
+        <form className="form-grid" onSubmit={changeOwnPassword}>
+          <Field label="当前密码"><Input name="current_password" type="password" autoComplete="current-password" required /></Field>
+          <Field label="新密码"><Input name="new_password" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required /></Field>
+          <Field label="确认新密码"><Input name="confirm_password" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required /></Field>
+          {passwordState.error && <Callout variant="danger" title="修改失败" description={passwordState.error} />}
+          {passwordState.success && <Callout variant="success" title="已更新" description={passwordState.success} />}
+          <div className="modal-actions"><Button variant="primary" type="submit" disabled={passwordState.saving}>{passwordState.saving ? '正在更新…' : '更新密码'}</Button></div>
+        </form>
+      </section>
+    </>
+  }
+
   function renderSettings() {
     if (settingsAccess === 'pending') {
       return <div className="loading-state" role="status">正在确认账号权限…</div>
@@ -4748,6 +4904,7 @@ function AppContent({ sessionEpoch }) {
     generation: renderGeneration,
     review: renderReview,
     exports: renderExports,
+    account: renderAccount,
     help: renderHelp,
     settings: renderSettings,
   }

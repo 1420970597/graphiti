@@ -5,11 +5,12 @@ from contextlib import suppress
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator
 
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     BusinessRole,
     get_business_user_store,
@@ -43,6 +44,29 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = 'bearer'
     expires_at: datetime
+
+
+class PasswordChangeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=12, max_length=1024)
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    created_at: datetime
+    expires_at: datetime
+    current: bool
+
+
+class SessionListResponse(BaseModel):
+    sessions: list[SessionSummary]
+    total: int
+
+
+class RevokeOtherSessionsResponse(BaseModel):
+    revoked: int
 
 
 def _validate_user_scope_input(value: Any, info: ValidationInfo) -> Any:
@@ -201,6 +225,151 @@ async def logout(request: Request, principal: BusinessPrincipalDep, user_store: 
     token = getattr(request.state, 'business_session_token', None)
     if token is not None:
         user_store.revoke_session(token)
+
+
+def _principal_user_id(principal: BusinessPrincipal) -> str:
+    if not principal.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='business session is invalid or expired',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+    return principal.user_id
+
+
+def _require_current_session_token(request: Request) -> str:
+    token = getattr(request.state, 'business_session_token', None)
+    if not isinstance(token, str) or not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='business session is invalid or expired',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+    return token
+
+
+@router.get('/auth/sessions', response_model=SessionListResponse)
+async def list_own_sessions(
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> SessionListResponse:
+    sessions = await run_in_threadpool(
+        user_store.list_own_sessions,
+        _principal_user_id(principal),
+        current_token=_require_current_session_token(request),
+    )
+    return SessionListResponse(
+        sessions=[SessionSummary.model_validate(session) for session in sessions],
+        total=len(sessions),
+    )
+
+
+@router.delete('/auth/sessions/{session_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_own_session(
+    session_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> None:
+    user_id = _principal_user_id(principal)
+
+    def record_revocation_audit(revoked: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_session_revoked',
+            object_ref=f'business-session:{revoked["session_id"]}',
+            method='DELETE',
+            status_code=204,
+            details={'current_session': revoked['current']},
+        )
+
+    try:
+        revoked = await run_in_threadpool(
+            user_store.revoke_own_session,
+            user_id,
+            session_id,
+            current_token=_require_current_session_token(request),
+            audit_callback=record_revocation_audit,
+        )
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    if revoked is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='session not found')
+
+
+@router.post(
+    '/auth/sessions/revoke-others',
+    response_model=RevokeOtherSessionsResponse,
+)
+async def revoke_other_sessions(
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> RevokeOtherSessionsResponse:
+    user_id = _principal_user_id(principal)
+    token = _require_current_session_token(request)
+
+    def record_revocation_audit(result: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_sessions_revoked',
+            object_ref='/api/v1/auth/sessions/revoke-others',
+            method='POST',
+            status_code=200,
+            details={'operation': 'revoke_other_sessions', 'revoked_count': result['revoked']},
+        )
+
+    try:
+        revoked = await run_in_threadpool(
+            user_store.revoke_other_sessions,
+            user_id,
+            current_token=token,
+            audit_callback=record_revocation_audit,
+        )
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    return RevokeOtherSessionsResponse(revoked=revoked)
+
+
+@router.post('/auth/password', status_code=status.HTTP_204_NO_CONTENT)
+async def change_own_password(
+    request: PasswordChangeRequest,
+    http_request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> None:
+    user_id = _principal_user_id(principal)
+    token = _require_current_session_token(http_request)
+
+    def record_password_audit(_user: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_password_changed',
+            object_ref=f'business-user:{user_id}',
+            method='POST',
+            status_code=204,
+            details={'operation': 'self_service_password_change'},
+        )
+
+    try:
+        changed = await run_in_threadpool(
+            user_store.change_own_password,
+            user_id,
+            current_password=request.current_password,
+            new_password=request.new_password,
+            current_token=token,
+            audit_callback=record_password_audit,
+        )
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if not changed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='current password is invalid',
+        )
 
 
 @router.get(
