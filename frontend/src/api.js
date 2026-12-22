@@ -199,7 +199,9 @@ export const datasetsApi = {
       throw new Error(message)
     }
     const disposition = response.headers.get('Content-Disposition') ?? ''
-    const extension = values.format === 'grpo' ? 'parquet' : 'jsonl'
+    const extension = values.format === 'grpo'
+      ? 'parquet'
+      : ['llamafactory_sft', 'llamafactory_dpo'].includes(values.format) ? 'zip' : 'jsonl'
     const fileName = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? `dataset.${extension}`
     return {
       blob: await response.blob(),

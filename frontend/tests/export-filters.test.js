@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
 
@@ -163,6 +164,24 @@ test('invalidates a completed preflight for every filter change', () => {
     assert.notEqual(JSON.stringify(changedRequest), JSON.stringify(baseRequest))
     assert.equal(selectCurrentExportPreview(preview, changedRequest), null)
   }
+})
+
+test('passes LLaMA-Factory ZIP formats through with labels and no status override', () => {
+  const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+  for (const [format, label] of [
+    ['llamafactory_sft', 'LLaMA-Factory SFT（ZIP）'],
+    ['llamafactory_dpo', 'LLaMA-Factory DPO（ZIP）'],
+  ]) {
+    assert.ok(mainSource.includes(`value: '${format}', label: '${label}'`))
+    const request = buildDatasetExportRequest({
+      format, includeThink: false, taskId: '', sampleIds: [],
+      scenarioSnapshotKey: '', coverageUnits: [], corpusIds: [],
+    })
+    assert.equal(request.format, format)
+    assert.equal(request.include_think, false)
+    assert.equal('status' in request, false)
+  }
+  assert.ok(mainSource.includes('dataset_info.json'))
 })
 
 test('rejects malformed scenario snapshot controls instead of widening the export', () => {

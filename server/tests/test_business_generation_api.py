@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from zipfile import ZipFile
 
 import pytest
 import pytest_asyncio
@@ -4060,6 +4062,8 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
         ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
         ('grpo', True, False, 'grpo.parquet.v7'),
         ('dpo', False, True, 'dpo.preference.v3'),
+        ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v1'),
+        ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v1'),
     ],
 )
 async def test_export_preview_validates_all_formats_without_creating_exports(
@@ -4335,6 +4339,8 @@ async def test_export_requires_persisted_task_matching_snapshot_and_scope(
         ('grpo', 'mismatched_reward_dimensions'),
         ('dpo', 'missing_preference_reason'),
         ('dpo', 'missing_teacher_scoring'),
+        ('llamafactory_dpo', 'missing_preference_reason'),
+        ('llamafactory_dpo', 'missing_teacher_scoring'),
     ],
 )
 async def test_export_preview_rejects_incomplete_rubric_and_dpo_review_provenance(
@@ -4615,3 +4621,84 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     assert dpo_metadata['preference_decided_at'] == '2026-12-18T09:00:00+00:00'
     assert dpo_metadata['preference_reason'] == '候选答案甲更符合图谱证据。'
     assert dpo_metadata['teacher_scoring']['rubric_version'] == 'rubric-v1'
+
+
+@pytest.mark.asyncio
+async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history(client, app_state):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True, snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    sft_export = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'llamafactory_sft', 'task_id': str(task.task_id)},
+    )
+    dpo_export = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'llamafactory_dpo', 'task_id': str(task.task_id)},
+    )
+
+    assert sft_export.status_code == 200, sft_export.text
+    assert dpo_export.status_code == 200, dpo_export.text
+    expected_packages = (
+        (
+            sft_export,
+            'llamafactory.sft.zip.v1',
+            {
+                'graphiti_sft': {
+                    'file_name': 'data.json',
+                    'columns': {
+                        'prompt': 'instruction',
+                        'query': 'input',
+                        'response': 'output',
+                    },
+                }
+            },
+            'alpaca.single-turn.v3',
+        ),
+        (
+            dpo_export,
+            'llamafactory.dpo.zip.v1',
+            {
+                'graphiti_dpo': {
+                    'file_name': 'data.json',
+                    'ranking': True,
+                    'columns': {
+                        'prompt': 'prompt',
+                        'chosen': 'chosen',
+                        'rejected': 'rejected',
+                        'system': 'system',
+                    },
+                }
+            },
+            'dpo.preference.v3',
+        ),
+    )
+    history = (await client.get('/api/v1/datasets/exports')).json()
+    for response, schema_version, expected_info, record_schema_version in expected_packages:
+        assert response.headers['content-type'] == 'application/zip'
+        assert response.headers['content-disposition'] == 'attachment; filename="dataset.zip"'
+        assert response.headers['x-dataset-schema-version'] == schema_version
+        with ZipFile(BytesIO(response.content)) as archive:
+            assert archive.namelist() == ['data.json', 'dataset_info.json']
+            records = json.loads(archive.read('data.json'))
+            dataset_info = json.loads(archive.read('dataset_info.json'))
+        assert isinstance(records, list) and len(records) == 1
+        assert dataset_info == expected_info
+        assert records[0]['metadata']['sample_id'] == sample.sample_id
+        assert records[0]['metadata']['status'] == 'approved'
+        assert records[0]['metadata']['schema_version'] == record_schema_version
+
+        export_id = response.headers['x-dataset-export-id']
+        manifest = next(item for item in history if item['export_id'] == export_id)
+        assert manifest['schema_version'] == schema_version
+        assert manifest['file_name'] == 'dataset.zip'
+        assert manifest['media_type'] == 'application/zip'
+        assert manifest['sample_ids'] == [sample.sample_id]
+        assert manifest['file_sha256'] == hashlib.sha256(response.content).hexdigest()
+        downloaded = await client.get(f'/api/v1/datasets/exports/{export_id}/download')
+        assert downloaded.status_code == 200
+        assert downloaded.content == response.content
+        assert downloaded.headers['content-type'] == 'application/zip'
+        assert downloaded.headers['content-disposition'] == 'attachment; filename="dataset.zip"'

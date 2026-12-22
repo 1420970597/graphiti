@@ -76,13 +76,13 @@
 
 **核对**：[package.json](../frontend/package.json)、[package-lock.json](../frontend/package-lock.json)、[openui-runtime.jsx](../frontend/src/openui-runtime.jsx)、[main.jsx](../frontend/src/main.jsx)、[high-priority-ui-state.test.js](../frontend/tests/high-priority-ui-state.test.js)、[验证记录](document_graph_validation.md)。
 
-## 0.8 四种 schema 与外部读取框架
+## 0.8 内部 schema、LLaMA-Factory 包装与外部读取框架
 
-**状态**：内置 schema 版本为 `alpaca.single-turn.v3`、`sharegpt.single-turn.v3`、`grpo.parquet.v7`、`dpo.preference.v3`。内置读取/校验器 `read_alpaca_jsonl`、`read_sharegpt_jsonl`、`read_grpo_parquet`、`read_dpo_jsonl` 与 `validate_export_content` 校验 schema、approved 状态、唯一 sample_id、来源声明、生成阶段、`stage_sources`/教师评分摘要、rubric 和奖励维度、类型化 locator 与 DPO 人工选择元数据。正式导出要求非空且非 `unknown` 的代码版本，并写入 manifest（格式、schema、筛选、快照、哈希与 7 天有效期）。DPO chosen/rejected 必须由审核者从已评分候选中带理由选择。仅支持单轮，不含多轮。
+**状态**：内置 schema 版本为 `alpaca.single-turn.v3`、`sharegpt.single-turn.v3`、`grpo.parquet.v7`、`dpo.preference.v3`，另有 LLaMA-Factory 包装 `llamafactory.sft.zip.v1`、`llamafactory.dpo.zip.v1`。内置读取/校验器 `read_alpaca_jsonl`、`read_sharegpt_jsonl`、`read_grpo_parquet`、`read_dpo_jsonl`、`read_llamafactory_sft_zip`、`read_llamafactory_dpo_zip` 与 `validate_export_content` 校验 schema、approved 状态、唯一 sample_id、来源声明、生成阶段、`stage_sources`/教师评分摘要、rubric 和奖励维度、类型化 locator 与 DPO 人工选择元数据。LLaMA-Factory SFT/DPO ZIP 包固定包含 `data.json`（标准 JSON 数组）与 `dataset_info.json`：SFT `graphiti_sft` 映射 prompt/query/response→instruction/input/output；DPO `graphiti_dpo` 设置 `ranking: true` 并映射 prompt/chosen/rejected/system 同名列。包装复用 `SftAlpacaExporter.to_records` 与 `DpoExporter.to_records`，保留 DPO 已批准人工偏好对及证据/审核前置门槛，ZIP 校验核对精确文件名、映射文档和底层记录校验。正式导出要求非空且非 `unknown` 的代码版本，并写入 manifest（格式、schema、筛选、快照、哈希与 7 天有效期）。DPO chosen/rejected 必须由审核者从已评分候选中带理由选择。仅支持单轮，不含多轮。
 
-**边界**：目标训练框架与版本、ShareGPT 角色命名、DPO 可选字段（system、prompt_id、images 等）尚未确认。未做外部训练框架真实读取 round-trip 或大规模批次验收。正式导出仅允许 approved，未实现草稿内部测试导出；对象存储与大批次边界未验收。
+**边界**：目标训练框架版本、ShareGPT 角色命名、DPO 可选字段（prompt_id、images 等）尚未确认。开发容器未安装 LLaMA-Factory、datasets、transformers、torch 或 peft，未安装/下载框架或模型，也未运行训练；LLaMA-Factory 包仅按官方文档列映射与上游转换/`remove_columns` 预处理契约做自动化和读取校验，未在真实外部 loader 中执行 round-trip。未做外部训练框架真实读取 round-trip 或大规模批次验收。正式导出仅允许 approved，未实现草稿内部测试导出；对象存储与大批次边界未验收。
 
-**待确认**：算法与训练数据负责人确认目标框架、四种格式映射及外部读取器/validator 验收方案。数据管理员确认导出审批责任人（见 0.10）。
+**待确认**：算法与训练数据负责人确认目标框架、四种内置格式与 LLaMA-Factory 包装映射及外部读取器/validator 验收方案。数据管理员确认导出审批责任人（见 0.10）。
 
 **核对**：[exports.py](../server/graph_service/business/exports.py)、[datasets.py](../business_core/datasets.py)、[test_datasets.py](../tests/business_core/test_datasets.py)、[test_business_export_integrity.py](../server/tests/test_business_export_integrity.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)。
 

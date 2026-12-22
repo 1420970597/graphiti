@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from io import BytesIO
 from typing import Any, Literal, TypeGuard
+from zipfile import ZIP_DEFLATED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -729,6 +730,10 @@ def validate_export_content(format_name: str, content: bytes) -> None:
         read_grpo_parquet(content)
     elif format_name == 'dpo':
         read_dpo_jsonl(content)
+    elif format_name == 'llamafactory_sft':
+        read_llamafactory_sft_zip(content)
+    elif format_name == 'llamafactory_dpo':
+        read_llamafactory_dpo_zip(content)
     else:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
 
@@ -1358,6 +1363,203 @@ class DpoExporter:
         return '\n'.join(
             json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
         )
+
+
+LLAMAFACTORY_DATA_FILE = 'data.json'
+LLAMAFACTORY_DATASET_INFO_FILE = 'dataset_info.json'
+LLAMAFACTORY_SFT_DATASET_NAME = 'graphiti_sft'
+LLAMAFACTORY_DPO_DATASET_NAME = 'graphiti_dpo'
+
+
+def _llamafactory_zip_bytes(records: list[dict[str, Any]], dataset_info: dict[str, Any]) -> bytes:
+    """Build a deterministic LLaMA-Factory ZIP package containing JSON documents."""
+
+    files = {
+        LLAMAFACTORY_DATA_FILE: json.dumps(records, ensure_ascii=False, indent=2).encode('utf-8'),
+        LLAMAFACTORY_DATASET_INFO_FILE: json.dumps(
+            dataset_info, ensure_ascii=False, indent=2
+        ).encode('utf-8'),
+    }
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
+        for name in (LLAMAFACTORY_DATA_FILE, LLAMAFACTORY_DATASET_INFO_FILE):
+            entry_info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry_info.compress_type = ZIP_DEFLATED
+            entry_info.external_attr = 0o644 << 16
+            archive.writestr(entry_info, files[name])
+    return buffer.getvalue()
+
+
+class LlamaFactorySftExporter:
+    """Package Alpaca SFT records for LLaMA-Factory custom datasets."""
+
+    schema_version = 'llamafactory.sft.zip.v1'
+    dataset_name = LLAMAFACTORY_SFT_DATASET_NAME
+
+    @classmethod
+    def dataset_info(cls) -> dict[str, Any]:
+        return {
+            cls.dataset_name: {
+                'file_name': LLAMAFACTORY_DATA_FILE,
+                'columns': {
+                    'prompt': 'instruction',
+                    'query': 'input',
+                    'response': 'output',
+                },
+            }
+        }
+
+    @classmethod
+    def to_zip_bytes(
+        cls,
+        samples: Iterable[DatasetSample],
+        *,
+        include_think: bool = True,
+        require_approved: bool = True,
+    ) -> bytes:
+        records = SftAlpacaExporter.to_records(
+            samples, include_think=include_think, require_approved=require_approved
+        )
+        return _llamafactory_zip_bytes(records, cls.dataset_info())
+
+
+class LlamaFactoryDpoExporter:
+    """Package DPO preference records for LLaMA-Factory custom datasets."""
+
+    schema_version = 'llamafactory.dpo.zip.v1'
+    dataset_name = LLAMAFACTORY_DPO_DATASET_NAME
+
+    @classmethod
+    def dataset_info(cls) -> dict[str, Any]:
+        return {
+            cls.dataset_name: {
+                'file_name': LLAMAFACTORY_DATA_FILE,
+                'ranking': True,
+                'columns': {
+                    'prompt': 'prompt',
+                    'chosen': 'chosen',
+                    'rejected': 'rejected',
+                    'system': 'system',
+                },
+            }
+        }
+
+    @classmethod
+    def to_zip_bytes(
+        cls,
+        samples: Iterable[DatasetSample],
+        *,
+        include_think: bool = True,
+        require_approved: bool = True,
+    ) -> bytes:
+        records = DpoExporter.to_records(
+            samples, include_think=include_think, require_approved=require_approved
+        )
+        return _llamafactory_zip_bytes(records, cls.dataset_info())
+
+
+def _read_llamafactory_zip_documents(
+    content: bytes, *, format_name: str, expected_dataset_info: dict[str, Any]
+) -> list[dict[str, Any]]:
+    if not isinstance(content, bytes) or not content:
+        raise DatasetValidationError(f'{format_name} export must contain a ZIP package')
+    try:
+        with ZipFile(BytesIO(content)) as archive:
+            names = archive.namelist()
+            expected_names = [LLAMAFACTORY_DATA_FILE, LLAMAFACTORY_DATASET_INFO_FILE]
+            if len(names) != len(expected_names) or sorted(names) != sorted(expected_names):
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package must contain exactly '
+                    f'{LLAMAFACTORY_DATA_FILE} and {LLAMAFACTORY_DATASET_INFO_FILE}'
+                )
+            for entry in archive.infolist():
+                if entry.is_dir() or entry.flag_bits & 0x1:
+                    raise DatasetValidationError(
+                        f'{format_name} ZIP package contains an unsupported entry'
+                    )
+            info_bytes = archive.read(LLAMAFACTORY_DATASET_INFO_FILE)
+            data_bytes = archive.read(LLAMAFACTORY_DATA_FILE)
+    except DatasetValidationError:
+        raise
+    except (BadZipFile, LargeZipFile, NotImplementedError, OSError, RuntimeError) as exc:
+        raise DatasetValidationError(f'{format_name} export is not a readable ZIP package') from exc
+
+    def parse_document(payload: bytes, *, label: str) -> Any:
+        try:
+            text = payload.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise DatasetValidationError(f'{format_name} {label} must be UTF-8 JSON') from exc
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
+
+    dataset_info = parse_document(info_bytes, label=LLAMAFACTORY_DATASET_INFO_FILE)
+    if dataset_info != expected_dataset_info:
+        raise DatasetValidationError(
+            f'{format_name} {LLAMAFACTORY_DATASET_INFO_FILE} does not match the '
+            'documented LLaMA-Factory column mapping'
+        )
+    records = parse_document(data_bytes, label=LLAMAFACTORY_DATA_FILE)
+    if not isinstance(records, list) or not records:
+        raise DatasetValidationError(
+            f'{format_name} {LLAMAFACTORY_DATA_FILE} must be a non-empty JSON array'
+        )
+    if any(not isinstance(record, dict) for record in records):
+        raise DatasetValidationError(
+            f'{format_name} {LLAMAFACTORY_DATA_FILE} records must be JSON objects'
+        )
+    return records
+
+
+def _validate_llamafactory_records(
+    records: list[dict[str, Any]],
+    *,
+    reader: Any,
+    require_approved: bool,
+) -> list[dict[str, Any]]:
+    jsonl = '\n'.join(
+        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+    )
+    return reader(jsonl, require_approved=require_approved)
+
+
+def read_llamafactory_sft_zip(
+    content: bytes, *, require_approved: bool = True
+) -> list[dict[str, Any]]:
+    """Read and validate a LLaMA-Factory SFT ZIP package."""
+
+    records = _read_llamafactory_zip_documents(
+        content,
+        format_name='LLaMA-Factory SFT',
+        expected_dataset_info=LlamaFactorySftExporter.dataset_info(),
+    )
+    return _validate_llamafactory_records(
+        records, reader=read_alpaca_jsonl, require_approved=require_approved
+    )
+
+
+def read_llamafactory_dpo_zip(
+    content: bytes, *, require_approved: bool = True
+) -> list[dict[str, Any]]:
+    """Read and validate a LLaMA-Factory DPO ZIP package."""
+
+    records = _read_llamafactory_zip_documents(
+        content,
+        format_name='LLaMA-Factory DPO',
+        expected_dataset_info=LlamaFactoryDpoExporter.dataset_info(),
+    )
+    validated = _validate_llamafactory_records(
+        records, reader=read_dpo_jsonl, require_approved=require_approved
+    )
+    for index, record in enumerate(validated, start=1):
+        if 'system' not in record or (
+            record['system'] is not None and not isinstance(record['system'], str)
+        ):
+            raise DatasetValidationError(
+                f'LLaMA-Factory DPO record {index} system must be a string or null'
+            )
+    return validated
 
 
 def _join_input(sample: DatasetSample) -> str:

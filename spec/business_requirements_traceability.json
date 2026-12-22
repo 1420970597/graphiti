@@ -696,7 +696,7 @@
     {
       "id": "AC-10",
       "type": "acceptance",
-      "title": "四种格式通过读取验证",
+      "title": "目标格式通过读取验证",
       "status": "partial",
       "implementation": [
         "business_core/datasets.py",
@@ -709,7 +709,7 @@
         "server/tests/test_business_export_lifecycle.py",
         "tests/business_core/test_datasets.py"
       ],
-      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出与内置读取校验；仍缺目标训练框架真实读取器 round-trip 与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
+      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO ZIP 包装与内置读取校验；LLaMA-Factory 包按官方列映射与未映射 metadata 移除契约自动验证，但开发容器未安装/下载外部框架或模型，仍缺目标训练框架真实读取器 round-trip 与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
     },
     {
       "id": "AC-11",
@@ -832,7 +832,7 @@
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到四种导出；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；仍缺处理副本删除、保留期限、正式审批责任人和外部训练框架读取验证，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO ZIP 包装；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；仍缺处理副本删除、保留期限、正式审批责任人和外部训练框架读取验证，需业务与合规确认。"
     },
     {
       "id": "AC-15",

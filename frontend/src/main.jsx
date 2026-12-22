@@ -2391,7 +2391,7 @@ function App() {
       setExportState({ loading: false, error: '当前预检结果存在无效样本或没有可导出的样本，请根据预检报告调整范围。', fileName: '', schemaVersion: '' })
       return
     }
-    const thinkBehavior = ['alpaca', 'sharegpt'].includes(exportFormat)
+    const thinkBehavior = ['alpaca', 'sharegpt', 'llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat)
       ? (includeThink ? '包含已配置的 think 内容' : '跳过 think 步骤，不导出 think 内容')
       : '所选格式由服务端按其 schema 处理 think 字段'
     if (!window.confirm(
@@ -3568,7 +3568,7 @@ function App() {
         {!canExport && <Callout variant="info" title="只读导出历史" description="当前账号仅可查看导出记录，不能运行预检或下载数据集。" />}
         {canExport && <form className="form-grid" onSubmit={exportDataset}>
           <div className="form-two-col">
-            <DropdownField label="数据格式" value={exportFormat} onValueChange={(value) => changeExportFilter(setExportFormat, value)} options={[{ value: 'alpaca', label: 'Alpaca SFT（JSONL）' }, { value: 'sharegpt', label: 'ShareGPT SFT（JSONL）' }, { value: 'grpo', label: 'GRPO（Parquet）' }, { value: 'dpo', label: 'DPO（JSONL）' }]} />
+            <DropdownField label="数据格式" value={exportFormat} onValueChange={(value) => changeExportFilter(setExportFormat, value)} options={[{ value: 'alpaca', label: 'Alpaca SFT（JSONL）' }, { value: 'sharegpt', label: 'ShareGPT SFT（JSONL）' }, { value: 'grpo', label: 'GRPO（Parquet）' }, { value: 'dpo', label: 'DPO（JSONL）' }, { value: 'llamafactory_sft', label: 'LLaMA-Factory SFT（ZIP）' }, { value: 'llamafactory_dpo', label: 'LLaMA-Factory DPO（ZIP）' }]} />
             <DropdownField label="任务范围" value={exportTaskId || '__all__'} onValueChange={(value) => changeExportFilter(setExportTaskId, value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部任务' }, ...filterOptions.tasks.map((taskId) => ({ value: taskId, label: taskId }))]} />
           </div>
           <div className="form-two-col">
@@ -3583,11 +3583,12 @@ function App() {
             <MultiSelectField label="图谱范围" values={exportGraphScopes} onValuesChange={(values) => changeExportFilter(setExportGraphScopes, values)} options={filterOptions.graphScopes ?? []} />
             <div className="checkbox-field">
               <span className="field-label">think 导出策略</span>
-              <label className="checkbox-row"><input type="checkbox" checked={includeThink} onChange={(event) => changeExportFilter(setIncludeThink, event.target.checked)} />{includeThink ? '在支持的 SFT 格式中包含 think 字段（取消勾选将跳过 think 步骤）' : '跳过 think 步骤：不导出 think 字段（仅影响支持的 SFT 格式）'}</label>
+              <label className="checkbox-row"><input type="checkbox" checked={includeThink} onChange={(event) => changeExportFilter(setIncludeThink, event.target.checked)} />{includeThink ? '在支持的格式中包含 think 字段（取消勾选将跳过 think 步骤）' : '跳过 think 步骤：不导出 think 字段（仅影响支持的格式）'}</label>
             </div>
           </div>
           {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
-          {exportFormat === 'dpo' && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
+          {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
+          {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.json（标准 JSON 数组）与 dataset_info.json（官方列映射）；只包含当前筛选的已批准样本。" />}
           <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
           {currentExportPreview?.warnings?.map((warning) => <Callout key={warning} variant="warning" title="预检提醒" description={warning} />)}
@@ -3713,6 +3714,8 @@ function App() {
             <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
+            <div><dt>LLaMA-Factory SFT</dt><dd>ZIP，包含 data.json（标准 JSON 数组）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，think 遵循导出选项。</dd></div>
+            <div><dt>LLaMA-Factory DPO</dt><dd>ZIP，包含 data.json（标准 JSON 数组）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射。</dd></div>
           </dl>
         </section>
         <section className="manual-section">

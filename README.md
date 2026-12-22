@@ -63,9 +63,15 @@ queue and worker.
   unique identity, ownership, non-empty text, and digest.
 - **Single-turn datasets:** versioned scenario templates and immutable snapshots feed single-turn question, optional
   `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
-  Alpaca/ShareGPT/GRPO/DPO exports. Exports revalidate schema, approval, evidence, reviews, dependencies, and source
-  policy; archive downloads check manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without
-  re-running sample validation. When generation produces no supported samples, the `dataset_generation` job still ends
+  Alpaca/ShareGPT/GRPO/DPO exports plus LLaMA-Factory SFT/DPO ZIP packages (`llamafactory.sft.zip.v1`,
+  `llamafactory.dpo.zip.v1`). LLaMA-Factory packages contain `data.json` (a standard JSON array) and
+  `dataset_info.json` using the documented custom-dataset column mappings; they reuse the approved Alpaca SFT and
+  DPO records and preserve the same approval, evidence, review, provenance, and source-policy gates. The
+  LLaMA-Factory framework is not installed in the development containers, so validation uses the official documented
+  mapping and unmapped-metadata removal contract rather than importing the external loader. Exports revalidate
+  schema, approval, evidence, reviews, dependencies, and source policy; archive downloads check manifest visibility,
+  disabled sources, revocation, expiry, and file SHA-256 without re-running sample validation. When generation
+  produces no supported samples, the `dataset_generation` job still ends
   `succeeded` with a diagnostic result (`status=failed`, `sample_ids=[]`, and stop reason
   `no_verified_graph_evidence`, `no_usable_questions`, or `no_supported_samples`); the task is marked failed, no
   samples are stored or sent to review, and configured-goal coverage is retained without candidate fact labels while

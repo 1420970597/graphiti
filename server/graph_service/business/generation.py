@@ -338,7 +338,7 @@ def validate_stored_generation_result(
 class ExportRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    format: str = Field(pattern='^(alpaca|sharegpt|grpo|dpo)$')
+    format: str = Field(pattern='^(alpaca|sharegpt|grpo|dpo|llamafactory_sft|llamafactory_dpo)$')
     task_id: str | None = None
     include_think: bool = True
     sample_ids: list[str] = Field(default_factory=list, max_length=500)

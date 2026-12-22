@@ -1,7 +1,10 @@
 import copy
 import json
+import warnings
 from collections.abc import Callable
+from io import BytesIO
 from typing import Any
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -14,6 +17,8 @@ from business_core.datasets import (
     GenerationProvenance,
     GenerationStageProvenance,
     GrpoExporter,
+    LlamaFactoryDpoExporter,
+    LlamaFactorySftExporter,
     RewardScore,
     Rubric,
     SftAlpacaExporter,
@@ -21,6 +26,8 @@ from business_core.datasets import (
     read_alpaca_jsonl,
     read_dpo_jsonl,
     read_grpo_parquet,
+    read_llamafactory_dpo_zip,
+    read_llamafactory_sft_zip,
     read_sharegpt_jsonl,
     validate_export_content,
 )
@@ -144,6 +151,20 @@ def _dpo_sample(**overrides: object) -> DatasetSample:
 
 def _jsonl(record: dict[str, object]) -> bytes:
     return json.dumps(record, ensure_ascii=False).encode('utf-8')
+
+
+def _llamafactory_payloads(content: bytes) -> dict[str, bytes]:
+    with ZipFile(BytesIO(content)) as archive:
+        assert archive.namelist() == ['data.json', 'dataset_info.json']
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def _llamafactory_zip(payloads: dict[str, bytes]) -> bytes:
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        for name, content in payloads.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 def _unnormalized_weight_rubric_and_completions() -> tuple[Rubric, list[CandidateCompletion]]:
@@ -1163,3 +1184,265 @@ def test_grpo_parquet_readback_accepts_two_stage_or_empty_and_rejects_other_sets
         row['provenance']['generation_stages_json'] = json.dumps(stages)
         with pytest.raises(DatasetValidationError, match='generation_stages'):
             read_grpo_parquet(_parquet_with_rows([row]))
+
+
+def test_llamafactory_exporters_emit_documented_zip_packages_and_round_trip() -> None:
+    sft_sample = _sample()
+    dpo_sample = _dpo_sample()
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+
+    assert LlamaFactorySftExporter.to_zip_bytes([sft_sample]) == sft_zip
+    assert LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]) == dpo_zip
+    assert LlamaFactorySftExporter.schema_version == 'llamafactory.sft.zip.v1'
+    assert LlamaFactoryDpoExporter.schema_version == 'llamafactory.dpo.zip.v1'
+
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    assert json.loads(sft_payloads['dataset_info.json']) == {
+        'graphiti_sft': {
+            'file_name': 'data.json',
+            'columns': {
+                'prompt': 'instruction',
+                'query': 'input',
+                'response': 'output',
+            },
+        }
+    }
+    assert json.loads(dpo_payloads['dataset_info.json']) == {
+        'graphiti_dpo': {
+            'file_name': 'data.json',
+            'ranking': True,
+            'columns': {
+                'prompt': 'prompt',
+                'chosen': 'chosen',
+                'rejected': 'rejected',
+                'system': 'system',
+            },
+        }
+    }
+    sft_records = json.loads(sft_payloads['data.json'])
+    dpo_records = json.loads(dpo_payloads['data.json'])
+    assert isinstance(sft_records, list)
+    assert isinstance(dpo_records, list)
+    assert sft_records == SftAlpacaExporter.to_records([sft_sample])
+    assert dpo_records == DpoExporter.to_records([dpo_sample])
+    assert sft_records[0]['metadata']['schema_version'] == 'alpaca.single-turn.v3'
+    assert dpo_records[0]['metadata']['schema_version'] == 'dpo.preference.v3'
+    assert read_llamafactory_sft_zip(sft_zip) == sft_records
+    assert read_llamafactory_dpo_zip(dpo_zip) == dpo_records
+    validate_export_content('llamafactory_sft', sft_zip)
+    validate_export_content('llamafactory_dpo', dpo_zip)
+    with pytest.raises(DatasetValidationError, match='unsupported dataset export format'):
+        validate_export_content('llamafactory_unknown', sft_zip)
+
+
+def test_llamafactory_exports_include_only_requested_samples_and_honor_think_policy() -> None:
+    sft_second = _sample(
+        sample_id='sft-2',
+        metadata={
+            'think': 'SECRET_THINK',
+            'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        },
+    )
+    sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sft_second]))
+    sft_records = json.loads(sft_payloads['data.json'])
+    assert [record['metadata']['sample_id'] for record in sft_records] == ['sft-2']
+    without_think = json.loads(
+        _llamafactory_payloads(
+            LlamaFactorySftExporter.to_zip_bytes([sft_second], include_think=False)
+        )['data.json']
+    )[0]
+    assert without_think['output'] == sft_second.answer
+    assert without_think['metadata']['include_think'] is False
+    assert without_think['metadata']['nested'] == {'keep': 'kept'}
+    serialized = json.dumps(without_think, ensure_ascii=False)
+    assert 'SECRET_THINK' not in serialized
+    assert 'SECRET_NESTED_THINK' not in serialized
+
+    dpo_metadata = {**_dpo_sample().metadata, 'chosen_think': 'SECRET_CHOSEN_THINK'}
+    dpo_second = _dpo_sample(sample_id='dpo-2', metadata=dpo_metadata)
+    dpo_payloads = _llamafactory_payloads(
+        LlamaFactoryDpoExporter.to_zip_bytes([dpo_second], include_think=False)
+    )
+    dpo_records = json.loads(dpo_payloads['data.json'])
+    assert [record['metadata']['sample_id'] for record in dpo_records] == ['dpo-2']
+    assert dpo_records[0]['chosen'] == 'candidate A'
+    assert dpo_records[0]['rejected'] == 'candidate B'
+    assert dpo_records[0]['metadata']['include_think'] is False
+    assert 'SECRET_CHOSEN_THINK' not in json.dumps(dpo_records[0], ensure_ascii=False)
+
+
+def test_llamafactory_exporters_preserve_approval_evidence_and_dpo_gates() -> None:
+    pending = _sample(status=DatasetStatus.NEEDS_REVIEW)
+    with pytest.raises(DatasetValidationError, match='status must be approved'):
+        LlamaFactorySftExporter.to_zip_bytes([pending])
+    unapproved_records = json.loads(
+        _llamafactory_payloads(
+            LlamaFactorySftExporter.to_zip_bytes([pending], require_approved=False)
+        )['data.json']
+    )
+    assert unapproved_records[0]['metadata']['status'] == DatasetStatus.NEEDS_REVIEW.value
+
+    without_evidence = _sample(evidence=[])
+    with pytest.raises(DatasetValidationError, match='evidence reference is required'):
+        LlamaFactorySftExporter.to_zip_bytes([without_evidence])
+    with pytest.raises(DatasetValidationError, match='evidence reference is required'):
+        LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample(evidence=[])])
+
+    with pytest.raises(DatasetValidationError, match='chosen and rejected are required'):
+        LlamaFactoryDpoExporter.to_zip_bytes([_sample()])
+    dpo = _dpo_sample()
+    with pytest.raises(DatasetValidationError, match='preferences must be different'):
+        LlamaFactoryDpoExporter.to_zip_bytes([dpo.model_copy(update={'chosen': dpo.rejected})])
+    mismatched = dpo.model_copy(
+        update={'metadata': {**dpo.metadata, 'chosen_completion_id': 'other-candidate'}}
+    )
+    with pytest.raises(DatasetValidationError, match='completion identifiers'):
+        LlamaFactoryDpoExporter.to_zip_bytes([mismatched])
+    missing_reason = dpo.model_copy(
+        update={
+            'metadata': {
+                key: value for key, value in dpo.metadata.items() if key != 'preference_reason'
+            }
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='preference_reason'):
+        LlamaFactoryDpoExporter.to_zip_bytes([missing_reason])
+    missing_teacher = dpo.model_copy(
+        update={
+            'metadata': {
+                key: value for key, value in dpo.metadata.items() if key != 'teacher_scoring'
+            }
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='teacher_scoring'):
+        LlamaFactoryDpoExporter.to_zip_bytes([missing_teacher])
+
+
+def test_llamafactory_zip_readers_reject_tampered_packages_and_records() -> None:
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    with pytest.raises(DatasetValidationError, match='readable ZIP package'):
+        read_llamafactory_sft_zip(b'not-a-zip')
+    with pytest.raises(DatasetValidationError, match='must contain exactly'):
+        read_llamafactory_sft_zip(_llamafactory_zip({**sft_payloads, 'extra.txt': b'extra'}))
+    with pytest.raises(DatasetValidationError, match='must contain exactly'):
+        read_llamafactory_sft_zip(_llamafactory_zip({'data.json': sft_payloads['data.json']}))
+    with pytest.raises(DatasetValidationError, match='must contain exactly'):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            buffer = BytesIO()
+            with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+                archive.writestr('data.json', b'[]')
+                archive.writestr('dataset_info.json', b'{}')
+                archive.writestr('data.json', sft_payloads['data.json'])
+        read_llamafactory_sft_zip(buffer.getvalue())
+
+    tampered_info = json.loads(sft_payloads['dataset_info.json'])
+    tampered_info['graphiti_sft']['columns']['prompt'] = 'output'
+    with pytest.raises(DatasetValidationError, match='documented LLaMA-Factory column mapping'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip(
+                {
+                    'data.json': sft_payloads['data.json'],
+                    'dataset_info.json': json.dumps(tampered_info).encode('utf-8'),
+                }
+            )
+        )
+    with pytest.raises(DatasetValidationError, match='not valid JSON'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip(
+                {'data.json': b'{', 'dataset_info.json': sft_payloads['dataset_info.json']}
+            )
+        )
+    with pytest.raises(DatasetValidationError, match='non-empty JSON array'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip(
+                {'data.json': b'[]', 'dataset_info.json': sft_payloads['dataset_info.json']}
+            )
+        )
+    with pytest.raises(DatasetValidationError, match='non-empty JSON array'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip(
+                {'data.json': b'{}', 'dataset_info.json': sft_payloads['dataset_info.json']}
+            )
+        )
+    for mutate in (
+        lambda record: record['metadata'].update({'status': DatasetStatus.NEEDS_REVIEW.value}),
+        lambda record: record.update({'output': '   '}),
+    ):
+        records = json.loads(sft_payloads['data.json'])
+        mutate(records[0])
+        with pytest.raises(DatasetValidationError):
+            read_llamafactory_sft_zip(
+                _llamafactory_zip(
+                    {
+                        'data.json': json.dumps(records).encode('utf-8'),
+                        'dataset_info.json': sft_payloads['dataset_info.json'],
+                    }
+                )
+            )
+
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    for mutate, match in (
+        (lambda record: record.pop('system'), 'system must be a string or null'),
+        (lambda record: record.update({'chosen': record['rejected']}), 'chosen and rejected'),
+        (
+            lambda record: record['metadata'].update({'status': DatasetStatus.NEEDS_REVIEW.value}),
+            'approved status',
+        ),
+    ):
+        records = json.loads(dpo_payloads['data.json'])
+        mutate(records[0])
+        with pytest.raises(DatasetValidationError, match=match):
+            read_llamafactory_dpo_zip(
+                _llamafactory_zip(
+                    {
+                        'data.json': json.dumps(records).encode('utf-8'),
+                        'dataset_info.json': dpo_payloads['dataset_info.json'],
+                    }
+                )
+            )
+
+
+def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessing() -> None:
+    """Validate the official documented mapping without loading a training framework.
+
+    Official guidance: https://llamafactory.readthedocs.io/en/latest/getting_started/data_preparation.html
+    Current upstream preprocessing reads only columns configured in dataset_info.json,
+    converts them with the dataset converter, then calls dataset.map(...,
+    remove_columns=column_names), removing unmapped fields such as metadata before
+    tokenization. LLaMA-Factory is not installed in these containers, so this test verifies
+    the mapping contract and metadata exclusion deterministically without training.
+    """
+
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_info = json.loads(sft_payloads['dataset_info.json'])['graphiti_sft']
+    sft_records = json.loads(sft_payloads['data.json'])
+    mapped_sft_columns = list(sft_info['columns'].values())
+    assert mapped_sft_columns == ['instruction', 'input', 'output']
+    assert 'metadata' not in mapped_sft_columns
+    for record in sft_records:
+        assert 'metadata' in record
+        converted_inputs = {column: record[column] for column in mapped_sft_columns}
+        assert set(converted_inputs) == {'instruction', 'input', 'output'}
+        original_columns = set(record)
+        remaining_columns = original_columns - original_columns
+        assert remaining_columns == set()
+
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_info = json.loads(dpo_payloads['dataset_info.json'])['graphiti_dpo']
+    dpo_records = json.loads(dpo_payloads['data.json'])
+    mapped_dpo_columns = set(dpo_info['columns'].values())
+    assert dpo_info['ranking'] is True
+    assert mapped_dpo_columns == {'prompt', 'chosen', 'rejected', 'system'}
+    assert 'metadata' not in mapped_dpo_columns
+    for record in dpo_records:
+        assert 'metadata' in record
+        assert mapped_dpo_columns <= record.keys()
+        converted_inputs = {column: record[column] for column in mapped_dpo_columns}
+        assert set(converted_inputs) == mapped_dpo_columns

@@ -13,6 +13,8 @@ from business_core.datasets import (
     DatasetValidationError,
     DpoExporter,
     GrpoExporter,
+    LlamaFactoryDpoExporter,
+    LlamaFactorySftExporter,
     SftAlpacaExporter,
     SftShareGptExporter,
     validate_dpo_preference,
@@ -140,6 +142,8 @@ def _dataset_schema_version(format_name: str) -> str:
         'sharegpt': SftShareGptExporter.schema_version,
         'grpo': GrpoExporter.schema_version,
         'dpo': DpoExporter.schema_version,
+        'llamafactory_sft': LlamaFactorySftExporter.schema_version,
+        'llamafactory_dpo': LlamaFactoryDpoExporter.schema_version,
     }[format_name]
 
 
@@ -664,6 +668,10 @@ def _serialize_export_samples(samples: list[DatasetSample], request: ExportReque
         content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
     elif request.format == 'grpo':
         content = GrpoExporter.to_parquet_bytes(samples, include_think=request.include_think)
+    elif request.format == 'llamafactory_sft':
+        content = LlamaFactorySftExporter.to_zip_bytes(samples, include_think=request.include_think)
+    elif request.format == 'llamafactory_dpo':
+        content = LlamaFactoryDpoExporter.to_zip_bytes(samples, include_think=request.include_think)
     else:
         content = DpoExporter.to_jsonl(samples, include_think=request.include_think)
     return content.encode('utf-8') if isinstance(content, str) else content
@@ -1390,6 +1398,8 @@ async def export_dataset(
             'sharegpt': ('application/x-ndjson', 'jsonl'),
             'grpo': ('application/vnd.apache.parquet', 'parquet'),
             'dpo': ('application/x-ndjson', 'jsonl'),
+            'llamafactory_sft': ('application/zip', 'zip'),
+            'llamafactory_dpo': ('application/zip', 'zip'),
         }[request.format]
         schema_version = _dataset_schema_version(request.format)
     except DatasetValidationError as error:
