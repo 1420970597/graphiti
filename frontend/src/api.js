@@ -612,6 +612,29 @@ export const authApi = {
   },
 }
 
+// Self-service account management: every call is scoped to the caller's own
+// sessions by the API, so no user id is sent from the browser.
+export const accountApi = {
+  listSessions() {
+    return request('/auth/sessions')
+  },
+  revokeSession(sessionId) {
+    return request(`/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
+  },
+  revokeOtherSessions() {
+    return request('/auth/sessions/revoke-others', { method: 'POST' })
+  },
+  changePassword(currentPassword, newPassword) {
+    return request('/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    })
+  },
+}
+
 export const usersApi = {
   list() {
     return request('/users')

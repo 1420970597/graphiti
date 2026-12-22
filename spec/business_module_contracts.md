@@ -42,7 +42,26 @@
 | `SQLiteJobQueue` | `business_jobs`、`business_job_events`、`business_job_queue_migrations` | 保存任务、持久事件和队列迁移状态。 |
 | `BusinessRepository` | `scenario_templates`、`scenario_snapshots`、`dataset_tasks`、`dataset_samples`、`dataset_exports`、`graph_relation_reviews`、`graph_relation_endpoint_corrections`、`graph_relation_endpoint_provenance`、`audit_events`、`schema_migrations` | 初始化并主要管理这些表。`save_graph_relation_review` 同事务检查端点修订、写复核并写审计，`scenario_snapshots`、`audit_events` 和修订表有不可变/追加触发器。 |
 | `source_policy.py` | `source_export_policies`（经仓储连接懒创建） | `set_source_export_policy` 同事务写策略、按 manifest 来源扫描/撤销并清空 `dataset_exports`、写审计，`disabled_export_sources` 为只读辅助。 |
-| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。 |
+| `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见 2.4。 |
+
+### 2.4 会话上限与自助账户管理（当前）
+
+`BusinessUserStore` 对每个账户最多保留 10 个有效会话（未撤销且未过期）。登录在同一 `BEGIN IMMEDIATE` 事务内插入新会话，并按 `created_at`、`token_hash` 顺序撤销最旧的多余会话，因此并发登录串行化且不会超过上限；已过期或已撤销的会话不占名额，刚签发的会话不参与本次淘汰。`business_sessions.session_id` 是迁移补列的不透明描述 ID，不是凭据。
+
+上限在签发（登录）时执行，不做启动时批量清理：历史账户可能已有超过上限的有效会话，它们保持可用，直到下一次成功登录在同一事务内把多余的最旧会话淘汰到上限。淘汰用集合式更新，只投影并撤销需要失效的 `token_hash`，不把全部历史有效行读入内存，保留相同的 `created_at`、`token_hash` 排序和新签发会话保护。
+
+自助接口只要求已认证，不扩大管理员权限：
+
+- `GET /api/v1/auth/sessions`：列出调用者自己的有效会话，只含 `session_id`、创建/到期时间和 `current` 标记，不返回 bearer token、token 摘要、密码哈希或其他账户的数据。
+- `DELETE /api/v1/auth/sessions/{session_id}`：撤销调用者自己的单个会话；撤销当前会话会立即使其失效，其他账户的会话 ID 返回 404。
+- `POST /api/v1/auth/sessions/revoke-others`：撤销调用者除当前会话外的其他有效会话。
+- `POST /api/v1/auth/password`：校验现有密码后改密，保留当前会话并撤销其他有效会话；并发改密以事务内哈希复核为准，不覆盖管理员重置。「当前密码错误」保持既有 400 反馈。
+
+依赖在把工作交给线程池前校验 bearer 会话，但排队期间并发的退出、管理员停用、会话淘汰或过期都可能使其失效。因此撤销/改密写操作在自己的 SQLite 写事务内再次校验：调用者会话必须仍属于同一活跃账户且未过期、未撤销；否则返回既有的固定 401（`business session is invalid or expired`），不做部分写入、不写审计，CAS 失败与审计失败仍整体回滚。
+
+`POST /api/v1/auth/password` 的请求校验失败（缺字段、类型错误、多余字段、非法 Unicode、JSON 解码失败）统一返回固定消息 `invalid password change request`，不回显字段名、输入值或上下文；凭据编码失败也只返回固定策略文本，不透传原始 `ValueError`。其他接口的校验响应不变。
+
+自助写操作在各自事务内写审计并在审计失败时回滚，审计不含密码、token 或摘要。
 
 ## 3. 今后规则（拟议，尚未全部落实）
 

@@ -164,6 +164,22 @@ export function normalizeUserList(value) {
   return Array.isArray(value) ? value.map(normalizeUser).filter(Boolean) : []
 }
 
+// Session descriptors are display-only: the API returns an opaque id and
+// timestamps, never the bearer token or its hash. Rows without an id cannot be
+// acted on, so they are dropped instead of rendered with a synthetic identity.
+export function normalizeSessionList(value) {
+  const sessions = isRecord(value) && Array.isArray(value.sessions) ? value.sessions : []
+  return sessions
+    .filter(isRecord)
+    .map((session) => ({
+      session_id: typeof session.session_id === 'string' ? session.session_id : '',
+      created_at: typeof session.created_at === 'string' ? session.created_at : '',
+      expires_at: typeof session.expires_at === 'string' ? session.expires_at : '',
+      current: session.current === true,
+    }))
+    .filter((session) => session.session_id)
+}
+
 export function readUserScopeField(value, existing) {
   const text = String(value ?? '')
   // Single-line inputs strip CR/LF. Preserve the original array when the
