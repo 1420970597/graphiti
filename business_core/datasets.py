@@ -16,7 +16,7 @@ from io import BytesIO
 from typing import Any, Literal, TypeGuard
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from business_core.documents import EvidenceRef
 
@@ -106,6 +106,31 @@ def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
     if not sort_keys:
         return raw
     return _strict_json_dumps(normalized, context=context, **kwargs)
+
+
+_JSON_VALUE_ADAPTER = TypeAdapter(Any)
+
+
+def _provenance_raw_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _provenance_raw_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_provenance_raw_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return _JSON_VALUE_ADAPTER.dump_python(value, mode='json')
+
+
+def _provenance_json_value(value: Any, *, context: str) -> Any:
+    """Return JSON-compatible provenance, validating raw nested keys before coercion."""
+
+    return _strict_json_loads(
+        _strict_json_dumps(
+            _provenance_raw_json_value(value),
+            context=context,
+            ensure_ascii=False,
+        )
+    )
 
 
 def _has_non_finite_json_number(value: Any) -> bool:
@@ -1418,7 +1443,10 @@ class GrpoExporter:
                 }
                 for completion in sample.completions
             ]
-            provenance = sample.provenance.model_dump(mode='python')
+            provenance = _provenance_json_value(
+                sample.provenance.model_dump(mode='python'),
+                context=f'{sample.sample_id}: provenance generation_stages_json',
+            )
             generation_stages = provenance.pop('generation_stages')
             provenance['generation_stages_json'] = _strict_json_dumps(
                 generation_stages,
@@ -2073,7 +2101,10 @@ def _metadata(
             'review_reason': sample.review_reason,
             'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
             'coverage_units': sample.coverage_units,
-            'provenance': sample.provenance.model_dump(mode='python'),
+            'provenance': _provenance_json_value(
+                sample.provenance.model_dump(mode='python'),
+                context=f'{sample.sample_id}: provenance',
+            ),
             'schema_version': schema_version,
         }
     )

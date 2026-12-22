@@ -3,8 +3,10 @@ import json
 import warnings
 import zipfile
 from collections.abc import Callable
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any
+from uuid import UUID
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
@@ -1941,6 +1943,107 @@ def test_grpo_serialized_provenance_rejects_ambiguous_and_preserves_mixed_keys()
         {'right': '右', '2': 'two'},
         '乙',
     ]
+
+
+def test_provenance_parameters_convert_pydantic_json_values_across_exporters() -> None:
+    started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    request_id = UUID(int=1)
+    parameters = {
+        'started_at': started_at,
+        'request_id': request_id,
+        'nested': {
+            'started_at': started_at,
+            'request_id': request_id,
+            3: '整数键',
+            None: '空键',
+            True: '布尔键',
+        },
+        'items': [started_at, request_id, {2: 'two'}],
+    }
+    expected_parameters = {
+        'started_at': '2025-01-01T00:00:00Z',
+        'request_id': '00000000-0000-0000-0000-000000000001',
+        'nested': {
+            'started_at': '2025-01-01T00:00:00Z',
+            'request_id': '00000000-0000-0000-0000-000000000001',
+            '3': '整数键',
+            'null': '空键',
+            'true': '布尔键',
+        },
+        'items': [
+            '2025-01-01T00:00:00Z',
+            '00000000-0000-0000-0000-000000000001',
+            {'2': 'two'},
+        ],
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+
+    alpaca_record = SftAlpacaExporter.to_records([sft_sample])[0]
+    sharegpt_record = SftShareGptExporter.to_records([sft_sample])[0]
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    for record in (alpaca_record, sharegpt_record, dpo_record):
+        assert json.loads(json.dumps(record, ensure_ascii=False)) == record
+        assert (
+            record['metadata']['provenance']['generation_stages']['question']['parameters']
+            == expected_parameters
+        )
+
+    assert (
+        read_alpaca_jsonl(SftAlpacaExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == alpaca_record
+    )
+    assert (
+        read_sharegpt_jsonl(SftShareGptExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == sharegpt_record
+    )
+    assert read_dpo_jsonl(DpoExporter.to_jsonl([dpo_sample]).encode('utf-8'))[0] == dpo_record
+
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    assert LlamaFactorySftExporter.to_zip_bytes([sft_sample]) == sft_zip
+    assert read_llamafactory_sft_zip(sft_zip) == [alpaca_record]
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    assert LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]) == dpo_zip
+    assert read_llamafactory_dpo_zip(dpo_zip) == [dpo_record]
+
+    rows = GrpoExporter.to_rows([grpo_sample])
+    stages = json.loads(rows[0]['provenance']['generation_stages_json'])
+    assert stages['question']['parameters'] == expected_parameters
+    assert rows[0]['provenance']['generation_stages_json'] == json.dumps(
+        stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    pytest.importorskip('pyarrow')
+    parquet_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
+    assert json.loads(parquet_rows[0]['provenance']['generation_stages_json']) == stages
+
+
+def test_provenance_parameters_reject_ambiguous_keys_beside_serializable_values() -> None:
+    parameters = {
+        'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+        'request_id': UUID(int=1),
+        'nested': {
+            'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+            3: '整数键',
+            '3': '字符串键',
+        },
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+    for export, sample in [
+        (SftAlpacaExporter.to_jsonl, sft_sample),
+        (SftShareGptExporter.to_jsonl, sft_sample),
+        (DpoExporter.to_jsonl, dpo_sample),
+        (LlamaFactorySftExporter.to_zip_bytes, sft_sample),
+        (LlamaFactoryDpoExporter.to_zip_bytes, dpo_sample),
+        (GrpoExporter.to_rows, grpo_sample),
+    ]:
+        with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+            export([sample])
+    pytest.importorskip('pyarrow')
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_parquet_bytes([grpo_sample])
 
 
 def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_arrow_drift() -> None:
