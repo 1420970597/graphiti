@@ -250,37 +250,6 @@ test('registration metadata keeps the strategy as a string and normalizes histor
   assert.equal(typeof selected.chunking_strategy_version, 'string')
 })
 
-test('registration dialog offers the supported strategies and resets to the default when reopened', () => {
-  // The registration modal is inline JSX inside the unexported AppContent and
-  // has no DOM renderer in this Node-only harness, so its state wiring stays a
-  // narrow static contract. Strategy parsing itself is covered behaviorally
-  // above and in chunk-strategy-state.test.js.
-  const mainSource = readMainSource()
-  assert.match(mainSource, /useState\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
-  const openStart = mainSource.indexOf('async function openDocumentDialog()')
-  assert.notEqual(openStart, -1)
-  const nextFunctionOffset = mainSource.slice(openStart + 1).search(/\n  (?:async )?function /)
-  const openBody = mainSource.slice(openStart, nextFunctionOffset === -1 ? undefined : openStart + 1 + nextFunctionOffset)
-  assert.match(openBody, /setDocumentChunkStrategy\(DEFAULT_CHUNK_STRATEGY_VERSION\)/)
-  const registrationStart = mainSource.indexOf('<Modal title="登记文档"')
-  assert.notEqual(registrationStart, -1)
-  const registrationEnd = mainSource.indexOf('</Modal>', registrationStart)
-  const registration = mainSource.slice(registrationStart, registrationEnd)
-  assert.match(registration, /name="chunking_strategy_version"/)
-  assert.match(registration, /options=\{CHUNK_STRATEGY_OPTIONS\}/)
-})
-
-test('document detail seeds the chunk editor from the saved strategy through the resolver', () => {
-  // The editor lives in the chunks tab, which Radix Tabs does not render in
-  // static markup, and this harness has no DOM to open it. The resolver itself
-  // and its historical values are tested above and in chunk-strategy-state.test.js.
-  const mainSource = readMainSource()
-  assert.match(
-    mainSource,
-    /chunking_strategy_version:\s*resolveInitialChunkStrategyVersion\(document\.chunking_strategy_version\)/,
-  )
-})
-
 test('help manual briefly distinguishes chunk priorities without accuracy claims', () => {
   // Help copy lives in the unexported AppContent render tree; this is a
   // content contract, not an implementation-detail match.

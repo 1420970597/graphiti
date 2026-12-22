@@ -360,110 +360,6 @@ test('relation retrieval metadata hides scores from non-admins and keeps rank fa
   assert.equal(malformedScoreMeta.scoreLabel, '')
 })
 
-test('relation list and detail wire rank and admin-gated score into existing hierarchy', () => {
-  const documentsStart = mainSource.indexOf('function renderDocuments()')
-  assert.notEqual(documentsStart, -1)
-  const documents = mainSource.slice(documentsStart, mainSource.indexOf('TabsContent value="profile"', documentsStart))
-  assert.match(documents, /graphRelationRetrievalMeta\(\s*relation,\s*relationIndex,\s*identity\?\.roles \?\? \[\],?\s*\)/)
-  assert.match(documents, /graphRelationSourceSummary\(relation\)/)
-  assert.ok(documents.includes("<small>{relationSourceSummary.label}{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>"))
-  assert.match(documents, /selectedGraphRetrieval\.rankLabel/)
-  assert.match(documents, /selectedGraphRetrieval\.scoreLabel/)
-  assert.match(documents, /\{GRAPH_RETRIEVAL_NOTICE\}/)
-  assert.match(documents, /本次授权可见结果/)
-})
-
-test('keeps graph search form, state feedback, summary, and results in one view', () => {
-  const documentsStart = mainSource.indexOf('function renderDocuments()')
-  assert.notEqual(documentsStart, -1)
-  const renderEnd = mainSource.indexOf('function renderGeneration()', documentsStart)
-  const documentsView = mainSource.slice(documentsStart, renderEnd)
-  const tabListStart = documentsView.indexOf('<TabsList variant="title">')
-  const tabListEnd = documentsView.indexOf('</TabsList>', tabListStart)
-  const tabList = documentsView.slice(tabListStart, tabListEnd)
-  assert.match(tabList, /<TabsTrigger value="documents"/)
-  assert.match(tabList, /<TabsTrigger value="entities" text="实体与关系" \/>/)
-  assert.match(tabList, /<TabsTrigger value="profile" text="抽取配置" \/>/)
-  assert.doesNotMatch(tabList, /value="coverage"/)
-  assert.doesNotMatch(documentsView, /TabsContent value="coverage"/)
-  assert.doesNotMatch(documentsView, /请先在“实体与关系”页运行检索/)
-
-  const entitiesStart = documentsView.indexOf('<TabsContent value="entities">')
-  const entitiesEnd = documentsView.indexOf('<TabsContent value="profile">', entitiesStart)
-  assert.notEqual(entitiesStart, -1)
-  assert.notEqual(entitiesEnd, -1)
-  const entities = documentsView.slice(entitiesStart, entitiesEnd)
-  const formStart = entities.indexOf('<form className="toolbar graph-search-toolbar" onSubmit={searchGraph}>')
-  const summaryStart = entities.indexOf('graph-results-summary')
-  const graphStart = entities.indexOf('<GraphNeighborhood')
-  assert.notEqual(formStart, -1)
-  assert.ok(summaryStart > formStart)
-  assert.ok(graphStart > summaryStart)
-
-  assert.match(entities, /<Field label="图谱范围"><Input value=\{graphScope\} onChange=\{\(event\) => changeGraphScope\(event\.target\.value\)\} list=\{GRAPH_SCOPE_OPTIONS_ID\} placeholder="选择或输入已授权范围" required maxLength=\{200\} \/><\/Field>/)
-  assert.match(entities, /<Field label="实体、关系或主题"><Input value=\{graphQuery\} onChange=\{\(event\) => setGraphQuery\(event\.target\.value\)\} required minLength=\{2\} maxLength=\{2000\} placeholder="输入检索主题" \/><\/Field>/)
-  assert.match(entities, /<Button variant="primary" iconLeft=\{<Search size=\{15\} \/>\} type="submit" disabled=\{graphState\.loading\}>\{graphState\.loading \? '检索中…' : '检索图谱'\}<\/Button>/)
-  assert.ok(entities.indexOf('{graphState.error &&') > formStart)
-  assert.ok(entities.indexOf('{graphState.loading &&') > formStart)
-  assert.ok(entities.indexOf('{!graphState.loading && !graphState.error && !graphResults &&') > formStart)
-  assert.match(entities, /输入图谱范围和主题开始检索；结果将显示在本页，可直接修改条件重新检索。/)
-
-  for (const label of ['命中实体', '命中关系', '关联来源片段', '图谱范围']) {
-    assert.ok(entities.includes(`<span>${label}</span>`), `missing summary metric: ${label}`)
-  }
-  assert.match(entities, /检索候选达到上限/)
-  assert.match(entities, /部分来源未通过校验/)
-  assert.match(entities, /<div className="graph-query-caption">检索主题：\{graphResults\.query\}<\/div>/)
-  assert.match(entities, /<GraphNeighborhood entities=\{graphResults\.entities\} relations=\{graphResults\.relations\}/)
-  assert.match(entities, /graph-relation-option/)
-  assert.match(entities, /当前检索没有返回关系。/)
-})
-
-test('repeat graph searches clear prior results while preserving editable scope, query, and stale guards', () => {
-  const clearStart = mainSource.indexOf('function clearGraphSearchState()')
-  const clearEnd = mainSource.indexOf('function changeGraphScope(', clearStart)
-  assert.notEqual(clearStart, -1)
-  assert.notEqual(clearEnd, -1)
-  const clearState = mainSource.slice(clearStart, clearEnd)
-  assert.match(clearState, /graphSearchRequest\.current \+= 1/)
-  assert.match(clearState, /setGraphResults\(null\)/)
-  assert.match(clearState, /setGraphState\(\{ loading: false, error: '' \}\)/)
-  assert.doesNotMatch(clearState, /setGraphQuery|setGraphScope/)
-
-  const searchStart = mainSource.indexOf('async function searchGraph(event)')
-  const searchEnd = mainSource.indexOf('async function rerunGraphSearch(', searchStart)
-  assert.notEqual(searchStart, -1)
-  assert.notEqual(searchEnd, -1)
-  const search = mainSource.slice(searchStart, searchEnd)
-  assert.match(search, /event\.preventDefault\(\)/)
-  assert.match(search, /clearGraphSearchState\(\)/)
-  assert.match(search, /const scope = graphScope\.trim\(\)/)
-  assert.match(search, /const query = graphQuery\.trim\(\)/)
-  assert.match(search, /await runGraphSearch\(\{ scope, query \}\)/)
-
-  const runStart = mainSource.indexOf('async function runGraphSearch(')
-  const runEnd = mainSource.indexOf('async function searchGraph(', runStart)
-  const run = mainSource.slice(runStart, runEnd)
-  assert.equal((run.match(/isCurrentGraphSearchRequest\(/g) ?? []).length, 2)
-})
-
-test('relation list and review dialog reuse the source summary while keeping individual sources and interactions', () => {
-  const documentsStart = mainSource.indexOf('function renderDocuments()')
-  assert.notEqual(documentsStart, -1)
-  const documentsEnd = mainSource.indexOf('function renderGeneration()', documentsStart)
-  assert.notEqual(documentsEnd, -1)
-  const documents = mainSource.slice(documentsStart, documentsEnd)
-  assert.match(documents, /const graphReviewDialogSourceSummary = graphRelationSourceSummary\(graphReviewDialog\)/)
-  assert.ok(documents.includes('<span>{graphReviewDialogSourceSummary.label} · {graphResults?.graph_scope}</span>'))
-  assert.doesNotMatch(documents, /graphReviewDialog\.evidence\.length\} 条来源证据/)
-  assert.match(documents, /graphReviewDialog\.evidence\.map\(\(evidence\) => <GraphReviewSourcePreview/)
-  assert.match(documents, /key=\{evidence\.episode_id\}/)
-  assert.match(documents, /onLoadPageImage=\{documentsApi\.pageImage\}/)
-  assert.match(documents, /onStateChange=/)
-  assert.match(documents, /<h3>来源片段 · \{graphReviewDialog\.evidence\.length\}<\/h3>/)
-  assert.match(documents, /selectedGraphRelation\.evidence\.map\(/)
-})
-
 test('help manual explains fusion ranking, source checks, shared entities, and correction scope', () => {
   const helpStart = mainSource.indexOf('function renderHelp()')
   const helpEnd = mainSource.indexOf('const pageBody =', helpStart)
@@ -575,6 +471,9 @@ test('graph mutation identity requires a real relation uuid', () => {
   assert.equal(graphRelationMutationId(null), '')
 
   // Placeholder identities stay display-only and never reach the review write.
+  // This write guard is defense in depth on a path the harness cannot reach:
+  // the dialog only opens for a relation with a real uuid, which the identity
+  // function above already rejects.
   assert.match(mainSource, /if \(!graphRelationMutationId\(relation\)\)/)
   assert.match(mainSource, /const relationUuid = graphRelationMutationId\(graphReviewDialog\)/)
   assert.match(mainSource, /graphApi\.reviewRelation\(\s*relationUuid,/)

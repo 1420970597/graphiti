@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   buildGenerationTaskRequest,
@@ -17,8 +16,6 @@ import {
   resolveGenerationRestoreAction,
   shouldLoadGenerationInstantiation,
 } from '../src/generation-results-state.js'
-
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 test('only reloads snapshots missing an explicit instantiation flag and never requests legacy diffs', () => {
   assert.equal(resolveGenerationRestoreAction(null), 'reload-snapshot')
@@ -280,10 +277,6 @@ test('uncovered coverage units render a missing label as one unit id and keep av
   }), [{ unitId: 'graph_edge:missing', label: '' }])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits({}), [])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits(null), [])
-
-  assert.match(mainSource, /describeGenerationUncoveredCoverageUnits\(generationResult\)/)
-  assert.match(mainSource, /<span>\{unit\.label\}<\/span><code>\{unit\.unitId\}<\/code>/)
-  assert.doesNotMatch(mainSource, /unit\?\.label \|\| unitId/)
 })
 
 test('generation payload omits think template fields when think is disabled and validates enabled fields', () => {

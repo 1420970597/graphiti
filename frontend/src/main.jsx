@@ -1106,7 +1106,7 @@ export function TopbarSessionAction({ tokenPresent, onLogout, onLogin }) {
   >{label}</Button>
 }
 
-function AppContent({ sessionEpoch }) {
+export function AppContent({ sessionEpoch }) {
   const [page, setPage] = useState(() => workspaceRouteFromHash(window.location.hash))
   const pageRef = useRef(page)
   const pageFocusRequest = useRef(null)
@@ -4540,12 +4540,7 @@ function AppContent({ sessionEpoch }) {
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
           <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
           <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
-          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <div className="coverage-uncovered">
-            <h3>未覆盖关系单元（{generationResult.uncovered_coverage_unit_ids.length}）</h3>
-            <ul>{describeGenerationUncoveredCoverageUnits(generationResult).map((unit) => (
-              <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
-            ))}</ul>
-          </div>}
+          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
           <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
@@ -5360,7 +5355,7 @@ export function ScenarioDraftForm({
   </form>
 }
 
-function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
+export function DropdownField({ label, value, onValueChange, options, required = false, name = '', disabled = false }) {
   const fieldId = useId()
   return <FormControl className="field-control">
     <Label id={`${fieldId}-label`} htmlFor={fieldId}>{label}</Label>
@@ -5579,6 +5574,19 @@ function ScenarioArrayFields({ value, onChange, label, stringItems = false, forc
     <Button type="button" variant="secondary" size="small" iconLeft={<Plus size={15} />} onClick={addItem}>
       {forceItems ? '添加兵力记录' : stringItems ? `添加${label}` : '添加数组项'}
     </Button>
+  </div>
+}
+
+export function GenerationUncoveredUnits({ result }) {
+  const unitIds = Array.isArray(result?.uncovered_coverage_unit_ids)
+    ? result.uncovered_coverage_unit_ids
+    : []
+  if (!unitIds.length) return null
+  return <div className="coverage-uncovered">
+    <h3>未覆盖关系单元（{unitIds.length}）</h3>
+    <ul>{describeGenerationUncoveredCoverageUnits(result).map((unit) => (
+      <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
+    ))}</ul>
   </div>
 }
 
