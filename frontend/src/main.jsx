@@ -69,6 +69,13 @@ import {
 import { describeRecentJob } from './recent-job-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import {
+  beginDialogOperation,
+  createDialogOperationState,
+  invalidateDialogOperation,
+  isCurrentDialogOperation,
+  settleDialogOperation,
+} from './dialog-operation-state.js'
+import {
   INGESTION_STAGE_LABELS,
   resolveIngestionDiagnostic,
 } from './ingestion-diagnostics.js'
@@ -1086,6 +1093,7 @@ function AppContent({ sessionEpoch }) {
   const [scenarioState, setScenarioState] = useState({ loading: false, error: '' })
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
+  const scenarioSaveOperation = useRef(createDialogOperationState())
   const [scenarioError, setScenarioError] = useState('')
   const [scenarioNameError, setScenarioNameError] = useState('')
   const scenarioNameInput = useRef(null)
@@ -1227,6 +1235,8 @@ function AppContent({ sessionEpoch }) {
   const [selectedExportManifest, setSelectedExportManifest] = useState(null)
   const [exportRevokeTarget, setExportRevokeTarget] = useState(null)
   const [exportRevokeReason, setExportRevokeReason] = useState('')
+  const [exportRevokeSaving, setExportRevokeSaving] = useState(false)
+  const exportRevokeOperation = useRef(createDialogOperationState())
   const documentDetailRequest = React.useRef(0)
   const authVerificationRequest = useRef(0)
   const generationResultRef = React.useRef(generationResult)
@@ -2326,6 +2336,10 @@ function AppContent({ sessionEpoch }) {
   }
 
   function openScenarioForm(template = null) {
+    // Reopening the dialog supersedes any request from a previous instance so
+    // its late success/failure cannot close or overwrite this one.
+    invalidateDialogOperation(scenarioSaveOperation.current)
+    setScenarioSaving(false)
     setScenarioError('')
     setScenarioNameError('')
     setScenarioDialog(template ? {
@@ -2426,6 +2440,13 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(scenarioSaveOperation.current, epoch)
+    if (!operation) return
+    const isCurrentSave = () => isCurrentDialogOperation(
+      scenarioSaveOperation.current,
+      operation,
+      epoch,
+    )
     setScenarioSaving(true)
     setScenarioError('')
     try {
@@ -2438,17 +2459,19 @@ function AppContent({ sessionEpoch }) {
       } else {
         await scenariosApi.create(values)
       }
-      if (sessionEpoch.current !== epoch) return
+      if (!isCurrentSave()) return
       setScenarioDialog(null)
       setScenarioSearch('')
       const result = await scenariosApi.list()
       if (sessionEpoch.current !== epoch) return
       setScenarios(result.items ?? [])
     } catch (error) {
-      if (sessionEpoch.current !== epoch) return
+      if (!isCurrentSave()) return
       setScenarioError(error.message)
     } finally {
-      if (sessionEpoch.current === epoch) setScenarioSaving(false)
+      if (settleDialogOperation(scenarioSaveOperation.current, operation, epoch)) {
+        setScenarioSaving(false)
+      }
     }
   }
 
@@ -2717,6 +2740,9 @@ function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    // A second submit before React re-renders must not start a parallel
+    // upload; the first one would lose its abort controller.
+    if (documentUploadController.current) return
     const requestId = documentUploadRequest.current + 1
     documentUploadRequest.current = requestId
     const controller = new AbortController()
@@ -3283,24 +3309,52 @@ function AppContent({ sessionEpoch }) {
     }
   }
 
+  function openExportRevoke(manifest) {
+    // A reopened dialog supersedes any previous revoke operation so its late
+    // settlement cannot close this dialog or reset its saving flag.
+    const supersededRevoke = Boolean(exportRevokeOperation.current.active)
+    invalidateDialogOperation(exportRevokeOperation.current)
+    setExportRevokeSaving(false)
+    if (supersededRevoke) {
+      setExportHistoryState((current) => (current.actionId ? { ...current, actionId: '' } : current))
+    }
+    setExportRevokeTarget(manifest)
+    setExportRevokeReason('')
+  }
+
   async function revokeExportRecord(event) {
     event.preventDefault()
-    if (!exportRevokeTarget || !exportRevokeReason.trim()) return
+    const target = exportRevokeTarget
+    const reason = exportRevokeReason.trim()
+    if (!target || !reason) return
     if (!getWorkspaceCapabilities(identity?.roles ?? []).exportRevoke) {
       setExportHistoryState({ loading: false, error: '当前账号无撤销导出权限。', actionId: '' })
       return
     }
     const epoch = sessionEpoch.current
-    setExportHistoryState({ loading: false, error: '', actionId: exportRevokeTarget.export_id })
+    const operation = beginDialogOperation(exportRevokeOperation.current, epoch)
+    if (!operation) return
+    const isCurrentRevoke = () => isCurrentDialogOperation(
+      exportRevokeOperation.current,
+      operation,
+      epoch,
+    )
+    setExportRevokeSaving(true)
+    setExportHistoryState({ loading: false, error: '', actionId: target.export_id })
     try {
-      await datasetsApi.revokeExport(exportRevokeTarget.export_id, exportRevokeReason.trim())
-      if (sessionEpoch.current !== epoch) return
+      await datasetsApi.revokeExport(target.export_id, reason)
+      if (!isCurrentRevoke()) return
       setExportRevokeTarget(null)
       setExportRevokeReason('')
       await reloadExportHistory()
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrentRevoke()) {
         setExportHistoryState({ loading: false, error: error.message, actionId: '' })
+      }
+    } finally {
+      if (settleDialogOperation(exportRevokeOperation.current, operation, epoch)) {
+        setExportRevokeSaving(false)
+        setExportHistoryState((current) => ({ ...current, actionId: '' }))
       }
     }
   }
@@ -3431,6 +3485,8 @@ function AppContent({ sessionEpoch }) {
 
   function invalidateSessionRequests() {
     sessionEpoch.current += 1
+    invalidateDialogOperation(scenarioSaveOperation.current)
+    invalidateDialogOperation(exportRevokeOperation.current)
     authVerificationRequest.current += 1
     extractionProfileRequest.current += 1
     extractionProfileSaveRequest.current += 1
@@ -3566,6 +3622,7 @@ function AppContent({ sessionEpoch }) {
     setSelectedExportManifest(null)
     setExportRevokeTarget(null)
     setExportRevokeReason('')
+    setExportRevokeSaving(false)
   }
 
   function logout() {
@@ -3723,7 +3780,7 @@ function AppContent({ sessionEpoch }) {
           </DataTable>
           <div className="table-footer">{scenarioState.error ? '结果未能读取' : `共 ${scenarios.length} 个场景版本`}<span>任务引用已发布版本及固定快照</span></div>
         </section>
-        {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)}>
+        {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)} closeDisabled={scenarioSaving}>
           <ScenarioDraftForm
             dialog={scenarioDialog}
             saving={scenarioSaving}
@@ -4462,7 +4519,7 @@ function AppContent({ sessionEpoch }) {
               <TableCell><div className="export-history-actions">
                 <IconButton icon={<FileText size={14} />} aria-label="查看导出清单" title="查看导出清单" variant="tertiary" onClick={() => setSelectedExportManifest(manifest)} />
                 {canDownloadExports && <IconButton icon={<Download size={14} />} aria-label="下载此导出" title={available ? '下载此导出' : '此导出已过期或撤销'} variant="tertiary" disabled={!available || busy} onClick={() => downloadExportRecord(manifest)} />}
-                {canRevokeExports && available && <IconButton icon={<Ban size={14} />} aria-label="撤销此导出" title="撤销此导出" variant="tertiary" disabled={busy} onClick={() => { setExportRevokeTarget(manifest); setExportRevokeReason('') }} />}
+                {canRevokeExports && available && <IconButton icon={<Ban size={14} />} aria-label="撤销此导出" title="撤销此导出" variant="tertiary" disabled={busy} onClick={() => openExportRevoke(manifest)} />}
               </div></TableCell>
             </TableRow>
           })}
@@ -4472,10 +4529,10 @@ function AppContent({ sessionEpoch }) {
       {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
         <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
       </Modal>}
-      {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)}>
+      {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)} closeDisabled={exportRevokeSaving}>
         <form className="form-grid" onSubmit={revokeExportRecord}>
           <Field label="撤销原因"><TextArea value={exportRevokeReason} onChange={(event) => setExportRevokeReason(event.target.value)} rows={3} minLength={1} maxLength={500} required /></Field>
-          <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setExportRevokeTarget(null)}>取消</Button><Button variant="secondary" type="submit" iconLeft={<Ban size={14} />} disabled={!exportRevokeReason.trim() || exportHistoryState.actionId === exportRevokeTarget.export_id}>确认撤销</Button></div>
+          <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setExportRevokeTarget(null)} disabled={exportRevokeSaving}>取消</Button><Button variant="secondary" type="submit" iconLeft={<Ban size={14} />} disabled={!exportRevokeReason.trim() || exportRevokeSaving}>{exportRevokeSaving ? '正在撤销…' : '确认撤销'}</Button></div>
         </form>
       </Modal>}
     </>
@@ -4987,7 +5044,7 @@ export function ScenarioDraftForm({
     </details>
     <Field label="来源说明"><Input name="source_reference" defaultValue={dialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
     {error && <Callout variant="danger" title="保存失败" description={error} />}
-    <div className="modal-actions"><Button variant="secondary" type="button" onClick={onCancel}>取消</Button><Button variant="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存草稿'}</Button></div>
+    <div className="modal-actions"><Button variant="secondary" type="button" onClick={onCancel} disabled={saving}>取消</Button><Button variant="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存草稿'}</Button></div>
   </form>
 }
 
