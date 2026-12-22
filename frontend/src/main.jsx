@@ -2472,6 +2472,7 @@ function App() {
   }
 
   async function loadScenarioDiff(templateId, name, fromVersion, toVersion) {
+    const epoch = sessionEpoch.current
     setScenarioDiff({
       templateId,
       name,
@@ -2483,12 +2484,14 @@ function App() {
     })
     try {
       const result = await scenariosApi.diff(templateId, fromVersion, toVersion)
+      if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
         && current.toVersion === toVersion
         && current.fromVersion === fromVersion
         ? { ...current, changes: result.changes ?? [], loading: false }
         : current)
     } catch (error) {
+      if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
         && current.toVersion === toVersion
         && current.fromVersion === fromVersion

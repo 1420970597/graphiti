@@ -104,6 +104,43 @@ test('scenario review guards the decision settlement before closing or reloading
   })
 })
 
+for (const oldRequestFails of [false, true]) {
+  test(`scenario diff ignores a previous session's ${oldRequestFails ? 'error' : 'result'} for the same versions`, async () => {
+    const body = flowBody('async function loadScenarioDiff(', 'function requestDeactivateScenario(')
+    const sessionEpoch = { current: 0 }
+    const requests = []
+    const scenariosApi = {
+      diff: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    }
+    let dialog = null
+    const setScenarioDiff = (update) => {
+      dialog = typeof update === 'function' ? update(dialog) : update
+    }
+    const loadScenarioDiff = new Function(
+      'scenariosApi', 'sessionEpoch', 'setScenarioDiff', `${body}\nreturn loadScenarioDiff`,
+    )(scenariosApi, sessionEpoch, setScenarioDiff)
+
+    const previous = loadScenarioDiff('sample-template', '上一会话', 1, 2)
+    sessionEpoch.current += 1
+    setScenarioDiff(null)
+    const current = loadScenarioDiff('sample-template', '当前会话', 1, 2)
+
+    if (oldRequestFails) requests[0].reject(new Error('previous request failed'))
+    else requests[0].resolve({ changes: [{ path: 'previous' }] })
+    await previous
+
+    assert.equal(dialog.name, '当前会话')
+    assert.equal(dialog.loading, true)
+    assert.equal(dialog.error, '')
+    assert.deepEqual(dialog.changes, [])
+
+    requests[1].resolve({ changes: [{ path: 'current' }] })
+    await current
+    assert.equal(dialog.loading, false)
+    assert.deepEqual(dialog.changes, [{ path: 'current' }])
+  })
+}
+
 test('user save guards the create/update settlement before closing or reloading', () => {
   const body = flowBody('async function saveUser(event)', 'async function toggleUserActive(')
   assertSessionScopedSettlement(body, {
