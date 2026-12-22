@@ -665,7 +665,7 @@ test('business error paths use localized helpers while preserving session, toast
   assert.match(loginBody, /catch \(error\) \{\s*setLoginError\(formatLoginFailure\(error\)\)/)
   assert.doesNotMatch(loginBody, /setLoginError\(error\.message\)/)
   assert.match(loginBody, /resetPrivateWorkspaceState\(\)/)
-  assert.match(loginBody, /setIdentity\(result\)/)
+  assert.match(loginBody, /setIdentity\(verifiedIdentity\)/)
   assert.match(loginBody, /setTokenPresent\(true\)/)
   assert.match(loginBody, /setLoginOpen\(false\)/)
   assert.doesNotMatch(loginBody, /notify\(/)

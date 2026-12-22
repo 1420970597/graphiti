@@ -325,7 +325,7 @@ test('saved-token startup wiring retains token on unverifiable failures and guar
   assert.match(authEffect, /if \(!isVerifiedSessionIdentity\(result\)\) \{/)
   assert.match(authEffect, /setAuthVerificationError\(formatSessionVerificationFailure\(null\)\)/)
   assert.match(authEffect, /setAuthVerificationError\(''\)/)
-  assert.match(authEffect, /setIdentity\(result\)/)
+  assert.match(authEffect, /setIdentity\(normalizeIdentity\(result\)\)/)
   assert.match(authEffect, /setTokenPresent\(true\)/)
   assert.match(authEffect, /setAuthChecking\(false\)/)
 

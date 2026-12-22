@@ -1,3 +1,5 @@
+import { isRecord } from './api-data.js'
+
 function normalizeScope(value) {
   return String(value ?? '').trim()
 }
@@ -255,4 +257,79 @@ export function formatGraphSearchError(error) {
   }
   if (message.includes('图谱')) return message
   return `图谱检索失败：${message}`
+}
+
+function stringField(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []
+}
+
+function nonNegativeInteger(value) {
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
+  }
+  return Number.isInteger(value) && value >= 0 ? value : 0
+}
+
+function normalizeEvidenceReview(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    status: stringField(value.status),
+    note: stringField(value.note),
+    reviewer: stringField(value.reviewer),
+    updated_at: stringField(value.updated_at),
+    history: Array.isArray(value.history) ? value.history.filter(isRecord) : [],
+  }
+}
+
+export function normalizeGraphRelation(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    uuid: stringField(value.uuid),
+    name: stringField(value.name),
+    fact: stringField(value.fact),
+    source_name: stringField(value.source_name),
+    target_name: stringField(value.target_name),
+    source_node_uuid: stringField(value.source_node_uuid),
+    target_node_uuid: stringField(value.target_node_uuid),
+    evidence: Array.isArray(value.evidence) ? value.evidence.filter(isRecord) : [],
+    evidence_review: normalizeEvidenceReview(value.evidence_review),
+    fact_truncated: value.fact_truncated === true,
+  }
+}
+
+export function normalizeGraphEntity(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    uuid: stringField(value.uuid),
+    name: stringField(value.name),
+    summary: stringField(value.summary),
+    labels: stringList(value.labels),
+  }
+}
+
+export function normalizeGraphSearchResult(value) {
+  const result = isRecord(value) ? value : {}
+  return {
+    ...result,
+    graph_scope: stringField(result.graph_scope),
+    query: stringField(result.query),
+    relations: Array.isArray(result.relations)
+      ? result.relations.map(normalizeGraphRelation).filter(Boolean)
+      : [],
+    entities: Array.isArray(result.entities)
+      ? result.entities.map(normalizeGraphEntity).filter(Boolean)
+      : [],
+    evidence_count: nonNegativeInteger(result.evidence_count),
+    unverified_source_count: nonNegativeInteger(result.unverified_source_count),
+    candidate_limit: nonNegativeInteger(result.candidate_limit),
+    candidate_limit_reached: result.candidate_limit_reached === true,
+  }
 }

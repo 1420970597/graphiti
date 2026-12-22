@@ -136,7 +136,7 @@ test('saved-token verification covers loading, failure, and logout reset with ep
     '}, [])',
   )
   assert.ok((authEffect.match(/if \(!active \|\| sessionEpoch\.current !== epoch\) return/g) ?? []).length >= 2)
-  assert.match(authEffect, /setIdentity\(result\)/)
+  assert.match(authEffect, /setIdentity\(normalizeIdentity\(result\)\)/)
   assert.match(authEffect, /setTokenPresent\(true\)/)
   assert.match(authEffect, /setAuthChecking\(false\)/)
   assert.match(authEffect, /clearSessionBrowserData\(undefined, sessionStorage\)/)

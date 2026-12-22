@@ -9,6 +9,8 @@ let vite
 let WorkspacePageContent
 let WorkspacePageErrorBoundary
 let WorkspacePageErrorFallback
+let WorkspaceRootErrorBoundary
+let WorkspaceRootErrorFallback
 let describeWorkspacePageError
 
 before(async () => {
@@ -24,6 +26,8 @@ before(async () => {
     WorkspacePageContent,
     WorkspacePageErrorBoundary,
     WorkspacePageErrorFallback,
+    WorkspaceRootErrorBoundary,
+    WorkspaceRootErrorFallback,
     describeWorkspacePageError,
   } = await vite.ssrLoadModule('/src/WorkspaceErrorBoundary.jsx'))
 })
@@ -62,7 +66,8 @@ test('fallback keeps navigation context and exposes retry and home recovery acti
   assert.match(markup, /页面内容无法显示/)
   assert.match(markup, /当前页面渲染失败，工作区导航仍可使用/)
   assert.match(markup, /页面渲染错误/)
-  assert.match(markup, /ScenarioInstanceFields 渲染失败/)
+  assert.match(markup, /页面渲染遇到意外错误（Error）/)
+  assert.doesNotMatch(markup, /ScenarioInstanceFields 渲染失败/)
   assert.match(markup, /重试当前页面/)
   assert.match(markup, /返回工作台/)
 
@@ -88,7 +93,8 @@ test('error boundary catches render errors, logs component context, and keeps th
     boundary.componentDidCatch(failure, { componentStack: ' at GeneratedContent' })
     const markup = renderToStaticMarkup(boundary.render())
     assert.match(markup, /role="alert"/)
-    assert.match(markup, /generated content failed/)
+    assert.doesNotMatch(markup, /generated content failed/)
+    assert.match(markup, /页面渲染遇到意外错误（Error）/)
     assert.match(markup, /重试当前页面/)
     assert.match(markup, /返回工作台/)
     assert.equal(logged.length, 1)
@@ -98,7 +104,79 @@ test('error boundary catches render errors, logs component context, and keeps th
   } finally {
     console.error = originalConsoleError
   }
-  assert.equal(describeWorkspacePageError(new Error('  ')), '页面组件渲染失败，未提供错误详情。')
+  assert.match(describeWorkspacePageError(new Error('  ')), /页面渲染遇到意外错误（Error）/)
+  assert.match(describeWorkspacePageError({ name: 'TypeError' }), /（TypeError）/)
+  assert.match(describeWorkspacePageError({ name: '<script>alert(1)</script>' }), /（Error）/)
+})
+
+test('root fallback offers retry, home, and sign-out without leaking the raw exception', () => {
+  let retries = 0
+  let homes = 0
+  let logouts = 0
+  const fallback = WorkspaceRootErrorFallback({
+    error: new Error('upstream rejected token=secret-value'),
+    onRetry: () => { retries += 1 },
+    onHome: () => { homes += 1 },
+    onLogout: () => { logouts += 1 },
+  })
+  const markup = renderToStaticMarkup(fallback)
+
+  assert.match(markup, /role="alert"/)
+  assert.match(markup, /工作区无法加载/)
+  assert.match(markup, /界面渲染错误/)
+  assert.match(markup, /页面渲染遇到意外错误（Error）/)
+  assert.doesNotMatch(markup, /token=secret-value/)
+  assert.match(markup, /重试加载/)
+  assert.match(markup, /返回工作台/)
+  assert.match(markup, /退出登录/)
+
+  findButtonWithLabel(fallback, '重试加载').props.onClick()
+  findButtonWithLabel(fallback, '返回工作台').props.onClick()
+  findButtonWithLabel(fallback, '退出登录').props.onClick()
+  assert.equal(retries, 1)
+  assert.equal(homes, 1)
+  assert.equal(logouts, 1)
+})
+
+test('root boundary catches shell failures and recovers through retry, home, and sign-out', () => {
+  let homes = 0
+  let logouts = 0
+  const boundary = new WorkspaceRootErrorBoundary({
+    onHome: () => { homes += 1 },
+    onLogout: () => { logouts += 1 },
+    children: React.createElement('span', null, 'shell content'),
+  })
+  assert.equal(renderToStaticMarkup(boundary.render()), '<span>shell content</span>')
+
+  const failure = new Error('shell failed')
+  const logged = []
+  const originalConsoleError = console.error
+  console.error = (...args) => logged.push(args)
+  try {
+    boundary.state = WorkspaceRootErrorBoundary.getDerivedStateFromError(failure)
+    boundary.componentDidCatch(failure, { componentStack: ' at AppContent' })
+    const fallback = boundary.render()
+    const markup = renderToStaticMarkup(fallback)
+    assert.match(markup, /工作区无法加载/)
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0][0], '工作区渲染失败')
+    assert.equal(logged[0][1], failure)
+    assert.match(logged[0][2], /AppContent/)
+
+    // An unmounted boundary cannot commit state in a unit test, but every
+    // recovery action must be wired to the fallback controls.
+    assert.equal(fallback.props.onRetry, boundary.retry)
+    assert.equal(fallback.props.onHome, boundary.home)
+    assert.equal(fallback.props.onLogout, boundary.logout)
+
+    boundary.home()
+    assert.equal(homes, 1)
+
+    boundary.logout()
+    assert.equal(logouts, 1)
+  } finally {
+    console.error = originalConsoleError
+  }
 })
 
 test('workspace page content renders lazily so child crashes are caught by the boundary', () => {
@@ -111,10 +189,10 @@ test('workspace page content renders lazily so child crashes are caught by the b
 })
 
 test('workspace shell keeps navigation outside the page error boundary and resets it per route', () => {
-  assert.match(
-    mainSource,
-    /import \{ WorkspacePageContent, WorkspacePageErrorBoundary \} from '\.\/WorkspaceErrorBoundary\.jsx'/,
-  )
+  assert.match(mainSource, /WorkspacePageContent/)
+  assert.match(mainSource, /WorkspacePageErrorBoundary/)
+  assert.match(mainSource, /WorkspaceRootErrorBoundary/)
+  assert.match(mainSource, /from '\.\/WorkspaceErrorBoundary\.jsx'/)
   const shellStart = mainSource.indexOf('<div className="app-shell">')
   const shellEnd = mainSource.indexOf('function Field(', shellStart)
   assert.notEqual(shellStart, -1)
@@ -139,7 +217,16 @@ test('workspace shell keeps navigation outside the page error boundary and reset
   assert.match(renderPage, /const renderCurrentPage = \(\) => \(pageBody\[page\] \?\? renderOverview\)\(\)/)
 })
 
+test('root boundary wraps the workspace shell and keeps session recovery inside the app', () => {
+  assert.match(
+    mainSource,
+    /function App\(\) \{\s*return <WorkspaceRootErrorBoundary\s*onHome=\{\(\) => \{ window\.location\.hash = '#overview' \}\}\s*onLogout=\{\(\) => \{ sessionStorage\.removeItem\(SESSION_TOKEN_KEY\) \}\}\s*>\s*<AppContent \/>\s*<\/WorkspaceRootErrorBoundary>/,
+  )
+  assert.match(mainSource, /createRoot\(document\.getElementById\('app'\)\)\.render\(<App \/>\)/)
+})
+
 test('error boundary styles wrap recovery actions without clipping', () => {
   assert.match(stylesSource, /\.workspace-error-panel\s*\{[^}]*display:\s*grid/s)
   assert.match(stylesSource, /\.workspace-error-actions\s*\{[^}]*flex-wrap:\s*wrap/s)
+  assert.match(stylesSource, /\.workspace-root-error\s+\.workspace-error-panel\s*\{[^}]*width:/s)
 })
