@@ -1416,9 +1416,7 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
         payload = {key: value for key, value in record.items() if key != 'metadata'}
         if dpo and payload.get('system') is None:
             payload['system'] = ''
-        payload['metadata_json'] = json.dumps(
-            metadata, ensure_ascii=False, sort_keys=True, separators=(',', ':')
-        )
+        payload['metadata_json'] = _canonical_json_text(metadata)
         result.append(payload)
     return result
 
@@ -1503,6 +1501,24 @@ def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[st
             raise DatasetValidationError(f'duplicate JSON key {key!r}')
         result[key] = value
     return result
+
+
+def _canonical_json_text(value: Any) -> str:
+    """Serialize JSON with sorted object keys after Python key coercion.
+
+    ``sort_keys=True`` compares raw Python keys before non-string keys are converted to
+    strings, which raises ``TypeError`` for objects mixing supported key types. Serialize
+    first so json performs the usual key coercion, then parse and re-emit with sorted keys.
+    If key coercion created a duplicate key (for example ``3`` and ``"3"``), keep the
+    original text so readers still reject the ambiguous object instead of dropping a value.
+    """
+
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    try:
+        normalized = json.loads(raw, object_pairs_hook=_json_object_without_duplicate_keys)
+    except DatasetValidationError:
+        return raw
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
 def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label: str) -> Any:

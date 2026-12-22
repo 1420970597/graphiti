@@ -1500,6 +1500,114 @@ def test_llamafactory_v2_zip_bytes_are_stable_for_equivalent_json_key_orders() -
     ] == ['sft-order-2', 'sft-order-1']
 
 
+def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None:
+    def reverse_object_key_order(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: reverse_object_key_order(value[key]) for key in reversed(list(value))}
+        if isinstance(value, list):
+            return [reverse_object_key_order(item) for item in value]
+        return value
+
+    mixed_nested = {
+        3: '整数键',
+        '中文键': '保留值🙂',
+        1.5: '浮点键',
+        True: '布尔键',
+        None: '空键',
+        'nested': {7: '七', 'a': {'z': 1, 2: 'two'}},
+        'items': [{'right': '右', 2: 'two'}, {'left': '左', 1: 'one'}, '甲'],
+    }
+    reordered_nested = reverse_object_key_order(mixed_nested)
+    assert reordered_nested == mixed_nested
+    assert list(reordered_nested) != list(mixed_nested)
+    assert list(reordered_nested['nested']) != list(mixed_nested['nested'])
+    assert list(reordered_nested['items'][0]) != list(mixed_nested['items'][0])
+
+    sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'mixed': mixed_nested})
+    reordered_sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'mixed': reordered_nested})
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    reordered_sft_zip = LlamaFactorySftExporter.to_zip_bytes([reordered_sft_sample])
+    assert sft_zip == reordered_sft_zip
+    validate_export_content('llamafactory_sft', sft_zip)
+
+    expected_sft = json.loads(
+        json.dumps(SftAlpacaExporter.to_records([sft_sample]), ensure_ascii=False)
+    )
+    assert read_llamafactory_sft_zip(sft_zip) == expected_sft
+    assert read_llamafactory_sft_zip(reordered_sft_zip) == expected_sft
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+    sft_metadata_json = json.loads(sft_raw['metadata_json'])
+    assert sft_raw['metadata_json'] == json.dumps(
+        sft_metadata_json, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    normalized_mixed = {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': [{'2': 'two', 'right': '右'}, {'1': 'one', 'left': '左'}, '甲'],
+        'nested': {'7': '七', 'a': {'2': 'two', 'z': 1}},
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert sft_metadata_json['mixed'] == normalized_mixed
+    assert list(sft_metadata_json['mixed']) == sorted(normalized_mixed)
+
+    base_dpo_metadata = {
+        **_dpo_sample().metadata,
+        'mixed': mixed_nested,
+    }
+    reordered_dpo_metadata = reverse_object_key_order(base_dpo_metadata)
+    assert reordered_dpo_metadata == base_dpo_metadata
+    assert list(reordered_dpo_metadata) != list(base_dpo_metadata)
+    dpo_sample = _dpo_sample(sample_id='dpo-mixed-keys', metadata=base_dpo_metadata)
+    reordered_dpo_sample = _dpo_sample(sample_id='dpo-mixed-keys', metadata=reordered_dpo_metadata)
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    reordered_dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([reordered_dpo_sample])
+    assert dpo_zip == reordered_dpo_zip
+    validate_export_content('llamafactory_dpo', dpo_zip)
+
+    expected_dpo = json.loads(json.dumps(DpoExporter.to_records([dpo_sample]), ensure_ascii=False))
+    assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
+    assert read_llamafactory_dpo_zip(reordered_dpo_zip) == expected_dpo
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])[0]
+    dpo_metadata_json = json.loads(dpo_raw['metadata_json'])
+    assert dpo_raw['metadata_json'] == json.dumps(
+        dpo_metadata_json, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    assert dpo_metadata_json['mixed'] == normalized_mixed
+
+    alias_sft_sample = _sample(
+        sample_id='sft-key-aliases',
+        metadata={'aliases': {3: '整数别名', '3': '字符串别名'}},
+    )
+    alias_sft_zip = LlamaFactorySftExporter.to_zip_bytes([alias_sft_sample])
+    alias_sft_raw = _llamafactory_jsonl_records(
+        _llamafactory_payloads(alias_sft_zip)['data.jsonl']
+    )[0]
+    assert alias_sft_raw['metadata_json'].count('"3":') == 2
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(alias_sft_zip)
+
+    alias_dpo_metadata = {
+        **_dpo_sample().metadata,
+        'aliases': {3: '整数别名', '3': '字符串别名'},
+    }
+    alias_dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes(
+        [_dpo_sample(sample_id='dpo-key-aliases', metadata=alias_dpo_metadata)]
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_dpo_zip(alias_dpo_zip)
+
+    unsupported_key_sample = _sample(
+        sample_id='sft-unsupported-key',
+        metadata={'invalid': {('tuple',): 'value'}},
+    )
+    with pytest.raises(TypeError, match='keys must be str, int, float, bool or None'):
+        LlamaFactorySftExporter.to_zip_bytes([unsupported_key_sample])
+
+
 def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_arrow_drift() -> None:
     sft_samples = [
         _sample(
