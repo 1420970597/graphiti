@@ -51,7 +51,8 @@ function errorMessage(error) {
 }
 
 function normalizeLegacyMessage(value) {
-  return String(value ?? '')
+  if (typeof value !== 'string') return ''
+  return value
     .replace(/[\u2018\u2019]/g, "'")
     .trim()
     .replace(/\s+/g, ' ')
@@ -72,7 +73,7 @@ function formatDiagnosticText(diagnostic) {
 }
 
 function warningTextForCode(code) {
-  const normalized = String(code ?? '').trim().toUpperCase()
+  const normalized = typeof code === 'string' ? code.trim().toUpperCase() : ''
   if (!normalized) return ''
   if (
     normalized.includes('CODE_VERSION')
@@ -212,12 +213,11 @@ export function formatExportPreviewWarning(value, fallbackCode = '') {
 export function formatExportPreviewWarnings(warnings, warningCodes = []) {
   if (!Array.isArray(warnings)) return []
   const codes = Array.isArray(warningCodes) ? warningCodes : []
-  return warnings
-    .filter((warning) => {
-      if (warning && typeof warning === 'object' && !Array.isArray(warning)) return true
-      return typeof warning === 'string' && warning.trim() !== ''
-    })
-    .map((warning, index) => formatExportPreviewWarning(warning, codes[index]))
+  return warnings.flatMap((warning, index) => {
+    const structured = warning && typeof warning === 'object' && !Array.isArray(warning)
+    const nonemptyText = typeof warning === 'string' && warning.trim() !== ''
+    return structured || nonemptyText ? [formatExportPreviewWarning(warning, codes[index])] : []
+  })
 }
 
 export function formatExportSampleIssue(issue) {
@@ -239,7 +239,7 @@ export function formatExportSampleIssue(issue) {
 
 export function formatExportPreparationFailure(error) {
   const message = errorMessage(error).trim()
-  if (message && /[\u4e00-\u9fff]/.test(message)) return message
+  if (message === '场景快照筛选值无效' || message === '场景快照版本无效') return message
   return formatExportFailure(error, 'preview')
 }
 

@@ -3947,8 +3947,10 @@ function App() {
       currentExportPreview?.warnings,
       currentExportPreview?.warning_codes ?? currentExportPreview?.warning_reason_codes,
     )
-    const exportPreviewSampleIssues = (currentExportPreview?.sample_issues ?? [])
-      .map(formatExportSampleIssue)
+    const previewSampleIssues = currentExportPreview?.sample_issues
+    const exportPreviewSampleIssues = Array.isArray(previewSampleIssues)
+      ? previewSampleIssues.map(formatExportSampleIssue)
+      : []
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">

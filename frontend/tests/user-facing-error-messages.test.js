@@ -333,6 +333,14 @@ test('export preflight localizes known warnings and sample issues without exposi
   assert.match(codedIssue.errors[0], /已禁用导出的来源文档/)
   assert.equal(codedIssue.warnings[0], '当前输出设置会省略该样本的 think 字段。')
   assert.equal(formatExportPreviewWarnings(null).length, 0)
+
+  const malformedValue = { toString: null }
+  const [malformedWarning, codedWarning] = formatExportPreviewWarnings(
+    [{ message: malformedValue, code: malformedValue }, '', 'untranslated warning'],
+    [null, null, 'APPROVED_SCOPE_ONLY'],
+  )
+  assert.match(malformedWarning, /预检返回了未识别的提醒/)
+  assert.equal(codedWarning, '仅统计当前账号可访问范围内已批准的样本。')
 })
 
 test('export failures preserve transport errors and localize known reasons, fallbacks, and network failures', async () => {
@@ -439,7 +447,7 @@ test('export failures preserve transport errors and localize known reasons, fall
     '场景快照筛选值无效',
   )
   const preparationFallback = formatExportPreparationFailure(
-    new SyntaxError(`${UNKNOWN_MARKER} ${URL_MARKER}`),
+    new SyntaxError(`合成内部筛选上下文 ${UNKNOWN_MARKER} ${URL_MARKER}`),
   )
   assert.match(preparationFallback, /导出预检失败，请稍后重试/)
   assertChineseFallback(preparationFallback, [UNKNOWN_MARKER, URL_MARKER])
