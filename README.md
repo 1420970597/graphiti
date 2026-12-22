@@ -39,7 +39,9 @@ docker compose -f docker-compose.dev.yml --profile integration up --build -d \
   neo4j business-api business-worker web-dev
 ```
 
-Open `http://localhost:5173/` (or `http://<host-address>:5173/`); the development API binds `127.0.0.1:8010`. The
+Open `http://localhost:5173/` (or `http://<host-address>:5173/` for authorized hosts/networks). The Vite proxy also
+forwards login, bearer sessions, and all authenticated `/api` traffic, so restrict 5173 to trusted networks with a
+host firewall; the development API's direct port stays loopback-only at `127.0.0.1:8010`. The
 root `docker-compose.yml`, reference `server/` REST API, and `mcp_server/` are not part of this authenticated
 application's runtime or deployment topology.
 
