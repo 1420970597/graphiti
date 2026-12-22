@@ -209,12 +209,10 @@ session.
 - **Scenarios/tasks/jobs:** `/scenarios/templates` create/list/get, version create/diff, submit/review/publish/
   deactivate, instantiate; `/scenarios/instances` snapshot creation/read and instantiation reads; `/tasks` create/
   list/get; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and `POST /jobs/{job_id}/cancel`.
-  Task `status`, `progress`, and `error` are owned by the worker state machine and by job-cancellation
-  reconciliation, so there is no public endpoint that writes them: `PATCH /tasks/{task_id}` is not supported
-  (it returns 405) and was removed because any scoped preparer could otherwise mark a task completed with
-  arbitrary progress or error text. Cancel a queued or running task with `POST /jobs/{job_id}/cancel`, and
-  retry by creating a new task (or a new generation job) instead of rewriting task state; existing persisted
-  tasks remain readable through the list/get endpoints.
+  The worker and job-cancellation reconciliation manage task `status`, `progress`, and `error`.
+  `PATCH /tasks/{task_id}` returns 405. To cancel queued or running generation, call
+  `POST /jobs/{job_id}/cancel`. To retry failed or cancelled generation, create a new task and submit
+  `POST /tasks/{task_id}/generate` for that task. Existing tasks remain readable through the list/get endpoints.
 - **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
   `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
 - **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
