@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
@@ -38,7 +39,7 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.documents_router import DocumentStoreDep, ModelCallAdmissionDep
 from graph_service.business.exports import (
     DatasetExportManifest,
     DatasetExportRepository,
@@ -97,6 +98,14 @@ from graph_service.business.jobs_router import (
     JobResponse,
     job_response,
     validate_idempotency_key_header,
+)
+from graph_service.business.model_admission import (
+    MODEL_CALL_STALE_DETAIL,
+    ModelCallAdmissionError,
+    ModelCallReplay,
+    admission_rejection,
+    content_digest,
+    model_request_hash,
 )
 from graph_service.business.models import ScenarioSnapshot, utc_now
 from graph_service.business.provenance import (
@@ -1336,6 +1345,8 @@ async def score_sample(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
+    admission: ModelCallAdmissionDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
 ) -> DatasetSample:
     versioned_sample = repository.get_with_updated_at(sample_id)
     if versioned_sample is None:
@@ -1345,75 +1356,117 @@ async def score_sample(
     await _verify_graph_edges(sample, graphiti, business_repository)
     if not settings.model_name:
         raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for teacher scoring')
+    validate_idempotency_key_header(idempotency_key)
     try:
-        updated = await score_candidates(
-            sample=sample,
-            request=request,
-            llm_call=OpenAICompatibleGenerator(
-                api_key=settings.openai_api_key,
-                base_url=settings.openai_base_url,
-                model_id=settings.model_name,
-            ),
-            reward_model_version=settings.model_name,
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+    request_hash = model_request_hash(
+        'teacher_scoring',
+        {
+            'sample_id': sample.sample_id,
+            'sample_question': sample.question,
+            'sample_scenario_context': sample.scenario_context,
+            'sample_evidence': [reference.model_dump(mode='json') for reference in sample.evidence],
+            'request': request.model_dump(mode='json'),
+            'prompt_version': 'teacher-score.v1',
+            'model_id': provider_config.model_id,
+            'provider_fingerprint': provider_config.fingerprint,
+        },
+    )
+    try:
+        ticket = admission.admit(
+            actor_subject=principal.subject,
+            operation='teacher_scoring',
+            request_hash=request_hash,
+            resource_ref=f'sample:{sample.sample_id}',
+            idempotency_key=idempotency_key,
         )
-        evidence_payload = json.dumps(
-            [reference.model_dump(mode='json') for reference in sample.evidence],
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(',', ':'),
-        )
-        evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
-        scoring_recorded_at = utc_now().isoformat()
-        updated.metadata = {
-            **updated.metadata,
-            'teacher_scoring': {
-                'actor': principal.subject,
-                'model_id': settings.model_name,
-                'prompt_version': 'teacher-score.v1',
-                'rubric_version': request.rubric.version,
-                'evidence_sha256': evidence_sha256,
-                'scored_at': scoring_recorded_at,
-            },
-        }
-        database = business_repository._connection
-        database.execute('BEGIN IMMEDIATE')
-        try:
-            correction_errors = _correction_endpoint_errors(
-                updated,
-                business_repository,
-                document_store=document_store,
-                principal=principal,
+    except ModelCallAdmissionError as error:
+        status_code, detail, headers = admission_rejection(error)
+        raise HTTPException(status_code=status_code, detail=detail, headers=headers) from error
+
+    if isinstance(ticket, ModelCallReplay):
+        current = repository.get_with_updated_at(sample_id)
+        if current is None or content_digest(current[0].model_dump(mode='json')) != ticket.outcome:
+            raise HTTPException(status_code=409, detail=MODEL_CALL_STALE_DETAIL)
+        return current[0]
+
+    try:
+        async with admission.hold_lease(ticket):
+            updated = await score_candidates(
+                sample=sample,
+                request=request,
+                llm_call=OpenAICompatibleGenerator(
+                    api_key=settings.openai_api_key,
+                    base_url=settings.openai_base_url,
+                    model_id=settings.model_name,
+                ),
+                reward_model_version=settings.model_name,
             )
-            if correction_errors:
-                raise DatasetSampleConflictError('; '.join(correction_errors))
-            persisted = repository.update_review(
-                updated,
-                expected_status=sample.status,
-                expected_updated_at=sample_updated_at,
-                commit=False,
+            evidence_payload = json.dumps(
+                [reference.model_dump(mode='json') for reference in sample.evidence],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
             )
-            business_repository.record_audit(
-                actor=principal.subject,
-                action='dataset_sample_scored',
-                object_ref=sample.sample_id,
-                method='POST',
-                status_code=200,
-                commit=False,
-                details={
+            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+            scoring_recorded_at = utc_now().isoformat()
+            updated.metadata = {
+                **updated.metadata,
+                'teacher_scoring': {
+                    'actor': principal.subject,
                     'model_id': settings.model_name,
                     'prompt_version': 'teacher-score.v1',
                     'rubric_version': request.rubric.version,
-                    'completion_ids': [
-                        candidate.completion_id for candidate in updated.completions
-                    ],
                     'evidence_sha256': evidence_sha256,
+                    'scored_at': scoring_recorded_at,
                 },
-            )
-            database.commit()
-        except BaseException:
-            database.rollback()
-            raise
-        return persisted
+            }
+            database = business_repository._connection
+            with business_repository._lock, database:
+                database.execute('BEGIN IMMEDIATE')
+                correction_errors = _correction_endpoint_errors(
+                    updated,
+                    business_repository,
+                    document_store=document_store,
+                    principal=principal,
+                )
+                if correction_errors:
+                    raise DatasetSampleConflictError('; '.join(correction_errors))
+                persisted = repository.update_review(
+                    updated,
+                    expected_status=sample.status,
+                    expected_updated_at=sample_updated_at,
+                    commit=False,
+                )
+                # The replay receipt commits with the scored sample and its audit
+                # event, and the lease check is part of that same write: a stale
+                # owner can never persist a score or a receipt for a newer lease.
+                if not admission.complete(
+                    ticket,
+                    outcome=content_digest(persisted.model_dump(mode='json')),
+                    connection=database,
+                ):
+                    raise DatasetSampleConflictError(MODEL_CALL_STALE_DETAIL)
+                business_repository.record_audit(
+                    actor=principal.subject,
+                    action='dataset_sample_scored',
+                    object_ref=sample.sample_id,
+                    method='POST',
+                    status_code=200,
+                    commit=False,
+                    details={
+                        'model_id': settings.model_name,
+                        'prompt_version': 'teacher-score.v1',
+                        'rubric_version': request.rubric.version,
+                        'completion_ids': [
+                            candidate.completion_id for candidate in updated.completions
+                        ],
+                        'evidence_sha256': evidence_sha256,
+                    },
+                )
+            return persisted
     except DatasetSampleConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
@@ -1422,6 +1475,11 @@ async def score_sample(
         raise HTTPException(
             status_code=502, detail='teacher reward model scoring failed'
         ) from error
+    finally:
+        # No-op after a committed completion; releases the key after any
+        # failure, cancellation or rolled-back partial write.
+        with suppress(Exception):
+            admission.fail(ticket)
 
 
 @router.patch(

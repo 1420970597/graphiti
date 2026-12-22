@@ -250,6 +250,46 @@ class BusinessRepository:
                         ON dataset_exports(created_at DESC)
                     """,
                     """
+                    CREATE TABLE IF NOT EXISTS business_model_call_admissions (
+                        admission_id TEXT PRIMARY KEY,
+                        idempotency_key TEXT UNIQUE,
+                        actor_subject TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        request_hash TEXT NOT NULL,
+                        resource_ref TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        outcome TEXT,
+                        lease_token TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_running
+                        ON business_model_call_admissions(status, expires_at)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_actor
+                        ON business_model_call_admissions(actor_subject, status)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated
+                        ON business_model_call_admissions(updated_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_model_call_attempts (
+                        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        admission_id TEXT NOT NULL,
+                        actor_subject TEXT NOT NULL,
+                        started_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_attempts_actor_window
+                        ON business_model_call_attempts(actor_subject, started_at)
+                    """,
+                    """
                     CREATE TABLE IF NOT EXISTS audit_events (
                         event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         actor TEXT NOT NULL,
