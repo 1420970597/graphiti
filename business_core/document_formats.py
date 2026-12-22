@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+import zlib
 from collections.abc import Callable
 from html.parser import HTMLParser
 from io import BytesIO
@@ -22,9 +23,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from business_core.documents import DocumentSourceBlock, SourceFormat, SourceLocator
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
+_DOCX_MAIN_DOCUMENT = 'word/document.xml'
 _DOCX_MAX_MEMBERS = 2_000
 _DOCX_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 _DOCX_MAX_XML_BYTES = 64 * 1024 * 1024
+_DOCX_ENCRYPTED_FLAGS = 0x1 | 0x40
 _DOC_MAX_INPUT_BYTES = 128 * 1024 * 1024
 _DOC_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _DOC_TIMEOUT_SECONDS = 30
@@ -735,10 +738,7 @@ def _is_markdown_table_row(line: str, *, next_line: str, inside_table: bool) -> 
 def _parse_docx(content: bytes, *, document_id: str) -> ParsedTextDocument:
     if not content.startswith(b'PK'):
         raise DocumentParseError('DOCX input is missing the ZIP package signature')
-    try:
-        archive = zipfile.ZipFile(BytesIO(content))
-    except zipfile.BadZipFile as error:
-        raise DocumentParseError('DOCX package is invalid') from error
+    archive = _open_docx_archive(BytesIO(content))
     with archive:
         return _parse_docx_archive(archive, document_id=document_id)
 
@@ -747,30 +747,31 @@ def _parse_docx_file(path: Path, *, document_id: str) -> ParsedTextDocument:
     with path.open('rb') as stream:
         if stream.read(2) != b'PK':
             raise DocumentParseError('DOCX input is missing the ZIP package signature')
-    try:
-        archive = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as error:
-        raise DocumentParseError('DOCX package is invalid') from error
+    archive = _open_docx_archive(path)
     with archive:
         return _parse_docx_archive(archive, document_id=document_id)
 
 
-def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> ParsedTextDocument:
-    members = archive.infolist()
-    if len(members) > _DOCX_MAX_MEMBERS:
-        raise DocumentParseError('DOCX package contains too many members')
-    total_size = sum(item.file_size for item in members)
-    if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
-        raise DocumentParseError('DOCX package expands beyond the allowed size')
-    if any(
-        item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
-        for item in members
-    ):
-        raise DocumentParseError('DOCX package has a suspicious compression ratio')
+def _open_docx_archive(source: BytesIO | Path) -> zipfile.ZipFile:
     try:
-        xml_bytes = archive.read('word/document.xml')
-    except KeyError as error:
-        raise DocumentParseError('DOCX package has no main document content') from error
+        return zipfile.ZipFile(source)
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        NotImplementedError,
+        EOFError,
+        UnicodeDecodeError,
+    ) as error:
+        raise DocumentParseError('DOCX package is invalid') from error
+    except RuntimeError as error:
+        detail = str(error).lower()
+        if 'encrypt' in detail or 'password' in detail:
+            raise DocumentParseError('DOCX package contains encrypted content') from error
+        raise
+
+
+def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> ParsedTextDocument:
+    xml_bytes = _read_docx_document_xml(archive)
     if len(xml_bytes) > _DOCX_MAX_XML_BYTES:
         raise DocumentParseError('DOCX main document content is too large')
     if b'<!DOCTYPE' in xml_bytes.upper() or b'<!ENTITY' in xml_bytes.upper():
@@ -861,6 +862,50 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
         parser_version='docx-structure-v1',
         source_blocks=tuple(blocks),
     )
+
+
+def _read_docx_document_xml(archive: zipfile.ZipFile) -> bytes:
+    members = archive.infolist()
+    if len(members) > _DOCX_MAX_MEMBERS:
+        raise DocumentParseError('DOCX package contains too many members')
+    if len({item.filename for item in members}) != len(members):
+        raise DocumentParseError('DOCX package contains duplicate member names')
+    if any(item.flag_bits & _DOCX_ENCRYPTED_FLAGS for item in members):
+        raise DocumentParseError('DOCX package contains encrypted content')
+    total_size = sum(item.file_size for item in members)
+    if total_size > _DOCX_MAX_UNCOMPRESSED_BYTES:
+        raise DocumentParseError('DOCX package expands beyond the allowed size')
+    if any(
+        item.file_size > 1_000_000 and item.file_size / max(item.compress_size, 1) > 200
+        for item in members
+    ):
+        raise DocumentParseError('DOCX package has a suspicious compression ratio')
+    try:
+        document_member = archive.getinfo(_DOCX_MAIN_DOCUMENT)
+    except KeyError as error:
+        raise DocumentParseError('DOCX package has no main document content') from error
+    if document_member.file_size > _DOCX_MAX_XML_BYTES:
+        raise DocumentParseError('DOCX main document content is too large')
+    try:
+        return archive.read(_DOCX_MAIN_DOCUMENT)
+    except KeyError as error:
+        raise DocumentParseError('DOCX package has no main document content') from error
+    except zipfile.BadZipFile as error:
+        raise DocumentParseError('DOCX package member is corrupted') from error
+    except NotImplementedError as error:
+        detail = str(error).lower()
+        if 'encrypt' in detail or 'password' in detail:
+            raise DocumentParseError('DOCX package contains encrypted content') from error
+        raise DocumentParseError('DOCX package member uses unsupported compression') from error
+    except (EOFError, zlib.error) as error:
+        raise DocumentParseError('DOCX package member is corrupted') from error
+    except RuntimeError as error:
+        detail = str(error).lower()
+        if 'encrypt' in detail or 'password' in detail:
+            raise DocumentParseError('DOCX package contains encrypted content') from error
+        if 'compression requires the (missing)' in detail:
+            raise
+        raise DocumentParseError('DOCX package member cannot be read') from error
 
 
 def _docx_paragraph_text(element: ElementTree.Element) -> str:

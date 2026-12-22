@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import warnings
+import zlib
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import pytest
 
@@ -87,6 +89,20 @@ def _docx_table(headers: tuple[str, str], row: tuple[str, str]) -> str:
     return (
         f'<w:tbl><w:tr>{_docx_table_row(headers)}</w:tr><w:tr>{_docx_table_row(row)}</w:tr></w:tbl>'
     )
+
+
+def _zip_package(
+    entries: list[tuple[str, bytes]],
+    *,
+    compression: int = ZIP_DEFLATED,
+) -> bytes:
+    buffer = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with ZipFile(buffer, 'w', compression) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 def test_plain_text_preserves_paragraphs_encoding_and_offsets() -> None:
@@ -1108,6 +1124,90 @@ def test_docx_rejects_invalid_package_and_oversized_member_count() -> None:
             archive.writestr(f'word/extra-{index}.xml', b'x')
     with pytest.raises(DocumentParseError, match='too many members'):
         parse_text_document('source.docx', buffer.getvalue(), document_id='book')
+
+
+def test_docx_rejects_corrupt_package_and_member_crc() -> None:
+    with pytest.raises(DocumentParseError, match='DOCX package is invalid'):
+        parse_text_document('source.docx', b'PKnot-a-valid-zip-package', document_id='book')
+
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Synthetic paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    content = _zip_package(
+        [('[Content_Types].xml', b'<Types/>'), ('word/document.xml', document_xml)],
+        compression=ZIP_STORED,
+    )
+    corrupted = content.replace(b'Synthetic paragraph.', b'Synthetic paragraph!', 1)
+
+    assert corrupted != content
+    with pytest.raises(DocumentParseError, match='corrupted'):
+        parse_text_document('source.docx', corrupted, document_id='book')
+
+
+def test_docx_rejects_missing_main_document_member() -> None:
+    content = _zip_package([('[Content_Types].xml', b'<Types/>')])
+
+    with pytest.raises(DocumentParseError, match='no main document content'):
+        parse_text_document('source.docx', content, document_id='book')
+
+
+def test_docx_rejects_duplicate_member_names() -> None:
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>First copy.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    second_xml = document_xml.replace(b'First copy.', b'Second copy.')
+    packages = (
+        _zip_package([('word/document.xml', document_xml), ('word/document.xml', second_xml)]),
+        _zip_package(
+            [
+                ('word/document.xml', document_xml),
+                ('word/styles.xml', b'<styles/>'),
+                ('word/styles.xml', b'<styles />'),
+            ]
+        ),
+    )
+
+    for content in packages:
+        with pytest.raises(DocumentParseError, match='duplicate member names'):
+            parse_text_document('source.docx', content, document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('failure', 'detail'),
+    [
+        (BadZipFile('Bad CRC-32 for file'), 'corrupted'),
+        (zlib.error('Error -3 while decompressing data'), 'corrupted'),
+        (EOFError(), 'corrupted'),
+        (NotImplementedError('compression type 99'), 'unsupported compression'),
+        (
+            RuntimeError("File 'word/document.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+        (RuntimeError('synthetic decoder failure'), 'cannot be read'),
+    ],
+)
+def test_docx_wraps_member_read_failures(monkeypatch, failure, detail) -> None:
+    def fail_read(self, name):
+        raise failure
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(DocumentParseError, match=detail):
+        parse_text_document('source.docx', _docx_document(), document_id='book')
+
+
+def test_docx_does_not_mask_infrastructure_errors(monkeypatch) -> None:
+    def fail_read(self, name):
+        raise OSError('staging volume unavailable')
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(OSError, match='staging volume unavailable'):
+        parse_text_document('source.docx', _docx_document(), document_id='book')
 
 
 def test_legacy_doc_rejects_non_ole_and_missing_converter(monkeypatch) -> None:
