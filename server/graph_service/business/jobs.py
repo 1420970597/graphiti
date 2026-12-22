@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -15,8 +16,11 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
+_MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS = 60.0
+MAX_IDEMPOTENCY_KEY_LENGTH = 200
 
 
 def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
@@ -112,6 +116,7 @@ class SQLiteJobQueue:
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._busy_timeout_ms = busy_timeout_ms
+        self._malformed_reconciliation_logged_at: float | None = None
         self._connection = sqlite3.connect(
             database_path,
             timeout=busy_timeout_ms / 1000,
@@ -385,8 +390,12 @@ class SQLiteJobQueue:
             raise ValueError('payload must be a JSON object')
         if max_attempts < 1:
             raise ValueError('max_attempts must be at least 1')
-        if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 200):
-            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        if idempotency_key is not None and (
+            not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
+        ):
+            raise ValueError(
+                f'idempotency_key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'
+            )
         effective_resource_key = resource_key
         if effective_resource_key is None and job_type == 'dataset_generation':
             task_id = payload.get('task_id')
@@ -850,20 +859,121 @@ class SQLiteJobQueue:
         return [self._event_from_row(row) for row in reversed(rows)]
 
     def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
+        """Return decodable unreconciled terminal jobs, skipping malformed rows.
+
+        Malformed stored rows stay unreconciled for operator repair. Raw pagination
+        uses a stable total order over NULL-normalized keys and SQLite rowid so NULL
+        job IDs cannot make the cursor skip healthy terminal jobs at the same
+        timestamp. Valid jobs keep their updated_at, job_id chronology.
+        """
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
+        terminal_statuses = (
+            JobStatus.SUCCEEDED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+        )
+        page_size = max(limit, 100)
+        row_select = (
+            'SELECT rowid AS reconciliation_rowid, '
+            "COALESCE(updated_at, '') AS reconciliation_updated_at, "
+            "COALESCE(job_id, '') AS reconciliation_job_id, * "
+            'FROM business_jobs '
+        )
+        terminal_filter = 'WHERE domain_reconciled = 0 AND status IN (?, ?, ?) '
+        order_by = "ORDER BY COALESCE(updated_at, ''), COALESCE(job_id, ''), rowid "
+        jobs: list[Job] = []
+        malformed_count = 0
+        malformed_errors: dict[str, int] = {}
+        first_malformed_rowid: int | None = None
+        last_malformed_rowid: int | None = None
         with self._lock:
-            rows = self._connection.execute(
-                'SELECT * FROM business_jobs WHERE domain_reconciled = 0 '
-                'AND status IN (?, ?, ?) ORDER BY updated_at, job_id LIMIT ?',
-                (
-                    JobStatus.SUCCEEDED.value,
-                    JobStatus.FAILED.value,
-                    JobStatus.CANCELLED.value,
-                    limit,
-                ),
-            ).fetchall()
-        return [self._job_from_row(row) for row in rows]
+            cursor: tuple[str, str, int] | None = None
+            while len(jobs) < limit:
+                if cursor is None:
+                    rows = self._connection.execute(
+                        f'{row_select}{terminal_filter}{order_by}LIMIT ?',
+                        (*terminal_statuses, page_size),
+                    ).fetchall()
+                else:
+                    cursor_updated_at, cursor_job_id, cursor_rowid = cursor
+                    rows = self._connection.execute(
+                        f'{row_select}{terminal_filter}'
+                        "AND (COALESCE(updated_at, '') > ? OR "
+                        "(COALESCE(updated_at, '') = ? AND "
+                        "(COALESCE(job_id, '') > ? OR "
+                        "(COALESCE(job_id, '') = ? AND rowid > ?)))) "
+                        f'{order_by}LIMIT ?',
+                        (
+                            *terminal_statuses,
+                            cursor_updated_at,
+                            cursor_updated_at,
+                            cursor_job_id,
+                            cursor_job_id,
+                            cursor_rowid,
+                            page_size,
+                        ),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    try:
+                        job = self._job_from_row(row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        malformed_count += 1
+                        error_name = type(error).__name__
+                        malformed_errors[error_name] = malformed_errors.get(error_name, 0) + 1
+                        rowid = row['reconciliation_rowid']
+                        if first_malformed_rowid is None:
+                            first_malformed_rowid = rowid
+                        last_malformed_rowid = rowid
+                        continue
+                    jobs.append(job)
+                    if len(jobs) >= limit:
+                        break
+                if len(jobs) >= limit or len(rows) < page_size:
+                    break
+                last_row = rows[-1]
+                cursor = (
+                    last_row['reconciliation_updated_at'],
+                    last_row['reconciliation_job_id'],
+                    last_row['reconciliation_rowid'],
+                )
+        if malformed_count:
+            self._log_malformed_reconciliation_summary(
+                malformed_count,
+                malformed_errors,
+                first_malformed_rowid,
+                last_malformed_rowid,
+            )
+        return jobs
+
+    def _log_malformed_reconciliation_summary(
+        self,
+        count: int,
+        error_counts: dict[str, int],
+        first_rowid: int | None,
+        last_rowid: int | None,
+    ) -> None:
+        now = _monotonic()
+        with self._lock:
+            if (
+                self._malformed_reconciliation_logged_at is not None
+                and now - self._malformed_reconciliation_logged_at
+                < _MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS
+            ):
+                return
+            self._malformed_reconciliation_logged_at = now
+        error_summary = ', '.join(f'{name}={error_counts[name]}' for name in sorted(error_counts))
+        logger.warning(
+            'skipping malformed unreconciled terminal job rows during reconciliation: '
+            '%d row(s) left unreconciled for repair '
+            '(error classes: %s; rowid span: %s-%s)',
+            count,
+            error_summary,
+            first_rowid,
+            last_rowid,
+        )
 
     def mark_domain_reconciled(self, job_id: UUID | str) -> Job:
         with self._transaction() as connection:
@@ -1040,6 +1150,10 @@ def _canonical_json(value: dict[str, Any]) -> str:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _iso(value: datetime) -> str:

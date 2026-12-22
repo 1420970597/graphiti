@@ -1404,7 +1404,8 @@ def _llamafactory_dpo_dataset_info(data_file: str) -> dict[str, Any]:
 
 def _llamafactory_jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
     return '\n'.join(
-        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        for record in records
     ).encode('utf-8')
 
 
@@ -1415,7 +1416,7 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
         payload = {key: value for key, value in record.items() if key != 'metadata'}
         if dpo and payload.get('system') is None:
             payload['system'] = ''
-        payload['metadata_json'] = json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))
+        payload['metadata_json'] = _canonical_json_text(metadata)
         result.append(payload)
     return result
 
@@ -1426,7 +1427,7 @@ def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
     files = {
         LLAMAFACTORY_DATA_FILE: data,
         LLAMAFACTORY_DATASET_INFO_FILE: json.dumps(
-            dataset_info, ensure_ascii=False, indent=2
+            dataset_info, ensure_ascii=False, sort_keys=True, indent=2
         ).encode('utf-8'),
     }
     buffer = BytesIO()
@@ -1500,6 +1501,24 @@ def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[st
             raise DatasetValidationError(f'duplicate JSON key {key!r}')
         result[key] = value
     return result
+
+
+def _canonical_json_text(value: Any) -> str:
+    """Serialize JSON with sorted object keys after Python key coercion.
+
+    ``sort_keys=True`` compares raw Python keys before non-string keys are converted to
+    strings, which raises ``TypeError`` for objects mixing supported key types. Serialize
+    first so json performs the usual key coercion, then parse and re-emit with sorted keys.
+    If key coercion created a duplicate key (for example ``3`` and ``"3"``), keep the
+    original text so readers still reject the ambiguous object instead of dropping a value.
+    """
+
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    try:
+        normalized = json.loads(raw, object_pairs_hook=_json_object_without_duplicate_keys)
+    except DatasetValidationError:
+        return raw
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
 def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label: str) -> Any:
