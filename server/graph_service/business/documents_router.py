@@ -852,6 +852,8 @@ async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     corpus_id: str | None = Query(default=None, max_length=200),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
     if corpus_id is not None:
         require_corpus_scope(principal, corpus_id)
@@ -877,6 +879,10 @@ async def list_documents(
             for document in documents
             if document.corpus_id in allowed_corpora and document.group_id in allowed_graph_scopes
         ]
+    if offset:
+        documents = documents[offset:]
+    if limit is not None:
+        documents = documents[:limit]
     return documents
 
 

@@ -918,7 +918,7 @@ class DatasetSampleRepository:
         ).fetchall()
         return [row['sample_id'] for row in rows]
 
-    def list(
+    def _filter_sql(
         self,
         *,
         task_id: str | None = None,
@@ -934,15 +934,16 @@ class DatasetSampleRepository:
         require_graph_scope: bool = False,
         require_evidence: bool = False,
         require_document_group_match: bool = False,
-    ) -> list[DatasetSample]:
+        require_authorized_corrections: bool = False,
+    ) -> tuple[str, list[Any]]:
         if sample_ids is not None and not sample_ids:
-            return []
+            return ' WHERE 0', []
         if coverage_units is not None and not coverage_units:
-            return []
+            return ' WHERE 0', []
         if graph_scopes is not None and not graph_scopes:
-            return []
+            return ' WHERE 0', []
         if allowed_graph_scopes is not None and not allowed_graph_scopes:
-            return []
+            return ' WHERE 0', []
 
         clauses: list[str] = []
         values: list[Any] = []
@@ -1065,13 +1066,166 @@ class DatasetSampleRepository:
                 + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
             )
             values.extend(json_values)
-        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        rows = self.connection.execute(
-            f'SELECT payload FROM dataset_samples AS sample_record{where} '
-            'ORDER BY created_at, sample_id',
+        if require_authorized_corrections:
+            condition, correction_values = self._authorized_corrections_condition(
+                allowed_corpus_ids
+            )
+            clauses.append(condition)
+            values.extend(correction_values)
+        return (f' WHERE {" AND ".join(clauses)}' if clauses else ''), values
+
+    def _authorized_corrections_condition(
+        self, allowed_corpus_ids: set[str] | None
+    ) -> tuple[str, list[Any]]:
+        """Match only samples whose correction documents stay in the caller's scope.
+
+        A sample with pinned correction document ids is visible only when each pinned
+        document exists in its graph scope, has completed ingestion, and (for a
+        restricted caller) belongs to an allowed corpus. Legacy samples without the
+        pinned list are visible only while their graph-edge evidence has no endpoint
+        correction, because an unpinned correction dependency is rejected at runtime.
+        """
+        sample_graph_scope = (
+            'CASE WHEN json_valid(sample_record.payload) THEN '
+            "CASE WHEN json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') END END"
+        )
+        values: list[Any] = []
+        documents_available = (
+            self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
+            ).fetchone()
+            is not None
+        )
+        if documents_available:
+            pinned_document = (
+                'EXISTS (SELECT 1 FROM business_documents AS dependency_document '
+                'WHERE dependency_document.document_id = pinned.value'
+                + ' AND '
+                + _valid_document_payload_sql('dependency_document.payload')
+                + ' AND '
+                + _document_payload_text_sql('dependency_document.payload', 'group_id')
+                + f' = {sample_graph_scope}'
+                + ' AND '
+                + _document_payload_text_sql('dependency_document.payload', 'ingest_status')
+                + " = 'completed'"
+            )
+            if allowed_corpus_ids is not None:
+                pinned_document += (
+                    ' AND '
+                    + _document_payload_text_sql('dependency_document.payload', 'corpus_id')
+                    + ' IN (SELECT value FROM json_each(?))'
+                )
+                values.append(json.dumps(sorted(allowed_corpus_ids)))
+            pinned_document += ')'
+            pinned_authorized = (
+                'NOT EXISTS (SELECT 1 FROM json_each('
+                "sample_record.payload, '$.metadata.correction_document_ids') AS pinned "
+                f"WHERE pinned.type != 'text' OR NOT ({pinned_document}))"
+            )
+        else:
+            # Without the shared document table the count cannot verify pinned
+            # dependencies; the paged read still applies the full per-sample check.
+            pinned_authorized = '1'
+        unpinned_correction = (
+            "EXISTS (SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
+            'AS edge_item JOIN graph_relation_endpoint_corrections AS correction '
+            "ON correction.edge_uuid = CASE WHEN edge_item.type = 'object' "
+            "THEN json_extract(edge_item.value, '$.source_id') END "
+            f'AND correction.graph_scope = {sample_graph_scope} '
+            "WHERE CASE WHEN edge_item.type = 'object' "
+            "THEN json_extract(edge_item.value, '$.kind') END = 'graph_edge')"
+        )
+        condition = (
+            'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
+            "json_type(sample_record.payload, '$.metadata.correction_document_ids') "
+            'IS NULL '
+            f'THEN CASE WHEN {unpinned_correction} THEN 0 ELSE 1 END '
+            f'ELSE CASE WHEN {pinned_authorized} THEN 1 ELSE 0 END END '
+            'ELSE 0 END = 1'
+        )
+        return condition, values
+
+    def list(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DatasetSample]:
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            sample_ids=sample_ids,
+            scenario_id=scenario_id,
+            scenario_version=scenario_version,
+            coverage_units=coverage_units,
+            graph_scopes=graph_scopes,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+        )
+        query = (
+            'SELECT payload FROM dataset_samples AS sample_record'
+            f'{where} ORDER BY created_at, sample_id'
+        )
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            values.append(offset)
+        rows = self.connection.execute(query, values).fetchall()
+        return [DatasetSample.model_validate_json(row['payload']) for row in rows]
+
+    def counts(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+    ) -> list[Any]:
+        """Aggregate visible sample counts by status and task without hydrating payloads."""
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=True,
+        )
+        return self.connection.execute(
+            'SELECT status, task_id, COUNT(*) AS sample_count '
+            f'FROM dataset_samples AS sample_record{where} GROUP BY status, task_id',
             values,
         ).fetchall()
-        return [DatasetSample.model_validate_json(row['payload']) for row in rows]
 
     def update_review(
         self,

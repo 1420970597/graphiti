@@ -1257,6 +1257,55 @@ async def generate_task_samples(
     return job_response(job, task_id=str(task_id))
 
 
+class DatasetSampleCounts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    total: int = Field(ge=0)
+    by_status: dict[str, int] = Field(default_factory=dict)
+    by_task: dict[str, int] = Field(default_factory=dict)
+
+
+class DatasetSamplePage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[DatasetSample]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1)
+    offset: int = Field(ge=0)
+    next_offset: int | None = Field(default=None, ge=0)
+
+
+def _sample_list_access(
+    principal: BusinessPrincipal,
+    document_store: DocumentStore,
+    business_repository: BusinessRepository,
+    sample_status: DatasetStatus | None,
+    task_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the shared list predicates for the caller, or None when nothing is visible."""
+    if not _can_read_unapproved_samples(principal):
+        if sample_status not in (None, DatasetStatus.APPROVED):
+            return None
+        sample_status = DatasetStatus.APPROVED
+    can_access_all_scopes = principal.can_access_all_scopes
+    allowed_graph_scopes = None if can_access_all_scopes else set(principal.graph_scopes or set())
+    allowed_corpus_ids = None if can_access_all_scopes else set(principal.corpus_ids or set())
+    if not can_access_all_scopes and not allowed_graph_scopes:
+        return None
+    return {
+        'task_id': task_id,
+        'status': sample_status,
+        'allowed_graph_scopes': allowed_graph_scopes,
+        'allowed_corpus_ids': allowed_corpus_ids,
+        'filter_document_sources': document_sources_share_sqlite(
+            document_store, business_repository
+        ),
+        'require_graph_scope': True,
+        'require_evidence': True,
+        'require_document_group_match': True,
+    }
+
+
 @router.get(
     '/samples',
     response_model=list[DatasetSample],
@@ -1271,30 +1320,99 @@ async def list_samples(
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
 ) -> list[DatasetSample]:
-    if not _can_read_unapproved_samples(principal):
-        if sample_status not in (None, DatasetStatus.APPROVED):
-            return []
-        sample_status = DatasetStatus.APPROVED
-    can_access_all_scopes = principal.can_access_all_scopes
-    allowed_graph_scopes = None if can_access_all_scopes else set(principal.graph_scopes or set())
-    allowed_corpus_ids = None if can_access_all_scopes else set(principal.corpus_ids or set())
-    if not can_access_all_scopes and not allowed_graph_scopes:
-        return []
-    samples = repository.list(
-        task_id=task_id,
-        status=sample_status,
-        allowed_graph_scopes=allowed_graph_scopes,
-        allowed_corpus_ids=allowed_corpus_ids,
-        filter_document_sources=document_sources_share_sqlite(document_store, business_repository),
-        require_graph_scope=True,
-        require_evidence=True,
-        require_document_group_match=True,
+    filters = _sample_list_access(
+        principal, document_store, business_repository, sample_status, task_id
     )
+    if filters is None:
+        return []
+    samples = repository.list(**filters)
     visible: list[DatasetSample] = []
     for sample in samples:
         if await _sample_visible(sample, principal, document_store, business_repository, graphiti):
             visible.append(sample)
     return visible
+
+
+@router.get(
+    '/samples/counts',
+    response_model=DatasetSampleCounts,
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
+async def count_samples(
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    task_id: str | None = Query(default=None, max_length=200),
+    sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+) -> DatasetSampleCounts:
+    filters = _sample_list_access(
+        principal, document_store, business_repository, sample_status, task_id
+    )
+    if filters is None:
+        return DatasetSampleCounts(total=0)
+    by_status: dict[str, int] = {}
+    by_task: dict[str, int] = {}
+    total = 0
+    for row in repository.counts(**filters):
+        count = int(row['sample_count'])
+        total += count
+        by_status[row['status']] = by_status.get(row['status'], 0) + count
+        by_task[row['task_id']] = by_task.get(row['task_id'], 0) + count
+    return DatasetSampleCounts(total=total, by_status=by_status, by_task=by_task)
+
+
+@router.get(
+    '/samples/page',
+    response_model=DatasetSamplePage,
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
+async def list_sample_page(
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+    task_id: str | None = Query(default=None, max_length=200),
+    sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> DatasetSamplePage:
+    filters = _sample_list_access(
+        principal, document_store, business_repository, sample_status, task_id
+    )
+    if filters is None:
+        return DatasetSamplePage(items=[], total=0, limit=limit, offset=offset)
+    total = sum(int(row['sample_count']) for row in repository.counts(**filters))
+    items: list[DatasetSample] = []
+    scan_offset = offset
+    scanned = 0
+    # Bound how many authorized rows a single page may inspect, so rows hidden by
+    # per-sample verification cannot turn a page request into an unbounded scan.
+    scan_budget = limit * 8
+    while len(items) < limit and scan_offset < total and scanned < scan_budget:
+        batch = repository.list(
+            **filters,
+            limit=min(limit - len(items), scan_budget - scanned),
+            offset=scan_offset,
+        )
+        if not batch:
+            scan_offset = total
+            break
+        for sample in batch:
+            if await _sample_visible(
+                sample, principal, document_store, business_repository, graphiti
+            ):
+                items.append(sample)
+        scan_offset += len(batch)
+        scanned += len(batch)
+    return DatasetSamplePage(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        next_offset=scan_offset if scan_offset < total else None,
+    )
 
 
 @router.get(

@@ -138,6 +138,8 @@ async def list_templates(
     template_status: Annotated[TemplateStatus | None, Query(alias='status')] = None,
     search: str | None = None,
     graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> ScenarioTemplateList:
     if not principal.can_access_all_scopes:
         if BusinessRole.DATA_PREPARER in principal.roles:
@@ -157,7 +159,12 @@ async def list_templates(
         ]
     else:
         items = repository.list_templates(template_status, search)
-    return ScenarioTemplateList(items=items, total=len(items))
+    total = len(items)
+    if offset:
+        items = items[offset:]
+    if limit is not None:
+        items = items[:limit]
+    return ScenarioTemplateList(items=items, total=total)
 
 
 @router.get(

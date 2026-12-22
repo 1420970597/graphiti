@@ -100,21 +100,21 @@ test('successful login restores session UI without a duplicate workspace-connect
 test('in-page scenario completion relies on refreshed row status and keeps failure toasts', () => {
   const saveBody = sourceBetween('async function saveScenario(event)', 'async function publishScenario(')
   const saveDialogAt = saveBody.indexOf('setScenarioDialog(null)')
-  const saveListAt = saveBody.indexOf("await loadScenarios({ query: '', errorPrefix: '场景列表刷新失败' })")
+  const saveListAt = saveBody.indexOf("await loadScenarios({ query: '', offset: 0, errorPrefix: '场景列表刷新失败' })")
   assert.ok(saveDialogAt > 0 && saveDialogAt < saveListAt)
   assert.doesNotMatch(saveBody, /notify\(/)
   assert.doesNotMatch(saveBody.slice(saveListAt), /setScenarioError/)
 
   const publishBody = sourceBetween('async function publishScenario(', 'async function submitScenarioForReview(')
   assert.match(publishBody, /await scenariosApi\.publish\(templateId, version\)/)
-  assert.match(publishBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
+  assert.match(publishBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\), '', \{/)
   assert.match(publishBody, /setScenarios\(result\.items \?\? \[\]\)/)
   assert.doesNotMatch(publishBody, /已发布`\)/)
   assert.match(publishBody, /notify\('danger', `发布失败：\$\{error\.message\}`\)/)
 
   const submitBody = sourceBetween('async function submitScenarioForReview(', 'function openScenarioReview(')
   assert.match(submitBody, /await scenariosApi\.submitForReview\(templateId, version\)/)
-  assert.match(submitBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\)\)/)
+  assert.match(submitBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\), '', \{/)
   assert.doesNotMatch(submitBody, /已提交审核`\)/)
   assert.match(submitBody, /notify\('danger', `提交审核失败：\$\{error\.message\}`\)/)
 

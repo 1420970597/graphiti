@@ -388,6 +388,15 @@ async def test_document_list_sql_scope_summary_projection_and_malformed_rows(
         visible.document_id,
         hidden.document_id,
     }
+    admin_ids = [item['document_id'] for item in admin_list.json()]
+    first_page = await synthetic_api.client.get('/api/v1/documents', params={'limit': 1})
+    second_page = await synthetic_api.client.get(
+        '/api/v1/documents', params={'limit': 1, 'offset': 1}
+    )
+    assert first_page.status_code == 200
+    assert second_page.status_code == 200
+    assert [item['document_id'] for item in first_page.json()] == admin_ids[:1]
+    assert [item['document_id'] for item in second_page.json()] == admin_ids[1:2]
     assert hydrated == []
 
 
@@ -1172,3 +1181,257 @@ async def test_existing_scope_questions_prefilters_direct_documents_without_hydr
 
     assert questions == ['场景字段问题？', '可见问题？']
     assert 'scope-hidden-sample' not in hydrated
+
+
+def _set_sample_created_at(synthetic_api: SyntheticApi, ordered: dict[str, str]) -> None:
+    for sample_id, created_at in ordered.items():
+        synthetic_api.repository._connection.execute(
+            'UPDATE dataset_samples SET created_at = ? WHERE sample_id = ?',
+            (created_at, sample_id),
+        )
+    synthetic_api.repository._connection.commit()
+
+
+@pytest.mark.asyncio
+async def test_sample_counts_and_page_bound_in_sql_without_hydrating_payloads(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='count-visible-document')
+    other_corpus_document = _save_document(
+        synthetic_api.documents, document_id='count-other-corpus-document', corpus_id=CORPUS_B
+    )
+    other_graph_document = _save_document(
+        synthetic_api.documents,
+        document_id='count-other-graph-document',
+        corpus_id=CORPUS_A,
+        group_id=GRAPH_B,
+    )
+    samples = DatasetSampleRepository(synthetic_api.repository)
+    first = _sample(sample_id='sample-a', documents=[visible_document], graph_scope=GRAPH_A)
+    second = _sample(
+        sample_id='sample-b', documents=[visible_document], graph_scope=GRAPH_A
+    ).model_copy(update={'task_id': 'synthetic-task-b', 'status': DatasetStatus.NEEDS_REVIEW})
+    other_corpus = _sample(
+        sample_id='sample-other-corpus',
+        documents=[other_corpus_document],
+        graph_scope=GRAPH_A,
+    )
+    mixed = _sample(
+        sample_id='sample-mixed',
+        documents=[visible_document, other_corpus_document],
+        graph_scope=GRAPH_A,
+    )
+    other_graph = _sample(
+        sample_id='sample-other-graph',
+        documents=[other_graph_document],
+        graph_scope=GRAPH_B,
+        question='SENSITIVE-OUT-OF-SCOPE-PAYLOAD',
+    )
+    samples.create_many([first, second, other_corpus, mixed, other_graph])
+    _raw_sample_insert(
+        synthetic_api.repository,
+        sample_id='sample-malformed',
+        payload='{"broken":' + 'm' * 50_000,
+        created_at='2020-01-01T00:00:00+00:00',
+    )
+    _set_sample_created_at(
+        synthetic_api,
+        {
+            'sample-a': '2026-01-01T00:00:00+00:00',
+            'sample-b': '2026-01-02T00:00:00+00:00',
+            'sample-other-corpus': '2026-01-03T00:00:00+00:00',
+            'sample-mixed': '2026-01-04T00:00:00+00:00',
+            'sample-other-graph': '2026-01-05T00:00:00+00:00',
+        },
+    )
+
+    hydrated: list[str] = []
+    original_validate = DatasetSample.model_validate_json
+
+    def tracking_validate(cls, payload, *args, **kwargs):
+        hydrated.append(str(payload))
+        return original_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_validate), raising=True
+    )
+    synthetic_api.as_principal(_restricted_principal())
+    counts = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert counts.status_code == 200, counts.text
+    assert counts.json() == {
+        'total': 2,
+        'by_status': {'approved': 1, 'needs_review': 1},
+        'by_task': {'synthetic-task': 1, 'synthetic-task-b': 1},
+    }
+    assert hydrated == []
+
+    first_page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 1})
+    assert first_page.status_code == 200, first_page.text
+    first_payload = first_page.json()
+    assert [item['sample_id'] for item in first_payload['items']] == ['sample-a']
+    assert first_payload['total'] == 2
+    assert first_payload['offset'] == 0
+    assert first_payload['next_offset'] == 1
+    assert len(hydrated) == 1
+
+    second_page = await synthetic_api.client.get(
+        '/api/v1/samples/page', params={'limit': 1, 'offset': 1}
+    )
+    assert second_page.status_code == 200, second_page.text
+    second_payload = second_page.json()
+    assert [item['sample_id'] for item in second_payload['items']] == ['sample-b']
+    assert second_payload['total'] == 2
+    assert second_payload['next_offset'] is None
+
+    repeated = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 1})
+    assert [item['sample_id'] for item in repeated.json()['items']] == ['sample-a']
+    assert repeated.json()['total'] == first_payload['total']
+    assert repeated.json()['next_offset'] == first_payload['next_offset']
+
+    hydrated_by_pages = len(hydrated)
+    assert hydrated_by_pages > 0
+    beyond = await synthetic_api.client.get(
+        '/api/v1/samples/page', params={'limit': 1, 'offset': 2}
+    )
+    assert beyond.status_code == 200
+    assert beyond.json()['items'] == []
+    assert beyond.json()['next_offset'] is None
+
+    task_counts = await synthetic_api.client.get(
+        '/api/v1/samples/counts', params={'task_id': 'synthetic-task-b'}
+    )
+    assert task_counts.json() == {
+        'total': 1,
+        'by_status': {'needs_review': 1},
+        'by_task': {'synthetic-task-b': 1},
+    }
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.READ_ONLY}))
+    read_only_counts = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert read_only_counts.json() == {
+        'total': 1,
+        'by_status': {'approved': 1},
+        'by_task': {'synthetic-task': 1},
+    }
+
+    synthetic_api.as_principal(_restricted_principal(graph_scopes=set(), corpus_ids=set()))
+    empty = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert empty.status_code == 200
+    assert empty.json() == {'total': 0, 'by_status': {}, 'by_task': {}}
+    assert len(hydrated) == hydrated_by_pages
+
+
+@pytest.mark.asyncio
+async def test_sample_counts_apply_correction_document_and_legacy_visibility(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    visible_document = _save_document(
+        synthetic_api.documents, document_id='correction-visible-document'
+    )
+    other_corpus_document = _save_document(
+        synthetic_api.documents,
+        document_id='correction-other-corpus-document',
+        corpus_id=CORPUS_B,
+    )
+    samples = DatasetSampleRepository(synthetic_api.repository)
+    pinned_visible = _sample(
+        sample_id='sample-pinned-visible',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(
+        update={
+            'metadata': {
+                'graph_scope': GRAPH_A,
+                'correction_document_ids': [visible_document.document_id],
+            }
+        }
+    )
+    pinned_hidden = _sample(
+        sample_id='sample-pinned-hidden',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(
+        update={
+            'metadata': {
+                'graph_scope': GRAPH_A,
+                'correction_document_ids': [other_corpus_document.document_id],
+            }
+        }
+    )
+    graph_edge = _sample(
+        sample_id='sample-legacy-correction',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(
+        update={
+            'evidence': [
+                _episode_reference(visible_document),
+                EvidenceRef(
+                    kind='graph_edge',
+                    source_id='legacy-corrected-edge',
+                    document_id=visible_document.document_id,
+                    excerpt='Synthetic relation fact.',
+                ),
+            ]
+        }
+    )
+    legacy_clean = _sample(
+        sample_id='sample-legacy-clean',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    )
+    samples.create_many([pinned_visible, pinned_hidden, graph_edge, legacy_clean])
+    synthetic_api.repository._connection.execute(
+        'INSERT INTO graph_relation_endpoint_corrections '
+        '(graph_scope, edge_uuid, revision, action, endpoint, '
+        'original_source_node_uuid, original_target_node_uuid, '
+        'source_node_uuid, target_node_uuid, raw_evidence_sha256, '
+        'actor, reason, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            GRAPH_A,
+            'legacy-corrected-edge',
+            1,
+            'merge',
+            'target',
+            'source-node',
+            'target-node',
+            'source-node',
+            'merged-node',
+            'a' * 64,
+            'synthetic-reviewer',
+            'Synthetic merge.',
+            '2026-01-01T00:00:00+00:00',
+        ),
+    )
+    synthetic_api.repository._connection.commit()
+
+    hydrated: list[str] = []
+    original_validate = DatasetSample.model_validate_json
+
+    def tracking_validate(cls, payload, *args, **kwargs):
+        hydrated.append(str(payload))
+        return original_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_validate), raising=True
+    )
+    synthetic_api.as_principal(_restricted_principal())
+    restricted = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert restricted.status_code == 200, restricted.text
+    assert restricted.json()['by_task'] == {'synthetic-task': 2}
+    assert restricted.json()['total'] == 2
+    assert hydrated == []
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(
+            subject='synthetic-admin',
+            roles={BusinessRole.SYSTEM_ADMIN},
+            graph_scopes={GRAPH_A, GRAPH_B},
+            corpus_ids={CORPUS_A, CORPUS_B},
+        )
+    )
+    admin = await synthetic_api.client.get('/api/v1/samples/counts')
+    assert admin.status_code == 200, admin.text
+    assert admin.json()['total'] == 3
+    assert hydrated == []

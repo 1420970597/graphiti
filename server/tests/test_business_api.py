@@ -707,6 +707,33 @@ async def test_scenario_api_accepts_unmarked_template_and_rejects_unpublished_in
 
 
 @pytest.mark.asyncio
+async def test_scenario_template_list_pages_with_stable_total_and_order(client):
+    for index in range(3):
+        created = await client.post(
+            '/api/v1/scenarios/templates', json={'name': f'Paged template {index}'}
+        )
+        assert created.status_code == 201
+    full = await client.get('/api/v1/scenarios/templates')
+    assert full.status_code == 200
+    total = full.json()['total']
+    full_ids = [item['template_id'] for item in full.json()['items']]
+    assert total == len(full_ids)
+    assert total >= 3
+
+    first = await client.get('/api/v1/scenarios/templates', params={'limit': 1})
+    second = await client.get('/api/v1/scenarios/templates', params={'limit': 1, 'offset': 1})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()['total'] == total
+    assert second.json()['total'] == total
+    assert [item['template_id'] for item in first.json()['items']] == full_ids[:1]
+    assert [item['template_id'] for item in second.json()['items']] == full_ids[1:2]
+    beyond = await client.get('/api/v1/scenarios/templates', params={'limit': 5, 'offset': total})
+    assert beyond.status_code == 200
+    assert beyond.json() == {'items': [], 'total': total}
+
+
+@pytest.mark.asyncio
 async def test_scenario_api_validates_structured_time_and_force_fields(client):
     invalid_time = await client.post(
         '/api/v1/scenarios/templates',
