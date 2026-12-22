@@ -1,6 +1,38 @@
 import { isVerifiedSessionIdentity } from './api-data.js'
+import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
+const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
+
+const sessionExpiryGuard = createSessionExpiryGuard()
+let sessionExpiryHandler = null
+
+// The workspace registers one handler that resets private state and shows the
+// login recovery. It returns an unsubscribe for when the workspace unmounts.
+export function registerSessionExpiryHandler(handler) {
+  sessionExpiryHandler = typeof handler === 'function' ? handler : null
+  return () => {
+    if (sessionExpiryHandler === handler) sessionExpiryHandler = null
+  }
+}
+
+function readSessionToken() {
+  return sessionStorage.getItem(SESSION_TOKEN_KEY)
+}
+
+function captureSessionRequest() {
+  return sessionExpiryGuard.capture(readSessionToken())
+}
+
+// A 401 ends the session only when it belongs to the current one. The token is
+// cleared before the handler runs so recovery never depends on it, and the
+// generation check makes concurrent or late 401s transition at most once.
+function expireSessionOnUnauthorized(session, path) {
+  if (isSessionExpiryExemptPath(path)) return
+  if (!sessionExpiryGuard.claim(session, readSessionToken())) return
+  sessionStorage.removeItem(SESSION_TOKEN_KEY)
+  sessionExpiryHandler?.()
+}
 
 // Every business fetch must settle, including while reading a response body.
 // Ordinary reads, writes and polling use the short budget; endpoints that run a
@@ -201,18 +233,19 @@ async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
 
 async function request(path, options = {}) {
   const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
-  const token = sessionStorage.getItem('graphitiBusinessToken')
+  const session = captureSessionRequest()
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,
     headers: {
       ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
       ...fetchOptions.headers,
     },
   }, {
     timeoutMs,
     readResponse: async (response) => {
       if (!response.ok) {
+        if (response.status === 401) expireSessionOnUnauthorized(session, path)
         const message = await readErrorMessage(response, `请求失败 (${response.status})`)
         const requestError = new Error(message)
         requestError.status = response.status
@@ -225,16 +258,19 @@ async function request(path, options = {}) {
 
 async function requestBlob(path, options = {}) {
   const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
-  const token = sessionStorage.getItem('graphitiBusinessToken')
+  const session = captureSessionRequest()
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: session.token ? { Authorization: `Bearer ${session.token}` } : {},
   }, {
     timeoutMs,
     readResponse: async (response) => {
       if (!response.ok) {
+        if (response.status === 401) expireSessionOnUnauthorized(session, path)
         const message = await readErrorMessage(response, `下载失败 (${response.status})`)
-        throw new Error(message)
+        const error = new Error(message)
+        error.status = response.status
+        throw error
       }
       const disposition = response.headers.get('Content-Disposition') ?? ''
       return {
@@ -263,6 +299,7 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
       reject(createAbortError())
       return
     }
+    const session = captureSessionRequest()
     const xhr = new XMLHttpRequest()
     let settled = false
     let sentBytes = 0
@@ -291,8 +328,7 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
     }
 
     xhr.open('POST', `${API_ROOT}/documents`)
-    const token = sessionStorage.getItem('graphitiBusinessToken')
-    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    if (session.token) xhr.setRequestHeader('Authorization', `Bearer ${session.token}`)
     xhr.upload.onprogress = (event) => {
       sentBytes = event.loaded
       totalBytes = event.lengthComputable ? event.total : null
@@ -324,7 +360,10 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
       }
       const error = new Error(message)
       error.status = xhr.status
+      // Settle with the upload's own error first: the expiry handler resets the
+      // workspace and may abort this upload controller.
       settle(reject, error)
+      if (xhr.status === 401) expireSessionOnUnauthorized(session, '/documents')
     }
     xhr.onerror = () => settle(reject, new Error('网络错误，上传未完成，请检查连接后重试'))
     xhr.ontimeout = () => settle(reject, new Error('上传超时，请重试'))
@@ -480,12 +519,12 @@ export const datasetsApi = {
     })
   },
   async export(values, options = {}) {
-    const token = sessionStorage.getItem('graphitiBusinessToken')
+    const session = captureSessionRequest()
     return fetchBounded(`${API_ROOT}/datasets/export`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
       },
       body: JSON.stringify(values),
       signal: options.signal,
@@ -493,6 +532,7 @@ export const datasetsApi = {
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       readResponse: async (response) => {
         if (!response.ok) {
+          if (response.status === 401) expireSessionOnUnauthorized(session, '/datasets/export')
           const error = new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
           error.status = response.status
           throw error
@@ -531,7 +571,10 @@ export const datasetsApi = {
 export const authApi = {
   async login(username, password, { shouldApply = () => true } = {}) {
     if (!shouldApply()) return null
-    sessionStorage.removeItem('graphitiBusinessToken')
+    sessionStorage.removeItem(SESSION_TOKEN_KEY)
+    // Any request still in flight for the previous session must not end the
+    // session this login is about to establish, even if the token value repeats.
+    sessionExpiryGuard.invalidate()
     try {
       const result = await request('/auth/login', {
         method: 'POST',
@@ -548,7 +591,8 @@ export const authApi = {
       if (!isVerifiedSessionIdentity(identity)) {
         throw new Error('登录响应缺少有效账户信息')
       }
-      sessionStorage.setItem('graphitiBusinessToken', result.access_token)
+      sessionStorage.setItem(SESSION_TOKEN_KEY, result.access_token)
+      sessionExpiryGuard.invalidate()
       return identity
     } catch (error) {
       if (!shouldApply()) return null
@@ -560,7 +604,8 @@ export const authApi = {
   },
   async logout() {
     const pending = request('/auth/logout', { method: 'POST' })
-    sessionStorage.removeItem('graphitiBusinessToken')
+    sessionStorage.removeItem(SESSION_TOKEN_KEY)
+    sessionExpiryGuard.invalidate()
     await pending
   },
 }
