@@ -80,7 +80,10 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.provider_config import validate_queued_provider_config
-from graph_service.business.repository import BusinessRepository
+from graph_service.business.repository import (
+    GENERATION_OWNED_TASK_STATUSES,
+    BusinessRepository,
+)
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
@@ -97,14 +100,6 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
-_GENERATION_OWNED_TASK_STATUSES = frozenset(
-    {
-        TaskStatus.QUEUED,
-        TaskStatus.QUESTION_GENERATION,
-        TaskStatus.THINK_GENERATION,
-        TaskStatus.ANSWER_GENERATION,
-    }
-)
 
 
 def _is_retryable_sqlite_error(error: sqlite3.OperationalError) -> bool:
@@ -736,19 +731,19 @@ class BusinessJobWorker:
         if job.job_type == 'dataset_generation':
             try:
                 task = self.business_repository.get_task(UUID(job.payload['task_id']))
-                if (
-                    task is not None
-                    and task.status in _GENERATION_OWNED_TASK_STATUSES
-                    and self._generation_task_state_is_current(job, task.task_id)
-                ):
-                    self.business_repository.update_task(
-                        task.task_id,
-                        TaskStatus.CANCELLED,
-                        task.progress,
-                        job.error or 'Cancelled by user',
-                    )
             except (KeyError, ValueError):
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
+                return
+            if task is None or task.status not in GENERATION_OWNED_TASK_STATUSES:
+                return
+            # The pre-check above is advisory; reconcile_generation_task re-reads
+            # the task and job ownership inside one write transaction.
+            self.business_repository.reconcile_generation_task(
+                task.task_id,
+                owns_task=lambda: self._generation_task_state_is_current(job, task.task_id),
+                task_status=TaskStatus.CANCELLED,
+                error=job.error or 'Cancelled by user',
+            )
         elif job.job_type == 'document_ingest':
             self.document_store.reconcile_cancelled_ingestion(
                 str(job.job_id),
@@ -757,12 +752,7 @@ class BusinessJobWorker:
 
     def _generation_task_state_is_current(self, job: Job, task_id: UUID) -> bool:
         """A terminal reconciliation must not overwrite a newer job's task state."""
-        try:
-            jobs_for_task = self.queue.list_generation_jobs(str(task_id))
-        except Exception:
-            logger.warning('could not inspect generation job history for job %s', job.job_id)
-            return False
-        for other in jobs_for_task:
+        for other in self.queue.list_generation_jobs(str(task_id)):
             if other.job_id == job.job_id:
                 continue
             if (other.created_at, str(other.job_id)) > (job.created_at, str(job.job_id)):
@@ -774,30 +764,39 @@ class BusinessJobWorker:
             return
         if is_generation_request_conflict_error(failed.error):
             return
+        if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
+            task_status = TaskStatus.QUEUED
+            progress: int | None = 0
+            error = None
+        elif failed.status is JobStatus.FAILED:
+            task_status = TaskStatus.FAILED
+            progress = None
+            error = (
+                _redact_credentials(
+                    failed.error,
+                    _configured_model_credentials(self.settings),
+                )
+                if failed.error is not None
+                else None
+            )
+        else:
+            return
         try:
             task = self.business_repository.get_task(UUID(job.payload['task_id']))
-            if (
-                task is None
-                or task.status not in _GENERATION_OWNED_TASK_STATUSES
-                or not self._generation_task_state_is_current(job, task.task_id)
-            ):
-                return
-            if failed.status in {JobStatus.QUEUED, JobStatus.RETRY_WAIT}:
-                self.business_repository.update_task(task.task_id, TaskStatus.QUEUED, 0)
-            elif failed.status is JobStatus.FAILED:
-                error = (
-                    _redact_credentials(
-                        failed.error,
-                        _configured_model_credentials(self.settings),
-                    )
-                    if failed.error is not None
-                    else None
-                )
-                self.business_repository.update_task(
-                    task.task_id, TaskStatus.FAILED, task.progress, error
-                )
         except (KeyError, ValueError):
             logger.warning('could not synchronize failure for job %s', job.job_id)
+            return
+        if task is None or task.status not in GENERATION_OWNED_TASK_STATUSES:
+            return
+        # The pre-check above is advisory; reconcile_generation_task re-reads
+        # the task and job ownership inside one write transaction.
+        self.business_repository.reconcile_generation_task(
+            task.task_id,
+            owns_task=lambda: self._generation_task_state_is_current(job, task.task_id),
+            task_status=task_status,
+            progress=progress,
+            error=error,
+        )
 
 
 def _failure_event_detail(error: Exception) -> dict[str, Any] | None:

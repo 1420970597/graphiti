@@ -421,7 +421,9 @@ async def test_worker_redacts_credentials_from_public_passthrough_errors(
     task_updates = []
     repository = SimpleNamespace(
         get_task=lambda received_task_id: task if received_task_id == task_id else None,
-        update_task=lambda *args: task_updates.append(args),
+        reconcile_generation_task=lambda received_task_id, **kwargs: task_updates.append(
+            (received_task_id, kwargs)
+        ),
     )
     worker = BusinessJobWorker(
         queue=queue,

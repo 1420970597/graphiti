@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -480,5 +483,201 @@ def test_terminal_reconciliation_updates_task_owned_by_the_job(tmp_path):
     assert cancelled.status is TaskStatus.CANCELLED
     assert cancelled.error == 'fixed synthetic reason'
     assert queue.list_events(job.job_id)[0].event_type == 'enqueued'
+    queue.close()
+    repository.close()
+
+
+def _enqueue_generation(queue: SQLiteJobQueue, task: Any) -> Any:
+    return queue.enqueue(
+        'dataset_generation',
+        {'task_id': str(task.task_id), 'graph_scope': GRAPH_SCOPE},
+        resource_key=f'dataset-generation:{task.task_id}',
+    )
+
+
+def test_terminal_reconciliation_settles_explicitly_cancelled_job(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    # The cancel route turns a queued job terminal through request_cancel.
+    assert queue.request_cancel(job.job_id).status is JobStatus.CANCELLED
+
+    worker._reconcile_terminal_jobs()
+
+    synced = repository.get_task(task.task_id)
+    assert synced is not None
+    assert synced.status is TaskStatus.CANCELLED
+    assert synced.error == 'Cancelled by user'
+    assert queue.get(job.job_id).domain_reconciled is True
+    queue.close()
+    repository.close()
+
+
+def test_obsolete_generation_job_is_settled_without_touching_task(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    old_job = _enqueue_generation(queue, task)
+    queue.request_cancel(old_job.job_id)
+    _enqueue_generation(queue, task)
+    repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
+
+    worker._reconcile_terminal_jobs()
+
+    assert queue.get(old_job.job_id).domain_reconciled is True
+    current = repository.get_task(task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.QUESTION_GENERATION
+    assert current.progress == 10
+    queue.close()
+    repository.close()
+
+
+def test_terminal_reconciliation_requeues_task_for_retry_wait(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 55)
+
+    worker._sync_task_failure(job, job.model_copy(update={'status': JobStatus.RETRY_WAIT}))
+
+    requeued = repository.get_task(task.task_id)
+    assert requeued is not None
+    assert requeued.status is TaskStatus.QUEUED
+    assert requeued.progress == 0
+    queue.close()
+    repository.close()
+
+
+def test_terminal_reconciliation_fails_task_with_redacted_error(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 35)
+
+    worker._sync_task_failure(
+        job,
+        job.model_copy(
+            update={'status': JobStatus.FAILED, 'error': 'provider rejected ci-placeholder'}
+        ),
+    )
+
+    failed = repository.get_task(task.task_id)
+    assert failed is not None
+    assert failed.status is TaskStatus.FAILED
+    assert failed.progress == 35
+    assert failed.error == 'provider rejected [redacted]'
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.parametrize('committed', [TaskStatus.REVIEW, TaskStatus.COMPLETED])
+def test_terminal_reconciliation_preserves_committed_output_on_failure(tmp_path, committed):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    if committed is TaskStatus.COMPLETED:
+        repository.update_task(task.task_id, TaskStatus.COMPLETED, 100)
+
+    worker._sync_task_failure(
+        job, job.model_copy(update={'status': JobStatus.FAILED, 'error': 'synthetic failure'})
+    )
+    worker._record_cancellation(job.model_copy(update={'error': 'synthetic cancellation'}))
+
+    current = repository.get_task(task.task_id)
+    assert current is not None
+    assert current.status is committed
+    queue.close()
+    repository.close()
+
+
+def test_terminal_reconciliation_race_preserves_concurrently_committed_output(tmp_path):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    cancelled = queue.request_cancel(_enqueue_generation(queue, task).job_id)
+    assert cancelled.status is JobStatus.CANCELLED
+    database = str(tmp_path / 'business-jobs.db')
+
+    lock_held = threading.Event()
+    release = threading.Event()
+    writer_errors: list[BaseException] = []
+    reconcile_errors: list[BaseException] = []
+
+    def commit_review_while_reconciling() -> None:
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute(
+                "UPDATE dataset_tasks SET status = 'review', progress = 90 WHERE task_id = ?",
+                (str(task.task_id),),
+            )
+            lock_held.set()
+            if not release.wait(timeout=30):
+                raise TimeoutError('reconciliation did not reach its write')
+            connection.commit()
+        except BaseException as error:  # noqa: BLE001 - re-raised in the test thread
+            writer_errors.append(error)
+        finally:
+            connection.close()
+
+    def reconcile() -> None:
+        try:
+            worker._record_cancellation(cancelled)
+        except BaseException as error:  # noqa: BLE001 - re-raised in the test thread
+            reconcile_errors.append(error)
+
+    writer = threading.Thread(target=commit_review_while_reconciling)
+    writer.start()
+    assert lock_held.wait(timeout=30)
+    reconciler = threading.Thread(target=reconcile)
+    reconciler.start()
+    # Give the reconciliation time to check state and block on the held write lock.
+    time.sleep(0.5)
+    release.set()
+    reconciler.join(timeout=30)
+    writer.join(timeout=30)
+
+    assert not writer_errors
+    assert not reconcile_errors
+    assert not reconciler.is_alive()
+    current = repository.get_task(task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.REVIEW
+    assert current.progress == 90
+    queue.close()
+    repository.close()
+
+
+def test_transient_generation_history_error_defers_terminal_reconciliation(tmp_path, monkeypatch):
+    worker, queue, repository = make_worker(tmp_path, user_store=None)
+    task = create_task(repository)
+    job = _enqueue_generation(queue, task)
+    assert queue.request_cancel(job.job_id).status is JobStatus.CANCELLED
+
+    original = queue.list_generation_jobs
+    failures: list[str] = []
+
+    def flaky(task_id: str) -> Any:
+        if not failures:
+            failures.append(task_id)
+            raise sqlite3.OperationalError('database is locked')
+        return original(task_id)
+
+    monkeypatch.setattr(queue, 'list_generation_jobs', flaky)
+
+    worker._reconcile_terminal_jobs()
+
+    pending = queue.get(job.job_id)
+    assert pending.domain_reconciled is False
+    current = repository.get_task(task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.QUEUED
+
+    worker._reconcile_terminal_jobs()
+
+    assert queue.get(job.job_id).domain_reconciled is True
+    settled = repository.get_task(task.task_id)
+    assert settled is not None
+    assert settled.status is TaskStatus.CANCELLED
     queue.close()
     repository.close()
