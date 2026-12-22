@@ -40,6 +40,7 @@ DEFAULT_PARSER_VERSION = 'pymupdf-structure-v3'
 DEFAULT_CORPUS_ID = 'chunk-profile-comparison'
 DEFAULT_GROUP_ID = 'chunk-profile-comparison'
 REPORT_KIND = 'offline_structural_chunk_profile_comparison'
+MAX_PDF_BYTES = 128 * 1024 * 1024
 SENTENCE_END_PUNCTUATION = '\u3002\uff01\uff1f\uff1b!?;.'
 RIGHT_CLOSERS = (
     '"\'\u2019\u201d\u300d\u300f\u300b\u3011\u3015\u3009'
@@ -164,11 +165,24 @@ def analyze_chunk_strategy(
     """Summarize one strategy's chunks and verify locators and source coverage."""
 
     source_blocks = [block for block in blocks if block.document_id == document_id]
-    block_index: dict[tuple[str, int], DocumentSourceBlock] = {
-        (block.document_id, block.locator.block_start): block
+    block_start_counts = Counter(
+        (block.document_id, block.locator.block_start)
         for block in source_blocks
         if block.locator.block_start is not None
+    )
+    duplicate_block_starts = sum(count - 1 for count in block_start_counts.values() if count > 1)
+    ambiguous_block_starts = {
+        block_start for block_start, count in block_start_counts.items() if count > 1
     }
+    block_index: dict[tuple[str, int], DocumentSourceBlock] = {}
+    for block in source_blocks:
+        block_start = block.locator.block_start
+        if block_start is None:
+            continue
+        key = (block.document_id, block_start)
+        if key in ambiguous_block_starts:
+            continue
+        block_index[key] = block
     target_blocks = [
         block
         for block in source_blocks
@@ -187,6 +201,7 @@ def analyze_chunk_strategy(
     counters = {
         'chunk_id_mismatches': 0,
         'duplicate_chunk_ids': 0,
+        'duplicate_block_starts': duplicate_block_starts,
         'chunk_sequence_mismatches': 0,
         'chunk_document_id_mismatches': 0,
         'chunks_missing_source_locators': 0,
@@ -386,7 +401,9 @@ def analyze_chunk_strategy(
             'uncovered_nonwhitespace_characters': uncovered_nonwhitespace,
             'blocks_with_uncovered_nonwhitespace_count': blocks_with_uncovered,
             'nonwhitespace_coverage_complete': (
-                None if target_count == 0 else uncovered_nonwhitespace == 0
+                None
+                if target_count == 0
+                else duplicate_block_starts == 0 and uncovered_nonwhitespace == 0
             ),
             'uncovered_block_examples': uncovered_block_examples,
         },
@@ -507,6 +524,7 @@ def build_comparison_report(
     parser_version: str,
     baseline_version: str,
     candidate_version: str,
+    duplicate_skipped_count: int = 0,
 ) -> dict[str, Any]:
     ok_documents = [document for document in documents_ if document.get('status') == 'ok']
     boundary_punctuation: dict[str, dict[str, Any]] = {}
@@ -527,6 +545,7 @@ def build_comparison_report(
     totals = {
         'document_count': len(documents_),
         'failed_document_count': len(documents_) - len(ok_documents),
+        'duplicate_skipped_count': duplicate_skipped_count,
         'declared_page_count': sum(document['declared_page_count'] for document in ok_documents),
         'parsed_page_count': sum(document['parsed_page_count'] for document in ok_documents),
         'pending_visual_page_count': sum(
@@ -583,9 +602,20 @@ def build_comparison_report(
             'candidate': candidate_version,
         },
         'document_count': len(documents_),
+        'duplicate_skipped_count': duplicate_skipped_count,
         'documents': list(documents_),
         'totals': totals,
     }
+
+
+def _read_pdf_bytes(pdf_path: Path) -> bytes:
+    if pdf_path.stat().st_size > MAX_PDF_BYTES:
+        raise ValueError('PDF file exceeds maximum size')
+    with pdf_path.open('rb') as handle:
+        pdf_bytes = handle.read(MAX_PDF_BYTES + 1)
+    if len(pdf_bytes) > MAX_PDF_BYTES:
+        raise ValueError('PDF file exceeds maximum size')
+    return pdf_bytes
 
 
 def compare_pdf_directory(
@@ -620,12 +650,14 @@ def compare_pdf_directory(
     baseline_version, candidate_version = default_strategy_versions()
     documents_: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
+    duplicate_skipped_count = 0
     for pdf_path in pdf_paths:
         file_sha256: str | None = None
         try:
-            pdf_bytes = pdf_path.read_bytes()
+            pdf_bytes = _read_pdf_bytes(pdf_path)
             file_sha256 = sha256_bytes(pdf_bytes)
             if file_sha256 in seen_hashes:
+                duplicate_skipped_count += 1
                 continue
             seen_hashes.add(file_sha256)
             pages = parser_instance.parse(pdf_bytes, document_id=file_sha256)
@@ -656,6 +688,7 @@ def compare_pdf_directory(
         parser_version=parser_version,
         baseline_version=baseline_version,
         candidate_version=candidate_version,
+        duplicate_skipped_count=duplicate_skipped_count,
     )
 
 
