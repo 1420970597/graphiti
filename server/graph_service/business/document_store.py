@@ -105,6 +105,10 @@ class DocumentIdentityMismatchError(ValueError):
     """Raised when stored document data belongs to a different document."""
 
 
+class DocumentScopeConflictError(ValueError):
+    """Raised when a stored document's persisted scope identity conflicts with a request."""
+
+
 def require_matching_document_identity(
     document: StoredDocument,
     document_id: str,
@@ -186,7 +190,7 @@ class DocumentStore:
                     file_sha256 TEXT NOT NULL,
                     payload TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    UNIQUE(corpus_id, file_sha256)
+                    UNIQUE(corpus_id, group_id, file_sha256)
                 )"""
             )
             self._connection.execute(
@@ -208,6 +212,7 @@ class DocumentStore:
                     PRIMARY KEY(group_id, version)
                 )"""
             )
+            self._migrate_document_scope_uniqueness()
             if needs_profile_hash_migration:
                 self._migrate_graph_extraction_profile_hash_uniqueness()
             self._connection.execute(
@@ -265,30 +270,121 @@ class DocumentStore:
                 (migrated.model_dump_json(), row['document_id']),
             )
 
+    _DOCUMENT_SCOPE_UNIQUE_COLUMNS = ('corpus_id', 'group_id', 'file_sha256')
+    _LEGACY_DOCUMENT_SCOPE_UNIQUE_COLUMNS = ('corpus_id', 'file_sha256')
+
+    def _document_scope_uniqueness_needs_migration(self) -> bool:
+        unique_column_sets = {
+            tuple(
+                row['name']
+                for row in self._connection.execute(
+                    'SELECT name FROM pragma_index_info(?) ORDER BY seqno',
+                    (index['name'],),
+                ).fetchall()
+            )
+            for index in self._connection.execute(
+                'SELECT name, "unique" FROM pragma_index_list(\'business_documents\')'
+            ).fetchall()
+            if index['unique']
+        }
+        return (
+            self._DOCUMENT_SCOPE_UNIQUE_COLUMNS not in unique_column_sets
+            or self._LEGACY_DOCUMENT_SCOPE_UNIQUE_COLUMNS in unique_column_sets
+        )
+
+    def _migrate_document_scope_uniqueness(self) -> None:
+        # Check while holding the schema write transaction, so a concurrent
+        # constructor that already migrated the table is a no-op.
+        if not self._document_scope_uniqueness_needs_migration():
+            return
+        self._connection.execute(
+            'ALTER TABLE business_documents RENAME TO business_documents_legacy'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_documents (
+                document_id TEXT PRIMARY KEY,
+                corpus_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(corpus_id, group_id, file_sha256)
+            )"""
+        )
+        self._connection.execute(
+            'INSERT INTO business_documents '
+            '(document_id, corpus_id, group_id, file_sha256, payload, created_at) '
+            'SELECT document_id, corpus_id, group_id, file_sha256, payload, created_at '
+            'FROM business_documents_legacy'
+        )
+        self._connection.execute('DROP TABLE business_documents_legacy')
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
+    def _find_scoped_duplicate(
+        self, *, corpus_id: str, group_id: str, file_sha256: str
+    ) -> StoredDocument | None:
+        row = self._connection.execute(
+            'SELECT document_id, payload FROM business_documents '
+            'WHERE corpus_id = ? AND group_id = ? AND file_sha256 = ?',
+            (corpus_id, group_id, file_sha256),
+        ).fetchone()
+        if row is None:
+            return None
+        document = StoredDocument.model_validate_json(row['payload'])
+        if (
+            document.document_id,
+            document.corpus_id,
+            document.group_id,
+            document.file_sha256,
+        ) != (
+            row['document_id'],
+            corpus_id,
+            group_id,
+            file_sha256,
+        ):
+            raise DocumentScopeConflictError(
+                'stored document metadata does not match the requested scope'
+            )
+        return document
+
     def save(self, document: StoredDocument) -> tuple[StoredDocument, bool]:
         with self._lock:
-            existing = self._connection.execute(
-                'SELECT payload FROM business_documents WHERE corpus_id = ? AND file_sha256 = ?',
-                (document.corpus_id, document.file_sha256),
-            ).fetchone()
-            if existing:
-                return StoredDocument.model_validate_json(existing['payload']), False
-            document = self._with_integrity_report(document)
-            self._connection.execute(
-                'INSERT INTO business_documents VALUES (?, ?, ?, ?, ?, ?) ',
-                (
-                    document.document_id,
-                    document.corpus_id,
-                    document.group_id,
-                    document.file_sha256,
-                    document.model_dump_json(),
-                    datetime.now().astimezone().isoformat(),
-                ),
+            existing = self._find_scoped_duplicate(
+                corpus_id=document.corpus_id,
+                group_id=document.group_id,
+                file_sha256=document.file_sha256,
             )
+            if existing is not None:
+                return existing, False
+            document = self._with_integrity_report(document)
+            try:
+                self._connection.execute(
+                    'INSERT INTO business_documents VALUES (?, ?, ?, ?, ?, ?) ',
+                    (
+                        document.document_id,
+                        document.corpus_id,
+                        document.group_id,
+                        document.file_sha256,
+                        document.model_dump_json(),
+                        datetime.now().astimezone().isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # A concurrent writer may have registered the same source in this
+                # exact scope after our lookup. Resolve only that scope; any other
+                # integrity failure is a real error.
+                self._connection.rollback()
+                existing = self._find_scoped_duplicate(
+                    corpus_id=document.corpus_id,
+                    group_id=document.group_id,
+                    file_sha256=document.file_sha256,
+                )
+                if existing is None:
+                    raise
+                return existing, False
             self._connection.commit()
             return document, True
 
