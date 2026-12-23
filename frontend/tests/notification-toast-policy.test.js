@@ -140,7 +140,7 @@ test('in-page graph, scoring, review, export, policy, and user actions have visi
   const correctionSavedBody = sourceBetween('async function handleEndpointCorrectionSaved(', 'function applyExtractionProfileResponse(')
   assert.doesNotMatch(correctionSavedBody, /notify/)
   assert.match(correctionSavedBody, /clearGraphSearchState\(\)/)
-  assert.match(correctionSavedBody, /await runGraphSearch\(\{ scope, query, preserveRelationId \}\)/)
+  assert.match(correctionSavedBody, /await runGraphSearch\(\{ scope, query, filters, preserveRelationId \}\)/)
   assert.match(mainSource, /实体端点已修订，需重新复核/)
   assert.match(endpointCorrectionSource, /title="修订已保存" description=\{successMessage\}/)
 
