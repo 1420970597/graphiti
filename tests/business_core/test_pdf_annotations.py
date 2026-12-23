@@ -69,31 +69,86 @@ def test_pdf_freetext_annotation_is_not_duplicated() -> None:
     assert sum('Free text note' in block.text for block in blocks) == 1
 
 
-class _FakeAnnotation:
-    type = (8, 'Text')
-    info = {'content': 'Visible text'}
-    rect = SimpleNamespace(y0=20.0, x0=10.0)
+def _fake_annotation(
+    type_name: str, content: str, bounds: tuple[float, float, float, float]
+) -> SimpleNamespace:
+    x0, y0, x1, y1 = bounds
+    return SimpleNamespace(
+        type=(8, type_name),
+        info={'content': content},
+        rect=SimpleNamespace(x0=x0, y0=y0, x1=x1, y1=y1),
+    )
 
 
-class _AnnotatedLayoutPage:
+class _LayoutPage:
+    def __init__(
+        self,
+        blocks: list[tuple[float, float, float, float, str, int, int]],
+        annotations: list[SimpleNamespace],
+    ) -> None:
+        self._blocks = blocks
+        self._annotations = annotations
+
     def get_text(self, option: str) -> object:
         assert option == 'blocks'
-        return [(0, 0, 100, 10, 'Visible text', 0, 0)]
+        return self._blocks
 
     def get_drawings(self) -> list[object]:
         return []
 
     def annots(self) -> object:
-        return iter([_FakeAnnotation()])
+        return iter(self._annotations)
 
 
-def test_annotation_matching_page_text_is_not_duplicated() -> None:
-    text_blocks, layout_items = parsers_module._extract_pdf_layout(
-        _AnnotatedLayoutPage(), 'fallback'
+def test_text_annotation_matching_overlapping_body_text_is_kept() -> None:
+    page = _LayoutPage(
+        blocks=[(0, 0, 100, 10, 'Visible text', 0, 0)],
+        annotations=[_fake_annotation('Text', 'Visible text', (0, 0, 100, 10))],
     )
 
-    assert text_blocks == ('Visible text',)
-    assert [item.text for item in layout_items] == ['Visible text']
+    text_blocks, layout_items = parsers_module._extract_pdf_layout(page, 'fallback')
+
+    assert text_blocks == ('Visible text', 'Visible text')
+    assert [item.text for item in layout_items] == ['Visible text', 'Visible text']
+
+
+def test_identical_annotations_at_distinct_positions_are_both_kept() -> None:
+    page = _LayoutPage(
+        blocks=[],
+        annotations=[
+            _fake_annotation('Text', 'Same note', (10, 20, 30, 40)),
+            _fake_annotation('Text', 'Same note', (10, 200, 30, 220)),
+        ],
+    )
+
+    text_blocks, layout_items = parsers_module._extract_pdf_layout(page, 'fallback')
+
+    assert text_blocks == ('Same note', 'Same note')
+    assert [item.text for item in layout_items] == ['Same note', 'Same note']
+
+
+def test_freetext_annotation_overlapping_extracted_text_is_not_duplicated() -> None:
+    page = _LayoutPage(
+        blocks=[(100, 100, 320, 140, 'Free text note', 0, 0)],
+        annotations=[_fake_annotation('FreeText', 'Free text note', (100, 100, 320, 140))],
+    )
+
+    text_blocks, layout_items = parsers_module._extract_pdf_layout(page, 'fallback')
+
+    assert text_blocks == ('Free text note',)
+    assert [item.text for item in layout_items] == ['Free text note']
+
+
+def test_freetext_annotation_not_overlapping_extracted_text_is_kept() -> None:
+    page = _LayoutPage(
+        blocks=[(0, 0, 100, 10, 'Free text note', 0, 0)],
+        annotations=[_fake_annotation('FreeText', 'Free text note', (300, 300, 400, 340))],
+    )
+
+    text_blocks, layout_items = parsers_module._extract_pdf_layout(page, 'fallback')
+
+    assert text_blocks == ('Free text note', 'Free text note')
+    assert [item.text for item in layout_items] == ['Free text note', 'Free text note']
 
 
 class _BrokenAnnotationPage:

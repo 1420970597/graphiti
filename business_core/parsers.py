@@ -718,7 +718,58 @@ def _has_visual_content(page: object) -> bool:
     )
 
 
-def _pdf_annotation_texts(page: object) -> tuple[tuple[float, float, str], ...]:
+@dataclass(frozen=True)
+class _PdfAnnotationEntry:
+    """One positioned text annotation read from a page's annotation tree."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    type_name: str
+    text: str
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        return (self.x0, self.y0, self.x1, self.y1)
+
+
+def _normalize_layout_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _bounds_overlap(
+    left: tuple[float, float, float, float], right: tuple[float, float, float, float]
+) -> bool:
+    left_x0, left_y0, left_x1, left_y1 = left
+    right_x0, right_y0, right_x1, right_y1 = right
+    return left_x0 < right_x1 and right_x0 < left_x1 and left_y0 < right_y1 and right_y0 < left_y1
+
+
+def _freetext_annotation_is_page_text(
+    annotation: _PdfAnnotationEntry,
+    page_text_entries: Sequence[tuple[float, float, float, float, str]],
+) -> bool:
+    """Whether extracted page text already represents a painted FreeText note.
+
+    FreeText annotations are drawn into the page content stream, so their text
+    can appear twice. The match requires both the same normalized content and an
+    overlapping rectangle; other annotation types are never painted and equal
+    text elsewhere on the page is unrelated content.
+    """
+
+    if annotation.type_name != 'FreeText':
+        return False
+    normalized = _normalize_layout_text(annotation.text)
+    if not normalized:
+        return False
+    return any(
+        existing_text == normalized and _bounds_overlap(annotation.bounds, (x0, y0, x1, y1))
+        for x0, y0, x1, y1, existing_text in page_text_entries
+    )
+
+
+def _pdf_annotation_texts(page: object) -> tuple[_PdfAnnotationEntry, ...]:
     """Return text annotations as positioned page entries.
 
     Sticky notes, free text and review comments live outside the page content
@@ -729,7 +780,7 @@ def _pdf_annotation_texts(page: object) -> tuple[tuple[float, float, str], ...]:
     annots = getattr(page, 'annots', None)
     if annots is None:
         return ()
-    entries: list[tuple[float, float, str]] = []
+    entries: list[_PdfAnnotationEntry] = []
     seen: set[tuple[str, int, int]] = set()
     try:
         for annotation in annots():
@@ -745,7 +796,8 @@ def _pdf_annotation_texts(page: object) -> tuple[tuple[float, float, str], ...]:
                 if not text:
                     continue
                 rect = annotation.rect
-                y0, x0 = float(rect.y0), float(rect.x0)
+                x0, y0 = float(rect.x0), float(rect.y0)
+                x1, y1 = float(rect.x1), float(rect.y1)
             except MemoryError:
                 raise
             except Exception:
@@ -754,7 +806,9 @@ def _pdf_annotation_texts(page: object) -> tuple[tuple[float, float, str], ...]:
             if key in seen:
                 continue
             seen.add(key)
-            entries.append((y0, x0, text))
+            entries.append(
+                _PdfAnnotationEntry(x0=x0, y0=y0, x1=x1, y1=y1, type_name=type_name, text=text)
+            )
     except MemoryError:
         raise
     except Exception:
@@ -800,15 +854,19 @@ def _extract_pdf_layout(
     ]
     layout: list[tuple[float, float, PdfLayoutItem]] = []
     text_blocks: list[tuple[float, float, str]] = []
+    # Every extracted page text entry keeps its bounds so annotation deduplication
+    # can compare both content and position.
+    page_text_entries: list[tuple[float, float, float, float, str]] = []
     for block in page_blocks:
         x0, y0, x1, y1 = (float(value) for value in block[:4])
+        text = block[4].strip()
+        page_text_entries.append((x0, y0, x1, y1, _normalize_layout_text(text)))
         center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
         if any(
             left <= center_x <= right and top <= center_y <= bottom
             for left, top, right, bottom in table_bounds
         ):
             continue
-        text = block[4].strip()
         text_blocks.append((y0, x0, text))
         layout.append((y0, x0, PdfLayoutItem(kind='text', text=text)))
 
@@ -835,17 +893,17 @@ def _extract_pdf_layout(
             )
 
     # Annotations are part of the page's readable content but not of its text
-    # stream, so they join the layout as independent text items. Text already
-    # extracted from the page wins over an identical annotation payload (a free
-    # text annotation can be rendered both ways).
-    known_text = {re.sub(r'\s+', ' ', text).strip() for _, _, text in text_blocks}
-    for y0, x0, annotation_text in _pdf_annotation_texts(page):
-        normalized = re.sub(r'\s+', ' ', annotation_text).strip()
-        if not normalized or normalized in known_text:
+    # stream, so they join the layout as independent text items. Only a FreeText
+    # annotation is painted into the page content as well, so only it can be a
+    # duplicate of extracted text; sticky notes and equal text at another
+    # position stay as separate annotations.
+    for annotation in _pdf_annotation_texts(page):
+        if _freetext_annotation_is_page_text(annotation, page_text_entries):
             continue
-        known_text.add(normalized)
-        text_blocks.append((y0, x0, annotation_text))
-        layout.append((y0, x0, PdfLayoutItem(kind='text', text=annotation_text)))
+        text_blocks.append((annotation.y0, annotation.x0, annotation.text))
+        layout.append(
+            (annotation.y0, annotation.x0, PdfLayoutItem(kind='text', text=annotation.text))
+        )
 
     if not layout:
         return _text_only_layout(fallback_text)
