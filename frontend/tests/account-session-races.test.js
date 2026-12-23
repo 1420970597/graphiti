@@ -15,6 +15,7 @@ import {
   invalidateRequest,
   isCurrentRequest,
 } from '../src/request-state.js'
+import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, textLimitError } from '../src/input-limits.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -112,6 +113,7 @@ function createPasswordHarness() {
   const changeOwnPassword = new Function(
     'sessionEpoch', 'passwordOperation', 'beginDialogOperation', 'isCurrentDialogOperation',
     'settleDialogOperation', 'setPasswordState', 'accountApi', 'reloadSessions', 'FormData',
+    'textLimitError', 'PASSWORD_MIN_LENGTH', 'PASSWORD_MAX_LENGTH',
     `${body}\nreturn changeOwnPassword`,
   )(
     sessionEpoch,
@@ -123,6 +125,9 @@ function createPasswordHarness() {
     accountApi,
     () => events.push('reload'),
     FakeFormData,
+    textLimitError,
+    PASSWORD_MIN_LENGTH,
+    PASSWORD_MAX_LENGTH,
   )
   const event = { preventDefault() {}, currentTarget: form }
   return {

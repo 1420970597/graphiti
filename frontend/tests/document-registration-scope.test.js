@@ -78,6 +78,10 @@ test('document registration scope fields are required and have no silent default
   assert.ok(graphScopeInput, 'group_id input should render')
   assert.match(corpusInput, /\brequired=""/)
   assert.match(graphScopeInput, /\brequired=""/)
+  // Native maxlength counts UTF-16 units, so it is twice the 200-code-point
+  // server bound and never blocks a valid astral-character scope.
+  assert.match(corpusInput, /\bmaxLength="400"/)
+  assert.match(graphScopeInput, /\bmaxLength="400"/)
   assert.doesNotMatch(corpusInput, /\bvalue="/)
   assert.doesNotMatch(graphScopeInput, /\bvalue="/)
   assert.doesNotMatch(markup, /public-books/)
@@ -132,6 +136,20 @@ test('blank and whitespace-only document scopes fail validation after normalizat
     corpus_id: DOCUMENT_CORPUS_ID_REQUIRED_ERROR,
     group_id: DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR,
   })
+})
+
+test('document scopes accept 200 astral code points and reject 201', () => {
+  const emoji = '😀'
+  assert.deepEqual(
+    validateDocumentUploadScopes({ corpus_id: emoji.repeat(200), group_id: emoji.repeat(200) }),
+    {},
+  )
+  const errors = validateDocumentUploadScopes({
+    corpus_id: emoji.repeat(201),
+    group_id: emoji.repeat(201),
+  })
+  assert.match(errors.corpus_id, /语料库 ID 最多 200 个字符，当前 201 个字符/)
+  assert.match(errors.group_id, /图谱范围 ID 最多 200 个字符，当前 201 个字符/)
 })
 
 test('independently specified scopes and existing upload metadata are preserved and normalized', async () => {
@@ -226,7 +244,7 @@ test('document upload validates required scopes before any upload request and pr
   assert.match(uploadBody.slice(validationIndex, requestIndex), /setDocumentGraphScopeIdError\(scopeErrors\.group_id \?\? ''\)/)
   assert.match(uploadBody, /setDocumentCorpus\(metadata\.corpus_id\)/)
   assert.match(uploadBody, /setDocumentCorpusInput\(metadata\.corpus_id\)/)
-  assert.match(mainSource, /name="graph_scope" required maxLength=\{200\} defaultValue="public-books"/)
+  assert.match(mainSource, /name="graph_scope" required maxLength=\{nativeMaxLength\(GRAPH_SCOPE_MAX_LENGTH\)\} defaultValue="public-books"/)
   assert.doesNotMatch(mainSource, /defaultValue=\{documentCorpus \|\| 'public-books'\}/)
 })
 

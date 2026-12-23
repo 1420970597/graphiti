@@ -119,6 +119,12 @@ test('defaults to a readable summary and a collapsed accessible advanced editor'
   assert.match(details.body, /端点关系映射 JSON 数组/)
   assert.match(details.body, /抽取指令/)
   assert.match(details.body, /配置结构版本/)
+  assert.match(details.body, /最多 64 个；名称最多 64 字符/)
+  assert.match(details.body, /最多 256 条/)
+  // Native maxlength counts UTF-16 units, so it is twice the 8000-code-point
+  // server bound; the visible hint keeps the real limit.
+  assert.match(details.body, /maxlength="16000"/i)
+  assert.match(details.body, /最多 8000 字符，当前 \d+ 字符/)
   const textareas = details.body.match(/<textarea\b[^>]*>/g) ?? []
   assert.equal(textareas.length, 4)
   for (const textarea of textareas) assert.doesNotMatch(textarea, /\breadonly=""/i)

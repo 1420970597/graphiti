@@ -1,5 +1,6 @@
 import { isVerifiedSessionIdentity } from './api-data.js'
 import { parseContentDispositionFileName } from './content-disposition.js'
+import { assertRequestPathLength } from './input-limits.js'
 import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
@@ -236,6 +237,10 @@ async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
 
 async function request(path, options = {}) {
   const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
+  // Reject an over-long target before it can become an nginx 414. Search
+  // terms are percent-encoded, so multibyte text grows up to nine bytes per
+  // character even when the field itself is within its character cap.
+  assertRequestPathLength(`${API_ROOT}${path}`)
   const session = captureSessionRequest()
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,
@@ -261,6 +266,7 @@ async function request(path, options = {}) {
 
 async function requestBlob(path, options = {}) {
   const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
+  assertRequestPathLength(`${API_ROOT}${path}`)
   const session = captureSessionRequest()
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,

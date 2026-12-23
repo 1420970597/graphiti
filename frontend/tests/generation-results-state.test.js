@@ -443,6 +443,32 @@ test('generation payload omits think template fields when think is disabled and 
   )
 })
 
+test('generation payload rejects coverage goals beyond the server count, length and byte caps', () => {
+  const base = {
+    questionCount: 50,
+    answerTemplate: '生成答案。',
+    answerTemplateVersion: 'answer.v1',
+    includeThink: false,
+  }
+  assert.equal(
+    buildGenerationTaskRequest({ ...base, coverageGoals: Array(30).fill('x'.repeat(2_000)) })
+      .coverage_goals.length,
+    30,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, coverageGoals: Array(31).fill('goal') }),
+    /覆盖目标最多 30 项/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, coverageGoals: ['x'.repeat(2_001)] }),
+    /超过 2000 字符/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, coverageGoals: Array(30).fill('中'.repeat(2_000)) }),
+    /超过 65536 字节/,
+  )
+})
+
 test('coverage iteration request is opt-in and validates every configured bound', () => {
   const policy = buildCoverageIterationRequest({
     maxRoundsPerGoal: '2',
