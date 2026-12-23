@@ -1433,6 +1433,63 @@ def test_every_evidence_reference_requires_provenance() -> None:
         SftAlpacaExporter.to_records([sample])
 
 
+def test_export_rejects_blank_evidence_source_before_serialization() -> None:
+    sample = _sample(
+        evidence=[
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='   ',
+                document_id='book',
+                page_start=1,
+                page_end=1,
+            )
+        ]
+    )
+
+    with pytest.raises(DatasetValidationError, match='evidence reference requires source_id'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_export_rejects_blank_provenance_fields_before_serialization() -> None:
+    provenance = _sample().provenance.model_copy(update={'model_id': '   '})
+    with pytest.raises(DatasetValidationError, match='provenance model_id must not be blank'):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+    stage = (
+        _sample()
+        .provenance.generation_stages['question']
+        .model_copy(update={'prompt_version': '   '})
+    )
+    provenance = _sample().provenance.model_copy(
+        update={
+            'generation_stages': {
+                **_sample().provenance.generation_stages,
+                'question': stage,
+            }
+        }
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match='provenance generation stage question requires model_id and prompt_version',
+    ):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+
+@pytest.mark.parametrize(
+    ('reader', 'format_name'),
+    [
+        (read_alpaca_jsonl, 'Alpaca'),
+        (read_sharegpt_jsonl, 'ShareGPT'),
+        (read_dpo_jsonl, 'DPO'),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_empty_export_artifacts(reader, format_name) -> None:
+    for content in (b'', b'\n  \n'):
+        with pytest.raises(DatasetValidationError, match=f'{format_name} export must contain'):
+            reader(content)
+
+
 def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
     sample = _sample(
         rubric=Rubric(
