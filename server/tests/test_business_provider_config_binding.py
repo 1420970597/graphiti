@@ -186,9 +186,12 @@ def _legacy_generation_payload(
     principal: BusinessPrincipal | None = None,
 ) -> dict[str, Any]:
     effective_principal = principal or _principal()
+    request_payload = request.model_dump(mode='json')
+    if request_payload.get('coverage_iteration') is None:
+        request_payload.pop('coverage_iteration', None)
     return {
         'task_id': str(task.task_id),
-        'request': request.model_dump(mode='json'),
+        'request': request_payload,
         'graph_scope': task.graph_scope,
         'corpus_ids': sorted(effective_principal.corpus_ids or [])
         if not effective_principal.can_access_all_scopes
