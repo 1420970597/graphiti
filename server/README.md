@@ -45,8 +45,8 @@ service from (see `server/.env.example`):
 
 ## Running Locally (from source)
 
-Run these commands from the `server/` directory. The working directory matters: `Settings` loads `.env` from it,
-and the `graph_service.main:app` module path resolves from it.
+Start in the repository root and enter `server/` in step 1. Keep that working directory for the remaining
+steps so `Settings` reads the intended `.env` file and Uvicorn can locate `graph_service.main:app`.
 
 Requirements:
 
@@ -58,7 +58,7 @@ Requirements:
 
    ```bash
    cd server
-   uv sync --extra dev   # `uv sync` is enough if you only want to run the service
+   uv sync --extra dev   # Includes the FalkorDB driver. Neo4j-only users can run uv sync.
    ```
 
 2. Create the environment file and edit it:
