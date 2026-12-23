@@ -1437,7 +1437,8 @@ def test_markdown_chunk_locators_recover_normalized_text_and_heading_context() -
     blocks_by_sequence = {block.sequence: block for block in blocks}
     recovered_by_type: dict[str, list[str]] = {}
     for chunk in chunks:
-        assert chunk.text.startswith('Fleet Doctrine\n')
+        first_line = chunk.text.split('\n', 1)[0]
+        assert first_line in {'Fleet Doctrine', 'Fleet Doctrine / Operations'}
         for locator in chunk.source_locators:
             assert locator.block_start is not None
             block = blocks_by_sequence[locator.block_start]

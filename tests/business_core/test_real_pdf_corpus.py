@@ -93,7 +93,7 @@ def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
     for chunk in chunks:
         if not chunk.overlap_characters:
             continue
-        section_prefix = ' / '.join(chunk.section_path[:1])
+        section_prefix = ' / '.join(chunk.section_path)
         prefix_length = len(section_prefix) + 1 if section_prefix else 0
         separator_length = 1
         core_length = len(chunk.text) - prefix_length - chunk.overlap_characters - separator_length

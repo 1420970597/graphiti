@@ -14,6 +14,7 @@ from business_core.documents import (
     _grapheme_boundaries,
     _GraphemeBoundaryCursor,
     _recursive_split_spans,
+    _section_prefix,
     _split_source_block,
     _StreamingBoundaryIndex,
     _word_boundary_positions,
@@ -850,7 +851,7 @@ def test_chunk_source_blocks_keeps_nonheading_paragraph_matching_nested_heading(
     )
 
     assert len(chunks) == 1
-    assert chunks[0].text == 'Top\nSub\nReal body.'
+    assert chunks[0].text == 'Top / Sub\nSub\nReal body.'
     for locator in chunks[0].source_locators:
         assert locator.block_start is not None
         block = blocks[locator.block_start]
@@ -907,7 +908,7 @@ def test_chunk_source_blocks_overlap_carries_nonheading_paragraph_matching_headi
 
     assert len(chunks) > 1
     carried = chunks[1]
-    assert carried.text.startswith('Top\nSub\n')
+    assert carried.text.startswith('Top / Sub\nSub\n')
     assert carried.overlap_characters == len('Sub')
     assert any(locator.block_start == 0 for locator in carried.source_locators)
     for chunk in chunks:
@@ -1025,7 +1026,7 @@ def test_chunk_source_blocks_rebalances_from_previous_nonheading_matching_sectio
 
     assert len(chunks) == 2
     bodies = [chunk.text.split('\n', 1)[1] for chunk in chunks]
-    assert bodies == ['a' * 156, f'{"a" * 94}\nAlpha']
+    assert bodies == ['a' * 125, f'{"a" * 125}\nAlpha']
     assert all(len(body) >= 100 for body in bodies)
     for chunk in chunks:
         for locator in chunk.source_locators:
@@ -1038,7 +1039,7 @@ def test_chunk_source_blocks_rebalances_from_previous_nonheading_matching_sectio
 
 def test_chunk_source_blocks_transfers_from_next_nonheading_matching_section_name() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
-    section_name = 'Alpha' * 36
+    section_name = 'Alpha' * 24
     section_path = ('Top', section_name)
     blocks = [
         DocumentSourceBlock(
@@ -1184,8 +1185,9 @@ def test_chunk_source_blocks_keeps_heading_context_distinct_from_body_fragments(
 
     assert len(chunks) > 1
     blocks_by_sequence = {block.sequence: block for block in blocks}
+    first_lines = {chunk.text.split('\n', 1)[0] for chunk in chunks}
+    assert first_lines == {'Fleet doctrine', 'Fleet doctrine / Operations'}
     for chunk in chunks:
-        assert chunk.text.startswith('Fleet doctrine\n')
         heading_locators = [
             locator for locator in chunk.source_locators if locator.kind == 'heading'
         ]
@@ -1439,6 +1441,95 @@ def test_chunk_source_blocks_counts_long_section_prefix_toward_limit() -> None:
     assert len(chunks) > 1
     assert all(len(chunk.text) <= 256 for chunk in chunks)
     assert all(chunk.section_path == section_path for chunk in chunks)
+
+
+def test_section_prefix_uses_the_deepest_suffix_that_fits() -> None:
+    section_path = ('A' * 100, 'B' * 100, 'C' * 100)
+
+    assert _section_prefix(section_path) == ' / '.join(section_path)
+    # The budget is max_characters - 2: one separator and at least one content character.
+    assert _section_prefix(section_path, 256) == f'{"B" * 100} / {"C" * 100}'
+    assert _section_prefix(section_path, 106) == 'C' * 100
+    assert _section_prefix(section_path, 100) == ''
+    assert _section_prefix(('Fleet doctrine',), 256) == 'Fleet doctrine'
+    # A leaf that cannot fit is omitted so content keeps the remaining budget.
+    assert _section_prefix(('L' * 300,), 256) == ''
+
+
+def test_chunk_source_blocks_prefers_full_nested_section_prefix() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('Fleet doctrine', 'Operations', 'Night watch')
+    text = 'Operation details. ' * 60
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text=text,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=len(text),
+                section_path=section_path,
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-structure-v2',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    prefix = 'Fleet doctrine / Operations / Night watch'
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith(f'{prefix}\n') for chunk in chunks)
+    assert all(chunk.section_path == section_path for chunk in chunks)
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+
+
+def test_chunk_source_blocks_keeps_deepest_section_context_within_prefix_budget() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    section_path = ('第一章' * 35, '第二章' * 35, '第三章' * 35, '末节')
+    blocks = [
+        DocumentSourceBlock(
+            block_id='book:md:0',
+            document_id='book',
+            block_type='paragraph',
+            text='舰' * 600,
+            sequence=0,
+            section_path=section_path,
+            locator=SourceLocator(
+                kind='paragraph',
+                block_start=0,
+                block_end=0,
+                char_start=0,
+                char_end=600,
+                section_path=section_path,
+            ),
+        )
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    expected_prefix = ' / '.join(section_path[1:])
+    assert len(expected_prefix) <= 254
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith(f'{expected_prefix}\n') for chunk in chunks)
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
 
 
 def test_chunk_source_blocks_splits_chinese_at_clause_punctuation() -> None:
@@ -2229,7 +2320,7 @@ def test_chunk_diagnostics_reports_measured_below_min_reasons_and_size_dropped_h
         table_row(4, 'a | b', ('C',), row_index=1),
         paragraph(5, 'p' * 120, ('E',)),
         paragraph(6, 'q' * 120, ('E',)),
-        paragraph(7, 'D' * 200, ('D',)),
+        paragraph(7, 'D' * 220, ('D',)),
         DocumentSourceBlock(
             block_id='book:txt:8',
             document_id='book',

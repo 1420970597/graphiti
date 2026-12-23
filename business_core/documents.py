@@ -536,8 +536,24 @@ def _normalize_for_chunking(text: str) -> str:
     return re.sub(r'[ \t\r\n]+', ' ', text.replace('\x00', '')).strip()
 
 
-def _section_prefix(section_path: tuple[str, ...]) -> str:
-    return ' / '.join(section_path)
+def _section_prefix(section_path: tuple[str, ...], max_characters: int | None = None) -> str:
+    """Render the deepest section-path suffix that fits the chunk prefix budget.
+
+    Continuation chunks should keep child subsection context, so ancestors are
+    dropped from the front before the leaf heading is dropped. Without a budget
+    the full path is rendered.
+    """
+
+    if max_characters is None:
+        return ' / '.join(section_path)
+    budget = max_characters - 2  # One separator and at least one content character.
+    if budget < 0:
+        return ''
+    for start in range(len(section_path)):
+        prefix = ' / '.join(section_path[start:])
+        if len(prefix) <= budget:
+            return prefix
+    return ''
 
 
 def _common_section_path(locators: list[SourceLocator]) -> tuple[str, ...]:
@@ -1695,8 +1711,7 @@ def chunk_source_blocks(
         pending_budget = max_characters
 
         def section_prefix(section: tuple[str, ...]) -> str:
-            prefix = _section_prefix(section[:1])
-            return prefix if len(prefix) + 1 < max_characters else ''
+            return _section_prefix(section, max_characters)
 
         def leading_heading_omitted(
             parts: list[tuple[str, SourceLocator]],
@@ -2181,7 +2196,7 @@ def chunk_source_blocks(
             ]
             # Heading locators are retained as section context for both core and
             # overlap fragments, even when a heading block is represented only by
-            # section_path or the top-level prefix.
+            # section_path or the rendered section prefix.
             locators = list(dict.fromkeys(body_locators + heading_locators))
             pages = [
                 (locator.page_start, locator.page_end)

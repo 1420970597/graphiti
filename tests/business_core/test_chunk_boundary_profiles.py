@@ -690,6 +690,33 @@ def test_chunk_pages_batch_document_isolation_with_sentence_first() -> None:
 
 
 @pytest.mark.parametrize(
+    'strategy_version',
+    [CHUNKING_STRATEGY_VERSION, SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION],
+)
+def test_nested_section_prefix_survives_continuation_chunks(
+    strategy_version: ChunkingStrategyVersion,
+) -> None:
+    section_path = ('Fleet doctrine', 'Operations', 'Night watch')
+    text = 'Operation details. ' * 60
+
+    chunks = chunk_source_blocks(
+        [_paragraph_block(text, section_path=section_path)],
+        scope=SCOPE,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=32,
+        chunking_strategy_version=strategy_version,
+    )
+
+    prefix = ' / '.join(section_path)
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith(f'{prefix}\n') for chunk in chunks)
+    assert all(0 < len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert {chunk.chunking_strategy_version for chunk in chunks} == {strategy_version}
+
+
+@pytest.mark.parametrize(
     'version',
     [
         LEGACY_CHUNKING_STRATEGY_VERSION,

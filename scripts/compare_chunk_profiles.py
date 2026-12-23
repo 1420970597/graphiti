@@ -144,7 +144,7 @@ def chunk_difference_summary(
 
 
 def _core_body_length(chunk: DocumentChunk, max_characters: int) -> int:
-    prefix = ' / '.join(chunk.section_path[:1])
+    prefix = ' / '.join(chunk.section_path)
     content = chunk.text
     if prefix and len(prefix) + 1 < max_characters and chunk.text.startswith(f'{prefix}\n'):
         content = chunk.text[len(prefix) + 1 :]
