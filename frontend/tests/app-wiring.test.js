@@ -601,10 +601,7 @@ test('relation evidence renders resolution details only for resolution admins an
   harness.unmount()
 })
 
-test('the authorized Review detail shows recorded stage input evidence and keeps stale details out', async (t) => {
-  const harness = await renderApp(t, { roles: ['reviewer'] })
-  // Settle the workspace startup effects against inert stubs first so the
-  // Review entry is a later navigation, not a race with the initial route.
+async function settleReviewWorkspace(t, harness) {
   const apiSnapshot = new Map()
   for (const api of [
     scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi,
@@ -625,7 +622,11 @@ test('the authorized Review detail shows recorded stage input evidence and keeps
   harness.flushEffects()
   await flushPromises()
   harness.flushEffects()
+}
 
+test('the authorized Review detail shows recorded stage input evidence and keeps stale details out', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await settleReviewWorkspace(t, harness)
   const timers = []
   const originalSetTimeout = window.setTimeout
   window.setTimeout = (callback) => {
@@ -730,6 +731,55 @@ test('the authorized Review detail shows recorded stage input evidence and keeps
   assert.equal(warning.props.description, STAGE_EVIDENCE_UNAVAILABLE)
   assert.match(textOf(currentPage(harness)), /摘录：SCENARIO FIELD EXCERPT/)
   assert.equal(stageSources('question').length, 0)
+  harness.unmount()
+})
+
+test('teacher scoring does not prefill or submit disabled legacy sample think', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const initialSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = initialSetTimeout })
+
+  const sample = reviewSampleDetail()
+  sample.metadata.include_think = false
+  delete sample.metadata.stage_sources.think
+  delete sample.provenance.generation_stages.think
+  samplesApi.page = async () => ({
+    items: [reviewSampleSummary(sample.sample_id, sample.question)],
+    total: 1,
+    next_offset: null,
+  })
+  samplesApi.get = async () => sample
+  let scoringRequest
+  samplesApi.score = async (sampleId, body) => {
+    scoringRequest = { sampleId, ...body }
+    return sample
+  }
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  const candidateFields = (rows) => findAllInPage(harness, (element) => (
+    element.props?.rows === rows && typeof element.props?.onChange === 'function'
+  ))
+  assert.deepEqual(candidateFields(2).map((field) => field.props.value), ['', ''])
+  candidateFields(4)[1].props.onChange({ target: { value: 'Other synthetic answer.' } })
+  const scoreForm = formWithField(currentPage(harness), 'rubric_version')
+  assert.ok(scoreForm)
+  await scoreForm.props.onSubmit({
+    preventDefault() {},
+    currentTarget: { entries: [['rubric_version', 'rubric.v1'], ['dimensions', '{"scope":"Scope"}']] },
+  })
+  assert.equal(scoringRequest?.sampleId, sample.sample_id)
+  assert.deepEqual(scoringRequest.candidates, [
+    { completion_id: 'candidate-a', answer: sample.answer },
+    { completion_id: 'candidate-b', answer: 'Other synthetic answer.' },
+  ])
   harness.unmount()
 })
 

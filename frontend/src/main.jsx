@@ -1736,11 +1736,12 @@ export function AppContent({ sessionEpoch }) {
     samplesApi.get(selectedSampleId).then((result) => {
       if (!active || sampleDetailRequest.current !== requestId) return
       const sample = normalizeSample(result)
+      const sampleThink = sample.metadata?.include_think === false ? '' : sample.think ?? ''
       setSelectedSample(sample)
       setCandidateInputs(sample.completions.length
         ? sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
         : [
-          { completion_id: 'candidate-a', answer: sample.answer ?? '', think: sample.think ?? '' },
+          { completion_id: 'candidate-a', answer: sample.answer ?? '', think: sampleThink },
           { completion_id: 'candidate-b', answer: '', think: '' },
         ])
       setPreferenceSelection(createEmptyPreferenceSelection())

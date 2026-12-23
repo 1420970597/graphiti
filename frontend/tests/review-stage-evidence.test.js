@@ -12,9 +12,9 @@ function reference(kind, sourceId, extra = {}) {
   }
 }
 
-function stageRecord(sourceKeys, extra = {}) {
+function stageRecord(stage, sourceKeys, extra = {}) {
   return {
-    prompt_version: 'stage-prompt.v1',
+    prompt_version: `${stage}.v1`,
     source_keys: sourceKeys,
     source_sha256: 'a'.repeat(64),
     ...extra,
@@ -51,12 +51,12 @@ function recordedSample({ includeThink = true, stageSources } = {}) {
   const sample = baseSample({ includeThink })
   sample.metadata.stage_sources_version = 'stage-sources.v1'
   sample.metadata.stage_sources = stageSources ?? {
-    question: stageRecord(['graph_edge:edge-a', 'episode:episode-b'], {
+    question: stageRecord('question', ['graph_edge:edge-a', 'episode:episode-b'], {
       goal: '关系识别',
       budget: 2,
     }),
-    ...(includeThink ? { think: stageRecord(['graph_edge:edge-a']) } : {}),
-    answer: stageRecord(['graph_edge:edge-a']),
+    ...(includeThink ? { think: stageRecord('think', ['graph_edge:edge-a']) } : {}),
+    answer: stageRecord('answer', ['graph_edge:edge-a']),
   }
   return sample
 }
@@ -64,9 +64,9 @@ function recordedSample({ includeThink = true, stageSources } = {}) {
 test('joins each stage in its recorded order instead of the flat evidence order', () => {
   const sample = recordedSample({
     stageSources: {
-      question: stageRecord(['episode:episode-b', 'graph_edge:edge-a'], { goal: '关系识别', budget: 2 }),
-      think: stageRecord(['graph_edge:edge-a']),
-      answer: stageRecord(['graph_edge:edge-a']),
+      question: stageRecord('question', ['episode:episode-b', 'graph_edge:edge-a'], { goal: '关系识别', budget: 2 }),
+      think: stageRecord('think', ['graph_edge:edge-a']),
+      answer: stageRecord('answer', ['graph_edge:edge-a']),
     },
   })
 
@@ -89,11 +89,12 @@ test('keeps colons inside source ids and the same id distinct across kinds', () 
   const sample = recordedSample({
     stageSources: {
       question: stageRecord(
+        'question',
         ['graph_edge:shared', 'episode:shared', 'graph_edge:edge:42'],
         { goal: '关系识别', budget: 1 },
       ),
-      think: stageRecord(['graph_edge:edge:42']),
-      answer: stageRecord(['graph_edge:edge:42']),
+      think: stageRecord('think', ['graph_edge:edge:42']),
+      answer: stageRecord('answer', ['graph_edge:edge:42']),
     },
   })
   sample.evidence = [
@@ -138,14 +139,14 @@ test('shows the recorded model, prompt, and template versions when present', () 
   const result = resolveReviewStageEvidence(recordedSample())
 
   assert.equal(result.status, 'recorded')
-  assert.equal(result.stages[0].versionLine, '模型 model-q · 提示 stage-prompt.v1')
+  assert.equal(result.stages[0].versionLine, '模型 model-q · 提示 question.v1')
   assert.equal(
     result.stages[1].versionLine,
-    '模型 model-t · 提示 stage-prompt.v1 · 模板 think-template-1',
+    '模型 model-t · 提示 think.v1 · 模板 think-template-1',
   )
   assert.equal(
     result.stages[2].versionLine,
-    '模型 model-a · 提示 stage-prompt.v1 · 模板 answer-template-1',
+    '模型 model-a · 提示 answer.v1 · 模板 answer-template-1',
   )
 })
 
@@ -157,8 +158,8 @@ test('omits model and template versions that the sample did not record', () => {
   const result = resolveReviewStageEvidence(sample)
 
   assert.equal(result.status, 'recorded')
-  assert.equal(result.stages[0].versionLine, '提示 stage-prompt.v1')
-  assert.equal(result.stages[2].versionLine, '提示 stage-prompt.v1')
+  assert.equal(result.stages[0].versionLine, '提示 question.v1')
+  assert.equal(result.stages[2].versionLine, '提示 answer.v1')
 })
 
 const unavailableCases = [
@@ -211,6 +212,21 @@ const unavailableCases = [
     name: 'a stage record with a blank prompt version',
     problem: 'shape',
     mutate(sample) { sample.metadata.stage_sources.answer.prompt_version = '   ' },
+  },
+  {
+    name: 'a stage record with a conflicting generation prompt version',
+    problem: 'version',
+    mutate(sample) { sample.provenance.generation_stages.question.prompt_version = 'question.other' },
+  },
+  {
+    name: 'a stage record with a malformed source digest',
+    problem: 'shape',
+    mutate(sample) { sample.metadata.stage_sources.question.source_sha256 = 'recorded' },
+  },
+  {
+    name: 'think and answer source digests that disagree',
+    problem: 'think-answer',
+    mutate(sample) { sample.metadata.stage_sources.think.source_sha256 = 'b'.repeat(64) },
   },
   {
     name: 'a question stage without its coverage goal',

@@ -137,8 +137,17 @@ export function resolveReviewStageEvidence(sample) {
     if (!isRecord(record) || !hasExactFields(record, STAGE_RECORD_FIELDS[stage])) {
       return unavailable('shape')
     }
-    if (!isNonblankText(record.prompt_version) || !isNonblankText(record.source_sha256)) {
+    if (
+      !isNonblankText(record.prompt_version)
+      || typeof record.source_sha256 !== 'string'
+      || record.source_sha256.length !== 64
+      || /[^0-9a-f]/.test(record.source_sha256)
+    ) {
       return unavailable('shape')
+    }
+    const generationPromptVersion = stageGenerationRecord(sample, stage).prompt_version
+    if (generationPromptVersion !== undefined && generationPromptVersion !== record.prompt_version) {
+      return unavailable('version')
     }
     const sourceKeys = record.source_keys
     if (
@@ -167,7 +176,9 @@ export function resolveReviewStageEvidence(sample) {
 
   const { question, think, answer } = stageKeys
   if (includeThink && (
-    think.length !== answer.length || think.some((key, index) => key !== answer[index])
+    think.length !== answer.length
+    || think.some((key, index) => key !== answer[index])
+    || stageSources.think.source_sha256 !== stageSources.answer.source_sha256
   )) {
     return unavailable('think-answer')
   }
