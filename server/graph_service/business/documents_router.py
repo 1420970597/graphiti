@@ -43,9 +43,11 @@ from business_core.documents import (
 from business_core.parsers import (
     PDF_ENCRYPTED_ERROR,
     PDF_HEADER_PROBE_BYTES,
+    PageRegionError,
     PdfEncryptionError,
     PyMuPdfPageParser,
     has_pdf_header,
+    parse_page_region,
 )
 from fastapi import (
     APIRouter,
@@ -1199,12 +1201,29 @@ async def adopt_document_chunk_profile(
     return DocumentResponse.from_stored(adopted)
 
 
-@router.get('/documents/{document_id}/pages/{page_number}/image')
+@router.get(
+    '/documents/{document_id}/pages/{page_number}/image',
+    description=(
+        'Render one stored PDF page after enforcing the document scope. '
+        'The optional region query parameter crops the render to one rectangle '
+        'given as left,top,right,bottom fractions in [0,1] of the displayed page, '
+        'with the origin at the top-left corner. Omit it for the full page.'
+    ),
+)
 async def get_document_page_image(
     document_id: str,
     page_number: int,
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    region: Annotated[
+        str | None,
+        Query(
+            description=(
+                'Optional crop rectangle: left,top,right,bottom normalized '
+                'fractions of the displayed page.'
+            )
+        ),
+    ] = None,
 ) -> Response:
     """Render one stored PDF page after enforcing the document's scope."""
     document = repository.get(document_id)
@@ -1217,11 +1236,21 @@ async def get_document_page_image(
         raise HTTPException(status_code=404, detail='page images are only available for PDF files')
     if page_number < 1 or page_number > document.page_count:
         raise HTTPException(status_code=404, detail='PDF page not found')
-    pdf_bytes = await _read_verified_pdf(repository, document)
     try:
-        _, page_png, _ = await run_in_threadpool(
-            PyMuPdfPageParser().render_page, pdf_bytes, page_number
-        )
+        page_region = parse_page_region(region) if region is not None else None
+    except PageRegionError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    pdf_bytes = await _read_verified_pdf(repository, document)
+    parser = PyMuPdfPageParser()
+    try:
+        if page_region is None:
+            _, page_png, _ = await run_in_threadpool(parser.render_page, pdf_bytes, page_number)
+        else:
+            page_png = await run_in_threadpool(
+                parser.render_page_region, pdf_bytes, page_number, page_region
+            )
+    except PageRegionError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except (IndexError, ValueError) as error:
         raise HTTPException(status_code=404, detail='PDF page not found') from error
     except Exception as error:

@@ -726,9 +726,13 @@ export const documentsApi = {
     })
   },
   pageImage(documentId, pageNumber, options = {}) {
+    const { region, ...requestOptions } = options
+    const query = Array.isArray(region) && region.length === 4
+      ? `?region=${encodeURIComponent(region.join(','))}`
+      : ''
     return requestBlob(
-      `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/image`,
-      options,
+      `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/image${query}`,
+      requestOptions,
     )
   },
   async upload(file, metadata, options = {}) {
