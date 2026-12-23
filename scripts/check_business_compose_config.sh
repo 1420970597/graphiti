@@ -125,6 +125,8 @@ count_config "$work/shell.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "0"'
 
 # The tracked example is intentionally incomplete: secrets and first-run admin
 # inputs stay empty, so an unedited copy must fail closed with a fixed message.
+grep -q '^LLM_API_KEY=$' .env.business.example
+grep -q '^LLM_MODEL_ID=$' .env.business.example
 grep -q '^BUSINESS_WORKER_CONCURRENCY=4$' .env.business.example
 grep -q '^BUSINESS_MODEL_CALL_CONCURRENCY=4$' .env.business.example
 grep -q '^BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY=1$' .env.business.example
@@ -144,7 +146,7 @@ if env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   printf 'the unedited .env.business.example must not configure the business stack\n' >&2
   exit 1
 fi
-expected_diagnostic='required variable NEO4J_PASSWORD is missing a value: provide NEO4J_PASSWORD through the deployment secret manager'
+expected_diagnostic='required variable LLM_API_KEY is missing a value: provide LLM_API_KEY through the deployment secret manager'
 if ! grep -F -q -- "$expected_diagnostic" "$work/example.stderr"; then
   cat "$work/example.stderr" >&2
   printf 'unexpected diagnostic for the unedited .env.business.example\n' >&2

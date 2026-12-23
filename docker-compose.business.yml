@@ -1,5 +1,9 @@
 # Bounded Docker log retention for every long-running business service; the
 # default json-file driver is otherwise unbounded. Keep values as strings.
+# Required credentials use Compose's :? interpolation. The business app also
+# rejects published template placeholders (replace-with-...): a placeholder
+# database password aborts startup and placeholder provider credentials keep
+# /readyz unavailable, so the stack cannot look healthy with unusable auth.
 x-bounded-logging: &bounded-logging
   driver: json-file
   options:
