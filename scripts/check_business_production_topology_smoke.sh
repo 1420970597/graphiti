@@ -704,7 +704,7 @@ require_absent ruff
 require_absent pyright
 test "$(id -u)" = 10001
 SH
-} | docker_cmd docker run --rm -i --network none --entrypoint sh "$backend_image" -s; then
+} | docker_cmd docker run --rm -i --network none --entrypoint sh "$backend_image" -e -s; then
   fail 'backend image content checks failed'
 fi
 
@@ -718,7 +718,7 @@ test ! -e /app
 scan_artifacts 3 /
 test "$(id -u)" = 101
 SH
-} | docker_cmd docker run --rm -i --network none --entrypoint sh "$frontend_image" -s; then
+} | docker_cmd docker run --rm -i --network none --entrypoint sh "$frontend_image" -e -s; then
   fail 'frontend image content checks failed'
 fi
 
