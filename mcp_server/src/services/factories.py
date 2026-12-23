@@ -2,6 +2,7 @@
 
 import re
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
@@ -122,15 +123,26 @@ def is_non_openai_provider(base_url: str | None) -> bool:
 
     Returns True if base_url is set and doesn't point to OpenAI's official API.
     This includes Ollama, LM Studio, vLLM, and other OpenAI-compatible providers.
+
+    The parsed hostname is compared exactly (case-insensitively) against the official
+    hosts, so lookalikes such as ``api.openai.com.evil.example`` are not mistaken for
+    OpenAI. Azure OpenAI resources live under ``<resource>.openai.azure.com``. A value
+    without a parseable hostname is treated as non-OpenAI so it gets the generic client.
     """
     if not base_url:
         return False
 
-    # OpenAI's official endpoints
-    openai_domains = ['api.openai.com', 'openai.azure.com']
+    try:
+        hostname = urlparse(base_url).hostname
+    except ValueError:
+        # Malformed URL (e.g. an invalid IPv6 literal): use the generic client.
+        return True
 
-    # Check if base_url contains any official OpenAI domain
-    return not any(domain in base_url for domain in openai_domains)
+    host = (hostname or '').lower()
+    is_official = host in ('api.openai.com', 'openai.azure.com') or host.endswith(
+        '.openai.azure.com'
+    )
+    return not is_official
 
 
 def reasoning_effort_for_model(model: str) -> str | None:
@@ -616,7 +628,6 @@ class DatabaseDriverFactory:
 
                 # Check for environment variable overrides (for CI/CD compatibility)
                 import os
-                from urllib.parse import urlparse
 
                 uri = os.environ.get('FALKORDB_URI', falkor_config.uri)
                 username = os.environ.get('FALKORDB_USERNAME')

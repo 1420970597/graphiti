@@ -57,6 +57,45 @@ class TestIsNonOpenAIProvider:
         """OpenAI-compatible third-party endpoints are detected as non-OpenAI."""
         assert is_non_openai_provider(base_url) is True
 
+    @pytest.mark.parametrize(
+        'base_url',
+        [
+            'https://API.OPENAI.COM/v1',  # issue #86: official host in uppercase
+            'https://Api.OpenAI.com:443/v1',
+            'https://openai.azure.com',
+            'https://MY-RESOURCE.OPENAI.AZURE.COM/openai/v1',
+        ],
+    )
+    def test_official_hosts_match_case_insensitively(self, base_url):
+        assert is_non_openai_provider(base_url) is False
+
+    @pytest.mark.parametrize(
+        'base_url',
+        [
+            'https://api.openai.com.evil.example/v1',  # issue #86: lookalike host
+            'https://api.openai.com@evil.example/v1',  # userinfo lookalike
+            'https://evil.example/api.openai.com/v1',  # path lookalike
+            'https://notapi.openai.com/v1',  # different host
+            'https://my-resource.openai.azure.com.evil.example/v1',
+            'https://evil-openai.azure.com/v1',
+        ],
+    )
+    def test_lookalike_hosts_are_non_openai(self, base_url):
+        assert is_non_openai_provider(base_url) is True
+
+    @pytest.mark.parametrize(
+        'base_url',
+        [
+            'not a url',
+            'api.openai.com',  # no scheme: no parseable hostname
+            'https:///v1',  # empty host
+            'http://[::1',  # invalid IPv6 literal
+        ],
+    )
+    def test_malformed_urls_are_non_openai(self, base_url):
+        """Unparseable URLs fall back to the generic client instead of raising."""
+        assert is_non_openai_provider(base_url) is True
+
 
 class TestLLMClientFactoryRouting:
     """Tests that the factory selects the right client based on base_url."""
@@ -75,6 +114,16 @@ class TestLLMClientFactoryRouting:
         client = LLMClientFactory.create(self._config('https://api.openai.com/v1'))
         assert isinstance(client, OpenAIClient)
         assert not isinstance(client, OpenAIGenericClient)
+
+    def test_uppercase_official_host_uses_openai_client(self):
+        """Issue #86: the official host is matched case-insensitively."""
+        client = LLMClientFactory.create(self._config('https://API.OPENAI.COM/v1'))
+        assert isinstance(client, OpenAIClient)
+
+    def test_lookalike_host_uses_generic_client(self):
+        """Issue #86: a host that merely contains api.openai.com is not official."""
+        client = LLMClientFactory.create(self._config('https://api.openai.com.evil.example/v1'))
+        assert isinstance(client, OpenAIGenericClient)
 
     def test_llm_config_defaults_to_gpt_6_luna(self):
         assert LLMConfig().model == 'gpt-6-luna'
