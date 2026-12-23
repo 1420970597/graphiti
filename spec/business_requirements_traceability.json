@@ -186,9 +186,12 @@
       "implementation": [
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/question_review.py",
         "server/graph_service/business/retrieval.py",
         "server/graph_service/business/worker.py",
         "frontend/src/main.jsx",
+        "frontend/src/api.js",
+        "frontend/src/styles.css",
         "frontend/src/generation-results-state.js",
         "frontend/src/recent-job-display.js",
         "server/graph_service/business/graph_corrections.py"
@@ -201,10 +204,13 @@
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_generation_evidence_race.py",
         "server/tests/test_business_query_vectors.py",
+        "server/tests/test_business_question_review.py",
         "frontend/tests/generation-results-state.test.js",
+        "frontend/tests/generation-task-sample-counts.test.js",
+        "frontend/tests/list-pagination-api.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、按缺口迭代与问题编辑锁定。"
+      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败、有界覆盖缺口迭代，以及只读任务范围候选题准备证据接口与任务详情按需只读面板（授权/分页/隐藏计数隔离/修订/阶段来源与证据校验，旧版和畸形数据固定脱敏失败，HTTP-free 辅助独立）；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、独立问题审核页面与筛选/编辑/锁定/接受/拒绝审核状态流转、完整按证据回看交互、覆盖缺口继续生成入口及真实登录态/浏览器验收。"
     },
     {
       "id": "FR-07",

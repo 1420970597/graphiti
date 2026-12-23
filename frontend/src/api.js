@@ -456,6 +456,12 @@ export const generationApi = {
   getTask(taskId) {
     return request(`/tasks/${encodeURIComponent(taskId)}`)
   },
+  questionCandidates(taskId, { limit = 25, offset = 0, revision = '' } = {}) {
+    const parameters = new URLSearchParams({ limit: String(limit) })
+    if (offset) parameters.set('offset', String(offset))
+    if (revision) parameters.set('revision', revision)
+    return request(`/tasks/${encodeURIComponent(taskId)}/question-candidates?${parameters}`)
+  },
   generate(taskId, values, idempotencyKey) {
     return request(`/tasks/${encodeURIComponent(taskId)}/generate`, {
       method: 'POST',
