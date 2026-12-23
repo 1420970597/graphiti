@@ -181,8 +181,16 @@ services:
     read_only: true
     volumes:
       # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
-      # deployment-owned snippet to trust an outer TLS proxy.
-      - ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}:/etc/nginx/snippets/trusted-proxies.conf:ro
+      # deployment-owned snippet to trust an outer TLS proxy. The source must
+      # already be a readable regular file: create_host_path=false makes `up`
+      # report the missing path instead of letting Docker create a same-named
+      # directory that nginx cannot include.
+      - type: bind
+        source: ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}
+        target: /etc/nginx/snippets/trusted-proxies.conf
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:

@@ -94,6 +94,40 @@ env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
     -f docker-compose.business.yml config --format json > "$work/trusted-proxy.json"
 count_config "$work/trusted-proxy.json" 1 '"target": "/etc/nginx/snippets/trusted-proxies.conf"'
 count_config "$work/trusted-proxy.json" 1 "\"source\": \"$work/deployment-trusted-proxies.conf\""
+# A bad BUSINESS_TRUSTED_PROXIES_FILE must fail before web starts instead of
+# letting Docker create a same-named directory that nginx cannot include.
+count_config "$work/business.json" 1 '"create_host_path": false'
+count_config "$work/trusted-proxy.json" 1 '"create_host_path": false'
+
+# The preflight accepts unset or a readable regular file and rejects a
+# relative path, a missing path, and a directory with an actionable message.
+trusted_proxies_check="$repo_root/scripts/check_business_trusted_proxies.sh"
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" bash "$trusted_proxies_check" \
+  > "$work/trusted-proxies-unset.stdout"
+grep -F -q 'unset or empty' "$work/trusted-proxies-unset.stdout"
+printf '# synthetic trusted proxy snippet\n' > "$work/trusted-proxies-file.conf"
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  BUSINESS_TRUSTED_PROXIES_FILE="$work/trusted-proxies-file.conf" \
+  bash "$trusted_proxies_check" > "$work/trusted-proxies-file.stdout"
+grep -F -q "$work/trusted-proxies-file.conf" "$work/trusted-proxies-file.stdout"
+mkdir -p "$work/trusted-proxies-dir"
+expect_trusted_proxies_reject() {
+  local value="$1" expected="$2"
+  if env -i PATH="$PATH" HOME="${HOME:-/tmp}" BUSINESS_TRUSTED_PROXIES_FILE="$value" \
+    bash "$trusted_proxies_check" > "$work/trusted-proxies.stdout" \
+    2> "$work/trusted-proxies.stderr"; then
+    printf 'expected BUSINESS_TRUSTED_PROXIES_FILE=%s to be rejected\n' "$value" >&2
+    exit 1
+  fi
+  if ! grep -F -q -- "$expected" "$work/trusted-proxies.stderr"; then
+    cat "$work/trusted-proxies.stderr" >&2
+    printf 'expected %s in the rejection of %s\n' "$expected" "$value" >&2
+    exit 1
+  fi
+}
+expect_trusted_proxies_reject 'relative/trusted-proxies.conf' 'absolute host path'
+expect_trusted_proxies_reject "$work/missing-trusted-proxies.conf" 'does not exist'
+expect_trusted_proxies_reject "$work/trusted-proxies-dir" 'regular file'
 
 # Every long-running business service keeps bounded Docker logs and an explicit
 # pids cap with headroom. Compose normalizes service pids_limit into the deploy
