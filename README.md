@@ -402,8 +402,11 @@ persistent defaults:
   (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
   the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
   `EMBEDDING_BASE_URL`.
-- `BUSINESS_WEB_PORT` (default 8080) changes only the host port mapped to the web container's 8080 listener, and
-  `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and fallback.
+- `BUSINESS_WEB_BIND` (default `0.0.0.0` when unset) and `BUSINESS_WEB_PORT` (default 8080) select the host interface
+  and port mapped to the web container's 8080 listener. `.env.business.example` sets `127.0.0.1` for loopback-only
+  access; pair that with a same-host TLS reverse proxy, and use `0.0.0.0` or a specific interface only for authorized
+  networks behind a host firewall. `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and
+  fallback.
 - `BUSINESS_TRUSTED_PROXIES_FILE` optionally points the web container's read-only
   `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. It must be an absolute path to an
   existing readable regular file; Compose resolves relative paths against the Compose project directory and refuses
@@ -444,7 +447,10 @@ one service can leave API and worker on different revisions. The `up --build -d`
 image and recreates both services. Changing only runtime settings such as `BUSINESS_CODE_VERSION` does not require
 a rebuild, but recreate both services together so they load the same value.
 
-The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
+The web port is published on `0.0.0.0:8080` by default when `BUSINESS_WEB_BIND` is unset (`BUSINESS_WEB_PORT`
+changes the host port; `.env.business.example` sets `BUSINESS_WEB_BIND=127.0.0.1` for local-only access). For
+loopback-only deployments, run a TLS-terminating reverse proxy on the same host and forward to `127.0.0.1:8080`;
+do not expose the plaintext HTTP port to other hosts. The web, API, and worker services run
 non-root with read-only root filesystems and declared writable storage/tmpfs; the shared backend image gives API and
 worker the same fixed `10001:10001` identity, and production Compose bounds each service's pids and Docker log
 retention. Neo4j is not included in the read-only root scope. Neo4j data and operational logs use separate named
