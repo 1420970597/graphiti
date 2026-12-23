@@ -158,13 +158,14 @@ function installSyntheticFormData(t) {
   t.after(() => { globalThis.FormData = RealFormData })
 }
 
-async function renderApp(t, { roles = ['system_admin'] } = {}) {
+async function renderApp(t, { roles = ['system_admin'], identity = {} } = {}) {
   installSyntheticFormData(t)
   authApi.login = async (username) => ({
     token: 'synthetic-token',
     user_id: 'user-1',
     username,
     roles,
+    ...identity,
   })
   documentsApi.formats = async () => ({
     max_file_bytes: 1024 * 1024,
@@ -786,5 +787,238 @@ test('DocumentDetailView applies only the current chunk preview and sends the ad
   assert.equal(applied.payload.source_blocks_sha256, 'e'.repeat(64))
   assert.equal(applied.payload.preview_sha256, 'f'.repeat(64))
   assert.equal(refreshed.length, 1)
+  harness.unmount()
+})
+
+function publishedScenarioFixture(overrides = {}) {
+  return {
+    template_id: 'library-inventory',
+    version: 3,
+    name: '馆藏清点',
+    description: '合成馆藏清点基线',
+    initial_situation: { branch: 'reading-room' },
+    forces: [],
+    objectives: ['核对在架图书'],
+    constraints: [],
+    parameters: { staff: 2, shift: 'morning' },
+    source_reference: '',
+    status: 'published',
+    updated_at: '2026-01-02T03:04:05Z',
+    ...overrides,
+  }
+}
+
+function syntheticInstance(overrides = {}) {
+  return {
+    scenario_id: 'scenario-synthetic-1',
+    template_id: 'library-inventory',
+    template_version: 3,
+    snapshot_version: 1,
+    graph_scope: 'library-scope',
+    input_parameters: { staff: 3 },
+    overrides: { description: '实例化说明' },
+    diff: [{
+      path: '/description',
+      before: '合成馆藏清点基线',
+      after: '实例化说明',
+      before_present: true,
+      after_present: true,
+    }],
+    snapshot: {
+      scenario_id: 'scenario-synthetic-1',
+      template_id: 'library-inventory',
+      template_version: 3,
+      snapshot_version: 1,
+      graph_scope: 'library-scope',
+      data: {},
+      has_instantiation: true,
+      created_at: '2026-01-02T03:04:05Z',
+    },
+    created_at: '2026-01-02T03:04:05Z',
+    ...overrides,
+  }
+}
+
+async function openScenarioLibrary(harness, items = [publishedScenarioFixture()]) {
+  navigate(harness, '场景库')
+  scenariosApi.list = async () => ({ items, total: items.length })
+  const refresh = findInPage(harness, (element) => element.props?.children === '刷新')
+  assert.ok(refresh, 'scenario library refresh action should render')
+  refresh.props.onClick()
+  await flushPromises()
+}
+
+function scenarioRowActions(harness, templateId, version) {
+  return findAllInPage(harness, (element) => (
+    typeof element.props?.onInstantiate === 'function'
+    && element.props?.scenario?.template_id === templateId
+    && element.props?.scenario?.version === version
+  ))[0] ?? null
+}
+
+function openInstantiation(harness, templateId = 'library-inventory', version = 3) {
+  const actions = scenarioRowActions(harness, templateId, version)
+  assert.ok(actions, 'scenario row actions should render')
+  actions.props.onInstantiate(actions.props.scenario)
+  return actions
+}
+
+function instantiateModal(harness) {
+  return findInPage(harness, (element) => (
+    typeof element.props?.title === 'string'
+    && element.props.title.startsWith('实例化「')
+    && element.props?.onClose
+  ))
+}
+
+function inModal(harness, predicate) {
+  const dialog = instantiateModal(harness)
+  assert.ok(dialog, 'instantiation dialog should be open')
+  return findElement(dialog.props.children, predicate)
+}
+
+function instantiationForm(harness) {
+  return inModal(harness, (element) => (
+    element.type === 'form' && typeof element.props?.onSubmit === 'function'
+  ))
+}
+
+function instantiationScopeInput(harness) {
+  return inModal(harness, (element) => element.props?.name === 'graph_scope')
+}
+
+function instantiationFields(harness) {
+  return inModal(harness, (element) => (
+    typeof element.props?.onFieldChange === 'function'
+    && element.props?.template?.template_id === 'library-inventory'
+  ))
+}
+
+test('scenario library instantiation is role-exact, validates typed fields, and shows the server result', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await openScenarioLibrary(harness, [
+    publishedScenarioFixture(),
+    publishedScenarioFixture({ version: 4, status: 'draft', description: '合成草稿' }),
+  ])
+
+  const draftActions = scenarioRowActions(harness, 'library-inventory', 4)
+  assert.equal(draftActions.props.canInstantiateScenarios, true)
+  draftActions.props.onInstantiate(draftActions.props.scenario)
+  assert.equal(instantiateModal(harness), null, 'a draft version cannot open the instantiation dialog')
+
+  openInstantiation(harness)
+  const dialog = instantiateModal(harness)
+  assert.ok(dialog)
+  assert.match(dialog.props.title, /馆藏清点/)
+  assert.match(dialog.props.description, /不可变版本/)
+
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+  instantiationFields(harness).props.onFieldChange('parametersJson', '[]')
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+
+  const errorCallout = inModal(harness, (element) => element.props?.title === '实例化未完成')
+  assert.ok(errorCallout)
+  assert.match(errorCallout.props.description, /JSON 对象/)
+
+  const calls = []
+  scenariosApi.instantiate = async (templateId, version, request) => {
+    calls.push({ templateId, version, request })
+    return syntheticInstance()
+  }
+  instantiationFields(harness).props.onFieldChange('parametersJson', '{"staff":3}')
+  instantiationFields(harness).props.onFieldChange('overridesJson', '{"description":"实例化说明"}')
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.deepEqual(calls, [{
+    templateId: 'library-inventory',
+    version: 3,
+    request: {
+      template_id: 'library-inventory',
+      template_version: 3,
+      graph_scope: 'library-scope',
+      input_parameters: { staff: 3 },
+      overrides: { description: '实例化说明' },
+    },
+  }])
+  const resultText = textOf(instantiateModal(harness))
+  assert.match(resultText, /服务端已创建场景快照/)
+  assert.match(resultText, /模板 v3 已固定 · 快照 v1/)
+  assert.match(resultText, /scenario-synthetic-1/)
+  assert.match(resultText, /library-scope/)
+  const changeList = inModal(harness, (element) => Array.isArray(element.props?.changes))
+  assert.deepEqual(changeList.props.changes, syntheticInstance().diff)
+
+  scenariosApi.instantiate = async () => syntheticInstance({ diff: [] })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  const emptyChangeList = inModal(harness, (element) => Array.isArray(element.props?.changes))
+  assert.deepEqual(emptyChangeList.props.changes, [])
+  assert.equal(emptyChangeList.props.emptyText, '实例与模板字段一致，无覆盖差异。')
+
+  const close = inModal(harness, (element) => (
+    element.props?.children === '关闭' && typeof element.props?.onClick === 'function'
+  ))
+  close.props.onClick()
+  assert.equal(instantiateModal(harness), null, 'the settled dialog can be closed')
+  harness.unmount()
+})
+
+test('scenario library instantiation rejects an unauthorized graph scope before any request', async (t) => {
+  const harness = await renderApp(t, {
+    roles: ['data_preparer'],
+    identity: { graph_scopes: ['library-scope'] },
+  })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+
+  const calls = []
+  scenariosApi.instantiate = async (...args) => { calls.push(args); return syntheticInstance() }
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'other-scope' } })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+
+  assert.deepEqual(calls, [])
+  const errorCallout = inModal(harness, (element) => element.props?.title === '实例化未完成')
+  assert.ok(errorCallout)
+  assert.match(errorCallout.props.description, /other-scope 不在当前账号授权范围内/)
+  harness.unmount()
+})
+
+test('scenario library instantiation ignores a superseded late response', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_admin'] })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+
+  const pending = deferred()
+  scenariosApi.instantiate = () => pending.promise
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  const close = inModal(harness, (element) => (
+    element.props?.children === '关闭' && typeof element.props?.onClick === 'function'
+  ))
+  assert.equal(close.props.disabled, true, 'the owner dialog stays open while its request is pending')
+  assert.match(textOf(instantiateModal(harness)), /正在创建快照…/)
+
+  openInstantiation(harness)
+  assert.doesNotMatch(textOf(instantiateModal(harness)), /正在创建快照…/)
+
+  pending.resolve(syntheticInstance({ template_version: 9, snapshot_version: 9 }))
+  await flushPromises()
+
+  const reopened = instantiateModal(harness)
+  assert.doesNotMatch(textOf(reopened), /模板 v9 已固定/)
+  assert.doesNotMatch(textOf(reopened), /模板 v3 已固定 · 快照 v1/)
+  harness.unmount()
+})
+
+test('scenario library instantiation entry is hidden from roles the API does not accept', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await openScenarioLibrary(harness)
+  const actions = scenarioRowActions(harness, 'library-inventory', 3)
+  assert.equal(actions.props.canInstantiateScenarios, false)
+  actions.props.onInstantiate(actions.props.scenario)
+  assert.equal(instantiateModal(harness), null, 'the entry guard rejects a role the API does not accept')
   harness.unmount()
 })

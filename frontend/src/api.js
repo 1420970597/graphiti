@@ -431,6 +431,12 @@ export const scenariosApi = {
       { method: 'POST' },
     )
   },
+  instantiate(templateId, version, values) {
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/instantiate`,
+      { method: 'POST', body: JSON.stringify(values) },
+    )
+  },
   getSnapshot(scenarioId, version) {
     return request(
       `/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${encodeURIComponent(version)}`,
