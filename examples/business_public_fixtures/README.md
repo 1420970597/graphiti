@@ -39,8 +39,8 @@ python -m examples.business_public_fixtures
 ```
 
 The default output directory is `output/business_public_fixtures`, which is
-gitignored. Pass `--output-dir` to build elsewhere. The builder refuses to write
-into a directory that already contains files outside the fixture set.
+gitignored. For each rebuild, pass `--output-dir` with a new or empty directory.
+The builder rejects existing contents and a symbolic link as the output directory.
 
 ## Determinism
 

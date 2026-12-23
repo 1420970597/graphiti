@@ -13,9 +13,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import graphiti_core
 import pymupdf
 import pytest
+from graph_service.business.models import ScenarioInstanceCreate, ScenarioTemplateCreate
+
+import graphiti_core
 from business_core.documents import (
     CorpusScope,
     DocumentManifest,
@@ -27,8 +29,6 @@ from business_core.documents import (
 )
 from business_core.parsers import PyMuPdfPageParser
 from examples.business_public_fixtures import builder, content
-
-from graph_service.business.models import ScenarioInstanceCreate, ScenarioTemplateCreate
 
 PARSER_VERSION = 'public-fixtures-acceptance-v1'
 CONTROLLED_OCR_MODEL_ID = 'public-fixture-controlled-ocr-v1'
@@ -119,6 +119,29 @@ def test_public_fixture_build_repeats_byte_for_byte(tmp_path: Path) -> None:
         assert (first_output / artifact['path']).read_bytes() == (
             second_output / artifact['path']
         ).read_bytes()
+
+
+def test_public_fixture_build_preserves_files_in_existing_directory(tmp_path: Path) -> None:
+    existing_manifest = tmp_path / builder.OUTPUT_MANIFEST_NAME
+    existing_manifest.write_text('existing user content', encoding='utf-8')
+
+    with pytest.raises(FileExistsError, match='empty fixture output directory'):
+        builder.build_fixture_set(tmp_path)
+
+    assert existing_manifest.read_text(encoding='utf-8') == 'existing user content'
+    assert list(tmp_path.iterdir()) == [existing_manifest]
+
+
+def test_public_fixture_build_rejects_symlink_output(tmp_path: Path) -> None:
+    destination = tmp_path / 'destination'
+    destination.mkdir()
+    output = tmp_path / 'output'
+    output.symlink_to(destination, target_is_directory=True)
+
+    with pytest.raises(FileExistsError, match='empty fixture output directory'):
+        builder.build_fixture_set(output)
+
+    assert not list(destination.iterdir())
 
 
 def test_public_fixture_manifest_declares_real_digests_and_fixed_metadata(

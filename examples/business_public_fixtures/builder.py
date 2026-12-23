@@ -320,19 +320,13 @@ def _request_entries() -> list[tuple[dict[str, Any], bytes]]:
 
 def _write_outputs(destination: Path, payloads: dict[str, bytes]) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    unexpected = sorted(
-        path.relative_to(destination).as_posix()
-        for path in destination.rglob('*')
-        if path.is_file() and path.relative_to(destination).as_posix() not in payloads
-    )
-    if unexpected:
-        raise FileExistsError(
-            f'{destination} contains files outside the fixture set: {", ".join(unexpected)}'
-        )
+    if destination.is_symlink() or next(destination.iterdir(), None) is not None:
+        raise FileExistsError(f'use a new or empty fixture output directory: {destination}')
+    for directory in ('documents', 'requests'):
+        (destination / directory).mkdir()
     for relative_path in sorted(payloads):
-        target = destination / relative_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payloads[relative_path])
+        with (destination / relative_path).open('xb') as target:
+            target.write(payloads[relative_path])
 
 
 def build_fixture_set(output_dir: str | Path) -> dict[str, Any]:
@@ -470,7 +464,10 @@ def main(argv: list[str] | None = None) -> int:
         help=f'Ignored output directory (default: {DEFAULT_OUTPUT_DIR})',
     )
     args = parser.parse_args(argv)
-    manifest = build_fixture_set(args.output_dir)
+    try:
+        manifest = build_fixture_set(args.output_dir)
+    except FileExistsError as exc:
+        parser.error(str(exc))
     artifacts = manifest['artifacts']
     print(f'Wrote {len(artifacts)} artifacts and {OUTPUT_MANIFEST_NAME} to {args.output_dir}')
     for artifact in artifacts:
