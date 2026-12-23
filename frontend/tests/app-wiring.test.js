@@ -660,6 +660,103 @@ test('export format changes drive format guidance and invalidate a completed pre
   harness.unmount()
 })
 
+test('export page scopes samples by every source corpus and shows the server preflight count', async (t) => {
+  const harness = await renderApp(t)
+  const evidence = (documentId, kind = 'episode') => ({ kind, document_id: documentId })
+  const sample = (sampleId, overrides = {}) => ({
+    sample_id: sampleId, task_id: 'task-1', scenario_id: 'scenario-1',
+    scenario_version: '1', status: 'approved', coverage_units: [],
+    evidence: [evidence('document-a')],
+    ...overrides,
+  })
+  const samples = [
+    sample('sample-plain'),
+    sample('sample-mixed', {
+      evidence: [evidence('document-a'), evidence('document-b', 'graph_edge')],
+    }),
+    sample('sample-pinned', { metadata: { correction_document_ids: ['document-c'] } }),
+    sample('sample-correction-only', {
+      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
+      metadata: { correction_document_ids: ['document-c'] },
+    }),
+    sample('sample-scenario-only', {
+      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
+    }),
+    sample('sample-unknown', { evidence: [evidence('document-missing')] }),
+  ]
+  samplesApi.list = async () => samples
+  documentsApi.list = async () => [
+    { document_id: 'document-a', corpus_id: 'corpus-a', group_id: 'scope-a' },
+    { document_id: 'document-b', corpus_id: 'corpus-b', group_id: 'scope-a' },
+    { document_id: 'document-c', corpus_id: 'corpus-c', group_id: 'scope-a' },
+  ]
+  datasetsApi.listExports = async () => []
+  jobsApi.list = async () => []
+  let previewCalls = 0
+  datasetsApi.preview = async () => {
+    previewCalls += 1
+    return {
+      matching_approved_sample_count: 0,
+      eligible_sample_count: 0,
+      invalid_sample_count: 0,
+      schema_version: 'synthetic-v1',
+      warnings: [],
+      warning_codes: [],
+      sample_issues: [],
+      sample_issues_truncated: false,
+    }
+  }
+
+  harness.flushEffects()
+  await flushPromises()
+  navigate(harness, '数据集导出')
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  const summary = () => textOf(findInPage(harness, (element) => (
+    element.props?.className === 'export-summary'
+  )))
+  const countBadge = () => findInPage(harness, (element) => (
+    typeof element.props?.text === 'string' && element.props.text.includes('条已批准')
+  ))
+  const corpusField = () => findInPage(harness, (element) => (
+    element.props?.label === '语料库' && typeof element.props?.onValuesChange === 'function'
+  ))
+  const chooseCorpora = (values) => corpusField().props.onValuesChange(values)
+
+  assert.match(summary(), /^6条本地已批准样本符合当前筛选（估算/)
+  assert.match(countBadge().props.text, /6 条已批准（估算）/)
+  assert.deepEqual(corpusField().props.options, ['corpus-a', 'corpus-b', 'corpus-c'])
+
+  chooseCorpora(['corpus-a'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-a', 'corpus-b'])
+  assert.match(summary(), /^2条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-a', 'corpus-b', 'corpus-c'])
+  assert.match(summary(), /^4条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-c'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+
+  findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
+  await flushPromises()
+  assert.equal(previewCalls, 1)
+  assert.match(summary(), /^0条样本匹配预检。/)
+  assert.equal(countBadge(), null)
+  assert.equal(
+    findInPage(harness, (element) => element.props?.children === '确认并下载').props.disabled,
+    true,
+  )
+  assert.ok(findInPage(harness, (element) => element.props?.title === '缺少已批准样本'))
+
+  chooseCorpora(['corpus-a'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+  assert.match(countBadge().props.text, /1 条已批准（估算）/)
+  harness.unmount()
+})
+
 test('read-only workspaces hide document registration and export controls', async (t) => {
   const harness = await renderApp(t, { roles: ['read_only'] })
   navigate(harness, '文档与图谱')
