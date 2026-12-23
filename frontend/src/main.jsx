@@ -206,11 +206,15 @@ import {
 } from './workspace-history.js'
 import {
   buildScenarioInstanceRequest,
+  canInstantiateScenario,
   createScenarioInstanceFormState,
+  createScenarioInstantiationTarget,
+  describeScenarioInstantiationResult,
   diffScenarioInstance,
   scenarioTemplateKey,
   syncScenarioInstanceFormState,
   updateScenarioInstanceFormDraft,
+  validateScenarioInstantiationScope,
 } from './scenario-instance-state.js'
 import {
   canIngestDocument,
@@ -1240,6 +1244,15 @@ export function AppContent({ sessionEpoch }) {
   const [scenarioDeactivateTarget, setScenarioDeactivateTarget] = useState(null)
   const scenarioDeactivateReturnFocus = useRef(null)
   const scenarioDeactivateInFlight = useRef(false)
+  // The instantiation dialog is owned by one published template version.
+  // Reopening or closing supersedes the previous request id so a late
+  // response can never settle into a different dialog owner.
+  const [scenarioInstantiateTarget, setScenarioInstantiateTarget] = useState(null)
+  const scenarioInstantiateOperation = useRef(createDialogOperationState())
+  const assignedScenarioScopes = Array.isArray(identity?.graph_scopes) ? identity.graph_scopes : []
+  const scenarioInstantiationScopes = includesAnyRole(identity?.roles, ['data_admin', 'system_admin'])
+    ? null
+    : assignedScenarioScopes
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
   const [scenarioReviewError, setScenarioReviewError] = useState('')
@@ -3208,6 +3221,90 @@ export function AppContent({ sessionEpoch }) {
     }
   }
 
+  function requestInstantiateScenario(scenario) {
+    if (!canInstantiateScenario(identity?.roles ?? [])) return
+    const target = createScenarioInstantiationTarget(scenario)
+    if (!target) return
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
+    setScenarioInstantiateTarget(target)
+  }
+
+  function closeScenarioInstantiation() {
+    if (scenarioInstantiateOperation.current.active) return
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
+    setScenarioInstantiateTarget(null)
+  }
+
+  function updateScenarioInstantiationField(field, value) {
+    setScenarioInstantiateTarget((current) => {
+      if (!current || current.saving) return current
+      if (field === 'graphScope') return { ...current, graphScope: value }
+      return updateScenarioInstanceFormDraft(current, field, value)
+    })
+  }
+
+  async function submitScenarioInstantiation(event) {
+    event.preventDefault()
+    const target = scenarioInstantiateTarget
+    if (!target || target.saving) return
+    if (!canInstantiateScenario(identity?.roles ?? [])) {
+      setScenarioInstantiateTarget((current) => (
+        current ? { ...current, error: '当前账号无场景实例化权限。' } : current
+      ))
+      return
+    }
+    let request
+    try {
+      const scope = validateScenarioInstantiationScope(
+        target.graphScope,
+        scenarioInstantiationScopes,
+      )
+      if (!scope.valid) throw new Error(scope.error)
+      request = buildScenarioInstanceRequest({
+        template: target.template,
+        graphScope: scope.value,
+        draft: target.draft,
+      })
+    } catch (error) {
+      setScenarioInstantiateTarget((current) => (
+        current && current.templateKey === target.templateKey
+          ? { ...current, error: error.message }
+          : current
+      ))
+      return
+    }
+    const operation = beginDialogOperation(scenarioInstantiateOperation.current, sessionEpoch.current)
+    if (!operation) return
+    const ownerKey = target.templateKey
+    setScenarioInstantiateTarget((current) => (
+      current && current.templateKey === ownerKey
+        ? { ...current, saving: true, error: '' }
+        : current
+    ))
+    const settle = () => settleDialogOperation(
+      scenarioInstantiateOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
+    try {
+      const instance = await scenariosApi.instantiate(target.templateId, target.version, request)
+      const result = describeScenarioInstantiationResult(instance)
+      if (!settle()) return
+      setScenarioInstantiateTarget((current) => (
+        current && current.templateKey === ownerKey
+          ? { ...current, saving: false, result }
+          : current
+      ))
+    } catch (error) {
+      if (!settle()) return
+      setScenarioInstantiateTarget((current) => (
+        current && current.templateKey === ownerKey
+          ? { ...current, saving: false, error: `实例化失败：${error.message}` }
+          : current
+      ))
+    }
+  }
+
   async function openDocumentDialog() {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) return
     const epoch = sessionEpoch.current
@@ -4324,6 +4421,7 @@ export function AppContent({ sessionEpoch }) {
     generationTemplateRequest.current += 1
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
     jobSession.reset()
     generationResultRef.current = null
   }
@@ -4346,6 +4444,7 @@ export function AppContent({ sessionEpoch }) {
     setScenarioDeactivateTarget(null)
     scenarioDeactivateReturnFocus.current = null
     scenarioDeactivateInFlight.current = false
+    setScenarioInstantiateTarget(null)
     setScenarioReviewDialog(null)
     setScenarioReviewNote('')
     setScenarioReviewError('')
@@ -4567,6 +4666,7 @@ export function AppContent({ sessionEpoch }) {
     const roles = normalizeRoleList(identity?.roles)
     const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
     const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
+    const canInstantiateScenarios = canInstantiateScenario(roles)
     const scenarioDeactivatePending = Boolean(
       scenarioDeactivateTarget
       && scenarioAction === `${scenarioDeactivateTarget.templateId}:${scenarioDeactivateTarget.version}:deactivate`,
@@ -4602,6 +4702,7 @@ export function AppContent({ sessionEpoch }) {
                     scenario={scenario}
                     canManageScenarios={canManageScenarios}
                     canReviewScenarios={canReviewScenarios}
+                    canInstantiateScenarios={canInstantiateScenarios}
                     scenarioAction={scenarioAction}
                     scenarioReviewSaving={scenarioReviewSaving}
                     scenarioDiffLoading={Boolean(scenarioDiff?.loading)}
@@ -4611,6 +4712,7 @@ export function AppContent({ sessionEpoch }) {
                     onClone={openScenarioForm}
                     onDeactivate={requestDeactivateScenario}
                     onViewDiff={loadScenarioDiff}
+                    onInstantiate={requestInstantiateScenario}
                   />
                 </TableCell>
               </TableRow>
@@ -4682,6 +4784,45 @@ export function AppContent({ sessionEpoch }) {
               <Button variant="primary" buttonType="destructive" type="button" disabled={scenarioDeactivatePending} onClick={() => confirmDeactivateScenario()}>{scenarioDeactivatePending ? '停用中…' : '确认停用'}</Button>
             </div>
           </div>
+        </Modal>}
+        {scenarioInstantiateTarget && <Modal
+          title={`实例化「${scenarioInstantiateTarget.name || '未命名场景'}」v${scenarioInstantiateTarget.version}`}
+          description="基于已发布的不可变版本创建场景快照；实例参数与允许覆盖字段合并后会重新执行结构、引用和跨字段校验。"
+          onClose={closeScenarioInstantiation}
+          closeDisabled={scenarioInstantiateTarget.saving}
+          className="export-manifest-modal"
+        >
+          <form className="form-grid" onSubmit={submitScenarioInstantiation}>
+            <Field label="图谱范围 ID">
+              <Input
+                name="graph_scope"
+                required
+                maxLength={200}
+                value={scenarioInstantiateTarget.graphScope}
+                onChange={(event) => updateScenarioInstantiationField('graphScope', event.target.value)}
+                disabled={scenarioInstantiateTarget.saving}
+                placeholder="必须与已入图文档的 graph scope 一致"
+              />
+            </Field>
+            {scenarioInstantiationScopes !== null && <p className="secondary-text">当前账号授权范围：{scenarioInstantiationScopes.join('、') || '未分配范围'}。超出范围会被服务端拒绝。</p>}
+            <ScenarioInstanceFields
+              template={scenarioInstantiateTarget.template}
+              draft={scenarioInstantiateTarget.draft}
+              onFieldChange={(field, value) => updateScenarioInstantiationField(field, value)}
+              disabled={scenarioInstantiateTarget.saving}
+            />
+            {scenarioInstantiateTarget.error && <Callout variant="danger" title="实例化未完成" description={scenarioInstantiateTarget.error} />}
+            {scenarioInstantiateTarget.result ? <div className="detail-block">
+              <h3>服务端已创建场景快照</h3>
+              <p><strong>{scenarioInstantiateTarget.result.summary}</strong></p>
+              <p className="muted-copy">场景 {scenarioInstantiateTarget.result.scenarioId} · 图谱范围 {scenarioInstantiateTarget.result.graphScope || '未返回'}</p>
+              <ScenarioInstanceChangeList changes={scenarioInstantiateTarget.result.changes} emptyText="实例与模板字段一致，无覆盖差异。" />
+            </div> : <p className="secondary-text">提交前不会写入任何快照；结果以服务端返回的固定模板版本和差异为准。</p>}
+            <div className="modal-actions">
+              <Button variant="secondary" type="button" onClick={closeScenarioInstantiation} disabled={scenarioInstantiateTarget.saving}>关闭</Button>
+              <Button variant="primary" type="submit" disabled={scenarioInstantiateTarget.saving}>{scenarioInstantiateTarget.saving ? '正在创建快照…' : '创建场景快照'}</Button>
+            </div>
+          </form>
         </Modal>}
         {scenarioDiff && <Modal
           title={`版本差异 · ${scenarioDiff.name}`}
