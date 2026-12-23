@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from graphiti_core.errors import NodeNotFoundError
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.config import get_settings
@@ -26,12 +27,35 @@ def client():
 
 
 class _FakeGraphiti:
-    def __init__(self, queries):
+    """Fake Graphiti whose entity lookups are scoped to a group, like the real namespace."""
+
+    def __init__(self, queries, node_groups=None, lookup_errors=None):
         self.queries = queries
+        self.lookups = []
+        self._node_groups = node_groups or {}
+        self._lookup_errors = lookup_errors or {}
+        self.nodes = SimpleNamespace(entity=SimpleNamespace(get_by_uuid=self.get_entity_by_uuid))
+
+    async def get_entity_by_uuid(self, uuid, group_id):
+        self.lookups.append((uuid, group_id))
+        if uuid in self._lookup_errors:
+            raise self._lookup_errors[uuid]
+        if self._node_groups.get(uuid) != group_id:
+            raise NodeNotFoundError(uuid)
+        return SimpleNamespace(uuid=uuid, group_id=group_id)
 
     async def search(self, **kwargs):
         self.queries.append(kwargs)
         return SimpleNamespace(edges=[])
+
+
+def _memory_payload(**overrides):
+    payload = {
+        'group_id': 'group-1',
+        'messages': [{'content': 'hello', 'role_type': 'user', 'role': None}],
+    }
+    payload.update(overrides)
+    return payload
 
 
 def test_openapi_distinguishes_optional_request_fields_from_required_fields():
@@ -95,23 +119,101 @@ async def test_add_messages_accepts_omitted_null_and_explicit_role(client, monke
 
 
 @pytest.mark.asyncio
-async def test_get_memory_accepts_omitted_null_and_explicit_center_node_uuid(client):
+async def test_get_memory_omitted_or_null_center_skips_lookup_and_keeps_default_reranker(client):
     queries = []
-    app.dependency_overrides[get_graphiti] = lambda: _FakeGraphiti(queries)
+    fake = _FakeGraphiti(queries)
+    app.dependency_overrides[get_graphiti] = lambda: fake
 
-    payload = {
-        'group_id': 'dto-optionals',
-        'messages': [{'content': 'hello', 'role_type': 'user', 'role': None}],
-    }
+    payload = _memory_payload()
     async with client as test_client:
         responses = [
             await test_client.post('/get-memory', json=payload),
             await test_client.post('/get-memory', json={**payload, 'center_node_uuid': None}),
-            await test_client.post('/get-memory', json={**payload, 'center_node_uuid': 'node-1'}),
         ]
 
-    assert [response.status_code for response in responses] == [200, 200, 200]
-    assert len(queries) == 3
+    assert [response.status_code for response in responses] == [200, 200]
+    assert fake.lookups == []
+    assert queries == [
+        {'group_ids': ['group-1'], 'query': 'user(): hello\n', 'limit': 10},
+        {'group_ids': ['group-1'], 'query': 'user(): hello\n', 'limit': 10},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_memory_forwards_scoped_center_with_node_distance_reranker(client):
+    queries = []
+    fake = _FakeGraphiti(queries, node_groups={'node-1': 'group-1'})
+    app.dependency_overrides[get_graphiti] = lambda: fake
+
+    async with client as test_client:
+        response = await test_client.post(
+            '/get-memory',
+            json=_memory_payload(center_node_uuid='node-1', max_facts=3),
+        )
+
+    assert response.status_code == 200
+    assert fake.lookups == [('node-1', 'group-1')]
+    assert queries == [
+        {
+            'group_ids': ['group-1'],
+            'query': 'user(): hello\n',
+            'limit': 3,
+            'center_node_uuid': 'node-1',
+            'reranker': 'node_distance',
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_memory_rejects_missing_and_other_group_centers_with_same_404(client):
+    queries = []
+    fake = _FakeGraphiti(queries, node_groups={'node-2': 'other-group'})
+    app.dependency_overrides[get_graphiti] = lambda: fake
+
+    async with client as test_client:
+        responses = [
+            await test_client.post('/get-memory', json=_memory_payload(center_node_uuid='node-1')),
+            await test_client.post('/get-memory', json=_memory_payload(center_node_uuid='node-2')),
+        ]
+
+    assert [response.status_code for response in responses] == [404, 404]
+    assert [response.json() for response in responses] == [
+        {'detail': 'center node not found'},
+        {'detail': 'center node not found'},
+    ]
+    assert fake.lookups == [('node-1', 'group-1'), ('node-2', 'group-1')]
+    assert queries == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('center_node_uuid', ['', '   '])
+async def test_get_memory_rejects_blank_center_without_lookup_or_search(client, center_node_uuid):
+    queries = []
+    fake = _FakeGraphiti(queries)
+    app.dependency_overrides[get_graphiti] = lambda: fake
+
+    async with client as test_client:
+        response = await test_client.post(
+            '/get-memory', json=_memory_payload(center_node_uuid=center_node_uuid)
+        )
+
+    assert response.status_code == 404
+    assert response.json() == {'detail': 'center node not found'}
+    assert fake.lookups == []
+    assert queries == []
+
+
+@pytest.mark.asyncio
+async def test_get_memory_does_not_translate_unexpected_lookup_errors(client):
+    queries = []
+    fake = _FakeGraphiti(queries, lookup_errors={'node-1': RuntimeError('backend unavailable')})
+    app.dependency_overrides[get_graphiti] = lambda: fake
+
+    async with client as test_client:
+        with pytest.raises(RuntimeError, match='backend unavailable'):
+            await test_client.post('/get-memory', json=_memory_payload(center_node_uuid='node-1'))
+
+    assert queries == []
 
 
 @pytest.mark.asyncio
