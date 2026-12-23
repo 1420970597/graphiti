@@ -14,6 +14,7 @@ import { CHUNK_STRATEGY_OPTIONS } from '../chunkProfileState.js'
 import { formatDisplayDateTime } from '../date-format.js'
 import { formatDocumentFileSize } from '../document-formats.js'
 import { getExtractionProfileError, getExtractionProfileSave, resolveExtractionProfileView } from '../graph-extraction-profile.js'
+import { DOCUMENT_SEARCH_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH } from '../input-limits.js'
 import { GRAPH_RETRIEVAL_NOTICE, GRAPH_SEARCH_LIMIT_OPTIONS, activeGraphFilterLabels, graphRelationRetrievalMeta, graphRelationSourceSummary, graphScopeOptionLabel, graphSearchResultTruncated } from '../graph-search-state.js'
 import { CorrectionStatusTag, GraphEndpointCorrection, canCorrectGraphEndpoints, isRelationCorrectionStale, relationCorrectionState } from '../GraphEndpointCorrection.jsx'
 import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from '../GraphEvidenceSource.jsx'
@@ -197,8 +198,8 @@ export default function renderDocumentsPage(app) {
         <TabsContent value="documents">
           <section className="panel page-panel">
             <div className="toolbar">
-              <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
-              <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
+              <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} maxLength={DOCUMENT_SEARCH_MAX_LENGTH} /></div>
+              <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} maxLength={GRAPH_SCOPE_MAX_LENGTH} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
               <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={() => reloadDocuments()} />
             </div>
             {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
@@ -229,8 +230,8 @@ export default function renderDocumentsPage(app) {
         <TabsContent value="entities">
           <section className="panel page-panel">
             <form className="toolbar graph-search-toolbar" onSubmit={searchGraph}>
-              <Field label="图谱范围"><Input value={graphScope} onChange={(event) => changeGraphScope(event.target.value)} list={GRAPH_SCOPE_OPTIONS_ID} placeholder="选择或输入已授权范围" required maxLength={200} /></Field>
-              <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={2000} placeholder="输入检索主题" /></Field>
+              <Field label="图谱范围"><Input value={graphScope} onChange={(event) => changeGraphScope(event.target.value)} list={GRAPH_SCOPE_OPTIONS_ID} placeholder="选择或输入已授权范围" required maxLength={GRAPH_SCOPE_MAX_LENGTH} /></Field>
+              <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={GRAPH_SEARCH_QUERY_MAX_LENGTH} placeholder="输入检索主题" /></Field>
               <Button variant="primary" iconLeft={<Search size={15} />} type="submit" disabled={graphState.loading}>{graphState.loading ? '检索中…' : '检索图谱'}</Button>
               <DropdownField label="每页条数" value={String(graphSearchLimit)} onValueChange={(value) => changeGraphSearchLimit(Number(value))} options={GRAPH_SEARCH_LIMIT_OPTIONS} disabled={graphState.loading} />
               <datalist id={GRAPH_SCOPE_OPTIONS_ID}>

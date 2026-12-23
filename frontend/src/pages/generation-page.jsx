@@ -12,6 +12,7 @@ import { resolveGenerationDiagnostic } from '../generation-diagnostics.js'
 import { describeGenerationAttemptCount, describeGenerationCandidateQuestionCount, describeGenerationCoverageSummary, describeGenerationCoverageTableEmpty, describeGenerationFailureReason, describeGenerationGoalUnitCoverage, describeGenerationInstantiation, describeGenerationIterationPolicy, describeGenerationMetric, describeGenerationStopReason, describeGenerationStoredSampleCount, describeGenerationUncoveredGoals, generationThinkTemplateControlProps } from '../generation-results-state.js'
 import { GenerationFailureDiagnostics } from '../GenerationFailureDiagnostics.jsx'
 import { isActiveJob } from '../job-session-state.js'
+import { COVERAGE_GOALS_MAX_BYTES, COVERAGE_GOALS_TEXTAREA_MAX_LENGTH, COVERAGE_GOAL_MAX_ENTRIES, COVERAGE_GOAL_MAX_LENGTH } from '../input-limits.js'
 import { pageRangeLabel } from '../pagination.js'
 import { syncScenarioInstanceFormState, updateScenarioInstanceFormDraft } from '../scenario-instance-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from '../ScenarioInstanceFields.jsx'
@@ -118,7 +119,7 @@ export default function renderGenerationPage(app) {
               <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
               <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空；导出时默认保留空 instruction，可在导出页覆盖" /></Field>
             </div>
-            <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
+            <Field label="图谱覆盖目标，每行一项" hint={`最多 ${COVERAGE_GOAL_MAX_ENTRIES} 项，每项最多 ${COVERAGE_GOAL_MAX_LENGTH} 字符，合计最多 ${COVERAGE_GOALS_MAX_BYTES} 字节（UTF-8）。`}><TextArea name="coverage_goals" rows={3} required maxLength={COVERAGE_GOALS_TEXTAREA_MAX_LENGTH} defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
             <div className="form-two-col">
               <Field label="思维过程模板版本"><Input name="think_template_version" {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={100} defaultValue="think.v1" /></Field>
               <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
