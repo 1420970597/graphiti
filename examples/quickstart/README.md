@@ -12,14 +12,13 @@ This example demonstrates the basic functionality of Graphiti, including:
 ## Prerequisites
 
 - Python 3.11+
+- [uv](https://docs.astral.sh/uv/) when running from a checkout
 - OpenAI API key (set as `OPENAI_API_KEY` environment variable)  
 - **For Neo4j**:
   - Neo4j Desktop installed and running  
   - A local DBMS created and started in Neo4j Desktop  
 - **For FalkorDB**:
   - FalkorDB server running (see [FalkorDB documentation](https://docs.falkordb.com) for setup)
-- **For Amazon Neptune**:
-  - Amazon server running (see [Amazon Neptune documentation](https://aws.amazon.com/neptune/developer-resources/) for setup)
 
 
 ## Setup Instructions
@@ -31,18 +30,17 @@ This example demonstrates the basic functionality of Graphiti, including:
 
 ```bash
 cd /path/to/graphiti  # the root of this checkout
-uv sync --frozen --extra falkordb --extra neptune
+uv sync --frozen --extra falkordb
 ```
 
-   `--frozen` installs the exact versions from `uv.lock`. Neo4j is a core dependency, so it needs
-   no extra; the `falkordb` and `neptune` extras are only needed for `quickstart_falkordb.py` and
-   `quickstart_neptune.py`.
+   `--frozen` uses the versions from `uv.lock`. Neo4j is a core dependency. The `falkordb`
+   extra is required for `quickstart_falkordb.py`.
 
    To use the latest stable release from PyPI instead, install the package and use the examples
    from the release that matches it:
 
 ```bash
-pip install "graphiti-core[falkordb,neptune]"
+pip install "graphiti-core[falkordb]"
 ```
 
    The examples in this checkout track the current repository version, which may not match the
@@ -63,20 +61,12 @@ export NEO4J_USER=neo4j
 export NEO4J_PASSWORD=password
 
 # Optional FalkorDB connection parameters (defaults shown)
-export FALKORDB_URI=falkor://localhost:6379
-
-# Optional Amazon Neptune connection parameters
-NEPTUNE_HOST=your_neptune_host
-NEPTUNE_PORT=your_port_or_8182
-AOSS_HOST=your_aoss_host
-AOSS_PORT=your_port_or_443
+export FALKORDB_HOST=localhost
+export FALKORDB_PORT=6379
+# Set FALKORDB_USERNAME and FALKORDB_PASSWORD if your server requires them.
 
 # To use a different database, modify the driver constructor in the script
 ```
-
-TIP: For Amazon Neptune host string please use the following formats
-* For Neptune Database: `neptune-db://<cluster endpoint>`
-* For Neptune Analytics: `neptune-graph://<graph identifier>`
 
 3. Run the example from the repository root:
 
@@ -85,9 +75,6 @@ uv run --frozen python examples/quickstart/quickstart_neo4j.py
 
 # For FalkorDB
 uv run --frozen python examples/quickstart/quickstart_falkordb.py
-
-# For Amazon Neptune
-uv run --frozen python examples/quickstart/quickstart_neptune.py
 ```
 
    If you installed the stable package, change into that release's `examples/quickstart`
@@ -97,6 +84,10 @@ uv run --frozen python examples/quickstart/quickstart_neptune.py
 cd examples/quickstart
 python quickstart_neo4j.py
 ```
+
+The Neptune script in some versions, including v1.0.1, clears graph data and deletes OpenSearch
+Serverless indices on startup. Check the script from your exact version before using it. Use a
+disposable graph and a separate disposable collection for examples that perform that cleanup.
 
 ## What This Example Demonstrates
 
