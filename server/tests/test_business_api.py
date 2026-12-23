@@ -64,6 +64,12 @@ async def publish_template_api(client: AsyncClient, template_id: str, version: i
     return published
 
 
+def use_role(role: BusinessRole, *, graph_scopes: set[str] | None = None) -> None:
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject=f'test-{role.value}', roles={role}, graph_scopes=graph_scopes
+    )
+
+
 @pytest_asyncio.fixture
 async def client(repository):
     app.dependency_overrides[get_business_repository] = lambda: repository
@@ -1723,6 +1729,124 @@ async def test_reviewer_can_read_only_pending_templates_and_cannot_instantiate(c
     assert pending_diff.json()['changes'][0]['path'] == '/initial_situation/phase'
     assert snapshot_read.status_code == 403
     assert instantiated.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ('operation', 'role', 'expected_status'),
+    [
+        ('create', BusinessRole.DATA_ADMIN, 201),
+        ('create', BusinessRole.READ_ONLY, 403),
+        ('edit', BusinessRole.DATA_ADMIN, 201),
+        ('edit', BusinessRole.REVIEWER, 403),
+        ('submit', BusinessRole.DATA_ADMIN, 200),
+        ('submit', BusinessRole.DATA_PREPARER, 403),
+        ('review', BusinessRole.REVIEWER, 200),
+        ('review', BusinessRole.SYSTEM_ADMIN, 200),
+        ('review', BusinessRole.DATA_ADMIN, 403),
+        ('publish', BusinessRole.DATA_ADMIN, 200),
+        ('publish', BusinessRole.REVIEWER, 403),
+        ('deactivate', BusinessRole.DATA_ADMIN, 200),
+        ('deactivate', BusinessRole.DATA_PREPARER, 403),
+        ('read', BusinessRole.DATA_ADMIN, 200),
+        ('read', BusinessRole.READ_ONLY, 403),
+    ],
+)
+@pytest.mark.asyncio
+async def test_scenario_template_operation_role_matrix(
+    client, repository, operation, role, expected_status
+):
+    template = repository.create_template(ScenarioTemplateCreate(name='Role matrix'))
+    template_id = template.template_id
+    base = f'/api/v1/scenarios/templates/{template_id}/versions/1'
+    if operation == 'review':
+        repository.submit_template_for_review(template_id, 1, actor='test-admin')
+    elif operation == 'publish':
+        repository.submit_template_for_review(template_id, 1, actor='test-admin')
+        repository.review_template(template_id, 1, approved=True, actor='test-reviewer')
+    elif operation == 'deactivate':
+        publish_template(repository, template)
+    use_role(role, graph_scopes={'books-a'})
+
+    if operation == 'create':
+        response = await client.post(
+            '/api/v1/scenarios/templates', json={'name': 'Role matrix create'}
+        )
+    elif operation == 'edit':
+        response = await client.post(
+            f'/api/v1/scenarios/templates/{template_id}/versions',
+            params={'expected_version': 1},
+            json={'name': 'Role matrix edit'},
+        )
+    elif operation == 'submit':
+        response = await client.post(f'{base}/submit')
+    elif operation == 'review':
+        response = await client.post(f'{base}/review', json={'approved': True})
+    elif operation == 'publish':
+        response = await client.post(f'{base}/publish')
+    elif operation == 'deactivate':
+        response = await client.post(f'{base}/deactivate')
+    elif operation == 'read':
+        response = await client.get(
+            f'/api/v1/scenarios/templates/{template_id}', params={'version': 1}
+        )
+    else:
+        raise AssertionError(f'unhandled operation: {operation}')
+
+    assert response.status_code == expected_status, response.text
+
+
+@pytest.mark.parametrize(
+    ('operation', 'role', 'expected_status'),
+    [
+        ('create', BusinessRole.DATA_PREPARER, 201),
+        ('create', BusinessRole.READ_ONLY, 403),
+        ('create_from_template', BusinessRole.DATA_ADMIN, 201),
+        ('create_from_template', BusinessRole.REVIEWER, 403),
+        ('snapshot_read', BusinessRole.DATA_PREPARER, 200),
+        ('snapshot_read', BusinessRole.READ_ONLY, 403),
+        ('instance_read', BusinessRole.DATA_ADMIN, 200),
+        ('instance_read', BusinessRole.REVIEWER, 403),
+    ],
+)
+@pytest.mark.asyncio
+async def test_scenario_instance_operation_role_matrix(
+    client, repository, operation, role, expected_status
+):
+    template = repository.create_template(ScenarioTemplateCreate(name='Instance role matrix'))
+    publish_template(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=1,
+            graph_scope='books-a',
+        )
+    )
+    use_role(role, graph_scopes={'books-a'})
+    payload = {
+        'template_id': str(template.template_id),
+        'template_version': 1,
+        'graph_scope': 'books-a',
+    }
+
+    if operation == 'create':
+        response = await client.post('/api/v1/scenarios/instances', json=payload)
+    elif operation == 'create_from_template':
+        response = await client.post(
+            f'/api/v1/scenarios/templates/{template.template_id}/versions/1/instantiate',
+            json=payload,
+        )
+    elif operation == 'snapshot_read':
+        response = await client.get(
+            f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1'
+        )
+    elif operation == 'instance_read':
+        response = await client.get(
+            f'/api/v1/scenarios/instances/{snapshot.scenario_id}/snapshots/1/instantiation'
+        )
+    else:
+        raise AssertionError(f'unhandled operation: {operation}')
+
+    assert response.status_code == expected_status, response.text
 
 
 @pytest.mark.asyncio
