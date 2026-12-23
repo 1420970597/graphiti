@@ -97,6 +97,15 @@ class TestTransportEnvelope:
         assert tool_result_payload(result).get('error')
         assert tool_result_error(result)
 
+    async def test_status_error_is_unsuccessful_without_is_error(self, monkeypatch):
+        monkeypatch.setattr(server, 'graphiti_service', None)
+        async with connected_session() as session:
+            result = await session.call_tool('get_status', {})
+
+        assert result.is_error is False
+        assert tool_result_payload(result)['status'] == 'error'
+        assert tool_result_error(result) == 'Graphiti service not initialized'
+
 
 class TestCallToolResultEnvelope:
     """The pure helper that all metrics use must honour both envelopes."""

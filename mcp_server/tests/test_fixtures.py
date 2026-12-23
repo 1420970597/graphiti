@@ -59,13 +59,12 @@ def tool_result_payload(result: Any) -> Any:
 def tool_result_error(result: Any) -> str | None:
     """Return the error message when an MCP tool call was unsuccessful.
 
-    MCP has two legitimate failure envelopes, and tests that count successes must
-    treat both as failures:
+    Tests count both tool execution failures and operation errors:
 
     - ``CallToolResult.is_error`` (wire name ``isError``), set by the server when
       the call itself failed, e.g. argument validation or a tool exception;
-    - a normal result whose payload is Graphiti's in-band ``ErrorResponse``
-      (``{"error": ...}``), which has ``isError`` unset.
+    - a normal result with an ``ErrorResponse`` (``{"error": ...}``) or a
+      ``StatusResponse`` with ``status: error``.
     """
     if result is None:
         return 'tool returned no result'
@@ -73,6 +72,8 @@ def tool_result_error(result: Any) -> str | None:
     payload = tool_result_payload(result)
     if isinstance(payload, dict):
         payload_error = payload.get('error')
+        if payload.get('status') == 'error' and not payload_error:
+            payload_error = payload.get('message') or 'tool returned status=error'
     else:
         payload_error = getattr(payload, 'error', None)
 
