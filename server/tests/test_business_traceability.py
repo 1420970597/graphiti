@@ -78,7 +78,10 @@ def test_traceability_matrix_has_unique_existing_references() -> None:
 
 def test_traceability_matrix_rejects_duplicate_ids(tmp_path: Path) -> None:
     root = _make_repo(tmp_path)
-    matrix = _matrix(_entry(id='FR-01', title='one'), _entry(id='FR-01', title='two'))
+    matrix = _matrix(
+        _entry(id='FR-01', title='one', implementation=['src/app.py']),
+        _entry(id='FR-01', title='two', implementation=['src/helper.py']),
+    )
 
     errors = traceability.validate_matrix(matrix, root)
 
@@ -103,7 +106,16 @@ def test_traceability_matrix_rejects_missing_references(tmp_path: Path) -> None:
 
 def test_done_requirement_cannot_have_unresolved_gaps(tmp_path: Path) -> None:
     root = _make_repo(tmp_path)
-    matrix = _matrix(_entry(id='AC-99', type='acceptance', status='done', gaps='still pending'))
+    matrix = _matrix(
+        _entry(
+            id='AC-99',
+            type='acceptance',
+            status='done',
+            implementation=['src/app.py'],
+            tests=['tests/test_app.py'],
+            gaps='still pending',
+        )
+    )
 
     errors = traceability.validate_matrix(matrix, root)
 
@@ -153,12 +165,18 @@ def test_traceability_rejects_malformed_fields_without_crashing(tmp_path: Path) 
         (_entry(id='   '), 'requirements[0].id must be a non-empty string'),
         (_entry(type=[]), 'requirements[0].type must be a non-empty string'),
         (_entry(title=''), 'requirements[0].title must be a non-empty string'),
-        (_entry(implementation='src/app.py'), 'implementation must contain one or more paths'),
+        (
+            _entry(implementation='src/app.py'),
+            'implementation must be a list of repository paths',
+        ),
         (_entry(implementation=[]), 'implementation must contain one or more paths'),
-        (_entry(implementation=[123]), 'implementation must contain one or more paths'),
-        (_entry(tests='tests/test_app.py'), 'tests must contain one or more paths'),
-        (_entry(tests=[]), 'tests must contain one or more paths'),
-        (_entry(tests=['']), 'tests must contain one or more paths'),
+        (_entry(implementation=[123]), 'implementation must be a list of repository paths'),
+        (_entry(tests='tests/test_app.py'), 'tests must be a list of repository paths'),
+        (
+            _entry(status='done', gaps='', tests=[]),
+            'tests must contain one or more paths',
+        ),
+        (_entry(tests=['']), 'tests must be a list of repository paths'),
         (_entry(gaps=['pending']), 'requirements[0].gaps must be a string'),
     ]
     for entry, expected in cases:
@@ -243,7 +261,7 @@ def test_traceability_accepts_repository_test_path_conventions(tmp_path: Path) -
     root = _make_repo(tmp_path)
     matrix = _matrix(
         _entry(
-            implementation=['README.md', 'src/app.py'],
+            implementation=['src/app.py', 'src/helper.py'],
             tests=[
                 'tests/test_app.py',
                 'tests/business_core/test_nested.py',
@@ -265,6 +283,105 @@ def test_traceability_requires_test_file_beside_runner_manifest(tmp_path: Path) 
     assert traceability.validate_matrix(matrix, root) == [
         'FR-01: tests must include at least one repository test file'
     ]
+
+
+def test_traceability_rejects_documentation_as_implementation(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+    invalid = ['README.md', 'frontend/package.json', 'tests/test_app.py']
+    for index, reference in enumerate(invalid):
+        matrix = _matrix(_entry(id=f'FR-DOC-{index}', implementation=[reference]))
+        errors = traceability.validate_matrix(matrix, root)
+        assert any(
+            'implementation reference must be a repository source file' in error for error in errors
+        ), (reference, errors)
+
+
+def test_traceability_requires_evidence_by_status(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+
+    done_errors = traceability.validate_matrix(
+        _matrix(
+            _entry(
+                id='AC-1', type='acceptance', status='done', gaps='', implementation=[], tests=[]
+            )
+        ),
+        root,
+    )
+    assert 'requirements[0].implementation must contain one or more paths' in done_errors
+    assert 'requirements[0].tests must contain one or more paths' in done_errors
+
+    for status in ('planned', 'future'):
+        matrix = _matrix(
+            _entry(id=f'FR-{status}', status=status, implementation=[], tests=[], gaps='queued')
+        )
+        assert traceability.validate_matrix(matrix, root) == [], status
+
+    partial_errors = traceability.validate_matrix(
+        _matrix(_entry(id='FR-P', status='partial', implementation=[], gaps='pending')), root
+    )
+    assert 'requirements[0].implementation must contain one or more paths' in partial_errors
+
+    partial_without_tests = _matrix(_entry(id='FR-P2', status='partial', tests=[], gaps='pending'))
+    assert traceability.validate_matrix(partial_without_tests, root) == []
+
+
+def test_traceability_rejects_duplicate_paths_and_unknown_fields(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+
+    duplicate_implementation = traceability.validate_matrix(
+        _matrix(_entry(implementation=['src/app.py', 'src/app.py'])), root
+    )
+    assert (
+        'requirements[0].implementation contains duplicate path: src/app.py'
+        in duplicate_implementation
+    )
+
+    duplicate_tests = traceability.validate_matrix(
+        _matrix(_entry(tests=['tests/test_app.py', 'tests/test_app.py'])), root
+    )
+    assert 'requirements[0].tests contains duplicate path: tests/test_app.py' in duplicate_tests
+
+    unknown_field = traceability.validate_matrix(_matrix(_entry(owner='someone')), root)
+    assert 'requirements[0] has unknown field owner' in unknown_field
+
+    unknown_matrix_field = traceability.validate_matrix({**_matrix(), 'extra': True}, root)
+    assert 'matrix has unknown field extra' in unknown_matrix_field
+
+
+def test_traceability_markdown_escapes_html_and_backticks() -> None:
+    matrix = {
+        'source': 'spec/requirements.md',
+        'requirements': [
+            {
+                'id': 'FR-`1',
+                'type': 'functional',
+                'title': '<script>alert(1)</script> & `unmatched',
+                'status': 'partial',
+                'implementation': ['src/app.py'],
+                'tests': ['tests/test_app.py'],
+                'gaps': 'see <b>bold</b> and `code`',
+            },
+            {
+                'id': 'FR-2',
+                'type': 'functional',
+                'title': 'backtick path',
+                'status': 'partial',
+                'implementation': ['frontend/src/weird`.jsx'],
+                'tests': ['tests/test_`odd`.py'],
+                'gaps': '',
+            },
+        ],
+    }
+
+    report = traceability.render_markdown(matrix)
+
+    assert '<script>' not in report
+    assert '<b>' not in report
+    assert '&lt;script&gt;alert(1)&lt;/script&gt; &amp; \\`unmatched' in report
+    # Balanced backticks are intentional Markdown and stay as inline code.
+    assert 'see &lt;b&gt;bold&lt;/b&gt; and `code`' in report
+    assert '``frontend/src/weird`.jsx``' in report
+    assert '``tests/test_`odd`.py``' in report
 
 
 def test_traceability_markdown_escapes_table_control_characters() -> None:

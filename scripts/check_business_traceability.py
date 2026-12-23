@@ -5,13 +5,44 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 ALLOWED_STATUSES = {'done', 'partial', 'planned', 'future'}
 REQUIRED_FIELDS = {'id', 'type', 'title', 'status', 'implementation', 'tests', 'gaps'}
+MATRIX_FIELDS = {'schema_version', 'source', 'requirements'}
+# A requirement only needs evidence that matches its status: finished work must
+# point at implementation and tests, partially built work must point at the code
+# it already has, and planned or deferred work may legitimately have no
+# implementation or tests yet.
+STATUS_REQUIRED_EVIDENCE = {
+    'done': ('implementation', 'tests'),
+    'partial': ('implementation',),
+    'planned': (),
+    'future': (),
+}
 TEST_MANIFEST = 'frontend/package.json'
+# Implementation references must name shippable source, never documentation,
+# data or test files. The suffixes cover the business application and the graph
+# core it depends on.
+IMPLEMENTATION_SUFFIXES = {
+    '.css',
+    '.js',
+    '.jsx',
+    '.py',
+    '.sh',
+    '.sql',
+    '.ts',
+    '.tsx',
+    '.yaml',
+    '.yml',
+}
+NON_SOURCE_DIRECTORY_NAMES = {'__tests__', 'test', 'tests', 'testing'}
+TEST_FILE_SUFFIXES = ('.test.js', '.test.jsx', '.test.ts', '.test.tsx')
+BACKTICK_RUN = re.compile(r'`+')
 
 
 def load_matrix(path: Path) -> dict[str, Any]:
@@ -25,6 +56,18 @@ def load_matrix(path: Path) -> dict[str, Any]:
     if not requirements:
         raise ValueError('matrix requirements must not be empty')
     return matrix
+
+
+def _is_recognized_implementation_path(path: str) -> bool:
+    parts = Path(path).parts
+    if not parts:
+        return False
+    name = parts[-1]
+    if any(part in NON_SOURCE_DIRECTORY_NAMES for part in parts[:-1]):
+        return False
+    if name.startswith('test_') or name.endswith(TEST_FILE_SUFFIXES):
+        return False
+    return Path(name).suffix in IMPLEMENTATION_SUFFIXES
 
 
 def _is_recognized_test_path(path: str) -> bool:
@@ -66,6 +109,9 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
 
     errors: list[str] = []
     root = root.resolve()
+    errors.extend(
+        f'matrix has unknown field {field}' for field in sorted(set(matrix) - MATRIX_FIELDS)
+    )
     source = matrix.get('source')
     if not isinstance(source, str) or not source.strip():
         errors.append('matrix.source must be a non-empty string')
@@ -79,6 +125,9 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
         if not isinstance(item, dict):
             errors.append(f'{prefix} must be an object')
             continue
+        errors.extend(
+            f'{prefix} has unknown field {field}' for field in sorted(set(item) - REQUIRED_FIELDS)
+        )
         missing = REQUIRED_FIELDS - item.keys()
         errors.extend(f'{prefix} missing {field}' for field in sorted(missing))
         identifier = item.get('id')
@@ -96,27 +145,46 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
             if not isinstance(value, str) or not value.strip():
                 errors.append(f'{prefix}.{field} must be a non-empty string')
         status = item.get('status')
+        required_evidence: tuple[str, ...] = ()
         if not isinstance(status, str) or status not in ALLOWED_STATUSES:
             errors.append(f'{prefix}.status must be one of {sorted(ALLOWED_STATUSES)}')
-        elif status == 'done' and item.get('gaps'):
-            errors.append(f'{prefix}.done requirements cannot have unresolved gaps')
+        else:
+            required_evidence = STATUS_REQUIRED_EVIDENCE[status]
+            if status == 'done' and item.get('gaps'):
+                errors.append(f'{prefix}.done requirements cannot have unresolved gaps')
         for field in ('implementation', 'tests'):
             values = item.get(field)
-            if (
-                not isinstance(values, list)
-                or not values
-                or not all(isinstance(value, str) and value.strip() for value in values)
+            if not isinstance(values, list) or not all(
+                isinstance(value, str) and value.strip() for value in values
             ):
+                errors.append(f'{prefix}.{field} must be a list of repository paths')
+                continue
+            if field in required_evidence and not values:
                 errors.append(f'{prefix}.{field} must contain one or more paths')
                 continue
+            seen_values: set[str] = set()
             has_test_file = False
             for value in values:
+                if value in seen_values:
+                    errors.append(f'{prefix}.{field} contains duplicate path: {value}')
+                    continue
+                seen_values.add(value)
                 resolved, reference_errors = _resolve_reference(value, root, reference_owner)
                 errors.extend(reference_errors)
-                if resolved is None or field != 'tests':
+                if resolved is None:
                     continue
                 lexical_path = Path(value).as_posix()
                 resolved_path = resolved.relative_to(root).as_posix()
+                if field == 'implementation':
+                    if not (
+                        _is_recognized_implementation_path(lexical_path)
+                        and _is_recognized_implementation_path(resolved_path)
+                    ):
+                        errors.append(
+                            f'{reference_owner}: implementation reference must be a '
+                            f'repository source file: {value}'
+                        )
+                    continue
                 if _is_recognized_test_path(lexical_path) and _is_recognized_test_path(
                     resolved_path
                 ):
@@ -126,7 +194,7 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
                         f'{reference_owner}: test reference must be a recognized '
                         f'repository test file: {value}'
                     )
-            if field == 'tests' and not has_test_file:
+            if field == 'tests' and values and not has_test_file:
                 errors.append(
                     f'{reference_owner}: tests must include at least one repository test file'
                 )
@@ -135,7 +203,7 @@ def validate_matrix(matrix: Any, root: Path) -> list[str]:
     return errors
 
 
-def _escape_markdown_cell(value: str) -> str:
+def _escape_cell_content(value: str) -> str:
     escaped: list[str] = []
     index = 0
     while index < len(value):
@@ -153,6 +221,12 @@ def _escape_markdown_cell(value: str) -> str:
             escaped.append('\\|')
         elif char == '\\':
             escaped.append('\\\\')
+        elif char == '&':
+            escaped.append('&amp;')
+        elif char == '<':
+            escaped.append('&lt;')
+        elif char == '>':
+            escaped.append('&gt;')
         elif ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F:
             escaped.append(f'&#x{ord(char):X};')
         else:
@@ -161,8 +235,33 @@ def _escape_markdown_cell(value: str) -> str:
     return ''.join(escaped)
 
 
+def _escape_markdown_cell(value: str) -> str:
+    escaped = _escape_cell_content(value)
+    run_counts = Counter(len(run) for run in BACKTICK_RUN.findall(escaped))
+    if all(count % 2 == 0 for count in run_counts.values()):
+        # Balanced runs are intentional inline code written by the matrix
+        # author; leave them so the checked-in report stays readable.
+        return escaped
+
+    def replace(match: re.Match[str]) -> str:
+        run = match.group(0)
+        if run_counts[len(run)] % 2 == 0:
+            return run
+        return ''.join('\\`' for _ in run)
+
+    return BACKTICK_RUN.sub(replace, escaped)
+
+
+def _code_span(value: str) -> str:
+    escaped = _escape_cell_content(value)
+    longest_run = max((len(run) for run in BACKTICK_RUN.findall(escaped)), default=0)
+    fence = '`' * (longest_run + 1)
+    padding = ' ' if escaped.startswith(('`', ' ')) or escaped.endswith(('`', ' ')) else ''
+    return f'{fence}{padding}{escaped}{padding}{fence}'
+
+
 def render_markdown(matrix: dict[str, Any]) -> str:
-    source = _escape_markdown_cell(f'`{matrix.get("source", "")}`')
+    source = _code_span(str(matrix.get('source', '')))
     lines = [
         '# 业务需求追踪矩阵',
         '',
@@ -196,14 +295,12 @@ def render_markdown(matrix: dict[str, Any]) -> str:
                 'provenance.py',
             }
         ]
-        api_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in api) or '无'
-        page_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in pages) or '无'
-        model_text = (
-            '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in data_models) or '无'
-        )
-        test_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in item['tests'])
+        api_text = '<br>'.join(_code_span(value) for value in api) or '无'
+        page_text = '<br>'.join(_code_span(value) for value in pages) or '无'
+        model_text = '<br>'.join(_code_span(value) for value in data_models) or '无'
+        test_text = '<br>'.join(_code_span(value) for value in item['tests'])
         gap = _escape_markdown_cell(item['gaps']) or '无'
-        identifier = _escape_markdown_cell(f'`{item["id"]}`')
+        identifier = _code_span(item['id'])
         requirement_type = _escape_markdown_cell(item['type'])
         title = _escape_markdown_cell(item['title'])
         status = _escape_markdown_cell(item['status'])
