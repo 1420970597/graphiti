@@ -4005,10 +4005,12 @@ export function AppContent({ sessionEpoch }) {
           message: error?.message ?? '',
         })
         // A lost session stops the loop: no result may be published and no
-        // further write may be sent. An unknown write outcome also stops,
-        // because a retry could duplicate a committed review.
+        // further write may be sent. A 403 also stops the writes, but it only
+        // denies this action: the settled outcomes are still reported and
+        // reconciled. An unknown write outcome also stops, because a retry
+        // could duplicate a committed review.
         if (outcome === 'unauthorized') {
-          run.suppressPublish = true
+          if (Number(error?.status) === 401) run.suppressPublish = true
           remaining = targets.length - index - 1
           break
         }
