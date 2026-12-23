@@ -30,11 +30,13 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    CoverageIterationPolicy,
     CoverageResult,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
     GenerationResult,
+    generation_request_identity_payload,
 )
 from graph_service.business.generation_router import generate_task_samples
 from graph_service.business.identity import BusinessUserStore
@@ -259,7 +261,7 @@ def _legacy_identity_payload(
     principal = _principal()
     payload: dict[str, Any] = {
         'task_id': str(task.task_id),
-        'request': request.model_dump(mode='json'),
+        'request': generation_request_identity_payload(request),
         'graph_scope': task.graph_scope,
         'corpus_ids': sorted(principal.corpus_ids or []),
         'all_scopes': principal.can_access_all_scopes,
@@ -1305,6 +1307,53 @@ async def test_signed_in_generation_replays_under_fresh_key_without_new_model_ca
     assert stored_task is not None
     assert stored_task.status is TaskStatus.REVIEW
     assert stored_task.progress == 90
+
+
+@pytest.mark.asyncio
+async def test_coverage_iteration_policy_is_stored_and_replays_idempotently(tmp_path):
+    queue, repository, _snapshot, task, request = _setup(tmp_path)
+    try:
+        configured = request.model_copy(
+            update={
+                'coverage_iteration': CoverageIterationPolicy(
+                    max_rounds_per_goal=3,
+                    max_candidate_attempts=4,
+                    coverage_threshold=0.5,
+                )
+            }
+        )
+        first = await generate_task_samples(
+            task.task_id,
+            configured,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='coverage-policy-key',
+        )
+        replay = await generate_task_samples(
+            task.task_id,
+            configured,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='coverage-policy-key',
+        )
+
+        assert replay.job_id == first.job_id
+        queued = queue.get(first.job_id)
+        assert queued is not None
+        assert queued.payload['request']['coverage_iteration'] == {
+            'version': 'coverage-iteration.v1',
+            'max_rounds_per_goal': 3,
+            'max_candidate_attempts': 4,
+            'coverage_threshold': 0.5,
+        }
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
+    finally:
+        queue.close()
+        repository.close()
 
 
 @pytest.mark.asyncio

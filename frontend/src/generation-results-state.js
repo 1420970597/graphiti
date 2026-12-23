@@ -95,6 +95,9 @@ const GENERATION_STOP_REASON_TEXT = {
   question_budget_exhausted: '问题预算已用尽',
   evidence_or_quality_filters: '部分候选题被证据或质量过滤',
   model_returned_fewer_questions: '模型返回问题数不足',
+  coverage_threshold_met: '覆盖阈值已达到',
+  retry_budget_exhausted: '有界重试轮次已用尽',
+  candidate_attempt_budget_exhausted: '候选尝试预算已用尽',
 }
 
 export function describeGenerationStopReason(value) {
@@ -123,6 +126,78 @@ export function generationThinkTemplateControlProps(includeThink) {
     : { required: false, disabled: true }
 }
 
+export const COVERAGE_ITERATION_VERSION = 'coverage-iteration.v1'
+
+export function describeGenerationAttemptCount(result) {
+  const attempts = parseGenerationCount(result?.candidate_attempt_count)
+  const limit = parseGenerationCount(result?.candidate_attempt_limit)
+  if (attempts === null || limit === null) return GENERATION_UNAVAILABLE_TEXT
+  // Stored results from before bounded iteration only carry schema defaults,
+  // not measurements. Never present them as a measured 0 / 0 bound.
+  if (attempts === 0 && limit === 0 && result?.coverage_iteration == null) {
+    return GENERATION_UNAVAILABLE_TEXT
+  }
+  return `${attempts} / ${limit}`
+}
+
+export function describeGenerationIterationPolicy(result) {
+  if (!result || typeof result !== 'object') return GENERATION_UNAVAILABLE_TEXT
+  const policy = result.coverage_iteration
+  if (policy === null || policy === undefined) return '单轮（未启用迭代）'
+  if (typeof policy !== 'object') return GENERATION_UNAVAILABLE_TEXT
+  const parts = [`${policy.version ?? COVERAGE_ITERATION_VERSION}`]
+  const rounds = parseGenerationCount(policy.max_rounds_per_goal)
+  if (rounds !== null) parts.push(`每目标最多 ${rounds} 轮`)
+  if (typeof policy.coverage_threshold === 'number' && Number.isFinite(policy.coverage_threshold)) {
+    parts.push(`阈值 ${Math.round(policy.coverage_threshold * 10000) / 100}%`)
+  }
+  const attempts = parseGenerationCount(policy.max_candidate_attempts)
+  if (attempts !== null) parts.push(`候选上限 ${attempts}`)
+  return parts.join(' · ')
+}
+
+export function describeGenerationGoalUnitCoverage(item) {
+  const covered = Array.isArray(item?.covered_coverage_unit_ids)
+    ? item.covered_coverage_unit_ids.length
+    : null
+  const candidates = Array.isArray(item?.candidate_coverage_unit_ids)
+    ? item.candidate_coverage_unit_ids.length
+    : null
+  if (covered === null || candidates === null) return GENERATION_UNAVAILABLE_TEXT
+  if (candidates === 0) return '无可测单元'
+  return `${covered} / ${candidates}`
+}
+
+export function buildCoverageIterationRequest({
+  maxRoundsPerGoal,
+  coverageThresholdPercent,
+  maxCandidateAttempts,
+}) {
+  const rounds = Number(maxRoundsPerGoal)
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 4) {
+    throw new Error('覆盖迭代轮次必须是 1 至 4 的整数。')
+  }
+  const thresholdPercent = Number(coverageThresholdPercent)
+  if (!Number.isFinite(thresholdPercent) || thresholdPercent < 0 || thresholdPercent > 100) {
+    throw new Error('覆盖阈值必须是 0 至 100 的百分数。')
+  }
+  const policy = {
+    version: COVERAGE_ITERATION_VERSION,
+    max_rounds_per_goal: rounds,
+    // Normalize through basis points so 66.67% is stored as 0.6667, matching
+    // the server's exact basis-point comparison instead of float residue.
+    coverage_threshold: Math.round(thresholdPercent * 100) / 10000,
+  }
+  if (maxCandidateAttempts !== '' && maxCandidateAttempts !== null && maxCandidateAttempts !== undefined) {
+    const attempts = Number(maxCandidateAttempts)
+    if (!Number.isInteger(attempts) || attempts < 1 || attempts > 200) {
+      throw new Error('候选尝试上限必须是 1 至 200 的整数，或留空使用默认上限。')
+    }
+    policy.max_candidate_attempts = attempts
+  }
+  return policy
+}
+
 export function buildGenerationTaskRequest({
   questionCount,
   coverageGoals,
@@ -132,6 +207,7 @@ export function buildGenerationTaskRequest({
   answerTemplateVersion,
   instruction = '',
   includeThink = true,
+  coverageIteration = null,
 }) {
   const request = {
     question_count: questionCount,
@@ -149,6 +225,9 @@ export function buildGenerationTaskRequest({
     }
     request.think_template = template
     request.think_template_version = version
+  }
+  if (coverageIteration) {
+    request.coverage_iteration = { ...coverageIteration }
   }
   return request
 }

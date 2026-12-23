@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from business_core.documents import DocumentChunk, PageContent, SourceLocator
 
-from graph_service.business import documents_router as documents_router_module
+from graph_service.business import page_enrichment_work as page_enrichment_work_module
 from graph_service.business import worker as worker_module
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
@@ -742,7 +742,7 @@ def test_update_progress_records_real_progress_on_watch(worker_env):
     [
         ('ingesting', 'completed_chunks'),
         ('page_enrichment', 'page_index'),
-        ('generating_questions', 'completed_goals'),
+        ('generating_questions', 'question_generation_calls'),
         ('generating_answers', 'completed_samples'),
     ],
 )
@@ -893,11 +893,13 @@ def _install_blocked_page_work(
             enrich_calls.append(kwargs['page_number'])
             raise AssertionError('a cancelled page must not call the model')
 
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', BlockingParser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', RecordingEnricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', BlockingParser)
     monkeypatch.setattr(
-        documents_router_module,
-        '_read_verified_pdf_bytes',
+        page_enrichment_work_module, 'OpenAICompatiblePageEnricher', RecordingEnricher
+    )
+    monkeypatch.setattr(
+        page_enrichment_work_module,
+        'read_verified_original',
         lambda _repository, _document: b'%PDF-1.4 synthetic',
     )
 

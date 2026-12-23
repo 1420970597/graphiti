@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from typing import Any
 
@@ -433,8 +433,224 @@ def test_queue_depth_aggregates_statuses_and_actor_usage(tmp_path) -> None:
         assert queue.active_job_count(actor_subject='bob') == 1
         assert queue.active_job_count() == 3
         assert queue.active_job_count(actor_subject='carol') == 0
+
+        assert claimed_running.lease_token is not None
+        queue.complete(running.job_id, claimed_running.lease_token)
+        depth = queue.queue_depth()
+        assert (depth.active, depth.queued, depth.running, depth.retry_wait) == (2, 1, 0, 1)
     finally:
         queue.close()
+
+
+def _insert_raw_terminal_job(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str,
+    status: str = 'failed',
+    payload: str = '{"malformed":',
+    domain_reconciled: int = 0,
+    available_at: str = '2000-01-01T00:00:00.000000+00:00',
+) -> None:
+    timestamp = '2000-01-01T00:00:00.000000+00:00'
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+        'created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            job_id,
+            'document_ingest',
+            payload,
+            'raw-hash',
+            status,
+            0,
+            1,
+            0,
+            None,
+            None,
+            None,
+            domain_reconciled,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            available_at,
+            timestamp,
+            timestamp,
+        ),
+    )
+    queue._connection.commit()
+
+
+def test_queue_depth_oldest_claimable_waiting_age_uses_availability_boundary(tmp_path) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    try:
+        job = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, now=start)
+        claimed = queue.claim_next('worker-1', lease_seconds=60, now=start)
+        assert claimed is not None and claimed.lease_token is not None
+        retrying = queue.fail(
+            job.job_id,
+            claimed.lease_token,
+            'transient provider failure',
+            retry_delay_seconds=30,
+            now=start,
+        )
+        assert retrying.status is JobStatus.RETRY_WAIT
+        assert retrying.available_at == start + timedelta(seconds=30)
+
+        # Waiting work is claimable at exactly available_at, matching claim_next.
+        edge = start + timedelta(seconds=30)
+        assert (
+            queue.queue_depth(
+                now=edge - timedelta(microseconds=1)
+            ).oldest_claimable_waiting_age_seconds
+            is None
+        )
+        assert queue.queue_depth(now=edge).oldest_claimable_waiting_age_seconds == 0.0
+        assert (
+            queue.queue_depth(now=edge + timedelta(seconds=45)).oldest_claimable_waiting_age_seconds
+            == 45.0
+        )
+
+        # A ready queued job is older than the delayed retry and becomes the minimum.
+        ready = queue.enqueue(
+            'document_ingest', {'document_id': 'doc-2'}, now=start + timedelta(seconds=10)
+        )
+        assert ready.available_at == start + timedelta(seconds=10)
+        assert (
+            queue.queue_depth(now=edge + timedelta(seconds=45)).oldest_claimable_waiting_age_seconds
+            == 65.0
+        )
+
+        # Terminal and running work never contribute to the waiting age.
+        for _ in range(2):
+            claimed = queue.claim_next('worker-2', now=edge)
+            assert claimed is not None and claimed.lease_token is not None
+            queue.complete(claimed.job_id, claimed.lease_token, now=edge)
+        assert (
+            queue.queue_depth(now=edge + timedelta(seconds=45)).oldest_claimable_waiting_age_seconds
+            is None
+        )
+    finally:
+        queue.close()
+
+
+def test_queue_depth_expired_running_leases_uses_claim_boundary(tmp_path) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    try:
+        job = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, now=start)
+        claimed = queue.claim_next('worker-1', lease_seconds=60, now=start)
+        assert claimed is not None and claimed.job_id == job.job_id
+
+        before = start + timedelta(seconds=60) - timedelta(microseconds=1)
+        assert queue.queue_depth(now=before).expired_running_leases == 0
+        # At the exact expiry the lease is expired, the same boundary claim_next uses.
+        at_boundary = start + timedelta(seconds=60)
+        depth = queue.queue_depth(now=at_boundary)
+        assert depth.expired_running_leases == 1
+        assert depth.running == 1
+        reclaimed = queue.claim_next('worker-2', lease_seconds=60, now=at_boundary)
+        assert reclaimed is not None and reclaimed.job_id == job.job_id
+    finally:
+        queue.close()
+
+
+def test_queue_depth_counts_unreconciled_terminal_rows_without_decoding_payloads(
+    tmp_path,
+) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    try:
+        job = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, now=start)
+        claimed = queue.claim_next('worker-1', lease_seconds=60, now=start)
+        assert claimed is not None and claimed.lease_token is not None
+        terminal = queue.complete(job.job_id, claimed.lease_token, result={'ok': True}, now=start)
+        assert terminal.status is JobStatus.SUCCEEDED
+        assert queue.queue_depth(now=start).unreconciled_terminal == 1
+
+        queue.mark_domain_reconciled(job.job_id)
+        assert queue.queue_depth(now=start).unreconciled_terminal == 0
+
+        # Matching rows with malformed stored data are still counted; nothing decodes them.
+        _insert_raw_terminal_job(queue, job_id='not-a-uuid')
+        _insert_raw_terminal_job(
+            queue, job_id='33333333-3333-3333-3333-333333333333', status='cancelled'
+        )
+        assert queue.queue_depth(now=start).unreconciled_terminal == 2
+
+        # Retained reconciled terminal history stays out of the count.
+        for index in range(200):
+            _insert_raw_terminal_job(
+                queue,
+                job_id=f'00000000-0000-0000-0000-{index:012d}',
+                status='succeeded',
+                domain_reconciled=1,
+            )
+        assert queue.queue_depth(now=start).unreconciled_terminal == 2
+    finally:
+        queue.close()
+
+
+def test_queue_depth_reads_use_active_scope_and_unreconciled_index(tmp_path) -> None:
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    try:
+        _insert_raw_terminal_job(queue, job_id='bad-payload')
+        for index in range(200):
+            _insert_raw_terminal_job(
+                queue, job_id=f'history-{index}', status='succeeded', domain_reconciled=1
+            )
+        queue._connection.execute('ANALYZE')
+        statements: list[str] = []
+        queue._connection.set_trace_callback(statements.append)
+        try:
+            assert queue.queue_depth(now=start).unreconciled_terminal == 1
+        finally:
+            queue._connection.set_trace_callback(None)
+
+        active_sql = next(statement for statement in statements if 'GROUP BY status' in statement)
+        assert 'WHERE status IN' in active_sql
+
+        signals_sql = next(
+            statement for statement in statements if 'unreconciled_terminal' in statement
+        )
+        assert 'payload' not in signals_sql
+
+        rows = queue._connection.execute(f'EXPLAIN QUERY PLAN {signals_sql}').fetchall()
+        plan = ' '.join(row['detail'] for row in rows)
+        assert 'business_jobs_ready' in plan
+        assert 'business_jobs_expired_lease' in plan
+        assert 'business_jobs_unreconciled' in plan
+    finally:
+        queue.close()
+
+
+def test_existing_database_gains_unreconciled_index_on_reopen(tmp_path) -> None:
+    database_path = str(tmp_path / 'jobs.db')
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    queue = SQLiteJobQueue(database_path)
+    queued = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, now=start)
+    queue._connection.execute('DROP INDEX business_jobs_unreconciled')
+    queue._connection.commit()
+    queue.close()
+
+    reopened = SQLiteJobQueue(database_path)
+    try:
+        indexes = {
+            row['name'] for row in reopened._connection.execute('PRAGMA index_list(business_jobs)')
+        }
+        assert 'business_jobs_unreconciled' in indexes
+        depth = reopened.queue_depth(now=start)
+        assert (depth.active, depth.queued, depth.unreconciled_terminal) == (1, 1, 0)
+        assert reopened.get(queued.job_id).status is JobStatus.QUEUED
+    finally:
+        reopened.close()
 
 
 def test_migration_backfills_document_resource_keys_without_destructive_changes(
