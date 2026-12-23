@@ -384,6 +384,10 @@ export function getVisibleNavigation(roles = []) {
   return navigation.filter((item) => item.id !== 'settings' || systemSettings)
 }
 
+export function overviewIngestFailureHint(capabilities = {}) {
+  return capabilities.documentWrites ? '打开文档处理并重试' : '查看失败详情'
+}
+
 export function resolveSettingsAccess(identity) {
   if (!identity || typeof identity !== 'object') return 'pending'
   return getWorkspaceCapabilities(identity.roles).systemSettings ? 'granted' : 'denied'
@@ -4623,7 +4627,7 @@ export function AppContent({ sessionEpoch }) {
             <button className="metric metric-action metric-danger" type="button" onClick={() => navigate('documents')}>
               <span>入库失败文档 <ArrowRight size={15} aria-hidden="true" /></span>
               <strong>{queue.documentsFailedIngestion}</strong>
-              <small>打开文档处理并重试</small>
+              <small>{overviewIngestFailureHint(capabilities)}</small>
             </button>
           )}
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
