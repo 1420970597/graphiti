@@ -253,3 +253,13 @@ class TestComprehensiveSuccessAccounting:
         assert not metric.success
         assert client.metrics == []
         assert client.expected_error_metrics == [metric]
+
+    async def test_expected_tool_error_rejects_transport_failure(self, monkeypatch):
+        async def disconnected(*args, **kwargs):
+            raise ConnectionError('synthetic disconnected session')
+
+        client = make_client(make_result('{"message": "queued"}'))
+        monkeypatch.setattr(client.session, 'call_tool', disconnected)
+
+        with pytest.raises(AssertionError, match='tool returned no error response'):
+            await client.call_tool_expecting_error('add_memory', {'name': 'Incomplete'})

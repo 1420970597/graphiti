@@ -148,6 +148,7 @@ class GraphitiTestClient:
         _, metric = await self.call_tool_with_metrics(
             tool_name, arguments, timeout=timeout, expect_error=True
         )
+        assert 'result' in metric.details, f'{tool_name} tool returned no error response'
         assert not metric.success, f'{tool_name} unexpectedly succeeded: {metric.details}'
         return metric
 

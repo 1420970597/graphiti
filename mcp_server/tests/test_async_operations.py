@@ -17,6 +17,7 @@ from tests.test_fixtures import (
     TestDataGenerator,
     graphiti_test_client,
     tool_result_error,
+    tool_result_payload,
 )
 
 
@@ -28,7 +29,6 @@ class TestAsyncQueueManagement:
         """Verify episodes are processed sequentially within a group."""
         async with graphiti_test_client() as (session, group_id):
             # Add multiple episodes quickly
-            episodes = []
             for i in range(5):
                 result = await session.call_tool(
                     'add_memory',
@@ -40,7 +40,7 @@ class TestAsyncQueueManagement:
                         'group_id': group_id,
                     },
                 )
-                episodes.append(result)
+                assert tool_result_error(result) is None
 
             # Wait for processing
             await asyncio.sleep(10)  # Allow time for sequential processing
@@ -276,7 +276,8 @@ class TestAsyncErrorHandling:
 
             # Verify server is still responsive after timeout
             status_result = await session.call_tool('get_status', {})
-            assert status_result is not None, 'Server unresponsive after timeout'
+            assert tool_result_error(status_result) is None
+            assert tool_result_payload(status_result)['status'] == 'ok'
 
     @pytest.mark.asyncio
     async def test_cancellation_handling(self):
@@ -306,25 +307,20 @@ class TestAsyncErrorHandling:
 
             # Server should still be operational
             result = await session.call_tool('get_status', {})
-            assert result is not None
+            assert tool_result_error(result) is None
+            assert tool_result_payload(result)['status'] == 'ok'
 
     @pytest.mark.asyncio
-    async def test_exception_propagation(self):
-        """Test that exceptions are properly propagated in async context."""
+    async def test_invalid_tool_arguments(self):
+        """Invalid arguments return a protocol error and leave the server available."""
         async with graphiti_test_client() as (session, group_id):
-            # Call with invalid arguments
-            with pytest.raises(ValueError):
-                await session.call_tool(
-                    'add_memory',
-                    {
-                        # Missing required fields
-                        'group_id': group_id,
-                    },
-                )
+            result = await session.call_tool('add_memory', {'group_id': group_id})
+            assert result.is_error
 
             # Server should remain operational
             status = await session.call_tool('get_status', {})
-            assert status is not None
+            assert tool_result_error(status) is None
+            assert tool_result_payload(status)['status'] == 'ok'
 
 
 class TestAsyncPerformance:
