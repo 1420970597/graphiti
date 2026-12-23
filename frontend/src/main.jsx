@@ -55,9 +55,20 @@ import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBou
 import { WorkspaceToast } from './WorkspaceToast.jsx'
 import { dismissWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
 import {
+  DEFAULT_WORKSPACE_DOCUMENT_TAB,
+  WORKSPACE_DOCUMENT_TABS,
   createWorkspaceFocusRequest,
+  focusWorkspaceMain,
   focusWorkspacePage,
+  handleWorkspaceLinkClick,
   navigateWorkspaceRoute,
+  pushWorkspaceLocation,
+  workspaceDocumentTabFromParams,
+  workspaceDocumentTabHash,
+  workspaceDocumentTabParams,
+  workspaceDocumentTitle,
+  workspaceLocationFromHash,
+  workspaceRouteHash,
 } from './workspace-history.js'
 import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioInstanceFormState, createScenarioInstantiationTarget, describeScenarioInstantiationResult, diffScenarioInstance, scenarioTemplateKey, syncScenarioInstanceFormState, updateScenarioInstanceFormDraft, validateScenarioInstantiationScope } from './scenario-instance-state.js'
 import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
@@ -234,8 +245,13 @@ function isWorkspaceRoute(route) {
 }
 
 export function workspaceRouteFromHash(hash = '') {
-  const route = String(hash ?? '').replace(/^#/, '')
+  const { route } = workspaceLocationFromHash(hash)
   return isWorkspaceRoute(route) ? route : 'overview'
+}
+
+export function workspaceDocumentTabFromHash(hash = '') {
+  const { params } = workspaceLocationFromHash(hash)
+  return workspaceDocumentTabFromParams(params, workspaceRouteFromHash(hash))
 }
 
 export function createEmptyPreferenceSelection() {
@@ -1128,7 +1144,9 @@ export function AppContent({ sessionEpoch }) {
   const [documentSearch, setDocumentSearch] = useState('')
   const [documentCorpus, setDocumentCorpus] = useState('')
   const [documentCorpusInput, setDocumentCorpusInput] = useState('')
-  const [documentTab, setDocumentTab] = useState('documents')
+  const [documentTab, setDocumentTab] = useState(() => workspaceDocumentTabFromHash(window.location.hash))
+  const documentTabRef = useRef(documentTab)
+  documentTabRef.current = documentTab
   const [documentDetailOpen, setDocumentDetailOpen] = useState(false)
   const [documentDetailId, setDocumentDetailId] = useState('')
   const [documentDetail, setDocumentDetail] = useState(null)
@@ -1381,6 +1399,15 @@ export function AppContent({ sessionEpoch }) {
     identity,
     verificationError: authVerificationError,
   })
+  const activeNavigationLabel = currentNav?.label ?? '系统设置'
+
+  useEffect(() => {
+    const titleTarget = globalThis.document
+    if (!titleTarget) return
+    titleTarget.title = authView === 'workspace'
+      ? workspaceDocumentTitle(activeNavigationLabel)
+      : workspaceDocumentTitle()
+  }, [authView, activeNavigationLabel])
 
   useEffect(() => {
     if (authView !== 'login' || !loginOpen) return
@@ -1533,19 +1560,30 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (authView !== 'workspace') return undefined
     const handleHash = () => {
-      const route = window.location.hash.slice(1)
-      if (!isWorkspaceRoute(route) || route === pageRef.current) return
+      const { route, params } = workspaceLocationFromHash(window.location.hash)
+      if (!isWorkspaceRoute(route)) return
+      const nextTab = workspaceDocumentTabFromParams(params, route)
+      if (route === pageRef.current && nextTab === documentTabRef.current) return
+      const pageChanged = route !== pageRef.current
       pageRef.current = route
-      pageFocusRequest.current.request(route)
+      documentTabRef.current = nextTab
+      if (pageChanged) pageFocusRequest.current.request(route)
       setPage(route)
+      setDocumentTab(nextTab)
     }
     window.addEventListener('hashchange', handleHash)
     window.addEventListener('popstate', handleHash)
     const initialRoute = workspaceRouteFromHash(window.location.hash)
+    const initialTab = workspaceDocumentTabFromHash(window.location.hash)
     pageRef.current = initialRoute
+    documentTabRef.current = initialTab
     pageFocusRequest.current.request(initialRoute)
     setPage(initialRoute)
-    window.history.replaceState(null, '', `#${initialRoute}`)
+    setDocumentTab(initialTab)
+    window.history.replaceState(null, '', workspaceRouteHash(
+      initialRoute,
+      initialRoute === 'documents' ? workspaceDocumentTabParams(initialTab) : null,
+    ))
     return () => {
       window.removeEventListener('hashchange', handleHash)
       window.removeEventListener('popstate', handleHash)
@@ -1932,6 +1970,25 @@ export function AppContent({ sessionEpoch }) {
     pageRef.current = route
     pageFocusRequest.current.request(route)
     setPage(route)
+    // A pushed route hash never carries a tab, so the visible tab must follow
+    // the URL instead of keeping a stale selection from the previous page.
+    const nextTab = route === 'documents' ? DEFAULT_WORKSPACE_DOCUMENT_TAB : documentTabRef.current
+    if (nextTab !== documentTabRef.current) {
+      documentTabRef.current = nextTab
+      setDocumentTab(nextTab)
+    }
+  }
+
+  function changeDocumentTab(tab) {
+    if (!WORKSPACE_DOCUMENT_TABS.includes(tab) || tab === documentTabRef.current) return
+    if (pageRef.current !== 'documents') return
+    pushWorkspaceLocation({
+      history: window.history,
+      hash: workspaceDocumentTabHash(tab),
+      currentHash: window.location.hash,
+    })
+    documentTabRef.current = tab
+    setDocumentTab(tab)
   }
 
   function reloadDocuments(offset = documentPage.offset) {
@@ -5024,7 +5081,7 @@ export function AppContent({ sessionEpoch }) {
     setDocumentCorpusInput,
     setDocumentDialogOpen,
     setDocumentSearch,
-    setDocumentTab,
+    setDocumentTab: changeDocumentTab,
     setExportPreview,
     setExportPreviewState,
     setExtractionProfileDraft,
@@ -5390,22 +5447,23 @@ export function AppContent({ sessionEpoch }) {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content" onClick={(event) => { if (event.defaultPrevented) return; event.preventDefault(); focusWorkspaceMain() }}>跳到主要内容</a>
       <aside className="sidebar">
-        <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate('overview') }}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
+        <a className="brand" href="#overview" onClick={(event) => handleWorkspaceLinkClick(event, () => navigate('overview'))}><span className="brand-mark">G</span><span><strong>Graphiti</strong><small>数据工作台</small></span></a>
         <WorkspaceIdentityMark />
         <div className="nav-label">工作区</div>
-        <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => { event.preventDefault(); navigate(id) }}><Icon size={17} /><span>{label}</span></a>)}</nav>
+        <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => handleWorkspaceLinkClick(event, () => navigate(id))}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{(typeof identity?.subject === 'string' && identity.subject.slice(0, 1)) || '访'}</span><div><strong>{(typeof identity?.subject === 'string' && identity.subject) || '未连接'}</strong><small>{normalizeRoleList(identity?.roles).join(' · ') || '未登录'}</small></div></div></div>
         <div className="toast-region"><WorkspaceToast toast={toast} onDismiss={dismissToast} /></div>
       </aside>
-      <main className="main-area" tabIndex={-1}>
+      <main className="main-area" id="main-content" tabIndex={-1}>
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
         <div className="page-content">
           <WorkspacePageErrorBoundary key={page} onHome={() => navigate('overview')}>
             <WorkspacePageContent renderPage={renderCurrentPage} />
           </WorkspacePageErrorBoundary>
         </div>
-        <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => { event.preventDefault(); navigate('help') }}>帮助手册</a></footer>
+        <footer className="app-footer"><span>Graphiti Studio</span><a href="#help" onClick={(event) => handleWorkspaceLinkClick(event, () => navigate('help'))}>帮助手册</a></footer>
       </main>
     </div>
   )

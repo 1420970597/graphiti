@@ -39,6 +39,15 @@ docker compose -f docker-compose.dev.yml run --rm -T --no-deps \
 Build the production static image from the pinned lockfile with `docker build -t graphiti-business-ui .` in this
 directory.
 
+## Deep links and navigation
+
+Workspace routes live in the hash (`#documents`, `#review`, …). The documents workspace also persists its fixed tab
+selection (`#documents?tab=entities`, `#documents?tab=profile`) so refresh and back/forward restore it; only that enum
+is serialized. Search text, corpus/graph scope ids, selected documents or relations, page offsets, open dialogs, and
+session credentials stay in memory and are intentionally not written to the URL. Navigation links keep native browser
+behavior for modified and middle clicks, each workspace page exposes a skip link to the main landmark, and the
+document title follows the active route.
+
 ## Connected workflows
 
 **Documents and confirmation.** Register and list PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM while keeping source

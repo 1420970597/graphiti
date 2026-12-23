@@ -94,7 +94,7 @@ test('workspace routes restore deep links and existing hashes only after login',
   )
   const gateAt = hashEffect.indexOf("if (authView !== 'workspace') return undefined")
   const listenAt = hashEffect.indexOf("window.addEventListener('hashchange', handleHash)")
-  const replaceAt = hashEffect.indexOf("window.history.replaceState(null, '', `#${initialRoute}`)")
+  const replaceAt = hashEffect.indexOf("window.history.replaceState(null, '', workspaceRouteHash(")
   assert.ok(gateAt >= 0 && gateAt < listenAt && listenAt < replaceAt)
   assert.match(hashEffect, /const initialRoute = workspaceRouteFromHash\(window\.location\.hash\)/)
 })
