@@ -155,6 +155,28 @@ Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：�
 
 不在容器启动时自动执行 `chown -R`：API/worker 以非 root 运行且 `cap_drop: ALL`、根文件系统只读，本就没有 chown 权限；自动修复还会掩盖错误的挂载或恢复流程，拖慢启动，并可能递归改变 bind mount 中宿主文件的属主。属主修复必须是部署方的显式离线操作。
 
+### 业务 SQLite 快照恢复与队列重放演练
+
+`scripts/business_recovery_drill.py` 提供可重复的隔离演练，只使用临时目录中的合成中性数据，不读取部署 env、凭据、真实文档或用户卷，也不会构造模型/图客户端或打开网络连接。演练按停写快照流程（关闭全部写者 → WAL checkpoint → `.partial` 归档、校验后改名）备份一份 `/data` 形状的源目录，再恢复到另一个空目录，并要求：
+
+- 每个 SQLite 文件通过 `PRAGMA integrity_check`，恢复文件清单与源目录 SHA-256 清单完全一致；
+- 新进程中的 worker 回收一条已持久化最终结果、租约过期的生成任务，直接使用已存结果完成，不重新调用模型、不重复样本，并保持 attempt、阶段和结果不变；
+- 同一新进程对账一条已成功但未对账的终态任务；再次领取和第二次重放均为空操作；
+- 文档原件、保留归档和持久摄取状态数据库的见证记录在恢复后可读且与源一致；
+- 演练结束后源目录逐字节不变。
+
+在开发容器中运行（`server/tests/test_business_recovery_drill.py` 是同一演练的 CI 包装）：
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm app-dev \
+  /opt/server-venv/bin/python scripts/business_recovery_drill.py
+
+docker compose -f docker-compose.dev.yml run --rm app-dev \
+  /opt/server-venv/bin/python -m pytest server/tests/test_business_recovery_drill.py -q
+```
+
+该演练证明单节点 SQLite 停写快照、恢复到空目录、生成终态恢复/队列重放与幂等性，不是生产备份恢复验收：它不覆盖 Neo4j `neo4j_data` 的配对恢复与图就绪、真实语料和卷属主、归档加密与异地保留、目标环境密钥注入，也不替代多副本验证或业务签字。Neo4j `/data` 的隔离快照/恢复仍需在可用的目标或隔离 Docker 环境中验证见证节点、重启和健康检查。
+
 生产 Compose 为 `business-api`、`business-worker`、`web` 和 `neo4j` 设置 pids cgroup 上限（分别为 512、1024、256、2048）和 json-file 日志轮转（每文件 10 MiB、保留 3 个，即每容器最多约 30 MiB）。pids 值是在实测或配置上限之上的余量：API 是单个 uvicorn 进程加请求线程池和有界 PDF 解析线程；worker 允许 16 个并发任务，另有页增强和 ONNX 嵌入线程；Neo4j JVM 观测为 66 个线程，2048 为查询和网络线程池留出约 30 倍余量。pids cgroup 同时统计线程，不能按“进程数”设置得过小。Compose 会把服务级 `pids_limit` 归一化到 `deploy.resources.limits.pids`，同一服务同时设置两者且值不同会被拒绝，因此这里只使用 `deploy` 形式。
 
 日志轮转只约束 Docker 的 json-file 驱动（stdout/stderr）。容器内应用自己写出的日志文件（例如 Neo4j 的 `/logs`）不受此限制，也不会被轮转；它们不属于 `business_data`/`neo4j_data` 的业务数据备份范围。`web`、`business-api` 和 `business-worker` 的根文件系统只读，其 `/tmp` 为有界 tmpfs；Neo4j 不在此范围。
