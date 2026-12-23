@@ -61,9 +61,10 @@ def validate_secret_text(value: str, *, field: str | None = None) -> str:
 
 def _reject_invalid_secret(value: Any) -> Any:
     """Pydantic before-validator: validate raw text, then let SecretStr wrap it."""
-    if isinstance(value, SecretStr) or value is None or not isinstance(value, str):
-        return value
-    validate_secret_text(value)
+    if isinstance(value, SecretStr):
+        validate_secret_text(value.get_secret_value())
+    elif isinstance(value, str):
+        validate_secret_text(value)
     return value
 
 

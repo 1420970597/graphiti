@@ -133,6 +133,48 @@ class TestConfigLoadRejectsBadSecrets:
             DatabaseDriverFactory.create_config(config)
 
 
+class TestSecretStrInputsAreValidated:
+    """SecretStr-wrapped values get the same policy as raw strings (#97)."""
+
+    @pytest.mark.parametrize('bad_secret', ['   ', ' ', '\t'])
+    def test_wrapped_whitespace_secret_rejected_at_construction(self, bad_secret):
+        with pytest.raises(ValidationError, match='blank'):
+            OpenAIProviderConfig(api_key=SecretStr(bad_secret))
+
+    @pytest.mark.parametrize(
+        'placeholder',
+        ['changeme', 'your_api_key', '<api-key>', 'sk-XXXXXXXX'],
+    )
+    def test_wrapped_placeholder_secret_rejected_at_construction(self, placeholder):
+        with pytest.raises(ValidationError, match='placeholder'):
+            OpenAIProviderConfig(api_key=SecretStr(placeholder))
+
+    @pytest.mark.parametrize(
+        ('bad_secret', 'message'),
+        [('   ', 'blank'), ('changeme', 'placeholder')],
+    )
+    def test_wrapped_bad_secret_rejected_at_assignment(self, bad_secret, message):
+        provider = OpenAIProviderConfig()
+
+        with pytest.raises(ValidationError, match=message):
+            provider.api_key = SecretStr(bad_secret)
+
+        assert provider.api_key is None
+
+    def test_valid_wrapped_secret_accepted_and_masked(self):
+        provider = OpenAIProviderConfig(api_key=SecretStr(RAW_LLM_KEY))
+
+        assert isinstance(provider.api_key, SecretStr)
+        assert provider.api_key.get_secret_value() == RAW_LLM_KEY
+        assert RAW_LLM_KEY not in repr(provider)
+        assert RAW_LLM_KEY not in provider.model_dump_json()
+
+        provider.api_key = SecretStr(RAW_DB_PASSWORD)
+
+        assert provider.api_key.get_secret_value() == RAW_DB_PASSWORD
+        assert RAW_DB_PASSWORD not in repr(provider)
+
+
 class TestValidSecretsStillWork:
     """The denylist stays narrow: real-looking keys and local-endpoint keys load."""
 
