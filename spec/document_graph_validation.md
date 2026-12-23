@@ -18,6 +18,7 @@
 | 全文索引排序与检索缓存 | `3150222`、`7b65142` | 同分排序/过滤与 150 个探测通过；历史定向检查，与第 2 节整仓单次全量分开。缓存 120 秒/最多 64 条；第 3 节 6 次实测均在 TTL 内，缓存过期和淘汰由 `server/tests/test_business_query_vectors.py` 单元回归覆盖。 | 第 3、8 节 |
 | 检索基线 | 旧 trace、`cross-book-final-1221` | 单查询或小规模结构基线，非准确率或人工批准。 | 第 7 节 |
 | 同事实双文档 provenance 验收 | 本次验收提交（基线 `c95cabe8`） | 真实 Neo4j + 确定性模型替身：共享事实合并为单边并保留两来源，受限读者仅见自身关系且不可见来源只计数，重放不变；服务端默认套件同容器 1695 passed/2 skipped（本文件按 `integration` 反选）。 | 第 10 节 |
+| 导出边界合成回归 | `5a5459e0` | 新边界模块 23 passed；导出组合 145 passed；core datasets 308 passed；同代码 server 全量 1718 passed/1 skipped，core 371 passed/1 skipped/4 deselected。 | 第 6 节 |
 
 实现提交见第 6 节，未验收事项见第 9 节。界面约定见 [业务工作台界面设计指引](business_ui.md)，待办见 [业务实现 TODO](business_implementation_todo.md)。各节固定版本互不覆盖，不覆盖后续提交或工作区改动，不构成正式环境、人工准确率或线上写操作验收。
 
@@ -151,6 +152,10 @@
   - **前端与测试边界：** `b257998` 前端 216/216 通过且构建成功；`19a9c63` 仅加强未识别页入图确认的取消提前返回测试，不改变运行行为。恢复/保留超过 100 条任务的行为只有前端单测，浏览器实测仅两文档两范围。
 - **历史对照：** `876375c` 首轮 API 60/60、双视口各 76/76，但 76 项漏检 390px 首列 56px、可用文字 11px 不可读；`ecc8737` 增加最小列宽 `clamp(220px, 68vw, 240px)` 与 320/390/760px 断言，前端 199 项通过且构建成功。`65e12f0` 二轮 API 60/60、桌面 81/81、手机 79/81（2 项失败：普通文件名完整但未达预定 145px 等），未进入取消重提阶段；前端 210 项通过且构建成功。`7e63c2e` 七份报告首次全部通过（API 60/60、双视口各 81/81、取消 19/19、恢复双视口各 27/27、重提 23/23），`5ebf1fa` 修正待识别页入图提示文案（输入无待识别页，未走该确认），容器完整前端 211 项通过且构建成功。
 - **边界：** 浏览器仅真实 UI 登录 POST 与只读 GET，无写操作，未启动 worker/模型；隔离数据准备、用户/文档登记、入队、取消与重提均由隔离 API 写入。不代表实际摄取完成、生产恢复、真实设备、读屏或完整业务验收；仍缺点击重提、采用/入图/导出等真实用户完整写操作与抽屉宽度单独验收（文档列表四宽度已实测，不等于抽屉宽度；5.5 仅覆盖既有 1440/390/760/800/960 视口面板，不含 320 抽屉宽度）。以上结果仅对应各自固定快照，不覆盖正式环境、五类角色完整入口或 8 页工作流；整仓门禁仍仅对应 `876375c`（第 2 节）。
+
+**导出边界回归（TODO 8.12，`5a5459e0`）**
+
+- **合成夹具与容器验证：** `server/tests/test_business_export_boundaries.py`（23 项）覆盖空 approved 选择（预览 0/正式导出 422 无归档）、draft/needs_review/rejected 不进入导出、仅 approved 计入 `MAX_EXPORT_SAMPLES` 精确/超限批次（超限 413）、产物字节按 UTF-8 而非字符计数、六种格式中文/emoji 原文往返且 JSONL/ZIP 未转义、ShareGPT 单轮 human/gpt 与多轮/额外字段拒绝、六种格式 `include_think` 开/关、空/无定位/空白 source_id 证据及空白 provenance/生成阶段 provenance 在预检报告无效且正式导出 422。共享 `validate_sample` 现在在序列化前拒绝空白证据/来源字段和 provenance，避免落到最终产物校验 500；`tests/business_core/test_datasets.py` 增加对应 adapter/空 JSONL 读取回归。定向容器运行：新模块 23 passed，导出四模块合计 145 passed，`tests/business_core/test_datasets.py` 308 passed；同代码 `5a5459e0` 全量容器（`--network none`、无 Neo4j/FalkorDB/Neptune）server `tests -m "not integration"` 1718 passed/1 skipped，`tests/business_core`（除 datasets）371 passed/1 skipped/4 deselected；根 Ruff/Pyright（配置范围及 `business_core/datasets.py` 定向）与新测试/变更文件 Ruff/Pyright 通过，traceability 校验通过。仅合成夹具，不代表正式训练规模、真实大批次或外部目标框架验收；第 2 节固定快照记录不覆盖该提交。
 
 ## 6. 实现核对（按代码与提交）
 
