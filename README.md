@@ -98,7 +98,11 @@ registration completed on the server.
   `input` carries the task), and an export request can set one explicit instruction override that is
   recorded in the manifest. LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
   documented custom-dataset column mappings; each JSONL record keeps the documented export metadata allowlist in a
-  `metadata_json` string column that is not a training field and is absent after official preprocessing. Stored
+  `metadata_json` string column that is not a training field and is absent after official preprocessing.
+  The same sample instruction reaches a different role per format: SFT maps it to `instruction` (the
+  `prompt` column, rendered as user content by LLaMA-Factory's default SFT template, with no system
+  column), ShareGPT uses an optional system message, and DPO/LLaMA-Factory DPO map it to `system`.
+  These are established versioned mappings, not interchangeable field conventions. Stored
   samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think
   export also drops the free-form think template snapshot. New scenario-field evidence is written as
   `snapshot-fields.v2` with excerpts bounded to 2,000 characters and a truncation mark, the root value
@@ -121,9 +125,13 @@ registration completed on the server.
   after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
   reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
   exports remain readable.
-  To produce a separate trainer-only copy without the unmapped `metadata_json` column, run
+  To get a separate trainer-only copy without the unmapped `metadata_json` column, either opt in on the
+  dataset export page/API (`trainer_only: true` on a LLaMA-Factory SFT or DPO export request) or run
   `docker compose -f docker-compose.dev.yml run --rm app-dev uv run python scripts/project_llamafactory_trainer.py /workspace/export/canonical-sft.zip --format llamafactory_sft --output /workspace/export/trainer-only-sft.zip`
-  (or `--format llamafactory_dpo`). The output path must be new: the copy is staged in a sibling temporary
+  (or `--format llamafactory_dpo`). The API option is explicit and defaults to off: the server always
+  builds, validates, and retains the canonical metadata-rich package in export history, and the response
+  carries the derived copy with its own `llamafactory.trainer-only.zip.v1` label and source hash headers;
+  the manifest records both hashes. The script output path must be new: the copy is staged in a sibling temporary
   file and published atomically without replacing an existing file, hardlink, or symlink, and a failure
   leaves no partial output. Unpack it and point LLaMA-Factory at the extracted directory, for example
   `dataset_dir: /workspace/export/trainer-only-sft` with `dataset: graphiti_sft` (or `graphiti_dpo`) in the

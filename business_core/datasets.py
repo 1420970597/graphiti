@@ -2520,6 +2520,15 @@ LLAMAFACTORY_READ_CHUNK_BYTES = 64 * 1024
 LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS = frozenset({ZIP_STORED, ZIP_DEFLATED})
 
 
+# The same sample ``instruction`` reaches a different LLaMA-Factory role in
+# each format, and both mappings are established versioned contracts:
+# - SFT: instruction -> ``instruction`` -> the ``prompt`` column. LLaMA-Factory's
+#   default SFT template renders prompt content as the user turn, and the SFT
+#   record has no system column.
+# - DPO: instruction -> ``system``. The ``prompt`` column carries the question
+#   (with scenario context) and the system column carries the instruction.
+# Keep this distinction documented in the export UI and help manual; do not add
+# a SFT system mapping without a versioned schema change.
 def _llamafactory_sft_dataset_info(data_file: str) -> dict[str, Any]:
     return {
         LLAMAFACTORY_SFT_DATASET_NAME: {
@@ -3076,6 +3085,11 @@ def read_llamafactory_dpo_zip(
 
 
 LLAMAFACTORY_TRAINER_PROJECTION_FORMATS = frozenset({'llamafactory_sft', 'llamafactory_dpo'})
+# Identifies the derived, loader-ready projection contract. It is deliberately
+# separate from ``LlamaFactory*Exporter.schema_version``: a projection is not a
+# canonical artifact, has no ``metadata_json`` provenance column, and is still
+# rejected by the project readers.
+LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION = 'llamafactory.trainer-only.zip.v1'
 
 
 def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> bytes:

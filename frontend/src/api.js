@@ -581,6 +581,9 @@ export const datasetsApi = {
           fileName,
           schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
           exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
+          artifactKind: response.headers.get('X-Dataset-Artifact-Kind') ?? 'canonical',
+          projectionSchemaVersion: response.headers.get('X-Dataset-Projection-Schema-Version') ?? '',
+          projectionOf: response.headers.get('X-Dataset-Projection-Of') ?? '',
         }
       },
     })

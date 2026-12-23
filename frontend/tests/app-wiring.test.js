@@ -1363,6 +1363,47 @@ test('export format changes drive format guidance and invalidate a completed pre
   harness.unmount()
 })
 
+test('trainer-only export is opt-in and only offered for LLaMA-Factory formats', async (t) => {
+  const harness = await renderApp(t)
+  await navigate(harness, '数据集导出')
+
+  const formatField = () => findInPage(harness, (element) => element.props?.label === '数据格式')
+  const trainerOnly = () => findInPage(harness, (element) => (
+    element.type === 'input' && element.props?.['aria-label'] === '仅训练列副本'
+  ))
+  assert.equal(trainerOnly(), null, 'Alpaca is the default and has no trainer-only option')
+
+  formatField().props.onValueChange('llamafactory_sft')
+  assert.equal(trainerOnly().props.checked, false, 'the canonical package stays the default')
+
+  const previewCalls = []
+  datasetsApi.preview = async (request) => {
+    previewCalls.push(request)
+    return {
+      matching_approved_sample_count: 1,
+      eligible_sample_count: 1,
+      invalid_sample_count: 0,
+      schema_version: 'llamafactory.sft.zip.v2',
+      trainer_only: request.trainer_only === true,
+      warnings: [],
+      sample_issues: [],
+      sample_issues_truncated: false,
+    }
+  }
+  trainerOnly().props.onChange({ target: { checked: true } })
+  assert.equal(trainerOnly().props.checked, true)
+  findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
+  await flushPromises()
+  assert.equal(previewCalls.length, 1)
+  assert.equal(previewCalls[0].trainer_only, true)
+
+  formatField().props.onValueChange('llamafactory_dpo')
+  assert.equal(trainerOnly().props.checked, true, 'the opt-in stays visible for the other ZIP format')
+  formatField().props.onValueChange('dpo')
+  assert.equal(trainerOnly(), null)
+  harness.unmount()
+})
+
 test('export page scopes samples by every source corpus and shows the server preflight count', async (t) => {
   const harness = await renderApp(t)
   const evidence = (documentId, kind = 'episode') => ({ kind, document_id: documentId })
