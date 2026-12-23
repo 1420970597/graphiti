@@ -23,9 +23,10 @@ set -euo pipefail
 #   BUSINESS_SMOKE_DUMP_LOGS_ON_FAILURE 1 to print service logs after a failure.
 #
 # Every credential is generated per run and passed only through a 0600 env file
-# and process environments; the script never prints a credential value. All
-# containers, volumes, networks and per-run images are scoped to the run's
-# project/tags and removed at the end.
+# and process environments; the script never prints a credential value. Compose
+# reads the archived checkout, every Docker call shares one resolved endpoint,
+# and all containers, volumes, networks and per-run images are scoped to the
+# run's exact project label or image tags and removed at the end.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -43,22 +44,28 @@ backend_image=""
 frontend_image=""
 run_tag=""
 
+# Best-effort teardown for the EXIT trap. It only targets this run's exact
+# Compose project label and per-run image tags; the strict leftover check in
+# the main flow runs separately.
 cleanup() {
   set +e
+  local ids
   if [ -n "$project" ]; then
-    compose down -v --timeout 10 >/dev/null 2>&1
-    docker ps -aq --filter "label=com.docker.compose.project=$project" 2>/dev/null \
-      | xargs -r docker rm -f >/dev/null 2>&1
-    docker network ls -q --filter "name=${project}_" 2>/dev/null \
-      | xargs -r docker network rm >/dev/null 2>&1
-    docker volume ls -q --filter "name=${project}_" 2>/dev/null \
-      | xargs -r docker volume rm >/dev/null 2>&1
+    if command -v compose >/dev/null 2>&1; then
+      compose down -v --timeout 10 >/dev/null 2>&1
+    fi
+    ids="$(docker_cmd docker ps -aq --filter "label=com.docker.compose.project=$project" 2>/dev/null)" \
+      && [ -n "$ids" ] && docker_cmd docker rm -f $ids >/dev/null 2>&1
+    ids="$(docker_cmd docker network ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)" \
+      && [ -n "$ids" ] && docker_cmd docker network rm $ids >/dev/null 2>&1
+    ids="$(docker_cmd docker volume ls -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)" \
+      && [ -n "$ids" ] && docker_cmd docker volume rm $ids >/dev/null 2>&1
   fi
   if [ -n "$backend_image" ]; then
-    docker image rm -f "$backend_image" >/dev/null 2>&1
+    docker_cmd docker image rm -f "$backend_image" >/dev/null 2>&1
   fi
   if [ -n "$frontend_image" ]; then
-    docker image rm -f "$frontend_image" >/dev/null 2>&1
+    docker_cmd docker image rm -f "$frontend_image" >/dev/null 2>&1
   fi
   if [ -n "$work" ]; then
     rm -rf "$work"
@@ -102,15 +109,28 @@ if git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)\.llm_config' | grep -v '\.exam
   fail 'tracked .env/.llm_config files must not exist'
 fi
 
-run_id="$(date -u +%Y%m%d%H%M%S)-$$"
+work="$(mktemp -d "${TMPDIR:-/tmp}/graphiti-business-topology-smoke.XXXXXX")"
+chmod 700 "$work"
+mkdir -p "$work/src" "$work/home"
+
+# One Docker endpoint for the whole run: build, Compose, inspection and
+# cleanup must address the same daemon. Only an endpoint already configured in
+# the inherited environment is preserved; every other variable is dropped.
+docker_env=(PATH="$PATH" HOME="$work/home")
+for name in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PATH; do
+  if [ -n "${!name:-}" ]; then
+    docker_env+=("$name=${!name}")
+  fi
+done
+docker_cmd() {
+  env -i "${docker_env[@]}" "$@"
+}
+
+run_id="$(date -u +%Y%m%d%H%M%S)-$(random_hex 8)"
 run_tag="smoke-${run_id}-${short}"
 project="graphiti-business-topology-smoke-${run_id}"
 backend_image="graphiti-business-backend:${run_tag}"
 frontend_image="graphiti-business-ui:${run_tag}"
-
-work="$(mktemp -d "${TMPDIR:-/tmp}/graphiti-business-topology-smoke.XXXXXX")"
-chmod 700 "$work"
-mkdir -p "$work/src" "$work/home"
 
 # Build only tracked files from the exact commit: untracked files, local .env
 # files and checkout edits cannot leak into the images or the Compose run.
@@ -181,9 +201,8 @@ networks:
 EOF
 
 compose() {
-  env -i PATH="$PATH" HOME="$work/home" \
-    docker compose -p "$project" --env-file "$work/business.env" \
-    -f docker-compose.business.yml -f "$work/override.yml" "$@"
+  docker_cmd docker compose -p "$project" --env-file "$work/business.env" \
+    -f "$work/src/docker-compose.business.yml" -f "$work/override.yml" "$@"
 }
 
 exec_env=()
@@ -194,9 +213,8 @@ set_exec_var() {
 }
 
 compose_exec() {
-  env -i PATH="$PATH" HOME="$work/home" "${exec_env[@]}" \
-    docker compose -p "$project" --env-file "$work/business.env" \
-    -f docker-compose.business.yml -f "$work/override.yml" \
+  docker_cmd "${exec_env[@]}" docker compose -p "$project" --env-file "$work/business.env" \
+    -f "$work/src/docker-compose.business.yml" -f "$work/override.yml" \
     exec -T "${exec_flags[@]}" "$@"
 }
 
@@ -210,7 +228,7 @@ if [ -n "$build_network" ]; then
   build_args+=(--network "$build_network")
 fi
 log "building backend image $backend_image from $sha"
-if ! docker build "${build_args[@]}" \
+if ! docker_cmd docker build "${build_args[@]}" \
   --build-arg "VCS_REF=$sha" --tag "$backend_image" \
   --file "$work/src/server/Dockerfile.business" "$work/src" \
   > "$work/backend-build.log" 2>&1; then
@@ -218,7 +236,7 @@ if ! docker build "${build_args[@]}" \
   fail 'backend image build failed'
 fi
 log "building frontend image $frontend_image from $sha"
-if ! docker build "${build_args[@]}" --tag "$frontend_image" \
+if ! docker_cmd docker build "${build_args[@]}" --tag "$frontend_image" \
   --file "$work/src/frontend/Dockerfile" "$work/src/frontend" \
   > "$work/frontend-build.log" 2>&1; then
   tail -n 40 "$work/frontend-build.log" >&2
@@ -272,7 +290,7 @@ wait_healthy() {
   container="$(service_container "$service")"
   deadline=$((SECONDS + wait_timeout))
   while :; do
-    status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")"
+    status="$(docker_cmd docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")"
     [ "$status" = healthy ] && return 0
     [ "$SECONDS" -ge "$deadline" ] && fail "$service health is '$status', expected healthy"
     sleep 2
@@ -285,15 +303,15 @@ done
 
 # Network isolation: only the project's own networks, with the graph network
 # internal and the two egress-capable networks kept as non-internal bridges.
-expect_equal "$(docker network inspect "${project}_graph" --format '{{.Internal}}')" true \
+expect_equal "$(docker_cmd docker network inspect "${project}_graph" --format '{{.Internal}}')" true \
   'graph network must be internal'
-expect_equal "$(docker network inspect "${project}_application" --format '{{.Internal}}')" false \
+expect_equal "$(docker_cmd docker network inspect "${project}_application" --format '{{.Internal}}')" false \
   'application network must stay a non-internal bridge'
-expect_equal "$(docker network inspect "${project}_provider_egress" --format '{{.Internal}}')" false \
+expect_equal "$(docker_cmd docker network inspect "${project}_provider_egress" --format '{{.Internal}}')" false \
   'provider_egress network must stay a non-internal bridge'
 
 container_networks() {
-  docker inspect --format \
+  docker_cmd docker inspect --format \
     '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{"\n"}}{{end}}' "$1" \
     | sed '/^$/d' | sort
 }
@@ -310,10 +328,10 @@ expect_equal "$(container_networks "$(service_container neo4j)")" "${project}_gr
 
 for service in neo4j web business-api business-worker; do
   container="$(service_container "$service")"
-  if [ -n "$(docker port "$container")" ]; then
+  if [ -n "$(docker_cmd docker port "$container")" ]; then
     fail "$service unexpectedly publishes a host port"
   fi
-  expect_equal "$(docker inspect --format '{{.HostConfig.Privileged}}' "$container")" false \
+  expect_equal "$(docker_cmd docker inspect --format '{{.HostConfig.Privileged}}' "$container")" false \
     "$service privileged flag"
 done
 
@@ -325,40 +343,40 @@ expect_equal "$(compose_exec business-worker id -u)" 10001 \
   'worker must run as the fixed non-root uid'
 expect_equal "$(compose_exec web id -u)" 101 'web must run as the unprivileged nginx uid'
 for service in web business-api business-worker; do
-  expect_equal "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$(service_container "$service")")" \
+  expect_equal "$(docker_cmd docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$(service_container "$service")")" \
     true "$service read-only root filesystem"
 done
-expect_equal "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$(service_container neo4j)")" \
+expect_equal "$(docker_cmd docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$(service_container neo4j)")" \
   false 'Neo4j is documented as not read-only'
 
 # Mounts: no checkout or workspace mount, only the declared named volumes and
 # the deployment-owned trusted-proxies snippet.
-business_volume="$(docker inspect --format \
+business_volume="$(docker_cmd docker inspect --format \
   '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' \
   "$(service_container business-api)")"
 [ -n "$business_volume" ] || fail 'API business_data mount not found'
 expect_equal "$business_volume" "${project}_business_data" 'business_data volume name'
-expect_equal "$(docker inspect --format \
+expect_equal "$(docker_cmd docker inspect --format \
   '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' \
   "$(service_container business-worker)")" "$business_volume" \
   'API and worker must mount the same business_data volume'
-expect_equal "$(docker inspect --format \
+expect_equal "$(docker_cmd docker inspect --format \
   '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' \
   "$(service_container neo4j)")" "${project}_neo4j_data" 'neo4j_data volume name'
-web_mounts="$(docker inspect --format '{{range .Mounts}}{{println .Type .Source .Destination}}{{end}}' \
+web_mounts="$(docker_cmd docker inspect --format '{{range .Mounts}}{{println .Type .Source .Destination}}{{end}}' \
   "$(service_container web)")"
 expect_equal "$web_mounts" "bind $work/trusted-proxies.conf /etc/nginx/snippets/trusted-proxies.conf" \
   'web must only mount the deployment-owned proxy snippet'
 for service in web business-api business-worker neo4j; do
-  if docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' \
+  if docker_cmd docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' \
     "$(service_container "$service")" | grep -Fq "$repo_root"; then
     fail "$service mounts the source checkout"
   fi
 done
 
 # Config injection and secret delivery, compared without printing values.
-api_env="$(docker inspect --format '{{json .Config.Env}}' "$(service_container business-api)")"
-worker_env="$(docker inspect --format '{{json .Config.Env}}' "$(service_container business-worker)")"
+api_env="$(docker_cmd docker inspect --format '{{json .Config.Env}}' "$(service_container business-api)")"
+worker_env="$(docker_cmd docker inspect --format '{{json .Config.Env}}' "$(service_container business-worker)")"
 contains() {
   local haystack="$1" needle="$2"
   [[ "$haystack" == *"$needle"* ]]
@@ -557,9 +575,10 @@ volume_owner_check 'initial'
 
 # No plaintext credential may be persisted in the business volume.
 set_exec_var LLM_API_KEY "$llm_api_key"
+set_exec_var EMBEDDING_API_KEY "$embedding_api_key"
 set_exec_var NEO4J_PASSWORD "$neo4j_password"
 if compose_exec business-api sh -ec \
-  'for name in SMOKE_ADMIN_PASSWORD LLM_API_KEY NEO4J_PASSWORD; do
+  'for name in SMOKE_ADMIN_PASSWORD LLM_API_KEY EMBEDDING_API_KEY NEO4J_PASSWORD; do
      value=$(printenv "$name")
      if [ -n "$value" ] && grep -R -F -q -- "$value" /data 2>/dev/null; then
        printf "plaintext %s found in business_data\n" "$name"
@@ -572,45 +591,120 @@ else
 fi
 
 # --- Image/package inspection -------------------------------------------
-image_env="$(docker image inspect --format '{{json .Config.Env}}' "$backend_image")"
-image_labels="$(docker image inspect --format '{{json .Config.Labels}}' "$backend_image")"
-image_history="$(docker history --no-trunc --format '{{.CreatedBy}}' "$backend_image")"
-for secret in "$llm_api_key" "$embedding_api_key" "$neo4j_password" "$admin_password"; do
-  case "$image_env$image_labels$image_history" in
-    *"$secret"*) fail 'a synthetic credential leaked into image configuration or history' ;;
-  esac
+# Both images are inspected: configuration, labels and layer history must not
+# contain any synthetic credential.
+for image in "$backend_image" "$frontend_image"; do
+  image_env="$(docker_cmd docker image inspect --format '{{json .Config.Env}}' "$image")"
+  image_labels="$(docker_cmd docker image inspect --format '{{json .Config.Labels}}' "$image")"
+  image_history="$(docker_cmd docker history --no-trunc --format '{{.CreatedBy}}' "$image")"
+  for secret in "$llm_api_key" "$embedding_api_key" "$neo4j_password" "$admin_password"; do
+    case "$image_env$image_labels$image_history" in
+      *"$secret"*) fail "a synthetic credential leaked into image configuration or history: $image" ;;
+    esac
+  done
 done
-case "$image_env" in
+backend_env="$(docker_cmd docker image inspect --format '{{json .Config.Env}}' "$backend_image")"
+backend_labels="$(docker_cmd docker image inspect --format '{{json .Config.Labels}}' "$backend_image")"
+case "$backend_env" in
   *"VCS_REF=$sha"*) ;;
   *) fail 'backend image does not record the tested revision as VCS_REF' ;;
 esac
-contains "$image_labels" "\"org.opencontainers.image.revision\":\"$sha\"" \
+contains "$backend_labels" "\"org.opencontainers.image.revision\":\"$sha\"" \
   || fail 'backend image OCI revision label does not match the tested revision'
-expect_equal "$(docker image inspect --format '{{.Config.User}}' "$backend_image")" app \
+expect_equal "$(docker_cmd docker image inspect --format '{{.Config.User}}' "$backend_image")" app \
   'backend image default user'
-expect_equal "$(docker image inspect --format '{{.Config.User}}' "$frontend_image")" 101 \
+expect_equal "$(docker_cmd docker image inspect --format '{{.Config.User}}' "$frontend_image")" 101 \
   'frontend image runs as the nginx-unprivileged user'
 
-docker run --rm --network none --entrypoint sh "$backend_image" -ec '
-  set -eu
-  test ! -e /app/mcp_server
-  test ! -e /app/server/tests
-  test ! -e /app/tests
-  test ! -e /workspace
-  ! find /app -maxdepth 2 \( -name ".env" -o -name ".env.*" -o -name ".llm_config*" -o -name "business.db*" \) -print -quit | grep -q .
-  ! command -v pytest
-  ! command -v ruff
-  ! command -v pyright
-  test "$(id -u)" = 10001
-'
-docker run --rm --network none --entrypoint sh "$frontend_image" -ec '
-  set -eu
-  test -f /usr/share/nginx/html/index.html
-  test ! -e /workspace
-  test ! -e /app
-  ! find / -maxdepth 3 \( -name ".env" -o -name ".llm_config*" \) -print -quit 2>/dev/null | grep -q .
-  test "$(id -u)" = 101
-'
+# Shared scan snippets for the image content checks. They run inside the image
+# under `sh -e`, where `! cmd` is exempt from errexit, so every prohibited item
+# is an explicit nonzero return instead. A synthetic canary proves each check
+# can actually go red before the real scan runs.
+image_check_lib="$(cat <<'SH'
+scan_artifacts() {
+  depth="$1"
+  shift
+  list="$(mktemp)" || return 2
+  err="$(mktemp)" || return 2
+  if ! find "$@" -maxdepth "$depth" \
+    \( -path /proc -o -path /sys -o -path /dev -o -path /root \) -prune -o \
+    \( -name '.env' -o -name '.env.*' -o -name '.llm_config*' -o -name 'business.db*' \) \
+    -print >"$list" 2>"$err"; then
+    echo "artifact scan failed under: $*" >&2
+    cat "$err" >&2
+    rm -f "$list" "$err"
+    return 2
+  fi
+  if [ -s "$list" ]; then
+    echo 'prohibited artifacts found:' >&2
+    cat "$list" >&2
+    rm -f "$list" "$err"
+    return 1
+  fi
+  rm -f "$list" "$err"
+}
+
+require_absent() {
+  if command -v "$1" >/dev/null 2>&1; then
+    echo "prohibited tool present: $1" >&2
+    return 1
+  fi
+}
+
+canary_artifacts() {
+  dir="$(mktemp -d)" || exit 1
+  : >"$dir/.env"
+  rc=0
+  scan_artifacts 2 "$dir" || rc=$?
+  rm -rf "$dir"
+  [ "$rc" -eq 1 ] || { echo "artifact canary was not detected (rc=$rc)" >&2; exit 1; }
+}
+
+canary_tools() {
+  dir="$(mktemp -d)" || exit 1
+  printf '#!/bin/sh\nexit 0\n' >"$dir/pytest"
+  chmod +x "$dir/pytest"
+  rc=0
+  (PATH="$dir:$PATH"; require_absent pytest) || rc=$?
+  rm -rf "$dir"
+  [ "$rc" -eq 1 ] || { echo "tool canary was not detected (rc=$rc)" >&2; exit 1; }
+}
+
+canary_artifacts
+canary_tools
+SH
+)"
+
+if ! {
+  printf '%s\n' "$image_check_lib"
+  cat <<'SH'
+test ! -e /app/mcp_server
+test ! -e /app/server/tests
+test ! -e /app/tests
+test ! -e /workspace
+scan_artifacts 2 /app
+require_absent pytest
+require_absent ruff
+require_absent pyright
+test "$(id -u)" = 10001
+SH
+} | docker_cmd docker run --rm -i --network none --entrypoint sh "$backend_image" -s; then
+  fail 'backend image content checks failed'
+fi
+
+if ! {
+  printf '%s\n' "$image_check_lib"
+  cat <<'SH'
+test -f /usr/share/nginx/html/index.html
+test ! -e /workspace
+test ! -e /app
+# /root is pruned by scan_artifacts: the runtime user cannot read it.
+scan_artifacts 3 /
+test "$(id -u)" = 101
+SH
+} | docker_cmd docker run --rm -i --network none --entrypoint sh "$frontend_image" -s; then
+  fail 'frontend image content checks failed'
+fi
 
 # --- Recreate API/worker/web without bootstrap settings -------------------
 log 'recreating API/worker/web without bootstrap settings'
@@ -625,7 +719,7 @@ fi
 for service in web business-api business-worker; do
   wait_healthy "$service"
 done
-api_env="$(docker inspect --format '{{json .Config.Env}}' "$(service_container business-api)")"
+api_env="$(docker_cmd docker inspect --format '{{json .Config.Env}}' "$(service_container business-api)")"
 if contains "$api_env" "\"BUSINESS_AUTH_BOOTSTRAP_USERNAME=$admin_user\"" \
   || contains "$api_env" "\"BUSINESS_AUTH_BOOTSTRAP_PASSWORD=$admin_password\""; then
   fail 'bootstrap settings are still present after recreation'
@@ -694,6 +788,9 @@ PY
 printf '%s\n' "$phase2_output" | grep -q '^PHASE2=passed$' \
   || fail 'phase 2 did not report success'
 volume_owner_check 'post-recreation'
+# The original bytes must still be byte-identical after recreation.
+stored_sha="$(compose_exec business-api sha256sum "/data/documents/${document_id}.md" | awk '{print $1}')"
+expect_equal "$stored_sha" "$document_sha" 'stored document bytes after recreation'
 log 'session, business record and volume ownership survived recreation'
 
 # --- Neo4j named-volume persistence --------------------------------------
@@ -737,16 +834,26 @@ compose down -v --timeout 20 > "$work/down.log" 2>&1 || {
   cat "$work/down.log" >&2
   fail 'could not remove the disposable Compose project'
 }
-docker image rm -f "$backend_image" "$frontend_image" >/dev/null 2>&1 || true
+docker_cmd docker image rm -f "$backend_image" "$frontend_image" >/dev/null 2>&1 || true
 
-[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ] \
-  || fail 'containers from the smoke project remain'
-[ -z "$(docker volume ls -q --filter "name=${project}_")" ] \
-  || fail 'volumes from the smoke project remain'
-[ -z "$(docker network ls -q --filter "name=${project}_")" ] \
-  || fail 'networks from the smoke project remain'
+# Leftover checks fail on both a Docker listing error and any remaining
+# resource; they only match this run's exact project label or image tags.
+expect_no_leftovers() {
+  local description="$1" output
+  shift
+  if ! output="$("$@" 2>&1)"; then
+    fail "could not list $description: $output"
+  fi
+  [ -z "$output" ] || fail "$description remain: $output"
+}
+expect_no_leftovers 'containers from the smoke project' \
+  docker_cmd docker ps -aq --filter "label=com.docker.compose.project=$project"
+expect_no_leftovers 'volumes from the smoke project' \
+  docker_cmd docker volume ls -q --filter "label=com.docker.compose.project=$project"
+expect_no_leftovers 'networks from the smoke project' \
+  docker_cmd docker network ls -q --filter "label=com.docker.compose.project=$project"
 for ref in "$backend_image" "$frontend_image"; do
-  [ -z "$(docker image ls -q "$ref")" ] || fail "per-run smoke image remains: $ref"
+  expect_no_leftovers "per-run smoke image $ref" docker_cmd docker image ls -q "$ref"
 done
 
 finished_project="$project"
