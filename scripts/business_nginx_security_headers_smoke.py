@@ -163,11 +163,19 @@ def check_full() -> None:
         assert SPA_MARKER.encode() in payload
         assert header_values(pairs, 'Content-Type')[0].startswith('text/html')
         check_security_headers(pairs, 'GET /')
+        check_cache_control(pairs, 'no-cache', 'GET /')
 
         status, pairs, payload = request('/workspace/scenarios/42')
         assert status == 200, status
         assert SPA_MARKER.encode() in payload, 'deep link must fall back to the SPA shell'
         check_security_headers(pairs, 'GET /workspace/scenarios/42')
+        check_cache_control(pairs, 'no-cache', 'GET /workspace/scenarios/42')
+
+        status, pairs, payload = request('/favicon.svg')
+        assert status == 200, status
+        assert b'<svg' in payload
+        check_security_headers(pairs, 'GET /favicon.svg')
+        check_cache_control(pairs, 'public, max-age=3600', 'GET /favicon.svg')
 
         status, pairs, payload = request('/assets/app.js')
         assert status == 200, status

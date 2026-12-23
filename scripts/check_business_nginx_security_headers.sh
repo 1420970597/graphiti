@@ -4,9 +4,11 @@ set -euo pipefail
 # Rendered-response regression for the browser security headers in
 # frontend/nginx.conf and frontend/security-headers.conf:
 #  - the real configuration passes `nginx -t` in the pinned web image;
-#  - SPA navigation, deep links, immutable assets, missing assets, API
-#    successes, API errors and nginx-generated 502 responses each carry
-#    exactly one copy of every security header;
+#  - SPA navigation, deep links, root static files, immutable assets, missing
+#    assets, API successes, API errors and nginx-generated 502 responses each
+#    carry exactly one copy of every security header;
+#  - the shell and deep links stay revalidated, root static files get the short
+#    cache, and immutable assets keep their long cache;
 #  - the API keeps its own Cache-Control/WWW-Authenticate/Content-Disposition
 #    and does not gain duplicate X-Content-Type-Options copies;
 #  - a scaled copy of the same configuration (2 MiB other routes, 3 MiB upload
@@ -51,6 +53,7 @@ cat > "$work/html/index.html" <<'EOF'
 EOF
 printf '/* synthetic stylesheet */\n' > "$work/html/assets/app.css"
 printf 'console.log("synthetic-asset")\n' > "$work/html/assets/app.js"
+printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n' > "$work/html/favicon.svg"
 
 # --- Configurations ------------------------------------------------------
 sed -e 's#http://business-api:8000#http://127.0.0.1:9000#g' \
