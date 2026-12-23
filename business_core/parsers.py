@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -31,6 +32,56 @@ _PDF_MIN_TABLE_DRAWINGS = 1
 
 class PdfEncryptionError(ValueError):
     """The PDF requires a password, so no page can be read safely."""
+
+
+# A region is a fraction of the displayed page, so it can never exceed the
+# whole page. The pixel bound still matters for pathological page sizes: it is
+# checked before PyMuPDF allocates the pixmap.
+MAX_PAGE_REGION_PIXELS = 8_000_000
+PAGE_REGION_INVALID_ERROR = (
+    'region must be left,top,right,bottom as finite normalized numbers in [0,1] '
+    'with left < right and top < bottom'
+)
+PAGE_REGION_TOO_LARGE_ERROR = 'region is too large to render safely'
+
+
+class PageRegionError(ValueError):
+    """A requested page region is malformed or cannot be rendered safely."""
+
+
+class PageRegionTooLargeError(PageRegionError):
+    """The bounded region render would allocate more than the pixel limit."""
+
+
+@dataclass(frozen=True)
+class PageRegion:
+    """A normalized display rectangle: fractions in [0,1] with a top-left origin."""
+
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+    def __post_init__(self) -> None:
+        values = (self.left, self.top, self.right, self.bottom)
+        if (
+            not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values)
+            or not 0 <= self.left < self.right <= 1
+            or not 0 <= self.top < self.bottom <= 1
+        ):
+            raise PageRegionError(PAGE_REGION_INVALID_ERROR)
+
+
+def parse_page_region(value: str) -> PageRegion:
+    """Parse ``left,top,right,bottom`` normalized display coordinates."""
+    parts = value.split(',')
+    if len(parts) != 4:
+        raise PageRegionError(PAGE_REGION_INVALID_ERROR)
+    try:
+        numbers = tuple(float(part) for part in parts)
+    except (TypeError, ValueError):
+        raise PageRegionError(PAGE_REGION_INVALID_ERROR) from None
+    return PageRegion(left=numbers[0], top=numbers[1], right=numbers[2], bottom=numbers[3])
 
 
 def has_pdf_header(prefix: bytes) -> bool:
@@ -458,6 +509,42 @@ class PyMuPdfPageParser:
                     # conservative so the caller inspects the actual page image.
                     has_visual_content = True
                 return text, self._render_page(page), has_visual_content
+            finally:
+                document.close()
+
+    def render_page_region(self, pdf_bytes: bytes, page_number: int, region: PageRegion) -> bytes:
+        """Render only one normalized region of a page as PNG.
+
+        The rectangle is applied as a MuPDF clip during the single render, so
+        the whole-page pixmap is never allocated and then cropped. Coordinates
+        are fractions of the displayed page rectangle (rotation included),
+        with the origin at the top-left corner.
+        """
+        _require_pdf_header(pdf_bytes)
+        with _PYMUPDF_LOCK:
+            document = self._fitz.open(stream=pdf_bytes, filetype='pdf')
+            try:
+                self._reject_encrypted(document)
+                if page_number < 1 or page_number > len(document):
+                    raise IndexError(f'page number out of range: {page_number}')
+                page = document.load_page(page_number - 1)
+                display = page.rect
+                clip = self._fitz.Rect(
+                    display.x0 + region.left * display.width,
+                    display.y0 + region.top * display.height,
+                    display.x0 + region.right * display.width,
+                    display.y0 + region.bottom * display.height,
+                )
+                if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                    raise PageRegionError(PAGE_REGION_INVALID_ERROR)
+                # Rounding in MuPDF can add a pixel per axis; overestimate so the
+                # limit is enforced strictly before the pixmap is allocated.
+                pixel_width = math.ceil(clip.width * self._render_scale) + 1
+                pixel_height = math.ceil(clip.height * self._render_scale) + 1
+                if pixel_width * pixel_height > MAX_PAGE_REGION_PIXELS:
+                    raise PageRegionTooLargeError(PAGE_REGION_TOO_LARGE_ERROR)
+                matrix = self._fitz.Matrix(self._render_scale, self._render_scale)
+                return page.get_pixmap(matrix=matrix, clip=clip, alpha=False).tobytes('png')
             finally:
                 document.close()
 

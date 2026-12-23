@@ -121,6 +121,14 @@ test('encodes each dynamic path segment once for special synthetic identifiers',
       run: () => documentsApi.pageImage(SPECIAL_SEGMENT, SPECIAL_SEGMENT),
     },
     {
+      name: 'documentsApi.pageImage with region',
+      method: 'GET',
+      url: `/api/v1/documents/${ENCODED_SPECIAL}/pages/${ENCODED_SPECIAL}/image?region=0.1%2C0.2%2C0.8%2C0.9`,
+      run: () => documentsApi.pageImage(SPECIAL_SEGMENT, SPECIAL_SEGMENT, {
+        region: [0.1, 0.2, 0.8, 0.9],
+      }),
+    },
+    {
       name: 'documentsApi.enrichPage',
       method: 'POST',
       url: `/api/v1/documents/${ENCODED_SPECIAL}/pages/${ENCODED_SPECIAL}/enrich`,
@@ -195,6 +203,12 @@ test('keeps ordinary identifiers and numeric segments unchanged', async () => {
       method: 'GET',
       url: '/api/v1/documents/doc-456/pages/3/image',
       run: () => documentsApi.pageImage('doc-456', 3),
+    },
+    {
+      name: 'documentsApi.pageImage with region',
+      method: 'GET',
+      url: '/api/v1/documents/doc-456/pages/3/image?region=0%2C0%2C0.5%2C0.5',
+      run: () => documentsApi.pageImage('doc-456', 3, { region: [0, 0, 0.5, 0.5] }),
     },
     {
       name: 'documentsApi.enrichPage',

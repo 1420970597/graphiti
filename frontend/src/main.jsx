@@ -145,6 +145,8 @@ import {
   formatChunkTargetLabel,
   truncateUnicode,
 } from './ChunkPreviewSummary.jsx'
+import { PageRegionControls } from './PageRegionControls.jsx'
+import { usePageImagePreview } from './usePageImagePreview.js'
 import {
   DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES,
   formatDocumentFileSize,
@@ -5996,8 +5998,9 @@ export function DocumentDetailView({
   const [chunkOnlyAnomalies, setChunkOnlyAnomalies] = useState(false)
   const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
   const [enrichmentError, setEnrichmentError] = useState('')
-  const [pageImageUrl, setPageImageUrl] = useState('')
-  const [pageImageState, setPageImageState] = useState({ loading: false, error: '' })
+  // The crop stays bound to the page it was applied for; switching pages shows
+  // the full page instead of reusing a stale rectangle.
+  const [pageRegion, setPageRegion] = useState(null)
   const [chunkProfile, setChunkProfile] = useState(() => ({
     chunking_strategy_version: resolveInitialChunkStrategyVersion(document.chunking_strategy_version),
     chunk_min_characters: String(document.chunk_min_characters),
@@ -6103,6 +6106,15 @@ export function DocumentDetailView({
   const pageStart = pageOffset * pagesPerView
   const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
   const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
+  const activePageRegion = pageRegion && selectedPage && pageRegion.pageNumber === selectedPage.page_number
+    ? pageRegion.region
+    : null
+  const pageImagePreview = usePageImagePreview({
+    documentId: selectedPage ? document.document_id : '',
+    pageNumber: selectedPage?.page_number,
+    region: activePageRegion,
+    loadPageImage: onLoadPageImage,
+  })
   const sourcePageSize = 30
   const sourcePageStart = sourceBlockPage * sourcePageSize
   const visibleSourceBlocks = sourceBlocks.slice(sourcePageStart, sourcePageStart + sourcePageSize)
@@ -6112,34 +6124,6 @@ export function DocumentDetailView({
   const chunkPageView = chunkPageSlice(listedChunkEntries, chunkPage, chunksPerView)
   const visibleChunkEntries = chunkPageView.items
 
-  useEffect(() => {
-    let active = true
-    let objectUrl = ''
-    if (!selectedPage) {
-      setPageImageUrl('')
-      setPageImageState({ loading: false, error: '' })
-      return undefined
-    }
-    setPageImageState({ loading: true, error: '' })
-    onLoadPageImage(document.document_id, selectedPage.page_number).then(({ blob }) => {
-      objectUrl = URL.createObjectURL(blob)
-      if (!active) {
-        URL.revokeObjectURL(objectUrl)
-        return
-      }
-      setPageImageUrl(objectUrl)
-      setPageImageState({ loading: false, error: '' })
-    }).catch((error) => {
-      if (active) {
-        setPageImageUrl('')
-        setPageImageState({ loading: false, error: error.message })
-      }
-    })
-    return () => {
-      active = false
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [document.document_id, onLoadPageImage, selectedPage?.page_number])
   const ingestionLocked = document.ingest_status !== 'not_started'
   const chunkProfileRequest = parseChunkProfileForm(chunkProfile)
   const chunkProfileValid = Boolean(chunkProfileRequest)
@@ -6477,9 +6461,15 @@ export function DocumentDetailView({
       </div>
       <div className="page-image-preview-block">
         <div className="page-content-block-heading"><h4>原始页面预览</h4><span>来自已登记 PDF 的第 {selectedPage.page_number} 页</span></div>
-        {pageImageState.loading && <div className="loading-state">正在加载页面预览…</div>}
-        {pageImageState.error && <Callout variant="warning" title="页面预览不可用" description={pageImageState.error} />}
-        {!pageImageState.loading && !pageImageState.error && pageImageUrl && <img className="page-image-preview" src={pageImageUrl} alt={`第 ${selectedPage.page_number} 页原始页面预览`} />}
+        {pageImagePreview.loading && <div className="loading-state">正在加载页面预览…</div>}
+        {pageImagePreview.error && <Callout variant="warning" title="页面预览不可用" description={pageImagePreview.error} />}
+        {!pageImagePreview.loading && !pageImagePreview.error && pageImagePreview.url && <img className="page-image-preview" src={pageImagePreview.url} alt={`第 ${selectedPage.page_number} 页原始页面预览${activePageRegion ? '（已按区域裁剪）' : ''}`} />}
+        <PageRegionControls
+          key={`${document.document_id}:${selectedPage.page_number}`}
+          appliedRegion={activePageRegion}
+          onApply={(region) => setPageRegion({ pageNumber: selectedPage.page_number, region })}
+          onReset={() => setPageRegion(null)}
+        />
       </div>
       {selectedPage.layout_regions?.length > 0 && <div className="page-layout-regions"><strong>版面区域</strong><span>{selectedPage.layout_regions.join(' · ')}</span></div>}
     </section>}

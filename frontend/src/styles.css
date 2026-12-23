@@ -296,6 +296,15 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .page-content-block-heading span { color: var(--muted); font-size: 11px; }
 .page-image-preview { display: block; width: min(100%, 720px); max-height: 720px; object-fit: contain; object-position: top left; border: 1px solid #e6ece8; background: #f8faf9; }
 .page-layout-regions { display: flex; flex-wrap: wrap; gap: 7px; }
+.page-region-controls { display: grid; gap: 8px; padding: 10px; border: 1px solid #e6ece8; border-radius: 5px; background: #fbfcfb; }
+.page-region-heading { display: flex; min-width: 0; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.page-region-heading strong { color: #364346; font-size: 11px; }
+.page-region-heading span { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.page-region-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+.page-region-field { gap: 4px; }
+.page-region-field > label { color: #49575a; font-size: 11px; font-weight: 600; }
+.page-region-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.page-region-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .selected-page-content > .openui-callout { margin-top: 0; }
 .form-grid { display: grid; gap: 13px; }
 .field-control { display: grid; gap: 6px; }
