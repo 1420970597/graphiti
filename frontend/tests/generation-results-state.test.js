@@ -5,6 +5,7 @@ import {
   buildGenerationTaskRequest,
   describeGenerationAttemptCount,
   describeGenerationCandidateQuestionCount,
+  describeGenerationCoverageInventory,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
   describeGenerationFailureReason,
@@ -281,6 +282,111 @@ test('uncovered coverage units render a missing label as one unit id and keep av
   }), [{ unitId: 'graph_edge:missing', label: '' }])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits({}), [])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits(null), [])
+})
+
+test('coverage inventories keep legacy missing fields unavailable and never infer identities', () => {
+  assert.deepEqual(describeGenerationCoverageInventory({}, 'relation'), {
+    status: 'missing',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: null,
+    source_coverage: {},
+  }, 'source'), {
+    status: 'invalid',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: [null],
+  }, 'relation'), {
+    status: 'invalid',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({ source_coverage: [] }, 'source'), {
+    status: 'available',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: [
+      {
+        relation_type: 'relates_to',
+        candidate_unit_count: 2,
+        covered_unit_count: 1,
+        uncovered_unit_count: 1,
+      },
+      {
+        candidate_unit_ids: ['graph_edge:identity-missing'],
+        candidate_unit_count: 1,
+        covered_unit_count: 0,
+        uncovered_unit_count: 1,
+      },
+      {
+        relation_type: '  future_relation  ',
+        candidate_unit_count: -1,
+        covered_unit_count: '1',
+        uncovered_unit_count: null,
+      },
+    ],
+  }, 'relation'), {
+    status: 'available',
+    entries: [
+      {
+        identity: 'relates_to',
+        identityAvailable: true,
+        candidateCount: '2',
+        coveredCount: '1',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '',
+        identityAvailable: false,
+        candidateCount: '1',
+        coveredCount: '0',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '  future_relation  ',
+        identityAvailable: true,
+        candidateCount: '不可用',
+        coveredCount: '不可用',
+        uncoveredCount: '不可用',
+      },
+    ],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    source_coverage: [
+      {
+        document_id: 'book-1',
+        candidate_unit_count: 1,
+        covered_unit_count: 0,
+        uncovered_unit_count: 1,
+      },
+      {
+        document_id: '   ',
+        candidate_unit_count: 0,
+        covered_unit_count: 0,
+        uncovered_unit_count: 0,
+      },
+    ],
+  }, 'source'), {
+    status: 'available',
+    entries: [
+      {
+        identity: 'book-1',
+        identityAvailable: true,
+        candidateCount: '1',
+        coveredCount: '0',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '   ',
+        identityAvailable: false,
+        candidateCount: '0',
+        coveredCount: '0',
+        uncoveredCount: '0',
+      },
+    ],
+  })
 })
 
 test('generation payload omits think template fields when think is disabled and validates enabled fields', () => {
