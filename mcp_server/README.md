@@ -449,16 +449,17 @@ Before running Docker Compose, configure your API keys using a `.env` file (reco
 
 2. **Edit the .env file** to set your API keys:
    ```bash
-   # Required - at least one LLM provider API key
-   OPENAI_API_KEY=your_openai_api_key_here
+   # Required - at least one LLM provider API key.
+   # Use your real key: blank and placeholder values are rejected at startup.
+   OPENAI_API_KEY=
 
    # Optional - other LLM providers
-   ANTHROPIC_API_KEY=your_anthropic_key
-   GOOGLE_API_KEY=your_google_key
-   GROQ_API_KEY=your_groq_key
+   ANTHROPIC_API_KEY=
+   GOOGLE_API_KEY=
+   GROQ_API_KEY=
 
    # Optional - embedder providers
-   VOYAGE_API_KEY=your_voyage_key
+   VOYAGE_API_KEY=
    ```
 
 **Important**: The `.env` file must be in the `mcp_server/` directory (the parent of the `docker/` subdirectory).
@@ -581,13 +582,17 @@ To use the Graphiti MCP server with other MCP-compatible clients, configure it t
         "NEO4J_URI": "bolt://localhost:7687",
         "NEO4J_USER": "neo4j",
         "NEO4J_PASSWORD": "password",
-        "OPENAI_API_KEY": "sk-XXXXXXXX",
+        "OPENAI_API_KEY": "",
         "MODEL_NAME": "gpt-6-luna"
       }
     }
   }
 }
 ```
+
+> [!NOTE]
+> Put your real credential in `OPENAI_API_KEY` (and `NEO4J_PASSWORD`) here. Blank and
+> placeholder values such as `your_openai_api_key_here` are rejected when the server starts.
 
 For HTTP transport (default), you can use this configuration:
 

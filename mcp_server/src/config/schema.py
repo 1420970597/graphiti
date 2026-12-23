@@ -1,11 +1,12 @@
 """Configuration schemas with pydantic-settings and YAML support."""
 
 import os
+import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -13,6 +14,73 @@ from pydantic_settings import (
 )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config' / 'config.yaml'
+
+# Sample-placeholder credentials rejected at config load. Deliberately narrow and
+# anchored: only unmistakable copy-paste values are rejected, never substrings that
+# can appear in real credentials (a key merely containing "here" must still load).
+_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # your_openai_api_key_here, your-api-key, Your_Key — doc-style fill-ins
+    re.compile(r'^your[_-]', re.IGNORECASE),
+    # changeme, change-me, placeholder, sample-key, example-key (whole value only)
+    re.compile(r'^(?:change[-_]?me|placeholder|sample[-_]?key|example[-_]?key)$', re.IGNORECASE),
+    # <api-key>, <your-key-here> — angle-bracket fill-ins
+    re.compile(r'^<[^<>]+>$'),
+    # xxx, sk-XXXXXXXX — masked/example runs
+    re.compile(r'^(?:sk[-_]?)?x{3,}$', re.IGNORECASE),
+)
+
+
+def validate_secret_text(value: str, *, field: str | None = None) -> str:
+    """Reject blank and unmistakable placeholder credential values.
+
+    Empty strings are allowed: an empty value means "not configured" and stays
+    falsy for the factory-level presence checks.
+
+    Args:
+        value: The raw credential text to check.
+        field: Optional name (e.g. ``NEO4J_PASSWORD``) included in the error for
+            non-Pydantic callers such as environment overrides.
+
+    Returns:
+        The value unchanged when it passes.
+
+    Raises:
+        ValueError: If the value is whitespace-only or an obvious sample placeholder.
+    """
+    prefix = f'{field} ' if field else ''
+    if value and not value.strip():
+        raise ValueError(f'{prefix}must not be blank or whitespace-only')
+    for pattern in _PLACEHOLDER_PATTERNS:
+        if pattern.match(value):
+            raise ValueError(
+                f'{prefix}looks like a sample placeholder, not a real credential; '
+                'set an actual secret or leave the field unset'
+            )
+    return value
+
+
+def _reject_invalid_secret(value: Any) -> Any:
+    """Pydantic before-validator: validate raw text, then let SecretStr wrap it."""
+    if isinstance(value, SecretStr):
+        validate_secret_text(value.get_secret_value())
+    elif isinstance(value, str):
+        validate_secret_text(value)
+    return value
+
+
+# Optional secret fields: None (unset) or a SecretStr that masks repr/model_dump.
+SecretStrField = Annotated[SecretStr | None, BeforeValidator(_reject_invalid_secret)]
+
+
+class SecretConfigModel(BaseModel):
+    """Base for provider configs that hold secrets.
+
+    ``validate_assignment`` keeps the invariant on direct assignment (tests and
+    callers assign ``api_key`` in place), so a raw ``str`` can never stick to a
+    field that is supposed to be masked.
+    """
+
+    model_config = ConfigDict(validate_assignment=True)
 
 
 class YamlSettingsSource(PydanticBaseSettingsSource):
@@ -26,8 +94,6 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         """Recursively expand environment variables in configuration values."""
         if isinstance(value, str):
             # Support ${VAR} and ${VAR:default} syntax
-            import re
-
             def replacer(match):
                 var_name = match.group(1)
                 default_value = match.group(3) if match.group(3) is not None else ''
@@ -46,8 +112,10 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
                         return True
                     elif lower_result in ('false', '0', 'no', 'off'):
                         return False
-                    elif lower_result == '':
-                        # Empty string means env var not set - return None for optional fields
+                    elif result == '':
+                        # Empty string means env var not set - return None for optional fields.
+                        # Whitespace-only values are NOT treated as unset: they reach the
+                        # field validators, which reject blank secrets at startup.
                         return None
                 return result
             else:
@@ -88,43 +156,43 @@ class ServerConfig(BaseModel):
     port: int = Field(default=8000, description='Server port')
 
 
-class OpenAIProviderConfig(BaseModel):
+class OpenAIProviderConfig(SecretConfigModel):
     """OpenAI provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
     api_url: str = 'https://api.openai.com/v1'
 
 
-class AzureOpenAIProviderConfig(BaseModel):
+class AzureOpenAIProviderConfig(SecretConfigModel):
     """Azure OpenAI provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
     api_url: str | None = None
 
 
-class AnthropicProviderConfig(BaseModel):
+class AnthropicProviderConfig(SecretConfigModel):
     """Anthropic provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
 
 
-class GeminiProviderConfig(BaseModel):
+class GeminiProviderConfig(SecretConfigModel):
     """Gemini provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
 
 
-class GroqProviderConfig(BaseModel):
+class GroqProviderConfig(SecretConfigModel):
     """Groq provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
     api_url: str = 'https://api.groq.com/openai/v1'
 
 
-class VoyageProviderConfig(BaseModel):
+class VoyageProviderConfig(SecretConfigModel):
     """Voyage AI provider configuration."""
 
-    api_key: str | None = None
+    api_key: SecretStrField = None
 
 
 class LLMProvidersConfig(BaseModel):
@@ -175,21 +243,21 @@ class EmbedderConfig(BaseModel):
     providers: EmbedderProvidersConfig = Field(default_factory=EmbedderProvidersConfig)
 
 
-class Neo4jProviderConfig(BaseModel):
+class Neo4jProviderConfig(SecretConfigModel):
     """Neo4j provider configuration."""
 
     uri: str = 'bolt://localhost:7687'
     username: str = 'neo4j'
-    password: str | None = None
+    password: SecretStrField = None
     database: str = 'neo4j'
 
 
-class FalkorDBProviderConfig(BaseModel):
+class FalkorDBProviderConfig(SecretConfigModel):
     """FalkorDB provider configuration."""
 
     uri: str = 'redis://localhost:6379'
     username: str | None = None
-    password: str | None = None
+    password: SecretStrField = None
     database: str = 'default_db'
 
 

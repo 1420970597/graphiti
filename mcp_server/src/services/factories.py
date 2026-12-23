@@ -8,6 +8,7 @@ from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 from graphiti_core.llm_client import LLMClient, OpenAIClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
+from pydantic import SecretStr
 
 from config.schema import (
     DatabaseConfig,
@@ -15,6 +16,7 @@ from config.schema import (
     EmbedderProvidersConfig,
     LLMConfig,
     LLMProvidersConfig,
+    validate_secret_text,
 )
 
 if TYPE_CHECKING:
@@ -73,28 +75,33 @@ except ImportError:
     HAS_GEMINI = False
 
 
-def _validate_api_key(provider_name: str, api_key: str | None, logger) -> str:
-    """Validate API key is present.
+def _validate_api_key(provider_name: str, api_key: SecretStr | str | None, logger) -> str:
+    """Validate API key presence and unwrap it for the provider client.
+
+    Config fields are ``SecretStr`` so reprs and dumps stay masked; provider
+    clients need the actual credential bytes, so the raw value is unwrapped here,
+    at the provider boundary.
 
     Args:
         provider_name: Name of the provider (e.g., 'OpenAI', 'Anthropic')
-        api_key: The API key to validate
+        api_key: The API key to validate (SecretStr from config, or a raw string)
         logger: Logger instance for output
 
     Returns:
-        The validated API key
+        The unwrapped API key as a plain string
 
     Raises:
         ValueError: If API key is None or empty
     """
-    if not api_key:
+    raw_key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else api_key
+    if not raw_key:
         raise ValueError(
             f'{provider_name} API key is not configured. Please set the appropriate environment variable.'
         )
 
     logger.info(f'Creating {provider_name} client')
 
-    return api_key
+    return raw_key
 
 
 def _azure_v1_client(api_url: str, api_key: str | None) -> tuple['AsyncOpenAI', str]:
@@ -160,8 +167,7 @@ class LLMClientFactory:
                 if not config.providers.openai:
                     raise ValueError('OpenAI provider configuration not found')
 
-                api_key = config.providers.openai.api_key
-                _validate_api_key('OpenAI', api_key, logger)
+                api_key = _validate_api_key('OpenAI', config.providers.openai.api_key, logger)
 
                 from graphiti_core.llm_client.config import LLMConfig as CoreLLMConfig
 
@@ -211,8 +217,7 @@ class LLMClientFactory:
                     raise ValueError('Azure OpenAI API URL is required')
 
                 # Currently using API key authentication
-                api_key = azure_config.api_key
-                _validate_api_key('Azure OpenAI', api_key, logger)
+                api_key = _validate_api_key('Azure OpenAI', azure_config.api_key, logger)
 
                 azure_client, base_url = _azure_v1_client(azure_config.api_url, api_key)
 
@@ -248,8 +253,7 @@ class LLMClientFactory:
                 if not config.providers.anthropic:
                     raise ValueError('Anthropic provider configuration not found')
 
-                api_key = config.providers.anthropic.api_key
-                _validate_api_key('Anthropic', api_key, logger)
+                api_key = _validate_api_key('Anthropic', config.providers.anthropic.api_key, logger)
 
                 llm_config = GraphitiLLMConfig(
                     api_key=api_key,
@@ -267,8 +271,7 @@ class LLMClientFactory:
                 if not config.providers.gemini:
                     raise ValueError('Gemini provider configuration not found')
 
-                api_key = config.providers.gemini.api_key
-                _validate_api_key('Gemini', api_key, logger)
+                api_key = _validate_api_key('Gemini', config.providers.gemini.api_key, logger)
 
                 llm_config = GraphitiLLMConfig(
                     api_key=api_key,
@@ -284,8 +287,7 @@ class LLMClientFactory:
                 if not config.providers.groq:
                     raise ValueError('Groq provider configuration not found')
 
-                api_key = config.providers.groq.api_key
-                _validate_api_key('Groq', api_key, logger)
+                api_key = _validate_api_key('Groq', config.providers.groq.api_key, logger)
 
                 llm_config = GraphitiLLMConfig(
                     api_key=api_key,
@@ -323,8 +325,9 @@ class EmbedderFactory:
                 if not config.providers.openai:
                     raise ValueError('OpenAI provider configuration not found')
 
-                api_key = config.providers.openai.api_key
-                _validate_api_key('OpenAI Embedder', api_key, logger)
+                api_key = _validate_api_key(
+                    'OpenAI Embedder', config.providers.openai.api_key, logger
+                )
 
                 from graphiti_core.embedder.openai import OpenAIEmbedderConfig
 
@@ -349,8 +352,7 @@ class EmbedderFactory:
                     raise ValueError('Azure OpenAI API URL is required')
 
                 # Currently using API key authentication
-                api_key = azure_config.api_key
-                _validate_api_key('Azure OpenAI Embedder', api_key, logger)
+                api_key = _validate_api_key('Azure OpenAI Embedder', azure_config.api_key, logger)
 
                 azure_client, _ = _azure_v1_client(azure_config.api_url, api_key)
 
@@ -367,8 +369,9 @@ class EmbedderFactory:
                 if not config.providers.gemini:
                     raise ValueError('Gemini provider configuration not found')
 
-                api_key = config.providers.gemini.api_key
-                _validate_api_key('Gemini Embedder', api_key, logger)
+                api_key = _validate_api_key(
+                    'Gemini Embedder', config.providers.gemini.api_key, logger
+                )
 
                 from graphiti_core.embedder.gemini import GeminiEmbedderConfig
 
@@ -387,8 +390,9 @@ class EmbedderFactory:
                 if not config.providers.voyage:
                     raise ValueError('Voyage provider configuration not found')
 
-                api_key = config.providers.voyage.api_key
-                _validate_api_key('Voyage Embedder', api_key, logger)
+                api_key = _validate_api_key(
+                    'Voyage Embedder', config.providers.voyage.api_key, logger
+                )
 
                 from graphiti_core.embedder.voyage import VoyageAIEmbedderConfig
 
@@ -577,7 +581,15 @@ class DatabaseDriverFactory:
 
                 uri = os.environ.get('NEO4J_URI', neo4j_config.uri)
                 username = os.environ.get('NEO4J_USER', neo4j_config.username)
-                password = os.environ.get('NEO4J_PASSWORD', neo4j_config.password)
+                password = os.environ.get('NEO4J_PASSWORD')
+                if password is not None:
+                    # Environment overrides bypass Pydantic, so validate them here.
+                    password = validate_secret_text(password, field='NEO4J_PASSWORD')
+                elif neo4j_config.password is not None:
+                    # Unwrap at the driver boundary: drivers need real credentials.
+                    password = neo4j_config.password.get_secret_value()
+                else:
+                    password = None
                 database = os.environ.get('NEO4J_DATABASE', neo4j_config.database)
 
                 return {
@@ -608,7 +620,15 @@ class DatabaseDriverFactory:
 
                 uri = os.environ.get('FALKORDB_URI', falkor_config.uri)
                 username = os.environ.get('FALKORDB_USERNAME')
-                password = os.environ.get('FALKORDB_PASSWORD', falkor_config.password)
+                password = os.environ.get('FALKORDB_PASSWORD')
+                if password is not None:
+                    # Environment overrides bypass Pydantic, so validate them here.
+                    password = validate_secret_text(password, field='FALKORDB_PASSWORD')
+                elif falkor_config.password is not None:
+                    # Unwrap at the driver boundary: drivers need real credentials.
+                    password = falkor_config.password.get_secret_value()
+                else:
+                    password = None
                 database = os.environ.get('FALKORDB_DATABASE', falkor_config.database)
 
                 # Parse the URI to extract host and port
