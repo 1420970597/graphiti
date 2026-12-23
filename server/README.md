@@ -147,7 +147,10 @@ docker compose run --rm --no-deps graph python -c \
 
 The path is under `/app/.venv`, not `/src`, and the version matches the root `pyproject.toml`.
 To build from a published `graphiti-core` release instead of this checkout, set
-`GRAPHITI_VERSION` (the release workflow passes the same build argument):
+`GRAPHITI_VERSION` to a release compatible with this server checkout. The server uses
+`Graphiti.search(limit=...)` and expects `SearchResults`. Older releases that use
+`num_results` and return a list can install successfully but fail at search. The release
+workflow passes the same build argument.
 
 ```bash
 GRAPHITI_VERSION=<version> docker compose build graph
