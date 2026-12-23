@@ -41,9 +41,11 @@ from business_core.documents import (
     source_blocks_sha256,
 )
 from business_core.parsers import (
+    PAGE_RENDER_TOO_LARGE_ERROR,
     PDF_ENCRYPTED_ERROR,
     PDF_HEADER_PROBE_BYTES,
     PageRegionError,
+    PageRenderTooLargeError,
     PdfEncryptionError,
     PyMuPdfPageParser,
     has_pdf_header,
@@ -1251,6 +1253,10 @@ async def get_document_page_image(
             )
     except PageRegionError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except PageRenderTooLargeError as error:
+        # A full-page render over the shared pixel budget is a documented
+        # refusal, not a rendering outage or a missing page.
+        raise HTTPException(status_code=422, detail=PAGE_RENDER_TOO_LARGE_ERROR) from error
     except (IndexError, ValueError) as error:
         raise HTTPException(status_code=404, detail='PDF page not found') from error
     except Exception as error:
@@ -1378,6 +1384,10 @@ async def enrich_document_page(
                         page_number=page_number,
                         failed_page=failed_page,
                     )
+                if isinstance(error, PageRenderTooLargeError):
+                    raise HTTPException(
+                        status_code=422, detail=PAGE_RENDER_TOO_LARGE_ERROR
+                    ) from error
                 raise HTTPException(
                     status_code=502,
                     detail=f'page enrichment failed for page {page_number}; retry is available',

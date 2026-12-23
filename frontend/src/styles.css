@@ -6,7 +6,7 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   --ink: #202a2d;
-  --muted: #69777a;
+  --muted: #637073;
   --line: #dce4e0;
   --surface: #ffffff;
   --teal: #087f76;
@@ -59,7 +59,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .topbar-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 13px; }
 .topbar-session-action { flex: 0 0 auto; white-space: nowrap; }
 .topbar-session-action:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
-.topbar-date { color: #6d7b7c; font-size: 11px; }
+.topbar-date { color: #6a7879; font-size: 11px; }
 .page-content { width: min(1320px, 100%); margin: 0 auto; padding: 25px 28px 36px; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin: 0 0 20px; }
 .eyebrow { margin-bottom: 5px; color: #586669; font-size: 11px; font-weight: 650; }
@@ -86,7 +86,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .ops-table .openui-table-cell { padding: 11px 12px; border-bottom: 1px solid #e9eeeb; color: #334043; font-size: 12px; line-height: 1.5; vertical-align: middle; }
 .ops-table .openui-table-row:last-child .openui-table-cell { border-bottom: 0; }
 .ops-table .openui-table-row:hover .openui-table-cell { background: #fbfcfb; }
-.empty-cell { height: 104px; color: #748183 !important; text-align: center; }
+.empty-cell { height: 104px; color: #697577 !important; text-align: center; }
 .table-footer { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 10px 14px; border-top: 1px solid var(--line); color: #667477; font-size: 11px; }
 .page-navigation { display: flex; align-items: center; gap: 6px; }
 .table-scroll-hint { margin: 0 0 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #f8faf9; color: #526164; font-size: 11px; line-height: 1.45; }
@@ -108,9 +108,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .job-event-details summary { width: fit-content; cursor: pointer; }
 .job-event-list { display: grid; max-height: 180px; gap: 5px; overflow: auto; margin: 7px 0 0; padding: 0; list-style: none; }
 .job-event-list li { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px; align-items: start; line-height: 1.35; }
-.job-event-list time { display: grid; align-content: start; gap: 1px; color: #778486; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.job-event-list time { display: grid; align-content: start; gap: 1px; color: #697576; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .job-event-list li > span { overflow-wrap: anywhere; }
-.job-event-state { margin-top: 6px; color: #778486; }
+.job-event-state { margin-top: 6px; color: #697576; }
 .job-event-error { color: var(--red); overflow-wrap: anywhere; }
 .ingestion-diagnostic, .generation-diagnostic { display: grid; gap: 5px; margin-top: 6px; padding: 8px; border: 1px solid #efd9c8; border-radius: 5px; background: #fff9f3; color: #4a3728; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .ingestion-diagnostic.is-compact, .generation-diagnostic.is-compact { padding: 7px; }

@@ -17,6 +17,10 @@ from business_core.documents import (
     sha256_bytes,
     source_blocks_from_pages,
 )
+from business_core.parsers import (
+    PAGE_RENDER_TOO_LARGE_ERROR,
+    PageRenderTooLargeError,
+)
 
 from graph_service.business import document_store as document_store_module
 from graph_service.business import page_enrichment_work as page_enrichment_work_module
@@ -638,6 +642,81 @@ async def test_page_enrichment_attempt_rebuilds_and_persists_document_once(
     assert [page.enrichment_model_id for page in completed.pages] == ['vision-test-model'] * 3
     assert [page.page_number for page in completed.pages] == [1, 2, 3]
     assert queued.job_id == claimed.job_id
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_worker_marks_an_oversized_render_failed(
+    document_store: DocumentStore,
+    job_queue: SQLiteJobQueue,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document_id = 'oversized-render-document'
+    _save_document(
+        document_store,
+        _new_document(
+            document_id,
+            [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    ocr_status='pending',
+                    image_status='unresolved',
+                )
+            ],
+        ),
+    )
+    renders: list[int] = []
+    enrichments: list[int] = []
+
+    class Parser:
+        def render_page(self, _pdf_bytes: bytes, page_number: int):
+            renders.append(page_number)
+            raise PageRenderTooLargeError(PAGE_RENDER_TOO_LARGE_ERROR)
+
+    class Enricher:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def enrich(self, **kwargs: Any) -> PageContent:
+            enrichments.append(kwargs['page_number'])
+            raise AssertionError('an oversized page must not reach the enricher')
+
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
+    job_queue.enqueue(
+        'page_enrichment',
+        {
+            'document_id': document_id,
+            'corpus_id': 'public-books',
+            'graph_scope': 'public-books-graph',
+            'page_numbers': [1],
+        },
+    )
+    claimed = job_queue.claim_next('oversized-render-worker')
+    assert claimed is not None
+    assert claimed.lease_token is not None
+
+    with pytest.raises(RuntimeError, match='page enrichment failed for pages 1'):
+        await enrich_document_pages_work(
+            document_id,
+            [1],
+            document_store,
+            model_id='vision-test-model',
+            api_key='test-key',
+            base_url=None,
+            job_id=str(claimed.job_id),
+            lease_token=claimed.lease_token,
+            page_concurrency=1,
+            check_cancelled=lambda: job_queue.check_cancelled(claimed.job_id, claimed.lease_token),
+            on_progress=lambda _stage, _value, _detail: None,
+        )
+
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.pages[0].ocr_status == 'failed'
+    assert stored.pages[0].image_status == 'failed'
+    assert renders == [1]
+    assert enrichments == []
 
 
 @pytest.mark.asyncio

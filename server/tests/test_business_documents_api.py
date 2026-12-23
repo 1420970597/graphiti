@@ -25,7 +25,11 @@ from business_core.documents import (
     chunk_pages,
     sha256_bytes,
 )
-from business_core.parsers import PAGE_REGION_INVALID_ERROR, PAGE_REGION_TOO_LARGE_ERROR
+from business_core.parsers import (
+    PAGE_REGION_INVALID_ERROR,
+    PAGE_REGION_TOO_LARGE_ERROR,
+    PAGE_RENDER_TOO_LARGE_ERROR,
+)
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
@@ -745,6 +749,53 @@ async def test_page_image_region_rejects_oversized_pixel_request(client):
 
 
 @pytest.mark.asyncio
+async def test_page_image_rejects_oversized_full_page_render(client):
+    document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-full-page.pdf')
+
+    oversized = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+    small = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.01,0.01'},
+    )
+
+    assert oversized.status_code == 422, oversized.text
+    assert oversized.json()['detail'] == PAGE_RENDER_TOO_LARGE_ERROR
+    # The same page stays viewable through a bounded region request.
+    assert small.status_code == 200, small.text
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_rejects_oversized_page_and_records_failure(
+    client, document_store, monkeypatch
+):
+    class UncallableEnricher:
+        def __init__(self, **_kwargs):
+            pass
+
+        def enrich(self, **_kwargs):
+            raise AssertionError('an oversized page must not reach the enricher')
+
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            model_name='vision-test-model', openai_api_key='test-key', openai_base_url=None
+        ),
+    )
+    monkeypatch.setattr(
+        documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher
+    )
+    document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-enrichment.pdf')
+
+    response = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
+
+    assert response.status_code == 422, response.text
+    assert response.json()['detail'] == PAGE_RENDER_TOO_LARGE_ERROR
+    stored_page = document_store.get(document_id).pages[0]
+    assert stored_page.ocr_status == 'failed'
+
+
+@pytest.mark.asyncio
 async def test_page_image_region_keeps_scope_and_digest_checks(client, document_store):
     document_id = await _upload_pdf(client, _quadrant_pdf(), 'scoped-region.pdf')
     url = f'/api/v1/documents/{document_id}/pages/1/image'
@@ -1293,6 +1344,60 @@ async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
     assert block['text'] == 'caféA € “quoted”'
     assert block['locator']['char_start'] == 0
     assert block['locator']['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
+    client, document_store
+):
+    source_text = '日本語の資料です。'
+    source = f'<meta charset="Shift_JIS"><p>{source_text}</p>'.encode('shift_jis')
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('japanese.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'html'
+    assert summary['text_encoding'] == 'shift_jis'
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.text_encoding == 'shift_jis'
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    block = detail.json()['source_blocks'][0]
+    assert block['text'] == source_text
+
+
+@pytest.mark.asyncio
+async def test_text_upload_rejects_unknown_declared_charset(client):
+    source = (
+        b'<meta charset="x-user-defined"><p>'
+        + '公开资料段落。'.encode('gb18030')
+        + b'</p>'
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('unknown-charset.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 422, uploaded.text
+    assert uploaded.json() == {
+        'detail': 'unsupported declared HTML charset; re-save the document as UTF-8 '
+        'or declare a supported charset'
+    }
 
 
 @pytest.mark.asyncio
