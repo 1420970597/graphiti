@@ -70,6 +70,9 @@ _HTML_CHARSET_SNIFF_BYTES = 4096
 _HTML_CHARSET_ALLOWLIST: dict[str, str] = {
     'utf-8': 'utf-8',
     'utf8': 'utf-8',
+    'unicode-1-1-utf-8': 'utf-8',
+    'ascii': 'utf-8',
+    'us-ascii': 'utf-8',
     'windows-1252': 'cp1252',
     'cp1252': 'cp1252',
     'iso-8859-1': 'cp1252',
@@ -81,6 +84,48 @@ _HTML_CHARSET_ALLOWLIST: dict[str, str] = {
     'gb18030': 'gb18030',
     'gbk': 'gb18030',
     'gb2312': 'gb18030',
+    'chinese': 'gb18030',
+    'cp936': 'gb18030',
+    'csgb2312': 'gb18030',
+    'gb_2312': 'gb18030',
+    'gb_2312-80': 'gb18030',
+    'iso-ir-58': 'gb18030',
+    'ms936': 'gb18030',
+    'windows-936': 'gb18030',
+    'x-gbk': 'gb18030',
+    'euc-cn': 'gb18030',
+    'csshiftjis': 'shift_jis',
+    'ms_kanji': 'shift_jis',
+    'shift-jis': 'shift_jis',
+    'shift_jis': 'shift_jis',
+    'sjis': 'shift_jis',
+    'x-sjis': 'shift_jis',
+    'cp932': 'cp932',
+    'ms932': 'cp932',
+    'windows-31j': 'cp932',
+    'euc-jp': 'euc_jp',
+    'x-euc-jp': 'euc_jp',
+    'cseuckr': 'euc_kr',
+    'csksc56011987': 'euc_kr',
+    'euc-kr': 'euc_kr',
+    'euckr': 'euc_kr',
+    'iso-ir-149': 'euc_kr',
+    'korean': 'euc_kr',
+    'ks_c_5601': 'euc_kr',
+    'ks_c_5601-1987': 'euc_kr',
+    'ks_c_5601-1989': 'euc_kr',
+    'ksc5601': 'euc_kr',
+    'ksc_5601': 'euc_kr',
+    'cp949': 'cp949',
+    'uhc': 'cp949',
+    'windows-949': 'cp949',
+    'big5': 'big5',
+    'big-5': 'big5',
+    'cn-big5': 'big5',
+    'csbig5': 'big5',
+    'x-x-big5': 'big5',
+    'cp950': 'cp950',
+    'windows-950': 'cp950',
 }
 _HTML_CONTENT_CHARSET_RE = re.compile(
     r"""charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;"']+))""",
@@ -655,18 +700,26 @@ def _detect_bomless_utf16(content: bytes) -> tuple[str, str] | None:
     return text, encoding
 
 
-def _resolve_html_charset(label: str) -> str | None:
+def _resolve_html_charset(label: str) -> str:
     normalized = label.strip().strip('"\'').rstrip('/').strip().lower()
-    return _HTML_CHARSET_ALLOWLIST.get(normalized)
+    codec = _HTML_CHARSET_ALLOWLIST.get(normalized)
+    if codec is None:
+        raise DocumentParseError(
+            'unsupported declared HTML charset; re-save the document as UTF-8 '
+            'or declare a supported charset'
+        )
+    return codec
 
 
 class _HtmlCharsetSniffer(HTMLParser):
-    """Find the first allowlisted meta charset declaration in bounded HTML text.
+    """Find the first meta charset declaration in bounded HTML text.
 
     Standard ``HTMLParser`` tokenization keeps quoted attribute values and
     raw-text contents from being mistaken for tags. Raw-text and RCDATA elements
     are switched into CDATA mode explicitly for compatibility across Python
-    versions, and template contents are ignored as inert.
+    versions, and template contents are ignored as inert. The first real
+    declaration is resolved even when its label is unsupported, so the caller
+    rejects it instead of falling back to a different codec.
     """
 
     _RAW_TEXT_TAGS = frozenset(
@@ -688,9 +741,10 @@ class _HtmlCharsetSniffer(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.encoding: str | None = None
         self._template_depth = 0
+        self._declaration_seen = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.encoding is not None:
+        if self._declaration_seen:
             return
         if tag in self._RAW_TEXT_TAGS:
             self.set_cdata_mode(tag)
@@ -702,8 +756,7 @@ class _HtmlCharsetSniffer(HTMLParser):
             return
         attributes: dict[str, str] = {}
         for name, value in attrs:
-            if value is not None:
-                attributes.setdefault(name, value)
+            attributes.setdefault(name, value or '')
         label: str | None = None
         if 'charset' in attributes:
             label = attributes['charset']
@@ -715,13 +768,12 @@ class _HtmlCharsetSniffer(HTMLParser):
             if content_match is not None:
                 label = next(
                     (group for group in content_match.groups() if group is not None),
-                    None,
+                    '',
                 )
         if label is None:
             return
-        encoding = _resolve_html_charset(label)
-        if encoding is not None:
-            self.encoding = encoding
+        self.encoding = _resolve_html_charset(label)
+        self._declaration_seen = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag == 'template' and self._template_depth:
@@ -729,7 +781,7 @@ class _HtmlCharsetSniffer(HTMLParser):
 
 
 def _detect_html_charset(content: bytes) -> str | None:
-    """Map an early HTML charset declaration within 4096 bytes to an allowlisted codec."""
+    """Resolve the first HTML charset declaration within 4096 bytes to a codec."""
 
     prefix = content[:_HTML_CHARSET_SNIFF_BYTES]
     sniffer = _HtmlCharsetSniffer()
@@ -755,10 +807,12 @@ def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[s
        ``http-equiv="content-type"`` declaration, and its label is mapped
        through an explicit allowlist to an actual text codec. HTML
        ``iso-8859-1``/``latin1`` labels use the Windows-1252 superset and are
-       recorded as ``cp1252``. A recognized declaration takes precedence and is
-       strict; unknown labels, declarations beyond the bound, and meta-looking
-       text inside comments, raw-text elements, inert templates, or quoted
-       attribute values are ignored.
+       recorded as ``cp1252``; CJK labels such as Shift_JIS, CP932, EUC-KR,
+       CP949, Big5 and CP950 decode with their standard-library codecs. A
+       declaration takes precedence and is strict; unknown labels are rejected
+       with an actionable error, while declarations beyond the bound and
+       meta-looking text inside comments, raw-text elements, inert templates,
+       or quoted attribute values are ignored.
     5. Otherwise strict UTF-8 is tried first, then strict GB18030 to preserve
        existing results, then strict CP1252. No replacement decoding is used.
 

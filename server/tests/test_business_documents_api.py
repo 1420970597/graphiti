@@ -1296,6 +1296,60 @@ async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
 
 
 @pytest.mark.asyncio
+async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
+    client, document_store
+):
+    source_text = '日本語の資料です。'
+    source = f'<meta charset="Shift_JIS"><p>{source_text}</p>'.encode('shift_jis')
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('japanese.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'html'
+    assert summary['text_encoding'] == 'shift_jis'
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.text_encoding == 'shift_jis'
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    block = detail.json()['source_blocks'][0]
+    assert block['text'] == source_text
+
+
+@pytest.mark.asyncio
+async def test_text_upload_rejects_unknown_declared_charset(client):
+    source = (
+        b'<meta charset="x-user-defined"><p>'
+        + '公开资料段落。'.encode('gb18030')
+        + b'</p>'
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('unknown-charset.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 422, uploaded.text
+    assert uploaded.json() == {
+        'detail': 'unsupported declared HTML charset; re-save the document as UTF-8 '
+        'or declare a supported charset'
+    }
+
+
+@pytest.mark.asyncio
 async def test_text_upload_ignores_meta_looking_text_in_attributes_and_raw_contexts(
     client,
     document_store,

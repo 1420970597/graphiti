@@ -355,6 +355,119 @@ def test_html_charset_aliases_use_allowlisted_windows_1252_codec(meta: bytes) ->
     assert parsed.source_blocks[0].text == '€ “quoted”'
 
 
+@pytest.mark.parametrize(
+    ('label', 'codec', 'source_text', 'expected_encoding'),
+    [
+        ('Shift_JIS', 'shift_jis', '日本語の資料です。', 'shift_jis'),
+        ('CP932', 'cp932', 'ｶﾀｶﾅ①㈱', 'cp932'),
+        ('EUC-JP', 'euc_jp', '日本語の資料です。', 'euc_jp'),
+        ('EUC-KR', 'euc_kr', '한국어 문서입니다.', 'euc_kr'),
+        ('CP949', 'cp949', '뷁힣', 'cp949'),
+        ('Big5', 'big5', '繁體中文文件。', 'big5'),
+        ('CP950', 'cp950', '€歐元', 'cp950'),
+    ],
+)
+def test_html_declared_cjk_charset_decodes_text_and_records_the_codec(
+    label: str,
+    codec: str,
+    source_text: str,
+    expected_encoding: str,
+) -> None:
+    payload = f'<meta charset="{label}"><p>{source_text}</p>'.encode(codec)
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == expected_encoding
+    assert [block.text for block in parsed.source_blocks] == [source_text]
+
+
+@pytest.mark.parametrize('label', ['ascii', 'us-ascii'])
+def test_html_ascii_charset_alias_uses_the_utf8_superset(label: str) -> None:
+    parsed = parse_text_document(
+        'source.html',
+        f'<meta charset="{label}"><p>plain</p>'.encode(),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'utf-8'
+    assert parsed.source_blocks[0].text == 'plain'
+
+
+def test_html_content_type_meta_charset_uses_the_same_declared_codec_rule() -> None:
+    source_text = '日本語の資料です。'
+    payload = (
+        '<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS">'
+        f'<p>{source_text}</p>'
+    ).encode('shift_jis')
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'shift_jis'
+    assert parsed.source_blocks[0].text == source_text
+
+
+@pytest.mark.parametrize(
+    'meta',
+    [
+        b'<meta charset="x-user-defined">',
+        b'<meta http-equiv="Content-Type" content="text/html; charset=x-user-defined">',
+        b'<meta charset="">',
+    ],
+)
+def test_html_unknown_declared_charset_is_rejected_instead_of_falling_back(meta: bytes) -> None:
+    with pytest.raises(DocumentParseError, match='unsupported declared HTML charset'):
+        parse_text_document(
+            'source.html',
+            meta + '<p>公开资料段落。</p>'.encode('gb18030'),
+            document_id='book',
+        )
+
+
+def test_html_first_charset_declaration_wins_even_when_unsupported() -> None:
+    with pytest.raises(DocumentParseError, match='unsupported declared HTML charset'):
+        parse_text_document(
+            'source.html',
+            b'<meta charset="x-unknown"><meta charset="utf-8"><p>text</p>',
+            document_id='book',
+        )
+
+
+def test_html_first_charset_declaration_wins_over_later_meta() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b'<meta charset="shift_jis"><meta charset="utf-8">' + '日本語'.encode('shift_jis'),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'shift_jis'
+    assert parsed.source_blocks[0].text == '日本語'
+
+
+def test_html_declared_cjk_charset_must_decode_strictly() -> None:
+    with pytest.raises(DocumentParseError, match='declared HTML charset shift_jis'):
+        parse_text_document(
+            'source.html',
+            b'<meta charset="shift_jis"><p>\xff\xff</p>',
+            document_id='book',
+        )
+
+
+def test_html_declared_charset_is_not_silently_decoded_as_gb18030() -> None:
+    source_text = '日本語の資料です。'
+    content = source_text.encode('shift_jis')
+    undeclared = parse_text_document('source.html', content, document_id='book')
+    assert undeclared.text_encoding == 'gb18030'
+    assert undeclared.source_blocks[0].text != source_text
+
+    declared = parse_text_document(
+        'source.html',
+        b'<meta charset="shift_jis">' + content,
+        document_id='book',
+    )
+    assert declared.text_encoding == 'shift_jis'
+    assert declared.source_blocks[0].text == source_text
+
+
 def test_html_charset_declaration_is_bounded_and_strict() -> None:
     gb18030_text = '公开资料段落。'.encode('gb18030')
     with pytest.raises(DocumentParseError, match='declared HTML charset utf-8'):
@@ -449,14 +562,13 @@ def test_html_charset_sniffing_uses_first_duplicate_attribute() -> None:
     assert parsed.source_blocks[0].text == 'cafÃ©'
 
 
-def test_html_charset_sniffing_ignores_disallowed_labels_comments_and_scripts() -> None:
-    disallowed = parse_text_document(
-        'source.html',
-        b'<meta charset="utf-7"><p>caf\xc3\xa9</p>',
-        document_id='book',
-    )
-    assert disallowed.text_encoding == 'utf-8'
-    assert disallowed.source_blocks[0].text == 'café'
+def test_html_charset_sniffing_rejects_unsupported_labels_and_ignores_non_meta_text() -> None:
+    with pytest.raises(DocumentParseError, match='unsupported declared HTML charset'):
+        parse_text_document(
+            'source.html',
+            b'<meta charset="utf-7"><p>caf\xc3\xa9</p>',
+            document_id='book',
+        )
 
     commented = parse_text_document(
         'source.html',

@@ -142,6 +142,8 @@ DOCUMENT_PARSE_PUBLIC_MESSAGES = frozenset(
         'text document is empty',
         'text is not valid UTF-8 or GB18030; strict Windows-1252 decoding also failed',
         'text contains NUL characters and may be a binary file',
+        'unsupported declared HTML charset; re-save the document as UTF-8 '
+        'or declare a supported charset',
         'DOCX input is missing the ZIP package signature',
         'DOCX package is invalid',
         'DOCX package contains encrypted content',
@@ -185,7 +187,8 @@ _TEXT_DECODING_ERROR = re.compile(
     r'text cannot be decoded as (?:utf-32-le|utf-32-be|utf-16-le|utf-16-be|utf-8-sig)'
 )
 _HTML_CHARSET_DECODING_ERROR = re.compile(
-    r'text cannot be decoded as declared HTML charset (?:utf-8|cp1252|gb18030)'
+    r'text cannot be decoded as declared HTML charset '
+    r'(?:utf-8|cp1252|gb18030|shift_jis|cp932|euc_jp|euc_kr|cp949|big5|cp950)'
 )
 _DOC_EXIT_CODE_ERROR = re.compile(r'DOC extraction failed with exit code -?[0-9]{1,4}')
 # The extension itself is dropped: only the fixed public sentence is returned.
