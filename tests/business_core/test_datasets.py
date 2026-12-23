@@ -754,20 +754,61 @@ def test_jsonl_readers_and_export_validation_reject_unverified_metadata(
 
 
 @pytest.mark.parametrize('instruction', ['', '   ', '\t\n'])
-def test_alpaca_export_replaces_blank_instruction_and_reader_requires_nonblank(
+def test_alpaca_export_keeps_blank_instruction_empty_and_reader_allows_it_with_input(
     instruction: str,
 ) -> None:
     sample = _sample(instruction=instruction)
     record = SftAlpacaExporter.to_records([sample])[0]
-    assert record['instruction'] == '请依据给定证据和场景信息生成规范回答。'
+    assert record['instruction'] == ''
 
     content = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
-    assert read_alpaca_jsonl(content)[0]['instruction'] == record['instruction']
+    assert read_alpaca_jsonl(content)[0]['instruction'] == ''
+    validate_export_content('alpaca', content)
 
-    tampered = json.loads(content)
-    tampered['instruction'] = '   '
-    with pytest.raises(DatasetValidationError, match='instruction must not be empty'):
-        read_alpaca_jsonl(_jsonl(tampered))
+    both_empty = json.loads(content)
+    both_empty['input'] = ''
+    with pytest.raises(DatasetValidationError, match='non-empty instruction or input'):
+        read_alpaca_jsonl(_jsonl(both_empty))
+
+
+def test_alpaca_export_instruction_override_applies_to_every_record() -> None:
+    samples = [
+        _sample(instruction=''),
+        _sample(sample_id='sample-2', instruction='样本自己的指令。'),
+    ]
+    override = 'Answer from the supplied evidence.'
+
+    records = SftAlpacaExporter.to_records(samples, instruction=override)
+
+    assert [record['instruction'] for record in records] == [override, override]
+    content = SftAlpacaExporter.to_jsonl(samples, instruction=override).encode('utf-8')
+    assert [record['instruction'] for record in read_alpaca_jsonl(content)] == [override, override]
+    with pytest.raises(DatasetValidationError, match='instruction override must not be empty'):
+        SftAlpacaExporter.to_records(samples, instruction='   ')
+
+
+def test_llamafactory_sft_instruction_override_reaches_packaged_records() -> None:
+    override = 'Explicit packaged instruction.'
+    package = LlamaFactorySftExporter.to_zip_bytes([_sample(instruction='')], instruction=override)
+
+    raw = _llamafactory_jsonl_records(_llamafactory_payloads(package)['data.jsonl'])[0]
+    assert raw['instruction'] == override
+    assert read_llamafactory_sft_zip(package)[0]['instruction'] == override
+
+
+def test_duplicate_projection_uses_the_alpaca_instruction_override() -> None:
+    samples = [
+        _sample(sample_id='sample-1', instruction='第一条指令。'),
+        _sample(sample_id='sample-2', instruction='第二条指令。'),
+    ]
+
+    assert (
+        duplicate_training_content_groups(samples, format_name='alpaca', include_think=True) == []
+    )
+    groups = duplicate_training_content_groups(
+        samples, format_name='alpaca', include_think=True, instruction='统一指令。'
+    )
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
 
 
 def test_sharegpt_reader_preserves_optional_system_turn() -> None:

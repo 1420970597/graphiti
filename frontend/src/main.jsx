@@ -445,6 +445,7 @@ export function deriveExportFilterOptions(samples, documents, authorizedGraphSco
 export function buildDatasetExportRequest({
   format,
   includeThink,
+  instruction,
   taskId,
   sampleIds,
   scenarioSnapshotKey,
@@ -476,6 +477,12 @@ export function buildDatasetExportRequest({
     corpus_ids: [...corpusIds],
   }
   if (graphScopes !== undefined) request.graph_scopes = [...graphScopes]
+  const trimmedInstruction = typeof instruction === 'string' ? instruction.trim() : ''
+  // Only the Alpaca-family formats consume an instruction; the server rejects
+  // the field for every other format, and an empty value means "no override".
+  if (['alpaca', 'llamafactory_sft'].includes(format) && trimmedInstruction) {
+    request.instruction = trimmedInstruction
+  }
   return request
 }
 
@@ -1249,6 +1256,7 @@ export function AppContent({ sessionEpoch }) {
   const [exportCoverageUnits, setExportCoverageUnits] = useState([])
   const [exportCorpusIds, setExportCorpusIds] = useState([])
   const [exportGraphScopes, setExportGraphScopes] = useState([])
+  const [exportInstruction, setExportInstruction] = useState('')
   const [includeThink, setIncludeThink] = useState(true)
   const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
   const [exportPreview, setExportPreview] = useState(null)
@@ -3896,6 +3904,7 @@ export function AppContent({ sessionEpoch }) {
     return buildDatasetExportRequest({
       format: exportFormat,
       includeThink,
+      instruction: exportInstruction,
       taskId: exportTaskId,
       sampleIds: exportSampleIds,
       scenarioSnapshotKey: exportScenarioSnapshotKey,
@@ -4635,11 +4644,11 @@ export function AppContent({ sessionEpoch }) {
         <section className="manual-section">
           <h2>数据格式</h2>
           <dl>
-            <div><dt>SFT · Alpaca</dt><dd>JSONL，使用 instruction、input 和 output 字段；是否包含 think 由导出选项决定。</dd></div>
+            <div><dt>SFT · Alpaca</dt><dd>JSONL，使用 instruction、input 和 output 字段；默认沿用样本 instruction，空值保持为空、不注入语言相关默认文本，可在导出页显式覆盖；是否包含 think 由导出选项决定。</dd></div>
             <div><dt>SFT · ShareGPT</dt><dd>JSONL，使用单轮 conversations 消息数组，think 遵循导出选项。</dd></div>
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
-            <div><dt>LLaMA-Factory SFT</dt><dd>当前版本 llamafactory.sft.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
+            <div><dt>LLaMA-Factory SFT</dt><dd>当前版本 llamafactory.sft.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，instruction 与 Alpaca 一致（默认空、可覆盖），metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
             <div><dt>LLaMA-Factory DPO</dt><dd>当前版本 llamafactory.dpo.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
             <div><dt>LLaMA-Factory 历史 v1</dt><dd>旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。</dd></div>
           </dl>
@@ -4875,6 +4884,7 @@ export function AppContent({ sessionEpoch }) {
     exportHistory,
     exportHistoryPage,
     exportHistoryState,
+    exportInstruction,
     exportPreview,
     exportPreviewState,
     exportRevokeError,
@@ -4906,6 +4916,7 @@ export function AppContent({ sessionEpoch }) {
     setExportCoverageUnits,
     setExportFormat,
     setExportGraphScopes,
+    setExportInstruction,
     setExportRevokeReason,
     setExportRevokeTarget,
     setExportSampleIds,

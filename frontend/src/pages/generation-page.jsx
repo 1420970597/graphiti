@@ -116,7 +116,7 @@ export default function renderGenerationPage(app) {
             />
             <div className="form-two-col">
               <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
-              <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空，导出 schema 将使用服务端默认 instruction" /></Field>
+              <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空；导出时默认保留空 instruction，可在导出页覆盖" /></Field>
             </div>
             <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
             <div className="form-two-col">

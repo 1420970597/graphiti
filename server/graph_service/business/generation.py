@@ -929,12 +929,20 @@ class ExportRequest(BaseModel):
     format: str = Field(pattern='^(alpaca|sharegpt|grpo|dpo|llamafactory_sft|llamafactory_dpo)$')
     task_id: str | None = None
     include_think: bool = True
+    instruction: str | None = Field(default=None, max_length=5_000)
     sample_ids: list[str] = Field(default_factory=list, max_length=500)
     scenario_id: UUID | None = None
     scenario_snapshot_version: int | None = Field(default=None, ge=1)
     coverage_units: list[str] = Field(default_factory=list, max_length=100)
     corpus_ids: list[str] = Field(default_factory=list, max_length=100)
     graph_scopes: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator('instruction')
+    @classmethod
+    def validate_instruction(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError('instruction must not be blank')
+        return value
 
     @field_validator('sample_ids', 'coverage_units', 'corpus_ids', 'graph_scopes')
     @classmethod
@@ -949,6 +957,13 @@ class ExportRequest(BaseModel):
         if self.task_id is not None and len(self.task_id) > MAX_EXPORT_TASK_ID_LENGTH:
             raise request_limit_error(
                 f'task_id must be at most {MAX_EXPORT_TASK_ID_LENGTH} characters'
+            )
+        if self.instruction is not None and self.format not in {
+            'alpaca',
+            'llamafactory_sft',
+        }:
+            raise ValueError(
+                'instruction is only supported for alpaca and llamafactory_sft exports'
             )
         max_entries = {
             'sample_ids': 500,
