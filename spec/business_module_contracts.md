@@ -85,7 +85,7 @@
 | 方法与路径 | 作用 | 认证与权限 |
 | --- | --- | --- |
 | `GET /api/v1/jobs` | 列出可见近期任务，支持重复 `status`、`job_type`(1–100 字符)、`limit`(1–1000，默认 100)。 | 任意已认证角色，按范围过滤。 |
-| `GET /api/v1/jobs/queue-depth` | 返回聚合队列深度（queued/running/retry_wait/active）、调用者自己的活动任务数和配置上限；不按用户或范围拆分。 | `data_admin`、`system_admin`，否则 403。 |
+| `GET /api/v1/jobs/queue-depth` | 返回聚合队列深度（queued/running/retry_wait/active）、最老可领取等待时长（秒，可空）、过期运行租约数、未对账终态数、调用者自己的活动任务数和配置上限；不按用户或范围拆分。 | `data_admin`、`system_admin`，否则 403。 |
 | `GET /api/v1/jobs/{job_id}` | 查询单个任务公开状态。 | 任意已认证角色，不可见返回 404。 |
 | `GET /api/v1/jobs/{job_id}/events` | 查询持久事件，`limit`(1–1000，默认 100)取最近窗口，按 `event_id` 升序。 | 任意已认证角色，不可见返回 404。 |
 | `POST /api/v1/jobs/{job_id}/cancel` | 请求取消或立即取消 queued/retry_wait 任务。 | `data_admin`、`data_preparer`、`system_admin`，否则 403。 |
@@ -100,6 +100,8 @@
 `JobResponse`（列表/详情/取消）字段为 `job_id`（UUID）、`job_type`、`task_id`、`document_id`、`status`、`progress`、`stage`、`error`、`result`、`cancellation_requested`（布尔）和 `page_numbers`。其中 `task_id`/`document_id` 可空且来自 payload，`stage`/`error` 可空，`result` 为可空对象，`page_numbers` 为可空整数数组且仅 payload 中为列表时返回。`status` 运行时取 `JobStatus` 字符串值，OpenAPI 生成为普通 `string`。`cancellation_requested` 在运行中非最终阶段收到取消请求时置 `true`；任务转为终态 `cancelled`（含 queued/retry_wait 立即取消和 worker 边界取消）后仍为 `true`，`succeeded` 完成时清零，`failed` 终态为 `false`，因此不能据此判断任务仍在运行。
 
 `JobResponse` 不返回内部字段 `payload`、`request_hash`、`attempt`、`max_attempts`、`domain_reconciled`、`idempotency_key`、`resource_key`、`actor_subject`、`lease_owner`、`lease_token`、`lease_expires_at`、`available_at`、`created_at`、`updated_at`。`result` 和公开错误 `error` 会返回，模型未设置 `additionalProperties: false`，由 `response_model` 只序列化声明字段。
+
+`QueueDepthResponse` 字段：`active`、`queued`、`running`、`retry_wait` 只统计活动状态（queued/running/retry_wait）且保持精确；`oldest_claimable_waiting_age_seconds` 为观测时刻已可领取（`available_at <= now`，与领取边界相同）的 queued/retry_wait 任务中最早可用时间的秒数（浮点，保留存储微秒精度），无可领取等待任务时为 `null`；`expired_running_leases` 为 `lease_expires_at <= now` 的 running 任务数（与领取/续租相同的 UTC ISO 文本边界）；`unreconciled_terminal` 为 `domain_reconciled = 0` 的终态任务数（succeeded/failed/cancelled），不解析 payload，因此包含损坏行；该计数精确、不设上限，未对账部分索引只覆盖未对账行，读取不随已对账历史增长。三个新增指标在同一条 SQL、同一观测时钟下读取，属于同一快照。`actor_active` 是调用者自己的活动任务数，`active_limit`/`actor_active_limit` 是配置上限（未配置为 `null`）。响应只含聚合数，不含任务、用户、范围或错误标识。
 
 `JobEvent` 字段固定为 `event_id`、`job_id`、`event_type`、`status`（`JobStatus` 枚举）、`stage`（可空）、`progress`（0–100）、`attempt`（≥0）、`detail`（可空对象）和 `occurred_at`（日期时间）。模型设置 `extra='forbid'`，OpenAPI 为 `additionalProperties: false`。`detail` 是 worker 写入的阶段/进度诊断（如已完成分块、页或样本计数；入图失败/重试事件可带 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`、`document_id`、`chunk_id`、`page_start`、`page_end`），不是内部 payload 通道。文档 API 响应新增可选 `ingest_diagnostic`（固定脱敏模型：`code`、`stage`、`retryable`、`summary`、`guidance`、可空 `document_id`/`chunk_id`/`page_start`/`page_end`），持久化于文档 payload，旧记录默认 `null`。API 不返回任务队列行的 payload、租约和幂等字段。
 
@@ -163,7 +165,7 @@
 
 - [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 OpenAPI v1 字段、约束、枚举集合和 401/403/404 `ErrorResponse` 声明。
 - [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口、筛选、迁移和并发初始化等基础行为。
-- [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合及拒绝时无钩子/事件副作用。
+- [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合与运维信号（最老可领取等待时长边界、过期租约边界、未对账终态计数不含已对账历史和损坏行、部分索引）及拒绝时无钩子/事件副作用。
 - [test_business_document_queue_admission.py](../server/tests/test_business_document_queue_admission.py) 使用真实 ASGI 业务 API 与临时 SQLite 覆盖入图和页增强的相同请求重放、选项/provider 冲突、互不相交页批次、重叠守卫、旧带键页请求跨页码排序的授权重放与 provider/选项变化拒绝、409/429/503 固定脱敏映射及队列深度运维权限。
 - [test_business_model_admission.py](../server/tests/test_business_model_admission.py) 覆盖同步模型调用台账的全局/账号并发、滚动窗口、幂等重放与冲突、运行中拒绝、失败重试、重启后过期租约回收、丢失租约的旧响应不能完成、调用方事务回滚、行数上限与不持久化请求内容；[test_business_documents_api.py](../server/tests/test_business_documents_api.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 以合成 enricher/teacher 模型覆盖两个同步端点的 429 固定脱敏拒绝、`Retry-After`、幂等重放、键冲突、陈旧重放与部分写入不产生重放。
 - [test_business_ingest_cancellation.py](../server/tests/test_business_ingest_cancellation.py) 覆盖取消/失败对账的同 job 租约切换、重复取消、来源变更、后续 job、已完成/失败/越范围文档保护及旧负载缺快照兼容。
