@@ -412,6 +412,15 @@ test('iteration result descriptions distinguish measured coverage from acceptanc
   assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: 2, candidate_attempt_limit: 4 }), '2 / 4')
   assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: 2 }), '不可用')
   assert.equal(describeGenerationAttemptCount({}), '不可用')
+  // A stored legacy result carries zero defaults, not a measured 0 / 0 bound.
+  assert.equal(
+    describeGenerationAttemptCount({
+      coverage_iteration: null,
+      candidate_attempt_count: 0,
+      candidate_attempt_limit: 0,
+    }),
+    '不可用',
+  )
   assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: -1, candidate_attempt_limit: 4 }), '不可用')
   assert.equal(
     describeGenerationIterationPolicy({

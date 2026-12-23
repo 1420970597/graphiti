@@ -59,6 +59,7 @@ from graph_service.business.exports import (
 from graph_service.business.generation import (
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
+    QUESTION_REFILL_PROMPT_VERSION,
     SCENARIO_EVIDENCE_VERSION_V1,
     SCENARIO_EVIDENCE_VERSION_V2,
     SCENARIO_EVIDENCE_VERSIONS,
@@ -492,8 +493,8 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
     if not include_think_valid:
         errors.append('stage source metadata must declare a boolean include_think')
 
-    expected_stage_prompt_versions: dict[str, str] = {
-        'question': QUESTION_PROMPT_VERSION,
+    expected_stage_prompt_versions: dict[str, frozenset[str]] = {
+        'question': frozenset({QUESTION_PROMPT_VERSION, QUESTION_REFILL_PROMPT_VERSION}),
     }
     for stage, version_field, snapshot_field in (
         ('think', 'think_template_version', 'think_template_snapshot'),
@@ -517,8 +518,8 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         # Legacy include_think=false samples may retain both template fields; validate them.
         if stage == 'think' and include_think is False:
             continue
-        expected_stage_prompt_versions[stage] = (
-            f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'
+        expected_stage_prompt_versions[stage] = frozenset(
+            {f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'}
         )
 
     expected_stages: set[str] | None = None
@@ -544,11 +545,11 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
 
     for stage in sample.provenance.generation_stages:
         stage_prompt_version, stage_model_id = stage_fields(stage)
-        expected_prompt_version = expected_stage_prompt_versions.get(stage)
-        if expected_prompt_version is None:
+        expected_prompt_versions = expected_stage_prompt_versions.get(stage)
+        if expected_prompt_versions is None:
             errors.append(f'generation stage {stage} is unsupported')
             continue
-        if stage_prompt_version != expected_prompt_version:
+        if stage_prompt_version not in expected_prompt_versions:
             errors.append(f'{stage} generation stage prompt_version does not match metadata')
         if stage_model_id != sample.provenance.model_id:
             errors.append(f'{stage} generation stage model_id does not match provenance')
@@ -557,10 +558,17 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         stage in expected_stage_prompt_versions
         for stage in (('question', 'think', 'answer') if include_think else ('question', 'answer'))
     ):
-        expected_prompt_version = QUESTION_PROMPT_VERSION
+        question_stage_prompt, _ = stage_fields('question')
+        expected_prompt_version = (
+            question_stage_prompt
+            if isinstance(question_stage_prompt, str)
+            else QUESTION_PROMPT_VERSION
+        )
         if include_think:
-            expected_prompt_version += f';think.{expected_stage_prompt_versions["think"]}'
-        expected_prompt_version += f';answer.{expected_stage_prompt_versions["answer"]}'
+            think_stage_prompt, _ = stage_fields('think')
+            expected_prompt_version += f';think.{think_stage_prompt}'
+        answer_stage_prompt, _ = stage_fields('answer')
+        expected_prompt_version += f';answer.{answer_stage_prompt}'
         if sample.provenance.prompt_version != expected_prompt_version:
             errors.append('sample prompt_version does not match generation metadata')
 
@@ -611,8 +619,11 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         if not _is_nonblank_text(prompt_version):
             errors.append(f'stage_sources.{stage}.prompt_version is missing or invalid')
         else:
-            expected_prompt_version = expected_stage_prompt_versions.get(stage)
-            if expected_prompt_version is not None and prompt_version != expected_prompt_version:
+            expected_prompt_versions = expected_stage_prompt_versions.get(stage)
+            if (
+                expected_prompt_versions is not None
+                and prompt_version not in expected_prompt_versions
+            ):
                 errors.append(f'stage_sources.{stage}.prompt_version does not match metadata')
             stage_prompt, _ = stage_fields(stage)
             if stage_prompt is not None and prompt_version != stage_prompt:

@@ -132,6 +132,11 @@ export function describeGenerationAttemptCount(result) {
   const attempts = parseGenerationCount(result?.candidate_attempt_count)
   const limit = parseGenerationCount(result?.candidate_attempt_limit)
   if (attempts === null || limit === null) return GENERATION_UNAVAILABLE_TEXT
+  // Stored results from before bounded iteration only carry schema defaults,
+  // not measurements. Never present them as a measured 0 / 0 bound.
+  if (attempts === 0 && limit === 0 && result?.coverage_iteration == null) {
+    return GENERATION_UNAVAILABLE_TEXT
+  }
   return `${attempts} / ${limit}`
 }
 

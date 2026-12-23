@@ -64,6 +64,7 @@ from graph_service.business.generation import (
 )
 from graph_service.business.generation_router import (
     _scenario_field_errors,
+    _stage_source_validation_errors,
     get_dataset_sample_repository,
     router,
 )
@@ -6197,3 +6198,463 @@ async def test_generation_policy_honors_cancellation_during_refill(app_state):
     assert len(question_prompts) == 2
     assert samples.list(task_id=str(task.task_id)) == []
     assert repository.get_task(task.task_id).status is TaskStatus.ANSWER_GENERATION
+
+
+class ScriptedCoverageGraph(FakeGraphiti):
+    """Return per-goal and per-question graph evidence with distinct facts."""
+
+    def __init__(
+        self,
+        *,
+        goal_edges: dict[str, list[str]],
+        answer_edges: dict[str, list[str]],
+        edge_facts: dict[str, str],
+        default_answer_edges: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.goal_edges = goal_edges
+        self.answer_edges = answer_edges
+        self.edge_facts = edge_facts
+        self.default_answer_edges = default_answer_edges or []
+        self.search_queries: list[str] = []
+
+    def _edge(self, edge_uuid: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            uuid=edge_uuid,
+            group_id='books-graph',
+            name=self.edge_name,
+            fact=self.edge_facts[edge_uuid],
+            source_node_uuid=self.source_node_uuid,
+            target_node_uuid=self.target_node_uuid,
+            episodes=[EPISODE_ID],
+        )
+
+    async def search(self, *, group_ids, query, scope, limit):
+        self.group_ids.append(group_ids)
+        self.search_queries.append(query)
+        edge_ids: list[str] | None = None
+        for goal, configured in self.goal_edges.items():
+            if query.startswith(goal):
+                edge_ids = configured
+                break
+        if edge_ids is None:
+            edge_ids = self.answer_edges.get(query, self.default_answer_edges)
+        edges = [self._edge(edge_uuid) for edge_uuid in edge_ids]
+        episodes = [self.episode_nodes[EPISODE_ID]] if edges else []
+        return SimpleNamespace(edges=edges, episodes=episodes)
+
+
+def _save_relation_reviews(
+    repository: BusinessRepository,
+    graphiti: ScriptedCoverageGraph,
+    document_store: FakeDocumentStore,
+    edge_facts: dict[str, str],
+) -> None:
+    for edge_uuid, fact in edge_facts.items():
+        save_relation_review_for_test(
+            repository,
+            graphiti,
+            document_store,
+            edge_uuid=edge_uuid,
+            fact=fact,
+        )
+
+
+def _scripted_llm(
+    question_replies: list[str],
+    *,
+    think: str = '分析一。',
+    answer: str = '回答一。',
+) -> tuple[Any, list[str]]:
+    pending = list(question_replies)
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        if '生成训练样本问题' in prompt:
+            return pending.pop(0)
+        if '思维过程字段' in prompt:
+            return answer
+        return think
+
+    return llm_call, prompts
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_charges_raw_prefix_before_filtering(app_state):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {'edge-1': '关系证据甲。', 'edge-2': '关系证据乙。'}
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'关系识别': ['edge-1', 'edge-2']},
+        answer_edges={'问题甲？': ['edge-1'], '问题乙？': ['edge-2']},
+        edge_facts=edge_facts,
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, _prompts = _scripted_llm(['["问题甲？", "问题甲？", "  ", 7]', '["问题乙？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot,
+        question_count=3,
+        max_rounds_per_goal=2,
+        max_candidate_attempts=4,
+        coverage_threshold=1.0,
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # The first reply inspected three entries (a repeat and a blank) and the
+    # second inspected one. The overflow non-text entry was never parsed,
+    # charged, or remembered.
+    assert result.status is TaskStatus.REVIEW
+    assert result.question_count == 2
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 4
+    assert result.duplicate_question_count == 1
+    assert result.coverage[0].candidate_attempt_count == 4
+    assert sorted(sample.question for sample in samples.list(task_id=str(task.task_id))) == [
+        '问题乙？',
+        '问题甲？',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_one_pass_reuses_unadmitted_overflow_for_later_goal(app_state):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {'edge-a': '目标甲证据。', 'edge-b': '目标乙证据。'}
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'目标甲': ['edge-a'], '目标乙': ['edge-b']},
+        answer_edges={'问题甲？': ['edge-a'], '共享问题？': ['edge-b']},
+        edge_facts=edge_facts,
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, prompts = _scripted_llm(['["问题甲？", "共享问题？"]', '["共享问题？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'question_count': 2, 'coverage_goals': ['目标甲', '目标乙']}
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    question_prompts = [prompt for prompt in prompts if '生成训练样本问题' in prompt]
+    assert len(question_prompts) == 2
+    assert '目标甲' in question_prompts[0]
+    assert '目标数量：1' in question_prompts[0]
+    assert '目标乙' in question_prompts[1]
+    assert '目标数量：1' in question_prompts[1]
+    # The second goal still gets the overflow question because only the
+    # admitted prefix from the first goal enters near-duplicate memory.
+    assert result.status is TaskStatus.REVIEW
+    assert result.question_count == 2
+    assert result.duplicate_question_count == 0
+    assert sorted(sample.question for sample in samples.list(task_id=str(task.task_id))) == [
+        '共享问题？',
+        '问题甲？',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_spreads_initial_attempts_across_goals(app_state):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {'edge-a1': '目标甲关系。', 'edge-b1': '目标乙关系。'}
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'目标甲': ['edge-a1'], '目标乙': ['edge-b1']},
+        answer_edges={'问题甲？': ['edge-a1'], '问题乙？': ['edge-b1']},
+        edge_facts=edge_facts,
+        default_answer_edges=['edge-a1'],
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, prompts = _scripted_llm(['["问题甲？", "问题甲二？"]', '["问题乙？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={
+            'question_count': 4,
+            'coverage_goals': ['目标甲', '目标乙'],
+            'coverage_iteration': CoverageIterationPolicy(
+                max_rounds_per_goal=2,
+                max_candidate_attempts=2,
+                coverage_threshold=1.0,
+            ),
+        }
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    question_prompts = [prompt for prompt in prompts if '生成训练样本问题' in prompt]
+    assert len(question_prompts) == 2
+    assert all('目标数量：1' in prompt for prompt in question_prompts)
+    assert '目标甲' in question_prompts[0]
+    assert '目标乙' in question_prompts[1]
+    assert result.status is TaskStatus.REVIEW
+    assert result.question_count == 2
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 2
+    assert [item.status for item in result.coverage] == ['covered', 'covered']
+    assert [item.generation_rounds for item in result.coverage] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_refill_targets_uncovered_units_with_actual_stage_sources(
+    app_state,
+):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {'edge-1': '关系证据甲。', 'edge-2': '关系证据乙。'}
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'关系识别': ['edge-1', 'edge-2']},
+        answer_edges={'问题甲？': ['edge-1'], '问题乙？': ['edge-2']},
+        edge_facts=edge_facts,
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, prompts = _scripted_llm(['["问题甲？"]', '["问题乙？"]'])
+    progress_events: list[tuple[str, int, dict[str, Any] | None]] = []
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        on_progress=lambda stage, progress, detail: progress_events.append(
+            (stage, progress, detail)
+        ),
+    )
+    request = _iteration_request(
+        snapshot,
+        question_count=2,
+        max_rounds_per_goal=2,
+        max_candidate_attempts=4,
+        coverage_threshold=1.0,
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    question_prompts = [prompt for prompt in prompts if '生成训练样本问题' in prompt]
+    assert len(question_prompts) == 2
+    assert '目标数量：2' in question_prompts[0]
+    assert '关系证据甲。' in question_prompts[0]
+    assert '关系证据乙。' in question_prompts[0]
+    # The refill asks for the remaining admitted budget, always names the
+    # uncovered units, and reuses only their verified references.
+    assert '目标数量：1' in question_prompts[1]
+    assert '未覆盖关系单元' in question_prompts[1]
+    assert '关系证据乙。' in question_prompts[1]
+    assert '关系证据甲。' not in question_prompts[1]
+    stored = {sample.question: sample for sample in samples.list(task_id=str(task.task_id))}
+    assert set(stored) == {'问题甲？', '问题乙？'}
+    first_source = stored['问题甲？'].metadata['stage_sources']['question']
+    refill_source = stored['问题乙？'].metadata['stage_sources']['question']
+    assert first_source['prompt_version'] == 'question.v1'
+    assert first_source['budget'] == 2
+    assert 'graph_edge:edge-1' in first_source['source_keys']
+    assert 'graph_edge:edge-2' in first_source['source_keys']
+    assert refill_source['prompt_version'] == 'question.refill.v1'
+    assert refill_source['budget'] == 1
+    assert refill_source['source_keys'] == ['graph_edge:edge-2']
+    assert (
+        stored['问题乙？'].provenance.generation_stages['question'].prompt_version
+        == 'question.refill.v1'
+    )
+    assert stored['问题乙？'].provenance.prompt_version.startswith('question.refill.v1;')
+    assert _stage_source_validation_errors(stored['问题甲？']) == []
+    assert _stage_source_validation_errors(stored['问题乙？']) == []
+    assert result.stop_reason == 'coverage_threshold_met'
+    question_progress = [
+        (progress, detail)
+        for stage, progress, detail in progress_events
+        if stage == 'generating_questions'
+    ]
+    assert len(question_progress) == 2
+    # The refill reports its completed provider call without claiming a new
+    # completed goal or a higher rounded percentage for the worker watchdog.
+    assert question_progress[1][1] is not None
+    assert question_progress[1][1]['completed_goals'] == 1
+    assert question_progress[1][1]['question_generation_calls'] == 2
+    assert question_progress[1][0] == question_progress[0][0]
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_threshold_stops_remaining_batch(app_state):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {'edge-1': '关系证据甲。', 'edge-2': '关系证据乙。'}
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'关系识别': ['edge-1', 'edge-2']},
+        answer_edges={},
+        edge_facts=edge_facts,
+        default_answer_edges=['edge-1'],
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, _prompts = _scripted_llm(['["问题甲？", "问题乙？", "问题丙？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot,
+        question_count=3,
+        max_rounds_per_goal=2,
+        coverage_threshold=0.5,
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # The first admitted sample covers one of two verified units, which meets
+    # the configured half threshold; the two queued candidates are dropped.
+    assert result.status is TaskStatus.REVIEW
+    assert result.question_count == 1
+    assert result.question_generation_call_count == 1
+    assert result.stop_reason == 'coverage_threshold_met'
+    assert result.coverage[0].coverage_threshold_met is True
+    assert len(samples.list(task_id=str(task.task_id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_cancellation_after_call_skips_processing(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    cancelled = False
+    progress_events: list[tuple[str, int, dict[str, Any] | None]] = []
+
+    async def llm_call(_: str) -> str:
+        nonlocal cancelled
+        cancelled = True
+        return '["问题甲？"]'
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+        on_progress=lambda stage, progress, detail: progress_events.append(
+            (stage, progress, detail)
+        ),
+        defer_task_failure=True,
+    )
+    request = _iteration_request(
+        snapshot, question_count=1, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service.generate(str(task.task_id), request)
+
+    # Cancellation observed after the provider await is handled before the
+    # call is charged or any question progress is published.
+    assert [stage for stage, _, _ in progress_events] == ['retrieving_coverage_evidence']
+    assert samples.list(task_id=str(task.task_id)) == []
+    assert repository.get_task(task.task_id).status is TaskStatus.QUESTION_GENERATION
+
+
+@pytest.mark.asyncio
+async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    llm_call, prompts = _scripted_llm(['["问题甲？", "问题乙？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(update={'question_count': 2})
+    payload = generation_request_identity_payload(request)
+    assert 'coverage_iteration' not in payload
+    assert payload == {
+        key: value
+        for key, value in request.model_dump(mode='json').items()
+        if key != 'coverage_iteration'
+    }
+
+    result = await service.generate(str(task.task_id), request)
+
+    question_prompts = [prompt for prompt in prompts if '生成训练样本问题' in prompt]
+    assert len(question_prompts) == 1
+    assert '目标数量：2' in question_prompts[0]
+    sample = samples.list(task_id=str(task.task_id))[0]
+    question_source = sample.metadata['stage_sources']['question']
+    assert question_source['prompt_version'] == 'question.v1'
+    assert question_source['budget'] == 2
+    assert sample.provenance.generation_stages['question'].prompt_version == 'question.v1'
+    assert sample.provenance.prompt_version.startswith('question.v1;')
+    assert result.coverage_iteration is None
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_empty_replies_are_bounded_by_rounds(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    llm_call, prompts = _scripted_llm(['[]', '[]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot, question_count=1, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # Empty replies carry no entries to charge, so the explicit round bound is
+    # what ends the refill loop.
+    question_prompts = [prompt for prompt in prompts if '生成训练样本问题' in prompt]
+    assert len(question_prompts) == 2
+    assert result.status is TaskStatus.FAILED
+    assert result.stop_reason == 'no_usable_questions'
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 0
+    assert result.candidate_attempt_limit == 2
+    assert samples.list(task_id=str(task.task_id)) == []
