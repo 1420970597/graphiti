@@ -222,6 +222,45 @@ def test_recursive_chunk_split_prefers_sentence_then_clause_boundaries() -> None
         assert text[start:end] == fragment
 
 
+def test_recursive_chunk_split_keeps_abbreviations_and_decimals_inside_sentences() -> None:
+    offset = 40
+    text = (
+        'Dr. Smith measured 3.14159 units. '
+        'Ms. Jones cited Fig. 2 and Prof. Lee at 2.0. '
+        'The team left afterwards. '
+    ) * 6
+    block = DocumentSourceBlock(
+        block_id='book:txt:0',
+        document_id='book',
+        block_type='paragraph',
+        text=text,
+        sequence=0,
+        locator=SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            char_start=offset,
+            char_end=offset + len(text),
+        ),
+    )
+
+    fragments = _split_source_block(block, max_characters=256, min_characters=40)
+
+    assert len(fragments) > 1
+    assert any('Dr. Smith' in fragment for fragment, _ in fragments)
+    assert any('3.14159' in fragment for fragment, _ in fragments)
+    for fragment, locator in fragments:
+        assert locator.char_start is not None
+        assert locator.char_end is not None
+        start = locator.char_start - offset
+        end = locator.char_end - offset
+        assert text[start:end] == fragment
+        following = text[end : end + 1]
+        assert not fragment.endswith(('Dr.', 'Ms.', 'Fig.', 'Prof.'))
+        if fragment.endswith('.') and len(fragment) > 1 and fragment[-2].isdigit():
+            assert not following.isdigit()
+
+
 def test_recursive_chunk_split_falls_back_to_bounded_character_ranges() -> None:
     text = '无分隔符' * 70
     block = DocumentSourceBlock(
@@ -356,6 +395,28 @@ def test_chunk_pages_splits_long_pages_with_bounded_chunks() -> None:
     assert all(len(chunk.text) <= 256 for chunk in chunks)
     assert [chunk.sequence for chunk in chunks] == list(range(len(chunks)))
     assert all(chunk.page_start == chunk.page_end == 1 for chunk in chunks)
+
+
+def test_chunk_pages_keeps_abbreviations_and_decimals_inside_sentences() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    text = ('Dr. Smith measured 3.14 units. Ms. Jones cited Fig. 2. ') * 8
+    pages = [PageContent(document_id='book', page_number=1, text=text)]
+
+    chunks = chunk_pages(
+        pages,
+        scope=scope,
+        parser_version='parser-1',
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert 'Dr.\nSmith' not in chunk.text
+        assert 'Ms.\nJones' not in chunk.text
+        assert 'Fig.\n2' not in chunk.text
+        assert '3.\n14' not in chunk.text
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
 
 
 def test_chunk_source_blocks_uses_exact_overlap_and_balances_short_tail() -> None:

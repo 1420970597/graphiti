@@ -14,6 +14,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import deque
+from collections.abc import Iterator
 from typing import Annotated, Literal
 
 import regex
@@ -883,10 +884,109 @@ def _pdf_heading_level(text: str, *, has_parent: bool) -> int:
 
 _PARAGRAPH_SPLIT_SEPARATOR = re.compile(r'\n[ \t]*\n+')
 _SOFT_LINE_BREAK_SEPARATOR = re.compile(r'\n')
-_SENTENCE_SPLIT_SEPARATOR = re.compile(r'[。！？!?；;]+|\.(?=\s|$)')
 _CLAUSE_SPLIT_SEPARATOR = re.compile(r'[，、：,:]+')
 _WHITESPACE_SPLIT_SEPARATOR = re.compile(r'\s+')
-_CHUNK_BOUNDARY_PROFILES: dict[str, tuple[tuple[re.Pattern[str], ...], int]] = {
+
+# Tokens whose trailing period is part of the token, not a sentence ending.
+_ABBREVIATIONS = frozenset(
+    {
+        'al',
+        'approx',
+        'cf',
+        'co',
+        'corp',
+        'dept',
+        'dr',
+        'e.g',
+        'esp',
+        'etc',
+        'fig',
+        'figs',
+        'i.e',
+        'inc',
+        'jr',
+        'ltd',
+        'mr',
+        'mrs',
+        'ms',
+        'mt',
+        'mx',
+        'no',
+        'nos',
+        'p',
+        'pp',
+        'prof',
+        'sec',
+        'sr',
+        'st',
+        'u.k',
+        'u.s',
+        'univ',
+        'vol',
+        'vols',
+        'vs',
+        'jan',
+        'feb',
+        'mar',
+        'apr',
+        'jun',
+        'jul',
+        'aug',
+        'sep',
+        'sept',
+        'oct',
+        'nov',
+        'dec',
+        'mon',
+        'tue',
+        'wed',
+        'thu',
+        'fri',
+        'sat',
+        'sun',
+    }
+)
+
+
+def _is_sentence_period(text: str, period: int, end: int) -> bool:
+    """Return whether the period at ``period`` closes a sentence.
+
+    Dotted tokens (``e.g``, ``U.S``), initials (``J.``), known abbreviations
+    (``Dr``), and decimal numbers (``3.14``) keep their periods inside the
+    sentence so fragments never rejoin with a line break mid-sentence.
+    """
+    if period + 1 < end and not text[period + 1].isspace():
+        return False
+    token_start = period
+    while token_start and (text[token_start - 1].isalnum() or text[token_start - 1] in ".'"):
+        token_start -= 1
+    token = text[token_start:period]
+    if not token or not token.strip('.'):
+        return True
+    if token[-1].isdigit():
+        return True
+    if '.' in token or (len(token) == 1 and token.isalpha()):
+        return False
+    return token.casefold() not in _ABBREVIATIONS
+
+
+class _SentenceBoundarySeparator:
+    """Sentence punctuation that ignores abbreviation and decimal periods."""
+
+    _pattern = re.compile(r'[。！？!?；;]+|\.(?=\s|$)')
+
+    def finditer(
+        self, text: str, start: int = 0, end: int | None = None
+    ) -> Iterator[re.Match[str]]:
+        stop = len(text) if end is None else end
+        for match in self._pattern.finditer(text, start, stop):
+            if match.group() != '.' or _is_sentence_period(text, match.start(), stop):
+                yield match
+
+
+_SENTENCE_SPLIT_SEPARATOR = _SentenceBoundarySeparator()
+_BoundarySeparator = re.Pattern[str] | _SentenceBoundarySeparator
+_CHUNK_BOUNDARY_PROFILES: dict[str, tuple[tuple[_BoundarySeparator, ...], int]] = {
     CHUNKING_STRATEGY_VERSION: (
         (
             _PARAGRAPH_SPLIT_SEPARATOR,
@@ -924,7 +1024,7 @@ def effective_chunk_overlap(overlap_characters: int, max_characters: int) -> int
     return min(overlap_characters, (max_characters - 1) // 3)
 
 
-def _chunk_boundary_profile(version: str) -> tuple[tuple[re.Pattern[str], ...], int]:
+def _chunk_boundary_profile(version: str) -> tuple[tuple[_BoundarySeparator, ...], int]:
     profile = _CHUNK_BOUNDARY_PROFILES.get(version)
     if profile is None:
         raise ValueError(f'unsupported chunking_strategy_version: {version!r}')
@@ -1258,7 +1358,7 @@ def _recursive_split_spans(
     text: str,
     max_characters: int,
     min_characters: int,
-    separators: tuple[re.Pattern[str], ...] = _RECURSIVE_SPLIT_SEPARATORS,
+    separators: tuple[_BoundarySeparator, ...] = _RECURSIVE_SPLIT_SEPARATORS,
     short_separator_count: int = 3,
 ) -> list[tuple[int, int]]:
     """Split text by boundary priority until each range fits its character budget.
