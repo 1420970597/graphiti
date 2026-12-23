@@ -77,7 +77,8 @@ and shows upload and server processing progress. After cancelling, refresh the d
 registration completed on the server.
 
 - **Documents and provenance:** ingest PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM with structure-aware parsing,
-  selectable `recursive-boundaries-v2` (newline-first) or `recursive-sentence-first-v1` (sentence-first) chunks, page
+  selectable `recursive-boundaries-v3` (newline-first) or `recursive-sentence-first-v2` (sentence-first) chunks
+  (earlier `recursive-boundaries-v2`/`recursive-sentence-first-v1` remain accepted for replay), page
   or structure locators, page OCR/visual enrichment, integrity reports, and preserved source declarations. Legacy
   episodes with no declaration keys keep historical compatibility by resolving declarations from the registered
   document; once any declaration key is recorded, `author`, `source_url`, `authorization_note`, and `usage_note` must
@@ -140,9 +141,11 @@ registration completed on the server.
 
 ### Chunking and document integrity
 
-- **Chunk strategies and defaults:** the default `recursive-boundaries-v2` is newline-first (paragraph → line break →
-  sentence); `recursive-sentence-first-v1` is sentence-first (paragraph → sentence → line break) for text with soft line
-  breaks. The selected strategy version is stored on the document, chunks, graph episodes, and evidence. The UI upload
+- **Chunk strategies and defaults:** the default `recursive-boundaries-v3` is newline-first (paragraph → line break →
+  sentence); `recursive-sentence-first-v2` is sentence-first (paragraph → sentence → line break) for text with soft line
+  breaks. The earlier `recursive-boundaries-v2` and `recursive-sentence-first-v1` identifiers keep their historical
+  top-level-only section prefixes so existing records replay unchanged, while the current versions render the deepest
+  fitting section-path suffix. The selected strategy version is stored on the document, chunks, graph episodes, and evidence. The UI upload
   form defaults to minimum/maximum/overlap `800/4000/400`, while the API defaults to `0/4000/400` (validation requires
   `min + overlap < max`). The document page loads the stored values and strategy. Use
   `POST /api/v1/documents/{document_id}/chunk-preview` before graph ingestion starts to preview a proposed profile, then

@@ -1457,9 +1457,9 @@ async def test_chunk_profile_preview_is_read_only(client, document_store):
     assert len(preview.json()['chunks']) > 1
     assert len(preview.json()['source_blocks_sha256']) == 64
     assert len(preview.json()['preview_sha256']) == 64
-    assert preview.json()['chunking_strategy_version'] == 'recursive-boundaries-v2'
+    assert preview.json()['chunking_strategy_version'] == CHUNKING_STRATEGY_VERSION
     assert {chunk['chunking_strategy_version'] for chunk in preview.json()['chunks']} == {
-        'recursive-boundaries-v2'
+        CHUNKING_STRATEGY_VERSION
     }
     assert after_payload == before_payload
     assert stored is not None
@@ -1499,10 +1499,10 @@ async def test_chunk_profile_adoption_rechunks_without_changing_sources(client, 
     assert result.chunk_min_characters == 80
     assert result.chunk_max_characters == 256
     assert result.chunk_overlap_characters == 32
-    assert result.chunking_strategy_version == 'recursive-boundaries-v2'
+    assert result.chunking_strategy_version == CHUNKING_STRATEGY_VERSION
     assert len(result.chunks) == len(preview.json()['chunks']) > len(before.chunks)
     assert {chunk.chunking_strategy_version for chunk in result.chunks} == {
-        'recursive-boundaries-v2'
+        CHUNKING_STRATEGY_VERSION
     }
     assert result.pages == before.pages
     assert result.source_blocks == before.source_blocks

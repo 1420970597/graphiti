@@ -60,10 +60,12 @@ def _recover_locator_text(block: DocumentSourceBlock, locator: SourceLocator) ->
 
 
 def test_chunking_strategy_versions_are_explicit_and_legacy_records_remain_readable() -> None:
-    assert CHUNKING_STRATEGY_VERSION == 'recursive-boundaries-v2'
-    assert SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION == 'recursive-sentence-first-v1'
+    assert CHUNKING_STRATEGY_VERSION == 'recursive-boundaries-v3'
+    assert SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION == 'recursive-sentence-first-v2'
     assert set(get_args(ChunkingStrategyVersion)) == {
+        'recursive-boundaries-v2',
         CHUNKING_STRATEGY_VERSION,
+        'recursive-sentence-first-v1',
         SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION,
     }
 
@@ -101,7 +103,17 @@ def test_chunking_strategy_versions_are_explicit_and_legacy_records_remain_reada
     assert chunk.chunking_strategy_version == 'unversioned-legacy'
 
 
-def test_default_chunking_strategy_preserves_v2_output_and_digest() -> None:
+def _golden_chunk_digest(chunks: list[DocumentChunk]) -> str:
+    canonical = json.dumps(
+        [item.model_dump(mode='json') for item in chunks],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return sha256_bytes(canonical.encode())
+
+
+def test_default_chunking_strategy_preserves_v3_output_and_digest() -> None:
     golden_scope = CorpusScope(corpus_id='c', group_id='g', display_name='C')
     text = 'Alpha supports Beta. Gamma supports Delta.'
     block = _paragraph_block(text, char_start=100)
@@ -133,15 +145,33 @@ def test_default_chunking_strategy_preserves_v2_output_and_digest() -> None:
         (100, 120),
         (121, 142),
     ]
-
-    canonical = json.dumps(
-        [item.model_dump(mode='json') for item in chunks],
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(',', ':'),
-    )
     assert (
-        sha256_bytes(canonical.encode())
+        _golden_chunk_digest(chunks)
+        == '8367c5e3643b22e47ef5c3912e455995686939f8c90db6b723e442b558d27744'
+    )
+
+
+def test_v2_chunking_strategy_preserves_historical_output_and_digest() -> None:
+    golden_scope = CorpusScope(corpus_id='c', group_id='g', display_name='C')
+    text = 'Alpha supports Beta. Gamma supports Delta.'
+    block = _paragraph_block(text, char_start=100)
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=golden_scope,
+        parser_version='plain-text-v1',
+        max_characters=256,
+        overlap_characters=0,
+        chunking_strategy_version='recursive-boundaries-v2',
+    )
+
+    assert len(chunks) == 1
+    chunk = chunks[0]
+    assert chunk.chunking_strategy_version == 'recursive-boundaries-v2'
+    assert chunk.text == 'Alpha supports Beta.\nGamma supports Delta.'
+    assert chunk.text_sha256 == 'eef3b1337bd9df313bf213a5800412712a4eef721e892d0c0e8fbd3b069830b6'
+    assert (
+        _golden_chunk_digest(chunks)
         == '3ba9891aa218ed607715a1e3510e9a78ac12ee6e0f4440b908e78283711d2d5e'
     )
 
@@ -157,11 +187,11 @@ def test_chunk_profile_preview_digest_binds_proposed_strategy_without_changing_v
         'current_chunking_strategy_version': LEGACY_CHUNKING_STRATEGY_VERSION,
     }
 
-    default_digest = chunk_profile_preview_sha256('a' * 64, **arguments)
-    explicit_v2_digest = chunk_profile_preview_sha256(
+    historical_v2_digest = chunk_profile_preview_sha256(
         'a' * 64,
-        **(arguments | {'proposed_chunking_strategy_version': CHUNKING_STRATEGY_VERSION}),
+        **(arguments | {'proposed_chunking_strategy_version': 'recursive-boundaries-v2'}),
     )
+    default_digest = chunk_profile_preview_sha256('a' * 64, **arguments)
     sentence_first_digest = chunk_profile_preview_sha256(
         'a' * 64,
         **(
@@ -170,12 +200,14 @@ def test_chunk_profile_preview_digest_binds_proposed_strategy_without_changing_v
         ),
     )
 
-    assert default_digest == '67adc4b13f0b68590edd3618d66014e01279d032c2b2786a501c3d2bf4695d49'
-    assert explicit_v2_digest == default_digest
-    assert (
-        sentence_first_digest == '8f44ff288f123c1325a16e76c3c12a90ec88acc3b7ad0cb48b9900ca73893ec3'
+    assert historical_v2_digest == (
+        '67adc4b13f0b68590edd3618d66014e01279d032c2b2786a501c3d2bf4695d49'
     )
-    assert sentence_first_digest != default_digest
+    assert default_digest == '49f297724a3eb513015ecbd58c2dd5970d138424d1b5638541c08dd4ba108cc1'
+    assert (
+        sentence_first_digest == '9e2d4e8549cc8f31b9e6cf536bb784d93e1a8280fd88a6756408dcf0d5cbaebf'
+    )
+    assert len({historical_v2_digest, default_digest, sentence_first_digest}) == 3
 
 
 @pytest.mark.parametrize(
@@ -690,11 +722,62 @@ def test_chunk_pages_batch_document_isolation_with_sentence_first() -> None:
 
 
 @pytest.mark.parametrize(
+    'strategy_version',
+    [CHUNKING_STRATEGY_VERSION, SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION],
+)
+def test_nested_section_prefix_survives_continuation_chunks(
+    strategy_version: ChunkingStrategyVersion,
+) -> None:
+    section_path = ('Fleet doctrine', 'Operations', 'Night watch')
+    text = 'Operation details. ' * 60
+
+    chunks = chunk_source_blocks(
+        [_paragraph_block(text, section_path=section_path)],
+        scope=SCOPE,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=32,
+        chunking_strategy_version=strategy_version,
+    )
+
+    prefix = ' / '.join(section_path)
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith(f'{prefix}\n') for chunk in chunks)
+    assert all(0 < len(chunk.text) <= 256 for chunk in chunks)
+    assert all(chunk.text_sha256 == sha256_bytes(chunk.text.encode()) for chunk in chunks)
+    assert {chunk.chunking_strategy_version for chunk in chunks} == {strategy_version}
+
+
+@pytest.mark.parametrize(
+    'strategy_version',
+    ['recursive-boundaries-v2', 'recursive-sentence-first-v1'],
+)
+def test_historical_strategy_versions_keep_top_level_section_prefix(
+    strategy_version: ChunkingStrategyVersion,
+) -> None:
+    section_path = ('Fleet doctrine', 'Operations', 'Night watch')
+    text = 'Operation details. ' * 60
+
+    chunks = chunk_source_blocks(
+        [_paragraph_block(text, section_path=section_path)],
+        scope=SCOPE,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=32,
+        chunking_strategy_version=strategy_version,
+    )
+
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith('Fleet doctrine\n') for chunk in chunks)
+    assert all(chunk.section_path == section_path for chunk in chunks)
+
+
+@pytest.mark.parametrize(
     'version',
     [
         LEGACY_CHUNKING_STRATEGY_VERSION,
         '',
-        'recursive-boundaries-v3',
+        'recursive-boundaries-v4',
         'sentence-first',
     ],
 )
