@@ -1018,3 +1018,220 @@ async def test_single_role_template_write_permission_matrix(
             )
             control = await perform_template_operation(client, operation, template)
             assert control.status_code == operation.success_code
+
+
+def system_settings_audit_count(repository: BusinessRepository) -> int:
+    row = repository._connection.execute(
+        'SELECT COUNT(*) AS total FROM audit_events '
+        "WHERE action = 'business_system_settings_updated'"
+    ).fetchone()
+    return row['total']
+
+
+def test_stored_review_separation_setting_defaults_off_and_overrides_environment(tmp_path) -> None:
+    database_path = str(tmp_path / 'stored-setting.db')
+    repository = BusinessRepository(database_path)
+    try:
+        assert repository.scenario_review_separation_enabled() is False
+        assert repository.get_system_settings() == {}
+
+        repository.update_system_settings(
+            {'scenario_review_separation': True}, actor='synthetic-admin'
+        )
+        stored = repository.get_system_settings()['scenario_review_separation']
+
+        assert repository.scenario_review_separation_enabled() is True
+        assert stored['value'] == 'true'
+        assert stored['updated_by'] == 'synthetic-admin'
+        assert stored['updated_at']
+    finally:
+        repository.close()
+
+    environment_default = BusinessRepository(database_path, scenario_review_separation=True)
+    try:
+        # A saved value wins over the deployment default in both directions.
+        assert environment_default.scenario_review_separation_enabled() is True
+        environment_default.update_system_settings(
+            {'scenario_review_separation': False}, actor='synthetic-admin'
+        )
+        assert environment_default.scenario_review_separation_enabled() is False
+    finally:
+        environment_default.close()
+
+
+def test_runtime_setting_blocks_self_review_and_allows_another_reviewer(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'runtime-review.db'))
+    try:
+        default_off = create_in_review(repository, name='Synthetic default-off template')
+        self_approved = repository.review_template(
+            default_off.template_id,
+            default_off.version,
+            approved=True,
+            actor='synthetic-submitter',
+            actor_id=SUBMITTER_ID,
+        )
+        assert self_approved.status is TemplateStatus.APPROVED
+
+        enabled = create_in_review(repository, name='Synthetic enabled template')
+        repository.update_system_settings(
+            {'scenario_review_separation': True}, actor='synthetic-admin'
+        )
+        with pytest.raises(TemplateReviewSeparationError, match='submitter cannot review'):
+            repository.review_template(
+                enabled.template_id,
+                enabled.version,
+                approved=True,
+                actor='synthetic-submitter',
+                actor_id=SUBMITTER_ID,
+            )
+        approved = repository.review_template(
+            enabled.template_id,
+            enabled.version,
+            approved=True,
+            actor='synthetic-reviewer',
+            actor_id=REVIEWER_ID,
+        )
+        assert approved.status is TemplateStatus.APPROVED
+
+        repository.update_system_settings(
+            {'scenario_review_separation': False}, actor='synthetic-admin'
+        )
+        disabled_again = create_in_review(repository, name='Synthetic disabled-again template')
+        compatible = repository.review_template(
+            disabled_again.template_id,
+            disabled_again.version,
+            approved=True,
+            actor='synthetic-submitter',
+            actor_id=SUBMITTER_ID,
+        )
+        assert compatible.status is TemplateStatus.APPROVED
+    finally:
+        repository.close()
+
+
+def test_runtime_setting_update_is_audited_only_when_the_value_changes(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'setting-audit.db'))
+    try:
+        repository.update_system_settings(
+            {'scenario_review_separation': True}, actor='synthetic-admin'
+        )
+        assert system_settings_audit_count(repository) == 1
+        event = repository._connection.execute(
+            'SELECT actor, object_ref, details_json FROM audit_events '
+            "WHERE action = 'business_system_settings_updated' ORDER BY event_id DESC LIMIT 1"
+        ).fetchone()
+        assert event is not None
+        assert event['actor'] == 'synthetic-admin'
+        assert event['object_ref'] == '/api/v1/system-settings'
+        assert json.loads(event['details_json']) == {
+            'changed': {'scenario_review_separation': {'from': None, 'to': 'true'}}
+        }
+
+        repository.update_system_settings(
+            {'scenario_review_separation': True}, actor='synthetic-admin'
+        )
+        assert system_settings_audit_count(repository) == 1
+
+        repository.update_system_settings(
+            {'scenario_review_separation': False}, actor='synthetic-other-admin'
+        )
+        assert system_settings_audit_count(repository) == 2
+    finally:
+        repository.close()
+
+
+def test_runtime_setting_rejects_unknown_keys_without_partial_write(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'setting-validation.db'))
+    try:
+        with pytest.raises(ValueError, match='unknown system setting'):
+            repository.update_system_settings(
+                {'scenario_review_separation': True, 'unknown_setting': True},
+                actor='synthetic-admin',
+            )
+        assert repository.get_system_settings() == {}
+        assert system_settings_audit_count(repository) == 0
+    finally:
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_api_system_settings_defaults_off_and_requires_system_admin(tmp_path) -> None:
+    admin = principal('synthetic-admin', SUBMITTER_ID, BusinessRole.SYSTEM_ADMIN)
+    async with review_api(tmp_path, separation=False, principal=admin) as (client, current, _):
+        initial = await client.get('/api/v1/system-settings')
+        current['principal'] = principal('synthetic-reviewer', REVIEWER_ID, BusinessRole.REVIEWER)
+        denied_read = await client.get('/api/v1/system-settings')
+        denied_write = await client.patch(
+            '/api/v1/system-settings', json={'scenario_review_separation': True}
+        )
+        current['principal'] = admin
+        updated = await client.patch(
+            '/api/v1/system-settings', json={'scenario_review_separation': True}
+        )
+        after = await client.get('/api/v1/system-settings')
+        unknown = await client.patch('/api/v1/system-settings', json={'unknown_setting': True})
+        null_value = await client.patch(
+            '/api/v1/system-settings', json={'scenario_review_separation': None}
+        )
+
+    assert initial.status_code == 200
+    assert initial.json()['scenario_review_separation'] is False
+    assert initial.json()['scenario_review_separation_override'] is None
+    assert denied_read.status_code == 403
+    assert denied_write.status_code == 403
+    assert updated.status_code == 200
+    assert updated.json()['scenario_review_separation'] is True
+    assert updated.json()['scenario_review_separation_override'] is True
+    assert updated.json()['scenario_review_separation_updated_by'] == 'synthetic-admin'
+    assert after.json()['scenario_review_separation'] is True
+    assert unknown.status_code == 422
+    assert null_value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_api_four_eyes_setting_blocks_self_review_after_toggle(tmp_path) -> None:
+    admin = principal('synthetic-admin', SUBMITTER_ID, BusinessRole.SYSTEM_ADMIN)
+    async with review_api(tmp_path, separation=False, principal=admin) as (client, current, _):
+        created = await client.post(
+            '/api/v1/scenarios/templates', json={'name': 'Synthetic toggle template'}
+        )
+        template_id = created.json()['template_id']
+        submitted = await client.post(
+            f'/api/v1/scenarios/templates/{template_id}/versions/1/submit'
+        )
+        enabled = await client.patch(
+            '/api/v1/system-settings', json={'scenario_review_separation': True}
+        )
+        self_review = await client.post(
+            f'/api/v1/scenarios/templates/{template_id}/versions/1/review',
+            json={'approved': True},
+        )
+        current['principal'] = principal('synthetic-reviewer', REVIEWER_ID, BusinessRole.REVIEWER)
+        other_review = await client.post(
+            f'/api/v1/scenarios/templates/{template_id}/versions/1/review',
+            json={'approved': True},
+        )
+
+    assert submitted.status_code == 200
+    assert enabled.status_code == 200
+    assert self_review.status_code == 403
+    assert self_review.json() == {'detail': SELF_REVIEW_DETAIL}
+    assert other_review.status_code == 200
+    assert other_review.json()['status'] == 'approved'
+
+
+def test_read_only_legacy_database_without_settings_table_uses_deployment_default(
+    tmp_path,
+) -> None:
+    database_path = str(tmp_path / 'legacy-read-only.db')
+    legacy = sqlite3.connect(database_path)
+    legacy.execute('CREATE TABLE unrelated (value TEXT)')
+    legacy.commit()
+    legacy.close()
+
+    repository = BusinessRepository(database_path, read_only=True, scenario_review_separation=True)
+    try:
+        assert repository.get_system_settings() == {}
+        assert repository.scenario_review_separation_enabled() is True
+    finally:
+        repository.close()

@@ -51,6 +51,10 @@ GENERATION_OWNED_TASK_STATUSES = frozenset(
         TaskStatus.ANSWER_GENERATION,
     }
 )
+SCENARIO_REVIEW_SEPARATION_SETTING = 'scenario_review_separation'
+SYSTEM_SETTING_KEYS = frozenset({SCENARIO_REVIEW_SEPARATION_SETTING})
+SYSTEM_SETTING_ENABLED = 'true'
+SYSTEM_SETTING_DISABLED = 'false'
 
 
 def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
@@ -410,6 +414,17 @@ class BusinessRepository:
                     CREATE INDEX IF NOT EXISTS audit_events_action_object
                         ON audit_events(action, object_ref, event_id DESC)
                     """,
+                    # Runtime policy values changed from the system settings
+                    # page. The deployment environment only supplies the
+                    # fallback used while a key has no stored value.
+                    """
+                    CREATE TABLE IF NOT EXISTS system_settings (
+                        setting_key TEXT PRIMARY KEY,
+                        setting_value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        updated_by TEXT
+                    )
+                    """,
                     # Operator maintenance in retention.py. Archive metadata and
                     # export replay tombstones survive after archived export
                     # manifests leave dataset_exports; the archive files keep
@@ -575,6 +590,10 @@ class BusinessRepository:
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?)',
                     (utc_now().isoformat(),),
                 )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
+                    (utc_now().isoformat(),),
+                )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
@@ -648,6 +667,89 @@ class BusinessRepository:
                 if owns_transaction and self._connection.in_transaction:
                     self._connection.rollback()
                 raise
+
+    def get_system_settings(self) -> dict[str, dict[str, str | None]]:
+        """Return stored runtime settings keyed by name.
+
+        A read-only repository opens an existing database without running
+        migrations, so an older file may not have the settings table yet; that
+        is treated as "no stored settings" instead of a hard failure.
+        """
+
+        with self._lock:
+            exists = self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'system_settings'"
+            ).fetchone()
+            if not exists:
+                return {}
+            rows = self._connection.execute(
+                'SELECT setting_key, setting_value, updated_at, updated_by '
+                'FROM system_settings ORDER BY setting_key'
+            ).fetchall()
+        return {
+            row['setting_key']: {
+                'value': row['setting_value'],
+                'updated_at': row['updated_at'],
+                'updated_by': row['updated_by'],
+            }
+            for row in rows
+        }
+
+    def scenario_review_separation_enabled(self) -> bool:
+        """Resolve the four-eyes policy: stored setting, then deployment default."""
+
+        stored = self.get_system_settings().get(SCENARIO_REVIEW_SEPARATION_SETTING)
+        if stored is None:
+            return self.scenario_review_separation
+        return stored['value'] == SYSTEM_SETTING_ENABLED
+
+    def update_system_settings(
+        self,
+        values: dict[str, bool],
+        *,
+        actor: str,
+    ) -> dict[str, dict[str, str | None]]:
+        """Persist runtime settings and audit the change in one transaction."""
+
+        unknown = set(values) - SYSTEM_SETTING_KEYS
+        if unknown:
+            raise ValueError(f'unknown system setting: {sorted(unknown)[0]}')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                before = self.get_system_settings()
+                now = utc_now().isoformat()
+                changed: dict[str, dict[str, str | None]] = {}
+                for key, enabled in values.items():
+                    previous = before.get(key, {}).get('value')
+                    value = SYSTEM_SETTING_ENABLED if enabled else SYSTEM_SETTING_DISABLED
+                    self._connection.execute(
+                        'INSERT INTO system_settings '
+                        '(setting_key, setting_value, updated_at, updated_by) '
+                        'VALUES (?, ?, ?, ?) '
+                        'ON CONFLICT(setting_key) DO UPDATE SET '
+                        'setting_value = excluded.setting_value, '
+                        'updated_at = excluded.updated_at, '
+                        'updated_by = excluded.updated_by',
+                        (key, value, now, actor),
+                    )
+                    if previous != value:
+                        changed[key] = {'from': previous, 'to': value}
+                if changed:
+                    self.record_audit(
+                        actor=actor,
+                        action='business_system_settings_updated',
+                        object_ref='/api/v1/system-settings',
+                        method='PATCH',
+                        status_code=200,
+                        commit=False,
+                        details={'changed': changed},
+                    )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return self.get_system_settings()
 
     def get_graph_relation_reviews(
         self, graph_scope: str, edge_uuids: list[str]
@@ -1205,6 +1307,9 @@ class BusinessRepository:
                 recorded_submitter = (
                     submitter_row['submitted_by_user_id'] if submitter_row else None
                 )
+                # Read inside the transaction so a settings change cannot
+                # interleave with the decision it governs.
+                review_separation = self.scenario_review_separation_enabled()
                 allowed_sources = {
                     TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
                     TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
@@ -1216,7 +1321,7 @@ class BusinessRepository:
                 if (
                     target is TemplateStatus.IN_REVIEW
                     and template.status is TemplateStatus.IN_REVIEW
-                    and self.scenario_review_separation
+                    and review_separation
                     and recorded_submitter is None
                 ):
                     # A submission recorded before trusted submitter tracking can be
@@ -1227,17 +1332,13 @@ class BusinessRepository:
                         f'cannot transition scenario template from {template.status.value} '
                         f'to {target.value}'
                     )
-                if (
-                    target is TemplateStatus.IN_REVIEW
-                    and self.scenario_review_separation
-                    and actor_id is None
-                ):
+                if target is TemplateStatus.IN_REVIEW and review_separation and actor_id is None:
                     raise TemplateReviewSeparationError(
                         'scenario template submission requires a stable authenticated user id'
                     )
                 if (
                     target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED)
-                    and self.scenario_review_separation
+                    and review_separation
                 ):
                     if recorded_submitter is None:
                         raise TemplateSubmitterUnknownError(
