@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
-import os
 import re
 import socket
 import subprocess
@@ -81,6 +81,22 @@ PAGE_OCR_TEXT = (
     'the Reference Room collection.'
 )
 
+# Test-only synthetic credentials and model identifiers. The fixture rejects any
+# other Authorization header or model id, so a stray real provider setting cannot
+# be routed here and silently accepted.
+FIXTURE_API_KEY = 'acceptance-fixture-key'
+CHAT_MODEL_IDS = frozenset({'catalog-fixture'})
+EMBEDDING_MODEL_IDS = frozenset({'catalog-fixture-embedding'})
+
+
+@dataclass(frozen=True)
+class FixtureContract:
+    """Exact request contract the fixture accepts, per request shape."""
+
+    api_key: str = FIXTURE_API_KEY
+    chat_model_ids: frozenset[str] = CHAT_MODEL_IDS
+    embedding_model_ids: frozenset[str] = EMBEDDING_MODEL_IDS
+
 
 @dataclass
 class FixtureRecord:
@@ -94,18 +110,31 @@ class FixtureRecord:
 class FixtureState:
     """Thread-safe request log shared by the fixture handler and the test."""
 
-    def __init__(self, catalog: FixtureCatalog) -> None:
+    def __init__(self, catalog: FixtureCatalog, contract: FixtureContract) -> None:
         self.catalog = catalog
+        self.contract = contract
         self._lock = threading.Lock()
         self.records: list[FixtureRecord] = []
         self.embedding_inputs: list[list[str]] = []
         self.unknown_prompts: list[str] = []
+        # Only the request shape and model id are kept; the Authorization value
+        # is never stored so a failure cannot echo a credential.
+        self.auth_failures: list[str] = []
+        self.model_failures: list[str] = []
 
     def record(self, record: FixtureRecord) -> None:
         with self._lock:
             self.records.append(record)
             if record.kind == 'unknown':
                 self.unknown_prompts.append(record.prompt_excerpt)
+
+    def record_auth_failure(self, shape: str) -> None:
+        with self._lock:
+            self.auth_failures.append(shape)
+
+    def record_model_failure(self, shape: str, model: object) -> None:
+        with self._lock:
+            self.model_failures.append(f'{shape}: {model!r}')
 
     def record_embeddings(self, inputs: list[str]) -> None:
         with self._lock:
@@ -456,18 +485,43 @@ class _FixtureHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({'error': 'not found'}, status=404)
 
+    def _authorized(self) -> bool:
+        header = self.headers.get('Authorization')
+        expected = f'Bearer {self.state.contract.api_key}'
+        return isinstance(header, str) and hmac.compare_digest(header, expected)
+
     def do_POST(self) -> None:  # noqa: N802 - stdlib signature
         try:
             payload = self._read_json()
         except (ValueError, UnicodeDecodeError):
             self._send_json({'error': 'invalid json'}, status=400)
             return
-        if self.path.rstrip('/').endswith('/chat/completions'):
-            self._handle_chat(payload)
-        elif self.path.rstrip('/').endswith('/embeddings'):
-            self._handle_embeddings(payload)
+        path = self.path.rstrip('/')
+        if path.endswith('/chat/completions'):
+            shape = 'chat'
+        elif path.endswith('/embeddings'):
+            shape = 'embeddings'
         else:
             self._send_json({'error': 'not found'}, status=404)
+            return
+        if not self._authorized():
+            self.state.record_auth_failure(shape)
+            self._send_json({'error': 'unauthorized'}, status=401)
+            return
+        model = payload.get('model') if isinstance(payload, dict) else None
+        allowed_models = (
+            self.state.contract.chat_model_ids
+            if shape == 'chat'
+            else self.state.contract.embedding_model_ids
+        )
+        if not isinstance(model, str) or model not in allowed_models:
+            self.state.record_model_failure(shape, model)
+            self._send_json({'error': 'model not allowed'}, status=400)
+            return
+        if shape == 'chat':
+            self._handle_chat(payload)
+        else:
+            self._handle_embeddings(payload)
 
     def _handle_embeddings(self, payload: dict[str, Any]) -> None:
         raw_input = payload.get('input')
@@ -496,11 +550,11 @@ class _FixtureHandler(BaseHTTPRequestHandler):
         text_parts: list[str] = []
         image_sha256: list[str] = []
         for message in messages:
-            content = message.get('content') if isinstance(message, dict) else None
-            if isinstance(content, str):
-                text_parts.append(content)
-            elif isinstance(content, list):
-                for part in content:
+            message_content = message.get('content') if isinstance(message, dict) else None
+            if isinstance(message_content, str):
+                text_parts.append(message_content)
+            elif isinstance(message_content, list):
+                for part in message_content:
                     if not isinstance(part, dict):
                         continue
                     text_value = part.get('text')
@@ -629,9 +683,12 @@ class _FixtureHandler(BaseHTTPRequestHandler):
 class FixtureModelServer:
     """Background threaded HTTP server implementing the fixture model boundary."""
 
-    def __init__(self, catalog: FixtureCatalog | None = None) -> None:
+    def __init__(
+        self, catalog: FixtureCatalog | None = None, contract: FixtureContract | None = None
+    ) -> None:
         self.catalog = catalog or FixtureCatalog()
-        self.state = FixtureState(self.catalog)
+        self.contract = contract or FixtureContract()
+        self.state = FixtureState(self.catalog, self.contract)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), _FixtureHandler)
         self.httpd.daemon_threads = True
         self.httpd.fixture_state = self.state  # type: ignore[attr-defined]
@@ -769,6 +826,10 @@ class BusinessProcessStack:
         self.worker_health_port = 8081
         self.logs_dir = run_dir / 'logs'
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.home_path = run_dir / 'home'
+        self.tmp_path = run_dir / 'tmp'
+        self.home_path.mkdir(parents=True, exist_ok=True)
+        self.tmp_path.mkdir(parents=True, exist_ok=True)
         self.database_path = run_dir / 'business.db'
         self.storage_path = run_dir / 'documents'
         self.ingestion_state_path = run_dir / 'graph-ingestion.sqlite3'
@@ -779,10 +840,23 @@ class BusinessProcessStack:
         return f'http://127.0.0.1:{self.api_port}'
 
     def service_environment(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env.update(
+        """Minimal explicit environment for the API and worker children.
+
+        Nothing is inherited from the pytest process, so a developer's shell,
+        ``.env`` or ``.llm_config`` cannot influence the run. ``HOME`` and the
+        child working directory are inside the unique run directory, where no
+        dotenv file exists.
+        """
+
+        environment = dict(self.extra_env)
+        environment.update(
             {
-                'PYTHONPATH': os.pathsep.join(
+                'PATH': '/usr/local/bin:/usr/bin:/bin',
+                'HOME': str(self.home_path),
+                'TMPDIR': str(self.tmp_path),
+                'LANG': 'C.UTF-8',
+                'LC_ALL': 'C.UTF-8',
+                'PYTHONPATH': ':'.join(
                     [
                         str(Path(__file__).resolve().parents[1]),
                         str(Path(__file__).resolve().parents[2]),
@@ -791,12 +865,12 @@ class BusinessProcessStack:
                 'PYTHONUNBUFFERED': '1',
                 'PYTHONDONTWRITEBYTECODE': '1',
                 'GRAPHITI_TELEMETRY_ENABLED': 'false',
-                'LLM_API_KEY': 'acceptance-fixture-key',
-                'OPENAI_API_KEY': 'acceptance-fixture-key',
+                'LLM_API_KEY': FIXTURE_API_KEY,
+                'OPENAI_API_KEY': FIXTURE_API_KEY,
                 'LLM_BASE_URL': self.fixture_base_url,
                 'LLM_MODEL_ID': 'catalog-fixture',
                 'EMBEDDING_MODEL_ID': 'catalog-fixture-embedding',
-                'EMBEDDING_API_KEY': 'acceptance-fixture-key',
+                'EMBEDDING_API_KEY': FIXTURE_API_KEY,
                 'EMBEDDING_BASE_URL': self.fixture_base_url,
                 'EMBEDDING_DIM': str(self.embedding_dim),
                 'DB_BACKEND': 'neo4j',
@@ -814,15 +888,14 @@ class BusinessProcessStack:
                 'BUSINESS_TRUST_PROXY_HEADERS': 'false',
             }
         )
-        env.update(self.extra_env)
-        return env
+        return environment
 
     def _spawn(self, name: str, command: list[str]) -> ManagedProcess:
         log_path = self.logs_dir / f'{name}.log'
         log_handle = log_path.open('wb')
         process = subprocess.Popen(  # noqa: S603 - fixed local command
             command,
-            cwd=str(Path(__file__).resolve().parents[2]),
+            cwd=str(self.run_dir),
             env=self.service_environment(),
             stdout=log_handle,
             stderr=subprocess.STDOUT,

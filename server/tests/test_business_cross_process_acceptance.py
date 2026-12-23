@@ -13,13 +13,14 @@ The test runs the real business stack as separate processes:
 All catalog content is fictional. No request leaves the test host: the only
 model endpoint is the loopback fixture, and telemetry is disabled.
 
-Run it through the isolated Compose runner so Neo4j and the container are
-disposable and nothing is published to the host:
+The test only runs inside the isolated Compose environment started by
+``scripts/run_business_cross_process_acceptance.sh``, which sets
+``BUSINESS_ACCEPTANCE_ISOLATED=1`` and supplies the disposable Neo4j endpoint.
+A direct invocation without that opt-in is skipped before any Neo4j connection
+is attempted, so a developer's default database is never probed.
 
-    scripts/run_business_cross_process_acceptance.sh
-
-A direct run needs a disposable Neo4j (``NEO4J_URI``/``NEO4J_USER``/
-``NEO4J_PASSWORD``) and the development container.
+The approval step below is an API review by a synthetic reviewer account. It is
+not a human sign-off and does not satisfy the business acceptance signature.
 """
 
 from __future__ import annotations
@@ -41,7 +42,20 @@ from acceptance_support import (
     FixtureModelServer,
     raster_catalog_pdf,
 )
-from business_core.datasets import read_alpaca_jsonl
+
+from business_core.datasets import (
+    THINK_CLOSE_MARKER,
+    THINK_OPEN_MARKER,
+    read_alpaca_jsonl,
+)
+
+ISOLATION_ENV = 'BUSINESS_ACCEPTANCE_ISOLATED'
+if os.environ.get(ISOLATION_ENV) != '1':
+    pytest.skip(
+        f'set {ISOLATION_ENV}=1 through scripts/run_business_cross_process_acceptance.sh; '
+        'a direct run must not use an inherited or default Neo4j',
+        allow_module_level=True,
+    )
 
 API = '/api/v1'
 EMBEDDING_DIM = 32
@@ -79,11 +93,17 @@ def _code_version() -> str:
 
 
 def _neo4j_environment() -> dict[str, str]:
-    return {
-        'NEO4J_URI': os.environ.get('NEO4J_URI', 'bolt://localhost:7687'),
-        'NEO4J_USER': os.environ.get('NEO4J_USER', 'neo4j'),
-        'NEO4J_PASSWORD': os.environ.get('NEO4J_PASSWORD', 'testpass'),
-    }
+    """The explicit disposable endpoint supplied by the isolated runner.
+
+    There is deliberately no localhost or default-credential fallback: without
+    the runner's values the test cannot reach any graph database.
+    """
+
+    names = ('NEO4J_URI', 'NEO4J_USER', 'NEO4J_PASSWORD')
+    missing = [name for name in names if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError('the isolated acceptance runner must provide ' + ', '.join(missing))
+    return {name: os.environ[name] for name in names}
 
 
 async def _wait_job(
@@ -112,31 +132,6 @@ async def _login(client: httpx.AsyncClient, username: str, password: str) -> dic
     assert response.status_code == 200, response.text
     token = response.json()['access_token']
     return {'Authorization': f'Bearer {token}'}
-
-
-def _delete_graph_scope(group_id: str) -> None:
-    """Best-effort deletion of only this run's graph scope after the stack stops."""
-
-    try:
-        from neo4j import GraphDatabase
-    except ImportError:  # pragma: no cover - server environment always has it
-        return
-    environment = _neo4j_environment()
-    try:
-        with (
-            GraphDatabase.driver(
-                environment['NEO4J_URI'],
-                auth=(environment['NEO4J_USER'], environment['NEO4J_PASSWORD']),
-            ) as driver,
-            driver.session() as session,
-        ):
-            session.run(
-                'MATCH (n) WHERE n.group_id = $group_id DETACH DELETE n',
-                group_id=group_id,
-            )
-    except Exception:
-        # Best effort: the isolated runner disposes the whole Neo4j volume.
-        return
 
 
 async def _start_stack(run_dir: Path, fixture: FixtureModelServer) -> BusinessProcessStack:
@@ -206,7 +201,7 @@ async def test_business_cross_process_acceptance() -> None:
                 username: await _login(client, username, USER_PASSWORD) for username in accounts
             }
 
-            # ---- out-of-scope list omission and direct denial -------------------
+            # ---- out-of-scope baseline and direct denial ------------------------
             outsider_documents = await client.get(f'{API}/documents', headers=headers['outsider'])
             assert outsider_documents.status_code == 200
             assert outsider_documents.json() == []
@@ -238,6 +233,21 @@ async def test_business_cross_process_acceptance() -> None:
                 f'{API}/documents/{document_id}', headers=headers['outsider']
             )
             assert outsider_direct.status_code == 403, outsider_direct.text
+
+            # After registration the list scope is no longer trivially empty: the
+            # authorized peer sees the target document and the outsider does not.
+            authorized_documents = await client.get(f'{API}/documents', headers=headers['prep'])
+            assert authorized_documents.status_code == 200, authorized_documents.text
+            assert document_id in {item['document_id'] for item in authorized_documents.json()}, (
+                authorized_documents.text
+            )
+            outsider_documents_after = await client.get(
+                f'{API}/documents', headers=headers['outsider']
+            )
+            assert outsider_documents_after.status_code == 200
+            assert document_id not in {
+                item['document_id'] for item in outsider_documents_after.json()
+            }, outsider_documents_after.text
 
             # ---- enrich the raster page as a real queued job -------------------
             enrichment_job = await client.post(
@@ -534,39 +544,49 @@ async def test_business_cross_process_acceptance() -> None:
             )
             assert graph_evidence['episode_source_ids'], graph_evidence
 
+            # ---- outbound generation prompts carry the pinned v1 snapshot ------
+            # Metadata can simply label a sample v1, so check the data that was
+            # actually sent to the model: the v1 override is present and the v2
+            # snapshot value never appears in any generation-stage prompt.
+            generation_prompts = [
+                record
+                for record in fixture.state.snapshot()
+                if record.kind in {'question', 'think', 'answer'}
+            ]
+            assert {record.kind for record in generation_prompts} == {
+                'question',
+                'think',
+                'answer',
+            }
+            for record in generation_prompts:
+                assert 'v1 frozen' in record.prompt_excerpt, record.kind
+                assert 'v2 changed' not in record.prompt_excerpt, record.kind
+
             # ---- a generation request for the wrong pinned snapshot fails ------
-            # The documented contract is 202 at enqueue and a terminal failure
-            # from the worker, not necessarily an immediate 4xx.
-            mismatch_task_response = await client.post(
-                f'{API}/tasks',
-                headers=headers['prep'],
-                json={
-                    'task_type': 'dataset_generation',
-                    'scenario_id': scenario_id,
-                    'scenario_snapshot_version': 1,
-                    'graph_scope': group_id,
-                },
-            )
-            assert mismatch_task_response.status_code == 201, mismatch_task_response.text
-            mismatch_task_id = mismatch_task_response.json()['task_id']
+            # The API validates a new request against the task's recorded
+            # generation request before enqueueing. The pinned snapshot differs,
+            # so assert the exact public conflict gate instead of any 4xx.
+            fixture_calls_before_mismatch = len(fixture.state.snapshot())
             mismatch_job = await client.post(
-                f'{API}/tasks/{mismatch_task_id}/generate',
+                f'{API}/tasks/{task_id}/generate',
                 headers=headers['prep'],
                 json={**generation_request, 'scenario_snapshot_version': 2},
             )
-            assert mismatch_job.status_code == 202, mismatch_job.text
-            mismatch_result = await _wait_job(
-                client, headers['prep'], mismatch_job.json()['job_id']
-            )
-            assert mismatch_result['status'] == 'failed', mismatch_result
-            mismatch_task = await client.get(
-                f'{API}/tasks/{mismatch_task_id}', headers=headers['prep']
-            )
-            assert mismatch_task.json()['status'] == 'failed'
+            assert mismatch_job.status_code == 409, mismatch_job.text
+            assert mismatch_job.json()['detail'] == (
+                'task already has generated samples whose generation request cannot be '
+                'verified; create a new task to generate samples'
+            ), mismatch_job.text
+            # No generation or sample side effects: the task keeps its one sample
+            # and stays in review, and the fixture saw no additional model call.
+            mismatch_task = await client.get(f'{API}/tasks/{task_id}', headers=headers['prep'])
+            assert mismatch_task.status_code == 200, mismatch_task.text
+            assert mismatch_task.json()['status'] == 'review', mismatch_task.text
             mismatch_samples = await client.get(
-                f'{API}/samples', headers=headers['prep'], params={'task_id': mismatch_task_id}
+                f'{API}/samples', headers=headers['prep'], params={'task_id': task_id}
             )
-            assert mismatch_samples.json() == []
+            assert len(mismatch_samples.json()) == 1, mismatch_samples.text
+            assert len(fixture.state.snapshot()) == fixture_calls_before_mismatch
 
             # ---- score two candidates against a real rubric --------------------
             rubric = {
@@ -611,14 +631,18 @@ async def test_business_cross_process_acceptance() -> None:
             )
             assert scored_sample['rubric'] == rubric
 
-            # ---- export is disallowed before explicit human approval -----------
+            # ---- export is disallowed before explicit approval ------------------
+            # The gate is the approved-samples-only selection, so assert its
+            # exact response instead of accepting any 4xx.
             export_request = {'format': 'alpaca', 'task_id': task_id, 'include_think': True}
             blocked_export = await client.post(
                 f'{API}/datasets/export', headers=headers['prep'], json=export_request
             )
             assert blocked_export.status_code == 422, blocked_export.text
+            assert blocked_export.json()['detail'] == 'no approved samples match the export filter'
 
-            # ---- approving human review chooses scored candidates --------------
+            # ---- approving review (synthetic reviewer account) -----------------
+            # This is an API review by a fixture account, not human sign-off.
             approval = await client.patch(
                 f'{API}/samples/{sample_id}/review',
                 headers=headers['reviewer'],
@@ -673,14 +697,34 @@ async def test_business_cross_process_acceptance() -> None:
             assert downloaded.status_code == 200, downloaded.text
             assert downloaded.content == exported.content
 
+            # Alpaca is the only export format in scope here; DPO export is
+            # covered separately and is not exercised by this acceptance.
             records = read_alpaca_jsonl(downloaded.content)
             assert len(records) == 1
             record = records[0]
-            assert record['metadata']['sample_id'] == sample_id
-            assert record['metadata']['scenario_id'] == scenario_id
-            assert record['metadata']['scenario_version'] == '1'
-            assert record['metadata']['status'] == 'approved'
-            assert record['output']
+            assert set(record) == {'instruction', 'input', 'output', 'metadata'}
+            assert record['instruction'] == approved_sample['instruction']
+            assert record['input'] == (
+                f'{approved_sample["scenario_context"]}\n\n问题：{approved_sample["question"]}'
+            )
+            assert record['output'] == (
+                f'{THINK_OPEN_MARKER}{approved_sample["think"]}'
+                f'{THINK_CLOSE_MARKER}\n{approved_sample["answer"]}'
+            )
+            metadata = record['metadata']
+            assert metadata['sample_id'] == sample_id
+            assert metadata['task_id'] == task_id
+            assert metadata['scenario_id'] == scenario_id
+            assert metadata['scenario_version'] == '1'
+            assert metadata['status'] == 'approved'
+            assert metadata['include_think'] is True
+            assert metadata['schema_version'] == 'alpaca.single-turn.v3'
+            assert metadata['review_reason'] == approved_sample['review_reason']
+            assert metadata['evidence_refs'] == approved_sample['evidence']
+            assert metadata['coverage_units'] == approved_sample['coverage_units']
+            assert metadata['preference_source'] == 'teacher_scored_candidates_human_selected'
+            assert metadata['chosen_completion_id'] == 'candidate-a'
+            assert metadata['rejected_completion_id'] == 'candidate-b'
 
             # Out-of-scope accounts neither list nor reach the prepared sample.
             outsider_samples = await client.get(f'{API}/samples', headers=headers['outsider'])
@@ -711,11 +755,24 @@ async def test_business_cross_process_acceptance() -> None:
             second_export = await client.post(
                 f'{API}/datasets/export', headers=headers['prep'], json=export_request
             )
-            assert second_export.status_code in {409, 422}, second_export.text
+            assert second_export.status_code == 422, second_export.text
+            assert second_export.json()['detail'] == (
+                f'export sample validation failed: {sample_id}: '
+                f'disabled export source documents: {document_id}'
+            )
             prior_download = await client.get(
                 f'{API}/datasets/exports/{export_id}/download', headers=headers['prep']
             )
-            assert prior_download.status_code in {409, 410}, prior_download.text
+            assert prior_download.status_code == 409, prior_download.text
+            assert prior_download.json()['detail'] == (
+                f'dataset export references disabled source documents: {document_id}'
+            )
+
+            # The fixture rejects any other bearer token or model id per request
+            # shape; a wrong provider setting would have been counted here.
+            assert fixture.state.auth_failures == []
+            assert fixture.state.model_failures == []
+            assert fixture.state.records, 'the fixture served no model request'
 
             succeeded = True
     finally:
@@ -724,7 +781,9 @@ async def test_business_cross_process_acceptance() -> None:
             if not succeeded:
                 print(stack.logs()[-20_000:])
         fixture.stop()
-        _delete_graph_scope(group_id)
+        # No bespoke graph deletion: the isolated runner discards the entire
+        # project-scoped Neo4j volume, so this test never issues DELETE against
+        # an inherited or default database.
         if succeeded:
             shutil.rmtree(run_dir, ignore_errors=True)
         else:
