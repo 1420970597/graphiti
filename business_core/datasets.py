@@ -768,8 +768,10 @@ def read_alpaca_jsonl(
             raise DatasetValidationError(f'Alpaca record {index} contains unexpected fields')
         if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
-        if not record['instruction'].strip():
-            raise DatasetValidationError(f'Alpaca record {index} instruction must not be empty')
+        if not record['instruction'].strip() and not record['input'].strip():
+            raise DatasetValidationError(
+                f'Alpaca record {index} must contain a non-empty instruction or input'
+            )
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
         metadata = _require_schema_metadata(
@@ -1471,7 +1473,11 @@ MAX_DUPLICATE_CONTENT_IDS_PER_GROUP = 10
 
 
 def _training_content_sha256(
-    sample: DatasetSample, *, format_name: str, include_think: bool
+    sample: DatasetSample,
+    *,
+    format_name: str,
+    include_think: bool,
+    instruction: str | None = None,
 ) -> str:
     """Hash the model-visible training projection for one export format.
 
@@ -1482,7 +1488,10 @@ def _training_content_sha256(
     """
 
     payload = training_content_projection(
-        sample, format_name=format_name, include_think=include_think
+        sample,
+        format_name=format_name,
+        include_think=include_think,
+        instruction=instruction,
     )
     canonical = json.dumps(
         payload,
@@ -1498,6 +1507,7 @@ def duplicate_training_content_groups(
     *,
     format_name: str,
     include_think: bool,
+    instruction: str | None = None,
 ) -> list[tuple[str, list[str]]]:
     """Return ``(content sha256, sample ids)`` groups that train identically.
 
@@ -1511,7 +1521,10 @@ def duplicate_training_content_groups(
     sample_ids_by_content: dict[str, list[str]] = {}
     for sample in samples:
         digest = _training_content_sha256(
-            sample, format_name=format_name, include_think=include_think
+            sample,
+            format_name=format_name,
+            include_think=include_think,
+            instruction=instruction,
         )
         sample_ids_by_content.setdefault(digest, []).append(sample.sample_id)
     return [
@@ -1566,6 +1579,7 @@ def iter_jsonl_export_records(
     *,
     include_think: bool = True,
     require_approved: bool = True,
+    instruction: str | None = None,
 ) -> Iterator[str]:
     """Yield one strict JSONL record text at a time from an established writer.
 
@@ -1574,12 +1588,19 @@ def iter_jsonl_export_records(
     single sample through the exporter's own ``to_records`` logic and encoded
     exactly as ``to_jsonl`` does, so joined output is byte-identical while a
     caller can enforce a byte budget before the whole artifact exists.
+
+    ``instruction`` is forwarded only to the Alpaca writer, the one JSONL
+    exporter with an instruction override.
     """
 
     for sample in _checked_samples(samples, require_approved=require_approved):
-        records = exporter.to_records(
-            [sample], include_think=include_think, require_approved=require_approved
-        )
+        options: dict[str, Any] = {
+            'include_think': include_think,
+            'require_approved': require_approved,
+        }
+        if exporter is SftAlpacaExporter:
+            options['instruction'] = instruction
+        records = exporter.to_records([sample], **options)
         for record in records:
             yield _strict_json_dumps(
                 record, context=f'{exporter.__name__} export', ensure_ascii=False
@@ -1654,21 +1675,30 @@ def _render_candidate(completion: CandidateCompletion, include_think: bool, *, c
     return answer
 
 
-DEFAULT_SFT_INSTRUCTION = '请依据给定证据和场景信息生成规范回答。'
-
-
-def _instruction_text(sample: DatasetSample, *, default: str | None = None) -> str:
-    instruction = sample.instruction if sample.instruction.strip() else (default or '')
-    if not instruction:
+def _instruction_text(sample: DatasetSample, *, override: str | None = None) -> str:
+    instruction = sample.instruction if override is None else override
+    if not instruction.strip():
+        if override is not None:
+            raise DatasetValidationError(
+                f'{sample.sample_id}: instruction override must not be empty'
+            )
         return ''
     return _require_marker_free(instruction, context=sample.sample_id, field='instruction')
 
 
-def _alpaca_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str]:
-    """Render the Alpaca SFT fields that trainers actually consume."""
+def _alpaca_training_fields(
+    sample: DatasetSample, include_think: bool, *, instruction: str | None = None
+) -> dict[str, str]:
+    """Render the Alpaca SFT fields that trainers actually consume.
+
+    Without an explicit override the record keeps the sample's own instruction
+    and never injects a language-specific default: a sample without an
+    instruction exports an empty instruction, matching ShareGPT's optional
+    system turn. The Alpaca reader accepts that when ``input`` carries the task.
+    """
 
     return {
-        'instruction': _instruction_text(sample, default=DEFAULT_SFT_INSTRUCTION),
+        'instruction': _instruction_text(sample, override=instruction),
         'input': _join_input(sample),
         'output': _render_output(sample, include_think),
     }
@@ -1756,19 +1786,24 @@ TRAINING_CONTENT_FORMATS = frozenset(
 
 
 def training_content_projection(
-    sample: DatasetSample, *, format_name: str, include_think: bool
+    sample: DatasetSample,
+    *,
+    format_name: str,
+    include_think: bool,
+    instruction: str | None = None,
 ) -> Any:
     """Return exactly the model-visible fields one export format trains on.
 
     The projection mirrors the exporters' field rendering so the duplicate gate
     compares what a trainer consumes rather than raw format-neutral sample
-    fields. It never builds or decodes an export artifact.
+    fields. It never builds or decodes an export artifact. ``instruction``
+    mirrors the Alpaca-family export override.
     """
 
     if format_name not in TRAINING_CONTENT_FORMATS:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
     if format_name in {'alpaca', 'llamafactory_sft'}:
-        return _alpaca_training_fields(sample, include_think)
+        return _alpaca_training_fields(sample, include_think, instruction=instruction)
     if format_name == 'sharegpt':
         return _sharegpt_training_fields(sample, include_think)
     if format_name in {'dpo', 'llamafactory_dpo'}:
@@ -1786,12 +1821,13 @@ class SftAlpacaExporter:
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        instruction: str | None = None,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
         exported: list[dict[str, Any]] = []
         for sample in records:
             record = {
-                **_alpaca_training_fields(sample, include_think),
+                **_alpaca_training_fields(sample, include_think, instruction=instruction),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
             if not include_think:
@@ -2387,10 +2423,14 @@ class LlamaFactorySftExporter:
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        instruction: str | None = None,
     ) -> bytes:
         records = (
             SftAlpacaExporter.to_records(
-                [sample], include_think=include_think, require_approved=require_approved
+                [sample],
+                include_think=include_think,
+                require_approved=require_approved,
+                instruction=instruction,
             )[0]
             for sample in _checked_samples(samples, require_approved=require_approved)
         )
