@@ -36,13 +36,13 @@ from typing import Any
 
 import httpx
 import pytest
+from acceptance_metrics import AcceptanceMetrics
 from acceptance_support import (
     BusinessProcessStack,
     FixtureCatalog,
     FixtureModelServer,
     raster_catalog_pdf,
 )
-
 from business_core.datasets import (
     THINK_CLOSE_MARKER,
     THINK_OPEN_MARKER,
@@ -158,6 +158,9 @@ async def test_business_cross_process_acceptance() -> None:
     run_id = uuid.uuid4().hex[:10]
     run_dir = _acceptance_root() / f'run-{run_id}'
     run_dir.mkdir(parents=True)
+    # One-run synthetic metrics: monotonic phase durations plus neutral sizes
+    # and completed counts. Written only after the whole golden path passes.
+    metrics = AcceptanceMetrics(code_version=_code_version())
     corpus_id = f'catalog-corpus-{run_id}'
     group_id = f'catalog-graph-{run_id}'
     other_corpus_id = f'other-corpus-{run_id}'
@@ -208,26 +211,30 @@ async def test_business_cross_process_acceptance() -> None:
 
             # ---- register a raster one-page PDF (multipart) --------------------
             pdf_bytes = raster_catalog_pdf()
-            upload = await client.post(
-                f'{API}/documents',
-                headers=headers['prep'],
-                data={
-                    'corpus_id': corpus_id,
-                    'group_id': group_id,
-                    'title': 'Oakridge Community Library Catalog',
-                    'author': 'Oakridge Community Library',
-                    'source_url': 'https://catalog.example/oakridge',
-                    'authorization_note': 'Fictional acceptance fixture; no real source.',
-                    'usage_note': 'Synthetic acceptance testing only.',
-                },
-                files={'file': ('oakridge-catalog.pdf', pdf_bytes, 'application/pdf')},
-            )
+            metrics.pdf_bytes = len(pdf_bytes)
+            with metrics.phase('upload_parse'):
+                upload = await client.post(
+                    f'{API}/documents',
+                    headers=headers['prep'],
+                    data={
+                        'corpus_id': corpus_id,
+                        'group_id': group_id,
+                        'title': 'Oakridge Community Library Catalog',
+                        'author': 'Oakridge Community Library',
+                        'source_url': 'https://catalog.example/oakridge',
+                        'authorization_note': 'Fictional acceptance fixture; no real source.',
+                        'usage_note': 'Synthetic acceptance testing only.',
+                    },
+                    files={'file': ('oakridge-catalog.pdf', pdf_bytes, 'application/pdf')},
+                )
             assert upload.status_code == 201, upload.text
             document = upload.json()
             document_id = document['document_id']
             assert document['page_count'] == 1
             assert document['parse_status'] == 'parsed'
             assert document['integrity_report']['visual_pages'] == [1]
+            metrics.pages = document['page_count']
+            metrics.visual_pages = len(document['integrity_report']['visual_pages'])
 
             outsider_direct = await client.get(
                 f'{API}/documents/{document_id}', headers=headers['outsider']
@@ -250,13 +257,16 @@ async def test_business_cross_process_acceptance() -> None:
             }, outsider_documents_after.text
 
             # ---- enrich the raster page as a real queued job -------------------
-            enrichment_job = await client.post(
-                f'{API}/documents/{document_id}/page-enrichment-jobs',
-                headers=headers['prep'],
-                json={'page_numbers': [1]},
-            )
-            assert enrichment_job.status_code == 202, enrichment_job.text
-            enrichment = await _wait_job(client, headers['prep'], enrichment_job.json()['job_id'])
+            with metrics.phase('visual_enrichment_queued'):
+                enrichment_job = await client.post(
+                    f'{API}/documents/{document_id}/page-enrichment-jobs',
+                    headers=headers['prep'],
+                    json={'page_numbers': [1]},
+                )
+                assert enrichment_job.status_code == 202, enrichment_job.text
+                enrichment = await _wait_job(
+                    client, headers['prep'], enrichment_job.json()['job_id']
+                )
             assert enrichment['status'] == 'succeeded', enrichment
 
             enriched = await client.get(f'{API}/documents/{document_id}', headers=headers['prep'])
@@ -265,6 +275,9 @@ async def test_business_cross_process_acceptance() -> None:
             page = enriched_payload['pages'][0]
             assert page['ocr_status'] == 'completed'
             assert page['image_status'] == 'completed'
+            metrics.completed_visual_pages = sum(
+                1 for item in enriched_payload['pages'] if item['ocr_status'] == 'completed'
+            )
             assert 'Harvest Notes Almanac' in page['text']
             assert 'Northwind Press' in page['text']
 
@@ -283,17 +296,20 @@ async def test_business_cross_process_acceptance() -> None:
             assert rendered_digest in page['image_description']
 
             # ---- graph ingestion as a real queued job --------------------------
-            ingest_job = await client.post(
-                f'{API}/documents/{document_id}/ingest', headers=headers['prep']
-            )
-            assert ingest_job.status_code == 202, ingest_job.text
-            ingestion = await _wait_job(client, headers['prep'], ingest_job.json()['job_id'])
+            with metrics.phase('graph_ingestion_queued'):
+                ingest_job = await client.post(
+                    f'{API}/documents/{document_id}/ingest', headers=headers['prep']
+                )
+                assert ingest_job.status_code == 202, ingest_job.text
+                ingestion = await _wait_job(client, headers['prep'], ingest_job.json()['job_id'])
             assert ingestion['status'] == 'succeeded', ingestion
 
             ingested = await client.get(f'{API}/documents/{document_id}', headers=headers['prep'])
             assert ingested.json()['ingest_status'] == 'completed'
             chunks = ingested.json()['chunks']
             assert chunks, 'the enriched catalog page must produce at least one chunk'
+            metrics.graph_ingestions = 1
+            metrics.fragments = len(chunks)
 
             # ---- graph search with real PDF/chunk/page provenance --------------
             search = await client.get(
@@ -496,13 +512,16 @@ async def test_business_cross_process_acceptance() -> None:
                 'instruction': 'Answer from the catalog evidence only.',
                 'include_think': True,
             }
-            generation_job = await client.post(
-                f'{API}/tasks/{task_id}/generate',
-                headers=headers['prep'],
-                json=generation_request,
-            )
-            assert generation_job.status_code == 202, generation_job.text
-            generation = await _wait_job(client, headers['prep'], generation_job.json()['job_id'])
+            with metrics.phase('generation_queued'):
+                generation_job = await client.post(
+                    f'{API}/tasks/{task_id}/generate',
+                    headers=headers['prep'],
+                    json=generation_request,
+                )
+                assert generation_job.status_code == 202, generation_job.text
+                generation = await _wait_job(
+                    client, headers['prep'], generation_job.json()['job_id']
+                )
             assert generation['status'] == 'succeeded', generation
             generation_result = generation['result']
             assert generation_result['coverage_exhaustive'] is False
@@ -523,6 +542,7 @@ async def test_business_cross_process_acceptance() -> None:
             assert samples_response.status_code == 200, samples_response.text
             samples = samples_response.json()
             assert len(samples) == 1, samples
+            metrics.generated_samples = len(samples)
             sample = samples[0]
             sample_id = sample['sample_id']
             assert sample['status'] == 'needs_review'
@@ -668,15 +688,23 @@ async def test_business_cross_process_acceptance() -> None:
             )
             assert approved_sample['metadata']['chosen_completion_id'] == 'candidate-a'
             assert approved_sample['metadata']['rejected_completion_id'] == 'candidate-b'
+            metrics.approved_samples = 1
 
             # ---- export, download, manifest, digest, schema, pinned v1 ---------
-            exported = await client.post(
-                f'{API}/datasets/export', headers=headers['prep'], json=export_request
-            )
-            assert exported.status_code == 200, exported.text
-            export_id = exported.headers['X-Dataset-Export-ID']
+            with metrics.phase('approved_export_download'):
+                exported = await client.post(
+                    f'{API}/datasets/export', headers=headers['prep'], json=export_request
+                )
+                assert exported.status_code == 200, exported.text
+                export_id = exported.headers['X-Dataset-Export-ID']
+                downloaded = await client.get(
+                    f'{API}/datasets/exports/{export_id}/download', headers=headers['prep']
+                )
+                assert downloaded.status_code == 200, downloaded.text
             schema_version = exported.headers['X-Dataset-Schema-Version']
             assert schema_version == 'alpaca.single-turn.v3'
+            metrics.export_bytes = len(exported.content)
+            metrics.download_bytes = len(downloaded.content)
 
             manifests = await client.get(f'{API}/datasets/exports', headers=headers['prep'])
             assert manifests.status_code == 200, manifests.text
@@ -691,16 +719,13 @@ async def test_business_cross_process_acceptance() -> None:
             assert manifest['validation']['source_provenance_verified'] is True
             assert manifest['file_sha256'] == hashlib.sha256(exported.content).hexdigest()
 
-            downloaded = await client.get(
-                f'{API}/datasets/exports/{export_id}/download', headers=headers['prep']
-            )
-            assert downloaded.status_code == 200, downloaded.text
             assert downloaded.content == exported.content
 
             # Alpaca is the only export format in scope here; DPO export is
             # covered separately and is not exercised by this acceptance.
             records = read_alpaca_jsonl(downloaded.content)
             assert len(records) == 1
+            metrics.export_records = len(records)
             record = records[0]
             assert set(record) == {'instruction', 'input', 'output', 'metadata'}
             assert record['instruction'] == approved_sample['instruction']
@@ -785,6 +810,18 @@ async def test_business_cross_process_acceptance() -> None:
         # project-scoped Neo4j volume, so this test never issues DELETE against
         # an inherited or default database.
         if succeeded:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            # Publish the versioned metrics artifact for this run only after a
+            # successful test. The run directory is unique, and write() refuses
+            # to overwrite, so a prior run's report is never replaced. Remove
+            # the remaining run state (logs and stores may hold credentials).
+            metrics_path = metrics.write(run_dir)
+            for entry in list(run_dir.iterdir()):
+                if entry == metrics_path:
+                    continue
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            print(f'acceptance metrics written to {run_dir}')
         else:
             print(f'acceptance run artifacts kept at {run_dir}')
