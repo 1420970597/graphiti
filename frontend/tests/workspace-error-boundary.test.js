@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -36,7 +37,7 @@ after(async () => {
   await vite?.close()
 })
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
 
 function findButtonWithLabel(element, label) {
@@ -233,9 +234,11 @@ test('workspace shell keeps navigation outside the page error boundary and reset
 
   const pageBodyStart = mainSource.indexOf('const pageBody = {')
   assert.notEqual(pageBodyStart, -1)
+  assert.match(mainSource, /generation: \(\) => import\('\.\/pages\/generation-page\.jsx'\)/)
   const renderPage = mainSource.slice(pageBodyStart, shellStart)
-  assert.match(renderPage, /generation: renderGeneration/)
-  assert.match(renderPage, /const renderCurrentPage = \(\) => \(pageBody\[page\] \?\? renderOverview\)\(\)/)
+  assert.match(renderPage, /const renderCurrentPage = \(\) => \{/)
+  assert.match(renderPage, /if \(!lazyPageRequested\) return \(pageBody\[page\] \?\? renderOverview\)\(\)/)
+  assert.match(renderPage, /return lazyPageView\.Component\(lazyPageApis\[page\]\)/)
 })
 
 test('root boundary wraps the workspace shell and keeps session recovery inside the app', () => {

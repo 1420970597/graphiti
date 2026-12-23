@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -35,7 +36,7 @@ after(async () => {
   await vite?.close()
 })
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const rowActionsSource = readFileSync(new URL('../src/ScenarioRowActions.jsx', import.meta.url), 'utf8')
 const rowActionsCss = readFileSync(new URL('../src/ScenarioRowActions.css', import.meta.url), 'utf8')
 

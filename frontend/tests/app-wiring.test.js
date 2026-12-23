@@ -20,6 +20,7 @@ let GenerationUncoveredUnits
 let GraphEvidenceExcerpt
 let GraphResolutionDetails
 let GraphReviewSourcePreview
+let preloadWorkspacePage
 let authApi
 let accountApi
 let datasetsApi
@@ -85,6 +86,7 @@ before(async () => {
     DropdownField,
     GenerationUncoveredUnits,
     GraphReviewSourcePreview,
+    preloadWorkspacePage,
   } = await vite.ssrLoadModule('/src/main.jsx'))
   ;({ GraphEvidenceExcerpt } = await vite.ssrLoadModule('/src/GraphEvidenceSource.jsx'))
   ;({ GraphResolutionDetails } = await vite.ssrLoadModule('/src/GraphResolutionDetails.jsx'))
@@ -185,11 +187,23 @@ async function renderApp(t, { roles = ['system_admin'], identity = {} } = {}) {
   return harness
 }
 
-function navigate(harness, label) {
+const LAZY_PAGE_ROUTES = new Map([
+  ['场景库', 'scenarios'],
+  ['文档与图谱', 'documents'],
+  ['数据生成', 'generation'],
+  ['审核与评分', 'review'],
+  ['数据集导出', 'exports'],
+])
+
+async function navigate(harness, label) {
   const link = findElement(harness.tree, (element) => (
     element.props?.['aria-label'] === label && typeof element.props?.onClick === 'function'
   ))
   assert.ok(link, `navigation link ${label} should render`)
+  // AppContent renders a lazy page synchronously once its module is cached.
+  // Warm that cache first so the harness can inspect the page in the same tick.
+  const lazyRoute = LAZY_PAGE_ROUTES.get(label)
+  if (lazyRoute) await preloadWorkspacePage(lazyRoute)
   link.props.onClick({ preventDefault() {} })
 }
 
@@ -344,9 +358,32 @@ function reviewSampleDetail(overrides = {}) {
   }
 }
 
+test('a lazy page shows its loading state first and renders after the route module resolves', async (t) => {
+  const harness = await renderApp(t)
+  // Settle the workspace-entry effects before navigating so the route sync
+  // effect does not reset the page back to the initial hash.
+  harness.flushEffects()
+  const link = findElement(harness.tree, (element) => (
+    element.props?.['aria-label'] === '数据生成' && typeof element.props?.onClick === 'function'
+  ))
+  assert.ok(link, 'generation navigation link should render')
+  link.props.onClick({ preventDefault() {} })
+
+  const host = findElement(harness.tree, (element) => typeof element.props?.renderPage === 'function')
+  const refreshButton = () => findInPage(harness, (element) => element.props?.children === '刷新任务')
+  assert.match(textOf(host.props.renderPage()), /正在加载数据生成/)
+
+  harness.flushEffects()
+  // The effect starts the same cached import the preload seam exposes; await it
+  // so the test does not depend on how many event-loop turns Vite needs.
+  await preloadWorkspacePage('generation')
+  await flushPromises()
+  assert.ok(refreshButton(), textOf(currentPage(harness)).slice(0, 300))
+})
+
 test('registration dialog resets to the default strategy on reopen and submits the selected value', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
 
   const openButton = findInPage(harness, (element) => element.props?.children === '登记文档')
   assert.ok(openButton)
@@ -424,7 +461,7 @@ test('registration dialog resets to the default strategy on reopen and submits t
 
 test('graph search sends the edited scope and query, clears prior results on scope change, and ignores a late response', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
 
   const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
   const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
@@ -470,7 +507,7 @@ test('graph search sends the edited scope and query, clears prior results on sco
 
 test('graph search applies exact filters, keeps the submitted snapshot across refresh, clears on scope change, and drops a stale filtered response', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
   const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
   const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
@@ -565,7 +602,7 @@ test('graph search applies exact filters, keeps the submitted snapshot across re
 
 test('a failed same-scope graph search clears stale filter choices but keeps the input draft', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
   const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
   const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
@@ -602,7 +639,7 @@ test('a failed same-scope graph search clears stale filter choices but keeps the
 
 test('graph search validates input and reports empty relations, candidate limits, and unverified sources', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   const searchForm = () => findInPage(harness, (element) => (
     element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
   ))
@@ -636,7 +673,7 @@ test('graph search validates input and reports empty relations, candidate limits
 
 test('relation evidence renders resolution details only for resolution admins and hands the excerpt the real chunk reader', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   const evidence = {
     episode_id: 'episode-1',
     document_id: 'document-1',
@@ -781,7 +818,7 @@ test('the authorized Review detail shows recorded stage input evidence and keeps
     return request.promise
   }
 
-  navigate(harness, '审核与评分')
+  await navigate(harness, '审核与评分')
   harness.flushEffects()
   assert.equal(timers.length, 1, 'the Review list load is the only page timer')
   timers[0]()
@@ -891,7 +928,7 @@ test('teacher scoring does not prefill or submit disabled legacy sample think', 
     return sample
   }
 
-  navigate(harness, '审核与评分')
+  await navigate(harness, '审核与评分')
   harness.flushEffects()
   loadPage()
   await flushPromises()
@@ -963,7 +1000,7 @@ test('authorized job refresh restores a completed generation result', async (t) 
   await flushPromises()
 
   assert.deepEqual(listCalls, [{ limit: 100 }])
-  navigate(harness, '数据生成')
+  await navigate(harness, '数据生成')
   assert.match(textOf(currentPage(harness)), /最近生成结果/)
   assert.match(textOf(currentPage(harness)), /任务 task-1/)
   harness.unmount()
@@ -1045,7 +1082,7 @@ test('restored generation results render the relation and source coverage invent
   await flushPromises()
   await flushPromises()
 
-  navigate(harness, '数据生成')
+  await navigate(harness, '数据生成')
   const { result: wiredResult, markup } = coverageInventoryMarkup(harness)
   assert.equal(wiredResult.task_id, 'task-1')
   assert.equal(wiredResult.relation_type_coverage?.length, 3, 'server inventories reach the wired result')
@@ -1092,7 +1129,7 @@ test('malformed restored coverage inventories render invalid-data feedback', asy
   await flushPromises()
   await flushPromises()
 
-  navigate(harness, '数据生成')
+  await navigate(harness, '数据生成')
   const { markup } = coverageInventoryMarkup(harness)
   assert.equal((markup.match(/覆盖清单数据格式无效，无法展示。/g) ?? []).length, 2)
   assert.doesNotMatch(markup, /旧结果未记录该清单|服务端未返回可归属的候选单元/)
@@ -1113,7 +1150,7 @@ test('legacy restored results without inventory fields never render as zero cove
   await flushPromises()
   await flushPromises()
 
-  navigate(harness, '数据生成')
+  await navigate(harness, '数据生成')
   const { result: wiredResult, markup } = coverageInventoryMarkup(harness)
   assert.equal(wiredResult.task_id, 'task-1')
   assert.equal(wiredResult.relation_type_coverage, undefined, 'legacy results keep missing fields missing')
@@ -1178,7 +1215,7 @@ test('the active-job poll dispatches terminal handling once and stops polling', 
 
 test('a non-admin can search but sees neither resolution details nor graph scores', async (t) => {
   const harness = await renderApp(t, { roles: ['read_only'] })
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   graphApi.search = async (scope, query) => graphSearchResult({
     scope,
     query,
@@ -1201,7 +1238,7 @@ test('a non-admin can search but sees neither resolution details nor graph score
 
 test('export format changes drive format guidance and invalidate a completed preflight', async (t) => {
   const harness = await renderApp(t)
-  navigate(harness, '数据集导出')
+  await navigate(harness, '数据集导出')
 
   const formatField = () => findInPage(harness, (element) => element.props?.label === '数据格式')
   assert.deepEqual(formatField().props.options, [
@@ -1304,7 +1341,7 @@ test('export page scopes samples by every source corpus and shows the server pre
 
   harness.flushEffects()
   await flushPromises()
-  navigate(harness, '数据集导出')
+  await navigate(harness, '数据集导出')
   harness.flushEffects()
   await flushPromises()
   await flushPromises()
@@ -1354,9 +1391,9 @@ test('export page scopes samples by every source corpus and shows the server pre
 
 test('read-only workspaces hide document registration and export controls', async (t) => {
   const harness = await renderApp(t, { roles: ['read_only'] })
-  navigate(harness, '文档与图谱')
+  await navigate(harness, '文档与图谱')
   assert.equal(findInPage(harness, (element) => element.props?.children === '登记文档'), null)
-  navigate(harness, '数据集导出')
+  await navigate(harness, '数据集导出')
   assert.equal(findInPage(harness, (element) => element.props?.label === '数据格式'), null)
   harness.unmount()
 })
@@ -1531,7 +1568,7 @@ function syntheticInstance(overrides = {}) {
 }
 
 async function openScenarioLibrary(harness, items = [publishedScenarioFixture()]) {
-  navigate(harness, '场景库')
+  await navigate(harness, '场景库')
   scenariosApi.list = async () => ({ items, total: items.length })
   const refresh = findInPage(harness, (element) => element.props?.children === '刷新')
   assert.ok(refresh, 'scenario library refresh action should render')

@@ -1,12 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
-import {
-  Activity, AlertCircle, ArrowRight, Ban, BookOpenText, Check, ChevronLeft, ChevronRight, CircleHelp,
-  ClipboardCheck, Eye, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon,
-  Download, PackageOpen, Plus, RefreshCw, ScanEye, Search, Settings, ShieldCheck, Sparkles,
-  Upload, UserRound, X,
-} from 'lucide-react'
+import { AlertCircle, ArrowRight, BookOpenText, Check, ChevronLeft, ChevronRight, CircleHelp, ClipboardCheck, FileText, KeyRound, LayoutDashboard, LogOut, Map as MapIcon, PackageOpen, Plus, RefreshCw, ScanEye, Settings, Sparkles, UserRound, X } from 'lucide-react'
 import { Button } from '@openuidev/react-ui/Button'
 import { Callout } from '@openuidev/react-ui/Callout'
 import { FormControl } from '@openuidev/react-ui/FormControl'
@@ -14,202 +9,48 @@ import { IconButton } from '@openuidev/react-ui/IconButton'
 import { Input } from '@openuidev/react-ui/Input'
 import { Label } from '@openuidev/react-ui/Label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@openuidev/react-ui/Select'
-import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from '@openuidev/react-ui/Table'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@openuidev/react-ui/Table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@openuidev/react-ui/Tabs'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
-import {
-  accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi,
-  registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi,
-} from './api.js'
+import { accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
-import { GraphNeighborhood } from './GraphNeighborhood.jsx'
-import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
-import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
-import {
-  CorrectionStatusTag,
-  GraphEndpointCorrection,
-  canCorrectGraphEndpoints,
-  isRelationCorrectionStale,
-  relationCorrectionState,
-  selectGraphRelationAfterSearch,
-} from './GraphEndpointCorrection.jsx'
+
+import { GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
+import { isRelationCorrectionStale, relationCorrectionState, selectGraphRelationAfterSearch } from './GraphEndpointCorrection.jsx'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
-import {
-  STAGE_EVIDENCE_UNAVAILABLE,
-  STAGE_EVIDENCE_UNRECORDED,
-  resolveReviewStageEvidence,
-} from './review-stage-evidence.js'
-import {
-  GRAPH_RETRIEVAL_NOTICE,
-  activeGraphFilterLabels,
-  deriveGraphScopeOptions,
-  formatGraphSearchError,
-  graphFilterOptionsFromResult,
-  graphRelationMutationId,
-  graphRelationRetrievalMeta,
-  graphRelationSourceSummary,
-  graphScopeOptionLabel,
-  graphSearchFilterDraft,
-  graphSearchSnapshotKey,
-  isCurrentGraphSearchRequest,
-  normalizeGraphRelation,
-  normalizeGraphSearchFilters,
-  normalizeGraphSearchResult,
-  selectGraphScope,
-  withGraphSearchFilters,
-} from './graph-search-state.js'
-import {
-  documentSourceFormatLabel,
-  formatBestCompletionReward,
-  formatRewardScore,
-  isVerifiedSessionIdentity,
-  normalizeIdentity,
-  normalizeRecordList,
-  normalizeRoleList,
-  normalizeSample,
-  normalizeSampleList,
-  normalizeSessionList,
-  normalizeUserList,
-  readUserScopeField,
-} from './api-data.js'
+
+import { deriveGraphScopeOptions, formatGraphSearchError, graphFilterOptionsFromResult, graphRelationMutationId, graphSearchFilterDraft, graphSearchSnapshotKey, isCurrentGraphSearchRequest, normalizeGraphRelation, normalizeGraphSearchFilters, normalizeGraphSearchResult, selectGraphScope, withGraphSearchFilters } from './graph-search-state.js'
+import { documentSourceFormatLabel, isVerifiedSessionIdentity, normalizeIdentity, normalizeRecordList, normalizeRoleList, normalizeSample, normalizeSampleList, normalizeSessionList, normalizeUserList, readUserScopeField } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
+import { createLazyPageLoader, resolveLazyPageView } from './page-loading.js'
 import { newUserDialogRoles, userRoleValidationError } from './user-role-state.js'
 import { AccountIdentityScopes, UserAccountIdentity } from './UserScopeDisplay.jsx'
 import { describeScopeAssignment } from './user-scope-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import { GenerationFailureDiagnostics } from './GenerationFailureDiagnostics.jsx'
 import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
-import {
-  beginDialogOperation,
-  createDialogOperationState,
-  invalidateDialogOperation,
-  isCurrentDialogOperation,
-  settleDialogOperation,
-} from './dialog-operation-state.js'
-import {
-  beginRequest,
-  createRequestState,
-  invalidateRequest,
-  isCurrentRequest,
-} from './request-state.js'
-import {
-  MAX_BATCH_REVIEW_SELECTION,
-  batchReviewTargets,
-  classifyBatchReviewError,
-  createEmptyBatchReviewState,
-  formatBatchReviewOutcome,
-  formatBatchReviewSummary,
-  isBatchReviewEligible,
-  mergeReviewTokens,
-  normalizeReviewTokens,
-  pruneBatchReviewSelection,
-  summarizeBatchReviewOutcomes,
-  toggleBatchReviewSelection,
-  upsertSampleRows,
-} from './batch-review.js'
-import {
-  INGESTION_STAGE_LABELS,
-  resolveIngestionDiagnostic,
-} from './ingestion-diagnostics.js'
-import {
-  formatExportFailure,
-  formatExportPreparationFailure,
-  formatExportPreviewWarnings,
-  formatExportSampleIssue,
-  formatIngestionFailureToast,
-  formatIngestionSubmitFailure,
-  formatLoginFailure,
-  formatSessionVerificationFailure,
-  isSessionCredentialRejection,
-} from './user-facing-errors.js'
-import {
-  clearLegacyJobStorage,
-  clearSessionBrowserData,
-  createJobSession,
-  isActiveJob,
-  isCurrentSessionEpoch,
-  isCurrentSessionRequest,
-} from './job-session-state.js'
-import {
-  bindExtractionProfileResponse,
-  copyExtractionProfileHash,
-  createEmptyExtractionProfileDraft,
-  extractionProfileCopyContextKey,
-  finishExtractionProfileSave,
-  getExtractionProfileError,
-  getExtractionProfileSave,
-  isCurrentExtractionProfileRequest,
-  isExtractionProfileMetaCurrent,
-  parseExtractionProfileDraft,
-  prepareExtractionProfileSubmit,
-  resolveExtractionProfileSaveSettlement,
-  resolveExtractionProfileView,
-  shortenExtractionProfileHash,
-  summarizeExtractionProfile,
-  withExtractionProfileError,
-} from './graph-extraction-profile.js'
-import {
-  CHUNK_STRATEGY_OPTIONS,
-  DEFAULT_CHUNK_STRATEGY_VERSION,
-  buildChunkProfileApplyPayload,
-  chunkProfileRequestKey,
-  createChunkPreviewContext,
-  isCurrentChunkProfileRequest,
-  normalizeChunkStrategyVersion,
-  parseChunkProfileForm,
-  preserveChunkProfileWrite,
-  resolveInitialChunkStrategyVersion,
-} from './chunkProfileState.js'
-import {
-  ChunkLengthStatus,
-  ChunkPreviewSummary,
-  buildChunkPreviewModel,
-  chunkPageSlice,
-  filterChunkEntries,
-  formatChunkStrategyLabel,
-  formatChunkTargetLabel,
-  truncateUnicode,
-} from './ChunkPreviewSummary.jsx'
+import { beginDialogOperation, createDialogOperationState, invalidateDialogOperation, isCurrentDialogOperation, settleDialogOperation } from './dialog-operation-state.js'
+import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest } from './request-state.js'
+import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
+import { INGESTION_STAGE_LABELS, resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
+import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, isSessionCredentialRejection } from './user-facing-errors.js'
+import { clearLegacyJobStorage, clearSessionBrowserData, createJobSession, isActiveJob, isCurrentSessionEpoch, isCurrentSessionRequest } from './job-session-state.js'
+import { bindExtractionProfileResponse, copyExtractionProfileHash, createEmptyExtractionProfileDraft, extractionProfileCopyContextKey, finishExtractionProfileSave, getExtractionProfileSave, isCurrentExtractionProfileRequest, isExtractionProfileMetaCurrent, parseExtractionProfileDraft, prepareExtractionProfileSubmit, resolveExtractionProfileSaveSettlement, shortenExtractionProfileHash, summarizeExtractionProfile, withExtractionProfileError } from './graph-extraction-profile.js'
+import { CHUNK_STRATEGY_OPTIONS, DEFAULT_CHUNK_STRATEGY_VERSION, buildChunkProfileApplyPayload, chunkProfileRequestKey, createChunkPreviewContext, isCurrentChunkProfileRequest, normalizeChunkStrategyVersion, parseChunkProfileForm, preserveChunkProfileWrite, resolveInitialChunkStrategyVersion } from './chunkProfileState.js'
+import { ChunkLengthStatus, ChunkPreviewSummary, buildChunkPreviewModel, chunkPageSlice, filterChunkEntries, formatChunkStrategyLabel, formatChunkTargetLabel, truncateUnicode } from './ChunkPreviewSummary.jsx'
 import { PageRegionControls } from './PageRegionControls.jsx'
 import { usePageImagePreview } from './usePageImagePreview.js'
-import {
-  DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES,
-  formatDocumentFileSize,
-  isSupportedDocumentFileName,
-  normalizeDocumentMaxBytes,
-  normalizeSupportedExtensions,
-} from './document-formats.js'
+import { DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES, formatDocumentFileSize, isSupportedDocumentFileName, normalizeDocumentMaxBytes, normalizeSupportedExtensions } from './document-formats.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
-import { nextCandidateCompletionId } from './scoring-candidates.js'
-import {
-  SCENARIO_NAME_MAX_LENGTH,
-  SCENARIO_NAME_REQUIRED_ERROR,
-  SCENARIO_NAME_TOO_LONG_ERROR,
-  isJsonObject,
-  jsonValueType,
-  parseScenarioNumberDraft,
-  parseScenarioEditorJson,
-  removeArrayItem,
-  removeObjectField,
-  renameObjectField,
-  replaceArrayItem,
-  replaceObjectField,
-  validateScenarioName,
-} from './scenario-editor-state.js'
-import { ScenarioInstanceChangeList, ScenarioInstanceFields } from './ScenarioInstanceFields.jsx'
-import { ScenarioRowActions, scenarioDeactivateConfirmation } from './ScenarioRowActions.jsx'
-import {
-  WorkspacePageContent,
-  WorkspacePageErrorBoundary,
-  WorkspaceRootErrorBoundary,
-} from './WorkspaceErrorBoundary.jsx'
+
+import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, validateScenarioName } from './scenario-editor-state.js'
+
+import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
 import { dismissWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
 import {
@@ -217,57 +58,10 @@ import {
   focusWorkspacePage,
   navigateWorkspaceRoute,
 } from './workspace-history.js'
-import {
-  buildScenarioInstanceRequest,
-  canInstantiateScenario,
-  createScenarioInstanceFormState,
-  createScenarioInstantiationTarget,
-  describeScenarioInstantiationResult,
-  diffScenarioInstance,
-  scenarioTemplateKey,
-  syncScenarioInstanceFormState,
-  updateScenarioInstanceFormDraft,
-  validateScenarioInstantiationScope,
-} from './scenario-instance-state.js'
-import {
-  canIngestDocument,
-  countPendingReviewStatusCounts,
-  documentDisplayStatus,
-  isActionableIngestFailure,
-  summarizeOverviewWork,
-} from './overview-work-queue.js'
-import {
-  DEFAULT_PAGE_SIZE,
-  EXPORT_HISTORY_PAGE_SIZE,
-  mergeTaskSampleCounts,
-  pageRangeLabel,
-  pageRequestKey,
-  previousPageOffset,
-  probePageSize,
-  splitProbedPage,
-} from './pagination.js'
-import {
-  GENERATION_UNAVAILABLE_TEXT,
-  buildCoverageIterationRequest,
-  buildGenerationTaskRequest,
-  describeGenerationAttemptCount,
-  describeGenerationCandidateQuestionCount,
-  describeGenerationCoverageInventory,
-  describeGenerationCoverageSummary,
-  describeGenerationCoverageTableEmpty,
-  describeGenerationFailureReason,
-  describeGenerationGoalUnitCoverage,
-  describeGenerationInstantiation,
-  describeGenerationIterationPolicy,
-  describeGenerationMetric,
-  describeGenerationStopReason,
-  describeGenerationStoredSampleCount,
-  describeGenerationUncoveredCoverageUnits,
-  describeGenerationUncoveredGoals,
-  generationThinkTemplateControlProps,
-  resolveGenerationRestoreAction,
-  shouldLoadGenerationInstantiation,
-} from './generation-results-state.js'
+import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioInstanceFormState, createScenarioInstantiationTarget, describeScenarioInstantiationResult, diffScenarioInstance, scenarioTemplateKey, syncScenarioInstanceFormState, updateScenarioInstanceFormDraft, validateScenarioInstantiationScope } from './scenario-instance-state.js'
+import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
+import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRequestKey, probePageSize, splitProbedPage } from './pagination.js'
+import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
 export { createJobSession }
@@ -294,6 +88,19 @@ const navigation = [
   { id: 'settings', label: '系统设置', icon: Settings },
   { id: 'help', label: '帮助手册', icon: CircleHelp },
 ]
+
+const lazyPageLoader = createLazyPageLoader({
+  documents: () => import('./pages/documents-page.jsx'),
+  generation: () => import('./pages/generation-page.jsx'),
+  exports: () => import('./pages/exports-page.jsx'),
+  scenarios: () => import('./pages/scenarios-page.jsx'),
+  review: () => import('./pages/review-page.jsx'),
+})
+
+// Test and future prefetch seam: resolve a page module before it is rendered.
+export function preloadWorkspacePage(route) {
+  return lazyPageLoader.load(route)
+}
 
 const statusAppearance = {
   draft: ['草稿', 'warning'],
@@ -4701,985 +4508,6 @@ export function AppContent({ sessionEpoch }) {
     )
   }
 
-  function renderScenarios() {
-    const roles = normalizeRoleList(identity?.roles)
-    const canManageScenarios = roles.some((role) => ['data_admin', 'system_admin'].includes(role))
-    const canReviewScenarios = roles.some((role) => ['reviewer', 'system_admin'].includes(role))
-    const canInstantiateScenarios = canInstantiateScenario(roles)
-    const scenarioDeactivatePending = Boolean(
-      scenarioDeactivateTarget
-      && scenarioAction === `${scenarioDeactivateTarget.templateId}:${scenarioDeactivateTarget.version}:deactivate`,
-    )
-    const scenarioDeactivateDetails = scenarioDeactivateTarget
-      ? scenarioDeactivateConfirmation({
-        template_id: scenarioDeactivateTarget.templateId,
-        name: scenarioDeactivateTarget.name,
-        version: scenarioDeactivateTarget.version,
-      })
-      : null
-    return (
-      <>
-        <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
-        <section className="panel page-panel">
-          <div className="toolbar">
-            <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => updateScenarioSearch(event.target.value)} /></div>
-            <Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadScenarios}>刷新</Button>
-          </div>
-          {scenarioState.error && <Callout variant="danger" title="读取场景失败" description={scenarioState.error} />}
-          <DataTable headers={['场景模板', '版本', '态势 / 兵力字段', '最近更新', '状态', '操作']}>
-            {scenarioState.loading && <EmptyRow colSpan={6}>正在读取场景模板…</EmptyRow>}
-            {!scenarioState.loading && !scenarioState.error && scenarios.map((scenario) => {
-              const configCount = Object.keys(scenario.initial_situation ?? {}).length + (scenario.forces ?? []).length
-              return <TableRow key={`${scenario.template_id}-${scenario.version}`}>
-                <TableCell><strong>{scenario.name}</strong><div className="secondary-text">{scenario.description || '未填写说明'}</div></TableCell>
-                <TableCell>v{scenario.version}</TableCell>
-                <TableCell>{configCount} 项</TableCell>
-                <TableCell><time dateTime={scenario.updated_at}>{formatDisplayDateTime(scenario.updated_at)}</time></TableCell>
-                <TableCell><StatusTag status={scenario.status} />{scenario.review_note && <div className="secondary-text">审核意见：{scenario.review_note}</div>}</TableCell>
-                <TableCell className="row-actions">
-                  <ScenarioRowActions
-                    scenario={scenario}
-                    canManageScenarios={canManageScenarios}
-                    canReviewScenarios={canReviewScenarios}
-                    canInstantiateScenarios={canInstantiateScenarios}
-                    scenarioAction={scenarioAction}
-                    scenarioReviewSaving={scenarioReviewSaving}
-                    scenarioDiffLoading={Boolean(scenarioDiff?.loading)}
-                    onReview={openScenarioReview}
-                    onSubmitForReview={submitScenarioForReview}
-                    onPublish={publishScenario}
-                    onClone={openScenarioForm}
-                    onDeactivate={requestDeactivateScenario}
-                    onViewDiff={loadScenarioDiff}
-                    onInstantiate={requestInstantiateScenario}
-                  />
-                </TableCell>
-              </TableRow>
-            })}
-            {!scenarioState.loading && !scenarioState.error && scenarios.length === 0 && <EmptyRow colSpan={6}>尚无场景模板。新建模板后可以继续建立版本并发布。</EmptyRow>}
-          </DataTable>
-          <div className="table-footer">
-            <span>{scenarioState.error ? '结果未能读取' : pageRangeLabel({ offset: scenarioPage.offset, itemCount: scenarios.length, total: scenarioPage.total })}</span>
-            <div className="page-navigation">
-              <Button variant="secondary" size="small" disabled={scenarioPage.offset === 0 || scenarioState.loading} onClick={() => loadScenarios({ offset: previousPageOffset({ offset: scenarioPage.offset, pageSize: DEFAULT_PAGE_SIZE }) })}>上一页</Button>
-              <Button variant="secondary" size="small" disabled={!scenarioPage.hasMore || scenarioState.loading} onClick={() => loadScenarios({ offset: scenarioPage.offset + DEFAULT_PAGE_SIZE })}>下一页</Button>
-            </div>
-            <span>任务引用已发布版本及固定快照</span>
-          </div>
-        </section>
-        {scenarioDialog && <Modal title={scenarioDialog.title} description="保存会创建一个新场景版本，不会修改已使用的快照。" onClose={() => setScenarioDialog(null)} closeDisabled={scenarioSaving}>
-          <ScenarioDraftForm
-            dialog={scenarioDialog}
-            saving={scenarioSaving}
-            error={scenarioError}
-            nameError={scenarioNameError}
-            nameInputRef={scenarioNameInput}
-            onNameChange={handleScenarioNameChange}
-            onNameInvalid={handleScenarioNameInvalid}
-            onSubmit={saveScenario}
-            onCancel={() => setScenarioDialog(null)}
-          />
-        </Modal>}
-        {scenarioReviewDialog && <Modal
-          title={`审核「${scenarioReviewDialog.name}」v${scenarioReviewDialog.version}`}
-          description="审核通过后，数据管理员还需单独发布此版本。拒绝时必须记录审核理由。"
-          onClose={() => setScenarioReviewDialog(null)}
-          closeDisabled={scenarioReviewSaving}
-        >
-          <div className="form-grid">
-            <Field label="审核意见（拒绝时必填）"><TextArea value={scenarioReviewNote} onChange={(event) => setScenarioReviewNote(event.target.value)} rows={4} maxLength={2000} placeholder="记录需要修订的场景字段或拒绝原因" /></Field>
-            {scenarioReviewError && <Callout variant="danger" title="审核未完成" description={scenarioReviewError} />}
-            <div className="modal-actions">
-              <Button variant="secondary" type="button" onClick={() => setScenarioReviewDialog(null)} disabled={scenarioReviewSaving}>取消</Button>
-              <Button variant="tertiary" type="button" onClick={() => decideScenarioReview(false)} disabled={scenarioReviewSaving || !scenarioReviewNote.trim()} iconLeft={<X size={15} />}>{scenarioReviewSaving ? '正在保存…' : '退回修改'}</Button>
-              <Button variant="primary" type="button" onClick={() => decideScenarioReview(true)} disabled={scenarioReviewSaving} iconLeft={<Check size={15} />}>{scenarioReviewSaving ? '正在保存…' : '审核通过'}</Button>
-            </div>
-          </div>
-        </Modal>}
-        {scenarioDeactivateTarget && <Modal
-          title={scenarioDeactivateDetails.title}
-          description="停用前请核对目标场景与版本；停用操作不会修改已有快照和任务，但新任务将不能再使用该版本。"
-          onClose={() => setScenarioDeactivateTarget(null)}
-          closeDisabled={scenarioDeactivatePending}
-          onCloseAutoFocus={(event) => {
-            const trigger = scenarioDeactivateReturnFocus.current
-            scenarioDeactivateReturnFocus.current = null
-            if (trigger?.isConnected) {
-              event.preventDefault()
-              trigger.focus()
-            }
-          }}
-        >
-          <div className="form-grid">
-            <div className="detail-block">
-              <h3>停用目标</h3>
-              <p><strong>{scenarioDeactivateDetails.target}</strong></p>
-              {scenarioDeactivateDetails.templateLabel && <p className="muted-copy">{scenarioDeactivateDetails.templateLabel}</p>}
-            </div>
-            <Callout variant="danger" title="停用影响" description={scenarioDeactivateDetails.impact} />
-            {scenarioDeactivateTarget.error && <Callout variant="danger" title="停用未完成" description={scenarioDeactivateTarget.error} />}
-            <div className="modal-actions">
-              <Button variant="secondary" type="button" disabled={scenarioDeactivatePending} onClick={() => setScenarioDeactivateTarget(null)}>取消</Button>
-              <Button variant="primary" buttonType="destructive" type="button" disabled={scenarioDeactivatePending} onClick={() => confirmDeactivateScenario()}>{scenarioDeactivatePending ? '停用中…' : '确认停用'}</Button>
-            </div>
-          </div>
-        </Modal>}
-        {scenarioInstantiateTarget && <Modal
-          title={`实例化「${scenarioInstantiateTarget.name || '未命名场景'}」v${scenarioInstantiateTarget.version}`}
-          description="基于已发布的不可变版本创建场景快照；实例参数与允许覆盖字段合并后会重新执行结构、引用和跨字段校验。"
-          onClose={closeScenarioInstantiation}
-          closeDisabled={scenarioInstantiateTarget.saving}
-          className="export-manifest-modal"
-        >
-          <form className="form-grid" onSubmit={submitScenarioInstantiation}>
-            <Field label="图谱范围 ID">
-              <Input
-                name="graph_scope"
-                required
-                maxLength={200}
-                value={scenarioInstantiateTarget.graphScope}
-                onChange={(event) => updateScenarioInstantiationField('graphScope', event.target.value)}
-                disabled={scenarioInstantiateTarget.saving}
-                placeholder="必须与已入图文档的 graph scope 一致"
-              />
-            </Field>
-            {scenarioInstantiationScopes !== null && <p className="secondary-text">当前账号授权范围：{scenarioInstantiationScopes.join('、') || '未分配范围'}。超出范围会被服务端拒绝。</p>}
-            <ScenarioInstanceFields
-              template={scenarioInstantiateTarget.template}
-              draft={scenarioInstantiateTarget.draft}
-              onFieldChange={(field, value) => updateScenarioInstantiationField(field, value)}
-              disabled={scenarioInstantiateTarget.saving}
-            />
-            {scenarioInstantiateTarget.error && <Callout variant="danger" title="实例化未完成" description={scenarioInstantiateTarget.error} />}
-            {scenarioInstantiateTarget.result ? <div className="detail-block">
-              <h3>服务端已创建场景快照</h3>
-              <p><strong>{scenarioInstantiateTarget.result.summary}</strong></p>
-              <p className="muted-copy">场景 {scenarioInstantiateTarget.result.scenarioId} · 图谱范围 {scenarioInstantiateTarget.result.graphScope || '未返回'}</p>
-              <ScenarioInstanceChangeList changes={scenarioInstantiateTarget.result.changes} emptyText="实例与模板字段一致，无覆盖差异。" />
-            </div> : <p className="secondary-text">提交前不会写入任何快照；结果以服务端返回的固定模板版本和差异为准。</p>}
-            <div className="modal-actions">
-              <Button variant="secondary" type="button" onClick={closeScenarioInstantiation} disabled={scenarioInstantiateTarget.saving}>关闭</Button>
-              <Button variant="primary" type="submit" disabled={scenarioInstantiateTarget.saving}>{scenarioInstantiateTarget.saving ? '正在创建快照…' : '创建场景快照'}</Button>
-            </div>
-          </form>
-        </Modal>}
-        {scenarioDiff && <Modal
-          title={`版本差异 · ${scenarioDiff.name}`}
-          description={`对比 v${scenarioDiff.fromVersion} 与 v${scenarioDiff.toVersion}`}
-          onClose={() => setScenarioDiff(null)}
-          className="export-manifest-modal"
-        >
-          <div className="form-grid">
-            <DropdownField
-              label="基准版本"
-              value={String(scenarioDiff.fromVersion)}
-              onValueChange={(value) => loadScenarioDiff(
-                scenarioDiff.templateId,
-                scenarioDiff.name,
-                Number(value),
-                scenarioDiff.toVersion,
-              )}
-              options={Array.from({ length: scenarioDiff.toVersion - 1 }, (_, index) => ({
-                value: String(index + 1),
-                label: `v${index + 1}`,
-              }))}
-            />
-            {scenarioDiff.loading && <div className="loading-state">正在读取版本差异…</div>}
-            {scenarioDiff.error && <Callout variant="danger" title="版本差异读取失败" description={scenarioDiff.error} />}
-            {!scenarioDiff.loading && !scenarioDiff.error && !scenarioDiff.changes.length && <div className="empty-state">这两个版本没有字段差异。</div>}
-            {!scenarioDiff.loading && !scenarioDiff.error && scenarioDiff.changes.map((change) => <div className="detail-block" key={change.path}>
-              <h3>{change.path || '根对象'}</h3>
-              <div className="form-two-col">
-                <div><div className="muted-copy">v{scenarioDiff.fromVersion}</div><pre>{change.before_present ? JSON.stringify(change.before, null, 2) : '（未设置）'}</pre></div>
-                <div><div className="muted-copy">v{scenarioDiff.toVersion}</div><pre>{change.after_present ? JSON.stringify(change.after, null, 2) : '（未设置）'}</pre></div>
-              </div>
-            </div>)}
-          </div>
-        </Modal>}
-      </>
-    )
-  }
-
-  function renderDocuments() {
-    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
-    const canReviewGraph = capabilities.graphReview
-    const canInspectResolution = canViewGraphResolution(identity?.roles ?? [])
-    const canCorrectEndpoints = canCorrectGraphEndpoints(identity?.roles ?? [])
-    const canManageGraphProfile = capabilities.graphProfileWrites
-    const extractionProfileScopeKey = graphScope.trim()
-    const extractionProfileView = resolveExtractionProfileView({
-      graphScope,
-      meta: extractionProfileMeta,
-      draft: extractionProfileDraft,
-      state: extractionProfileState,
-      saving: Boolean(getExtractionProfileSave(extractionProfileSavingScopes, extractionProfileScopeKey)),
-      savingScope: extractionProfileScopeKey,
-      error: getExtractionProfileError(extractionProfileErrors, extractionProfileScopeKey),
-      errorScope: extractionProfileScopeKey,
-      canWrite: canManageGraphProfile,
-    })
-    const graphProfileLocked = extractionProfileView.locked
-    const selectedGraphRelationIndex = graphResults?.relations?.findIndex(
-      (relation) => relation.uuid === selectedGraphRelation?.uuid,
-    ) ?? -1
-    const selectedGraphRetrieval = graphRelationRetrievalMeta(
-      selectedGraphRelation,
-      selectedGraphRelationIndex,
-      identity?.roles ?? [],
-    )
-    const selectedGraphCorrectionState = relationCorrectionState(selectedGraphRelation)
-    const selectedGraphCorrectionStale = selectedGraphCorrectionState.stale
-    const graphReviewReady = canSubmitGraphReview({
-      saving: graphReviewSaving,
-      evidenceState: graphReviewEvidenceState,
-      sourceStates: graphReviewSourceStates,
-      evidence: graphReviewDialog?.evidence ?? [],
-      correctionStale: Boolean(graphReviewDialog && isRelationCorrectionStale(graphReviewDialog)),
-    })
-    const graphReviewDialogSourceSummary = graphRelationSourceSummary(graphReviewDialog)
-    return (
-      <>
-        <PageHeader eyebrow="资料与知识" title="文档与图谱" action={capabilities.documentWrites && <Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
-        <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
-          <TabsList variant="title">
-            <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documentPageItems.length}</span></>} />
-            <TabsTrigger value="entities" text="实体与关系" />
-            <TabsTrigger value="profile" text="抽取配置" />
-          </TabsList>
-          <TabsContent value="documents">
-            <section className="panel page-panel">
-              <div className="toolbar">
-                <div className="search-control"><Search size={16} /><Input aria-label="搜索文档" placeholder="按书名、文件名或语料范围搜索" value={documentSearch} onChange={(event) => setDocumentSearch(event.target.value)} /></div>
-                <div className="corpus-control"><Label htmlFor="corpus-id">语料范围</Label><Input id="corpus-id" placeholder="全部范围" value={documentCorpusInput} onChange={(event) => setDocumentCorpusInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') setDocumentCorpus(documentCorpusInput.trim()) }} /><Button variant="secondary" size="small" onClick={() => setDocumentCorpus(documentCorpusInput.trim())}>应用</Button></div>
-                <IconButton icon={<RefreshCw size={16} />} aria-label="重新加载文档" title="重新加载文档" variant="secondary" onClick={() => reloadDocuments()} />
-              </div>
-              {documentState.error && <Callout variant="danger" title="读取文档失败" description={documentState.error} />}
-              <DataTable headers={['文档', '语料 / 图谱范围', '格式 / 内容量', '片段', '处理状态', '操作']}>
-                {documentState.loading && <EmptyRow colSpan={6}>正在读取文档登记信息…</EmptyRow>}
-                {!documentState.loading && !documentState.error && visibleDocuments.map((document) => <DocumentListRow
-                  key={document.document_id}
-                  document={document}
-                  jobs={jobs}
-                  canWrite={capabilities.documentWrites}
-                  submitting={ingestSubmittingIds.has(document.document_id)}
-                  onOpenDetails={openDocumentDetails}
-                  onIngest={ingestDocument}
-                  onCancelJob={cancelJob}
-                />)}
-                {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
-              </DataTable>
-              <div className="table-footer">
-                <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documentPageItems.length })} · 当前页显示 {visibleDocuments.length} 份</span>
-                <div className="page-navigation">
-                  <Button variant="secondary" size="small" disabled={documentPage.offset === 0 || documentState.loading} onClick={() => reloadDocuments(previousPageOffset({ offset: documentPage.offset, pageSize: DEFAULT_PAGE_SIZE }))}>上一页</Button>
-                  <Button variant="secondary" size="small" disabled={!documentPage.hasMore || documentState.loading} onClick={() => reloadDocuments(documentPage.offset + DEFAULT_PAGE_SIZE)}>下一页</Button>
-                </div>
-                <span>来源哈希 · 原文定位 · 语料范围隔离</span>
-              </div>
-            </section>
-          </TabsContent>
-          <TabsContent value="entities">
-            <section className="panel page-panel">
-              <form className="toolbar graph-search-toolbar" onSubmit={searchGraph}>
-                <Field label="图谱范围"><Input value={graphScope} onChange={(event) => changeGraphScope(event.target.value)} list={GRAPH_SCOPE_OPTIONS_ID} placeholder="选择或输入已授权范围" required maxLength={200} /></Field>
-                <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={2000} placeholder="输入检索主题" /></Field>
-                <Button variant="primary" iconLeft={<Search size={15} />} type="submit" disabled={graphState.loading}>{graphState.loading ? '检索中…' : '检索图谱'}</Button>
-                <datalist id={GRAPH_SCOPE_OPTIONS_ID}>
-                  {graphScopeOptions.map((option) => <option key={option.value} value={option.value} label={graphScopeOptionLabel(option)}>{graphScopeOptionLabel(option)}</option>)}
-                </datalist>
-                <div className="graph-search-filters" role="group" aria-label="图谱检索筛选（可选，精确匹配）">
-                  <FormControl className="field-control graph-search-filter">
-                    <Label htmlFor="graph-entity-filter">实体筛选</Label>
-                    <div className="graph-search-filter-control">
-                      <Input id="graph-entity-filter" value={graphEntityFilter} onChange={(event) => setGraphEntityFilter(event.target.value)} list={GRAPH_ENTITY_FILTER_OPTIONS_ID} placeholder="选择或输入可见实体 UUID" maxLength={GRAPH_FILTER_MAX_LENGTH} />
-                      <IconButton icon={<X size={14} />} aria-label="清除实体筛选" title="清除实体筛选" variant="tertiary" size="small" type="button" disabled={!graphEntityFilter} onClick={() => setGraphEntityFilter('')} />
-                    </div>
-                  </FormControl>
-                  <FormControl className="field-control graph-search-filter">
-                    <Label htmlFor="graph-relation-type-filter">关系类型筛选</Label>
-                    <div className="graph-search-filter-control">
-                      <Input id="graph-relation-type-filter" value={graphRelationTypeFilter} onChange={(event) => setGraphRelationTypeFilter(event.target.value)} list={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID} placeholder="选择或输入可见关系类型" maxLength={GRAPH_FILTER_MAX_LENGTH} />
-                      <IconButton icon={<X size={14} />} aria-label="清除关系类型筛选" title="清除关系类型筛选" variant="tertiary" size="small" type="button" disabled={!graphRelationTypeFilter} onClick={() => setGraphRelationTypeFilter('')} />
-                    </div>
-                  </FormControl>
-                  <datalist id={GRAPH_ENTITY_FILTER_OPTIONS_ID}>
-                    {graphFilterCatalog.entities.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
-                  </datalist>
-                  <datalist id={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID}>
-                    {graphFilterCatalog.relationTypes.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
-                  </datalist>
-                </div>
-              </form>
-              {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
-              {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
-              {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索；结果将显示在本页，可直接修改条件重新检索。</div>}
-              {graphResults && <>
-                <section className="graph-section graph-results-summary" aria-label="检索结果概览">
-                  <div className="graph-section-heading"><h2>检索结果</h2><span>修改上方图谱范围或主题可重新检索</span></div>
-                  <div className="metric-grid compact-metrics">
-                    <div className="metric"><span>命中实体</span><strong>{graphResults.entities.length}</strong><small>本次查询返回</small></div>
-                    <div className="metric"><span>命中关系</span><strong>{graphResults.relations.length}</strong><small>本次查询返回</small></div>
-                    <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
-                    <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
-                  </div>
-                  {(graphResults.candidate_limit_reached || graphResults.unverified_source_count > 0) && <div className="graph-result-notices">
-                    {graphResults.candidate_limit_reached && <Callout variant="warning" title="检索候选达到上限" description={`已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。`} />}
-                    {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
-                  </div>}
-                  <div className="graph-query-caption">检索主题：{graphResults.query}</div>
-                  {activeGraphFilterLabels(graphResults.filters).length > 0 && <div className="graph-applied-filters" role="status">
-                    <span>本次筛选：</span>
-                    {activeGraphFilterLabels(graphResults.filters).map((label) => <Tag key={label} size="sm" variant="info" text={label} />)}
-                  </div>}
-                </section>
-                {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
-                {graphResults.entities.length > 0 && <details className="graph-entity-details">
-                  <summary>命中实体 · {graphResults.entities.length}</summary>
-                  <div className="graph-entity-list">{graphResults.entities.map((entity, entityIndex) => <article className="graph-entity" key={entity.uuid || `entity-${entityIndex}`}><div><strong>{entity.name || '未命名实体'}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
-                </details>}
-                <section className="graph-section graph-relations-section">
-                  <div className="graph-section-heading"><h2>关系证据</h2><span>选择一条查看来源</span></div>
-                  {graphResults.relations.length > 0 ? <div className="graph-relation-workspace">
-                    <div className="graph-relation-list" role="group" aria-label="检索关系">
-                      {graphResults.relations.map((relation, relationIndex) => {
-                        const retrieval = graphRelationRetrievalMeta(
-                          relation,
-                          relationIndex,
-                          identity?.roles ?? [],
-                        )
-                        const relationSourceSummary = graphRelationSourceSummary(relation)
-                        return <button
-                          type="button"
-                          className={`graph-relation-option${selectedGraphRelation?.uuid === relation.uuid ? ' is-selected' : ''}`}
-                          aria-pressed={selectedGraphRelation?.uuid === relation.uuid}
-                          key={relation.uuid || `relation-${relationIndex}`}
-                          onClick={() => setSelectedGraphRelationId(relation.uuid)}
-                        >
-                          <strong>{relation.name}</strong>
-                          <span>{relation.source_name || relation.source_node_uuid} → {relation.target_name || relation.target_node_uuid}</span>
-                          <small>{relationSourceSummary.label}{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>
-                          {relation.evidence_review && <StatusTag status={relation.evidence_review.status} />}
-                          <CorrectionStatusTag relation={relation} />
-                        </button>
-                      })}
-                    </div>
-                    {selectedGraphRelation && <article id={`graph-relation-${selectedGraphRelation.uuid}`} className="graph-relation-detail">
-                      <div className="graph-relation-heading"><span>{selectedGraphRelation.source_name || selectedGraphRelation.source_node_uuid}</span><ArrowRight size={15} /><strong>{selectedGraphRelation.name}</strong><ArrowRight size={15} /><span>{selectedGraphRelation.target_name || selectedGraphRelation.target_node_uuid}</span></div>
-                      {selectedGraphRetrieval.rank !== null && <div className="graph-review-status">
-                        <span>{selectedGraphRetrieval.rankLabel}（本次授权可见结果）</span>
-                        {selectedGraphRetrieval.scoreLabel && <span title="原始 RRF 融合分数，仅用于本次排序">{selectedGraphRetrieval.scoreLabel}</span>}
-                        <span>{GRAPH_RETRIEVAL_NOTICE}</span>
-                      </div>}
-                      <p>{selectedGraphRelation.fact}</p>
-                      {selectedGraphRelation.fact_truncated && <Callout variant="warning" title="关系事实已截断" description="完整事实未载入，不能对其作出完整性复核。" />}
-                      <div className="graph-review-row">
-                        <div className="graph-review-status">
-                          <CorrectionStatusTag relation={selectedGraphRelation} showOriginal />
-                          {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {formatDisplayDateTime(selectedGraphRelation.evidence_review.updated_at)}</span></>}
-                          {selectedGraphCorrectionState.revision > 0 && !selectedGraphCorrectionStale && (!selectedGraphRelation.evidence_review || selectedGraphRelation.evidence_review.stale) && <span className="graph-correction-review-hint">实体端点已修订，需重新复核</span>}
-                        </div>
-                        {canReviewGraph && selectedGraphCorrectionStale && <span className="graph-correction-review-blocked" role="status">修订已过期，暂不可复核</span>}
-                        {canReviewGraph && !selectedGraphCorrectionStale && selectedGraphRelation.evidence.length > 0 && !selectedGraphRelation.fact_truncated && <Button variant="secondary" size="small" onClick={() => openGraphReview(selectedGraphRelation)}>{selectedGraphRelation.evidence_review ? '更新复核' : '复核证据'}</Button>}
-                      </div>
-                      {selectedGraphCorrectionStale && <Callout
-                        variant="warning"
-                        title="修订已过期"
-                        description={canCorrectEndpoints
-                          ? '当前关系修订已过期，禁止复核。请先还原原始识别，再重新检索并复核。'
-                          : '当前关系修订已过期，禁止复核。请联系数据管理员或系统管理员还原原始识别。'}
-                      />}
-                      {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
-                      {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
-                      {canCorrectEndpoints && <GraphEndpointCorrection
-                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
-                        relation={selectedGraphRelation}
-                        relations={graphResults.relations}
-                        graphScope={graphResults.graph_scope}
-                        roles={identity?.roles ?? []}
-                        sessionKey={identityKey}
-                        searchKey={`${graphSearchEpoch}:${graphResults.filter_key ?? ''}`}
-                        onSaved={handleEndpointCorrectionSaved}
-                        onRefreshRequested={() => {
-                          void rerunGraphSearch({ preserveRelationId: selectedGraphRelation.uuid })
-                        }}
-                      />}
-                      {canInspectResolution && <p className="graph-correction-origin-note">来源片段下的「归并记录」为入图时的原始归并记录，不随实体修订改变。</p>}
-                      {selectedGraphRelation.evidence.map((evidence, evidenceIndex) => <div className="evidence-item" key={evidence.episode_id || `evidence-${evidenceIndex}`}>
-                        <div className="evidence-heading">
-                          <FileText size={13} />
-                          <GraphEvidenceSourceMeta
-                            title={evidence.source_title || evidence.document_id || '未关联文档'}
-                            pageStart={evidence.page_start}
-                            pageEnd={evidence.page_end}
-                            locators={evidence.source_locators}
-                          />
-                          {evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}
-                        </div>
-                        {canInspectResolution && <GraphResolutionDetails
-                          key={`${identityKey}:${graphResults.graph_scope}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
-                          evidence={evidence}
-                          relation={selectedGraphRelation}
-                          graphScope={graphResults.graph_scope}
-                          roles={identity?.roles ?? []}
-                          sessionKey={identityKey}
-                        />}
-                        <GraphEvidenceExcerpt
-                          evidence={evidence}
-                          sessionKey={identityKey}
-                          roles={identity?.roles ?? []}
-                          graphScope={graphResults.graph_scope}
-                          relationKey={selectedGraphRelation.uuid}
-                          getChunks={documentsApi.getChunks}
-                        />
-                      </div>)}
-                      {selectedGraphRelation.evidence.length === 0 && <div className="muted-copy">当前检索结果没有可读取的来源 episode。</div>}
-                    </article>}
-                  </div> : <div className="empty-state">当前检索没有返回关系。</div>}
-                </section>
-              </>}
-            </section>
-          </TabsContent>
-          <TabsContent value="profile">
-            <ExtractionProfilePanel
-              graphScope={graphScope}
-              onGraphScopeChange={updateGraphScope}
-              extractionProfileDraft={extractionProfileView.draft}
-              onExtractionProfileDraftChange={setExtractionProfileDraft}
-              extractionProfileMeta={extractionProfileView.meta}
-              extractionProfileState={extractionProfileView.state}
-              extractionProfileSaving={extractionProfileView.saving}
-              extractionProfileError={extractionProfileView.error}
-              extractionProfileReady={extractionProfileView.ready}
-              extractionProfileCanSubmit={extractionProfileView.canSubmit}
-              canManageGraphProfile={canManageGraphProfile}
-              graphProfileLocked={graphProfileLocked}
-              sessionKey={identityKey}
-              onReload={reloadExtractionProfile}
-              onSubmit={createExtractionProfile}
-            />
-          </TabsContent>
-        </Tabs>
-        {documentDetailOpen && <Modal
-          title={documentDetail?.title || documentDetail?.file_name || '文档详情'}
-          className="document-detail-modal"
-          onClose={closeDocumentDetails}
-        >
-          {documentDetailState.loading && !documentDetail && <div className="loading-state">正在读取文档详情与页面内容…</div>}
-          {documentDetailState.error && <div className="detail-error-row"><Callout variant="danger" title="文档详情不可用" description={documentDetailState.error} /><Button variant="secondary" size="small" onClick={() => refreshDocumentDetails()}>重试</Button></div>}
-          {documentDetail && <DocumentDetailView
-            document={documentDetail}
-            loading={documentDetailState.loading}
-            pageOffset={detailPageOffset}
-            onPageOffsetChange={setDetailPageOffset}
-            selectedPageNumber={selectedDetailPageNumber}
-            onSelectedPageChange={setSelectedDetailPageNumber}
-            onRefresh={() => refreshDocumentDetails()}
-            enrichmentJobs={jobs.filter((job) => job.job_type === PAGE_ENRICHMENT_JOB_TYPE && job.document_id === documentDetail.document_id)}
-            onCancelJob={cancelJob}
-            onEnrichPages={enrichPages}
-            onLoadPageImage={documentsApi.pageImage}
-            canWrite={capabilities.documentWrites}
-            canManageExportPolicy={capabilities.exportRevoke}
-            canManageDeletionRequest={capabilities.deletionRequest}
-            onExportPolicySaved={() => {
-              exportPreviewRequest.current += 1
-              setExportPreview(null)
-              setExportPreviewState({ loading: false, error: '' })
-            }}
-          />}
-        </Modal>}
-        {capabilities.documentWrites && documentDialogOpen && <Modal title="登记文档" onClose={() => setDocumentDialogOpen(false)} closeDisabled={documentSaving}>
-          <form className="form-grid" onSubmit={uploadDocument}>
-            <Field label="文档文件"><Input name="file" type="file" accept={documentFormats.join(',')} disabled={documentFormatsLoading || !documentFormats.length} onChange={handleDocumentFileChange} required /></Field>
-            <p className="secondary-text">单文件上限 {formatDocumentFileSize(documentMaxBytes)}；超过上限的文件会在选择或提交时提示，不会读取文件内容。</p>
-            <Field label="书名"><Input name="title" maxLength={500} placeholder="文档标题" /></Field>
-            <Field label="作者"><Input name="author" maxLength={500} placeholder="作者或编者" /></Field>
-            <Field label="公开来源 URL"><Input name="source_url" type="url" maxLength={2000} placeholder="https://（可选）" /></Field>
-            <Field label="来源与权利说明"><Input name="authorization_note" maxLength={2000} placeholder="记录来源、权利或授权信息（可选）" /></Field>
-            <Field label="用途说明"><Input name="usage_note" maxLength={2000} placeholder="记录使用范围、场景或用途限制（可选）" /></Field>
-            <DocumentRegistrationScopeFields
-              corpusIdError={documentCorpusIdError}
-              graphScopeIdError={documentGraphScopeIdError}
-              corpusIdInputRef={documentCorpusIdInput}
-              graphScopeIdInputRef={documentGraphScopeIdInput}
-              onCorpusIdChange={handleDocumentCorpusIdChange}
-              onGraphScopeIdChange={handleDocumentGraphScopeIdChange}
-              onScopeInvalid={handleDocumentScopeInvalid}
-            />
-            <details className="advanced-fields"><summary>分块参数</summary>
-              <div className="form-grid">
-                <DropdownField label="分块策略" name="chunking_strategy_version" value={documentChunkStrategy} onValueChange={setDocumentChunkStrategy} options={CHUNK_STRATEGY_OPTIONS} disabled={documentSaving} required />
-                <div className="form-two-col">
-                  <Field label="目标最小块长度"><Input name="chunk_min_characters" type="number" min="0" max="32000" step="1" defaultValue="800" required /></Field>
-                  <Field label="单块最大字符数"><Input name="chunk_max_characters" type="number" min="256" max="32000" step="1" defaultValue="4000" required /></Field>
-                  <Field label="相邻块重叠字符数"><Input name="chunk_overlap_characters" type="number" min="0" max="16000" step="1" defaultValue="400" required /></Field>
-                </div>
-              </div>
-            </details>
-            {documentFormatsError && <Callout variant="danger" title="文档格式列表不可用" description={documentFormatsError} />}
-            {documentSaving && documentUploadProgress && <Callout variant="info" title={documentUploadProgress.phase === 'processing' ? '服务器处理中' : '正在上传'} description={documentUploadProgressLabel(documentUploadProgress)} />}
-            {documentError && <Callout variant="danger" title="无法上传" description={documentError} />}
-            <div className="modal-actions">{documentSaving
-              ? <Button variant="secondary" type="button" onClick={cancelDocumentUpload}>取消上传</Button>
-              : <Button variant="secondary" type="button" onClick={() => setDocumentDialogOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={documentSaving || documentFormatsLoading || !documentFormats.length}>{documentSaving ? documentUploadButtonLabel(documentUploadProgress) : '上传并解析'}</Button></div>
-          </form>
-        </Modal>}
-        {shouldRenderGraphReviewDialog('documents', graphReviewDialog) && <Modal
-          title="复核关系证据"
-          description="核对关系事实与来源片段，并对照原始页面与来源定位。"
-          className="graph-review-modal"
-          onClose={() => { if (!graphReviewSaving) closeGraphReview() }}
-          closeDisabled={graphReviewSaving}
-        >
-          <form className="form-grid" onSubmit={submitGraphReview}>
-            <div className="graph-review-fact"><strong>{graphReviewDialog.name}</strong><p>{graphReviewDialog.fact}</p><span>{graphReviewDialogSourceSummary.label} · {graphResults?.graph_scope}</span></div>
-            {graphReviewEvidenceState.loading && <div className="loading-state">正在读取完整来源分块…</div>}
-            {graphReviewEvidenceState.error && <Callout variant="danger" title="完整来源不可用" description={graphReviewEvidenceState.error} />}
-            <div className="graph-review-evidence">
-              <h3>来源片段 · {graphReviewDialog.evidence.length}</h3>
-              {graphReviewDialog.evidence.map((evidence) => <GraphReviewSourcePreview
-                key={evidence.episode_id}
-                evidence={evidence}
-                onLoadPageImage={documentsApi.pageImage}
-                onStateChange={(state) => setGraphReviewSourceStates((current) => ({
-                  ...current,
-                  [evidence.episode_id]: state,
-                }))}
-              />)}
-            </div>
-            <DropdownField label="复核结论" value={graphReviewStatus} onValueChange={setGraphReviewStatus} options={[{ value: 'supported', label: '证据支持' }, { value: 'partially_supported', label: '部分支持' }, { value: 'unsupported', label: '证据不支持' }]} />
-            <Field label={graphReviewStatus === 'supported' ? '复核意见' : '复核意见（必填）'}><TextArea value={graphReviewNote} onChange={(event) => setGraphReviewNote(event.target.value)} rows={3} maxLength={2000} required={graphReviewStatus !== 'supported'} placeholder="记录关系事实与来源证据的对应情况" /></Field>
-            {graphReviewError && <Callout variant="danger" title="复核未保存" description={graphReviewError} />}
-            <div className="modal-actions">
-              <Button variant="secondary" type="button" disabled={graphReviewSaving} onClick={closeGraphReview}>取消</Button>
-              <Button variant="primary" type="submit" disabled={graphReviewSaving || !graphReviewReady}>{graphReviewSaving ? '保存中…' : '保存复核'}</Button>
-            </div>
-          </form>
-        </Modal>}
-      </>
-    )
-  }
-
-  function renderGeneration() {
-    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
-    const templatePanelState = generationTemplatePanelState(templateState, publishedTemplates)
-    const snapshotPanelState = generationResult
-      ? generationSnapshotPanelState(generationResult, generationSnapshotState)
-      : 'idle'
-    const generationFailureReason = generationResult
-      ? describeGenerationFailureReason(generationResult)
-      : ''
-    const activeGenerationJobs = jobs.filter((job) => job.job_type === 'dataset_generation' && isActiveJob(job))
-    return <>
-      <PageHeader eyebrow="训练样本" title="数据生成" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button></>} />
-      {activeGenerationJobs.map((job) => <section className="panel" key={job.job_id}>
-        <div className="panel-heading"><div><h2>生成任务正在处理</h2><p>任务 {job.task_id} · 图谱范围 {job.graphScope || '受服务端任务记录约束'}</p></div></div>
-        <JobProgress job={job} onCancel={cancelJob} canCancel={capabilities.documentWrites} />
-      </section>)}
-      <Tabs value={generationTab} onValueChange={setGenerationTab} className="workflow-tabs">
-        <TabsList variant="title" aria-label="数据生成工作区">
-          <TabsTrigger value="configure" text="任务配置" />
-          <TabsTrigger value="results" text={<>最近结果 {generationResult && <span className="tab-count">1</span>}</>} />
-          <TabsTrigger value="tasks" text={<>任务历史 <span className="tab-count">{generationTasks.length}</span></>} />
-        </TabsList>
-        <TabsContent value="configure" forceMount>
-          <section className="panel">
-            <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
-            {!capabilities.documentWrites && <Callout variant="info" title="只读任务视图" description="当前账号仅可查看生成结果与任务历史，不能创建生成任务。" />}
-            {capabilities.documentWrites && templatePanelState === 'loading' && <div className="loading-state">正在读取已发布的场景版本…</div>}
-            {capabilities.documentWrites && templatePanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景模板读取失败" description={templateState.error} /><Button variant="secondary" size="small" onClick={reloadGenerationTemplates}>重试读取模板</Button></div>}
-            {capabilities.documentWrites && templatePanelState === 'empty' && <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布一个版本。</div>}
-            {capabilities.documentWrites && templatePanelState === 'ready' && <form className="form-grid" onSubmit={createGenerationTask}>
-              <div className="form-two-col">
-                <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
-                <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={200} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
-              </div>
-              <ScenarioInstanceFields
-                template={selectedGenerationTemplate}
-                draft={syncScenarioInstanceFormState(scenarioInstanceFormState, selectedGenerationTemplateKey).draft}
-                onFieldChange={(field, value) => setScenarioInstanceFormState((current) => updateScenarioInstanceFormDraft(
-                  syncScenarioInstanceFormState(current, selectedGenerationTemplateKey),
-                  field,
-                  value,
-                ))}
-              />
-              <div className="form-two-col">
-                <Field label="问题数量（1–50）"><Input name="question_count" type="number" min="1" max="50" defaultValue="5" required /></Field>
-                <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空，导出 schema 将使用服务端默认 instruction" /></Field>
-              </div>
-              <Field label="图谱覆盖目标，每行一项"><TextArea name="coverage_goals" rows={3} required defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
-              <div className="form-two-col">
-                <Field label="思维过程模板版本"><Input name="think_template_version" {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={100} defaultValue="think.v1" /></Field>
-                <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
-              </div>
-              <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
-                <Field label="思维过程模板"><TextArea name="think_template" rows={4} {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
-                <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
-              </div></details>
-              <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
-              {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
-              <label className="checkbox-row"><input name="coverage_iteration_enabled" type="checkbox" checked={generationCoverageIteration} onChange={(event) => setGenerationCoverageIteration(event.target.checked)} />启用有界覆盖缺口迭代（默认关闭，保持单轮生成）</label>
-              {generationCoverageIteration && <div className="form-grid">
-                <div className="form-two-col">
-                  <Field label="每目标最多生成轮次（1–4）"><Input name="coverage_max_rounds" type="number" min="1" max="4" step="1" defaultValue="2" required /></Field>
-                  <Field label="覆盖阈值（%，0–100）"><Input name="coverage_threshold_percent" type="number" min="0" max="100" step="0.01" defaultValue="100" required /></Field>
-                </div>
-                <Field label="候选尝试上限（可选，1–200）"><Input name="coverage_max_attempts" type="number" min="1" max="200" step="1" placeholder="留空则使用问题数量 × 轮次得到的显式上限" /></Field>
-                <p className="secondary-text">阈值按配置目标的已验证候选关系单元中被已入库样本答案证据覆盖的比例计算，按万分位精度比较。覆盖仍只限配置目标检索结果，不代表全图覆盖，也不等于人工审核验收。</p>
-              </div>}
-              {generationFailure && <GenerationFailureDiagnostics diagnostic={generationFailure} />}
-              {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
-              <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
-            </form>}
-          </section>
-        </TabsContent>
-        <TabsContent value="results" forceMount>
-        {generationResult ? <section className="panel">
-        <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>问题生成调用</span><strong>{describeGenerationMetric(generationResult.question_generation_call_count)}</strong><small>有界轮次内的模型调用</small></div><div className="metric"><span>候选尝试</span><strong>{describeGenerationAttemptCount(generationResult)}</strong><small>实际 / 显式上限</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标与轮次</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
-        {snapshotPanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景快照读取失败" description={generationSnapshotState.error || '服务端未返回场景快照'} /><Button variant="secondary" size="small" onClick={() => loadGenerationSnapshot(generationResult)}>重试读取快照</Button></div>}
-        {snapshotPanelState === 'idle' && <p className="secondary-text">任务未返回场景快照，无法展示固定的模板版本。</p>}
-        {snapshotPanelState === 'ready' && <details className="generation-coverage-details">
-          <summary>实例差异 · {describeGenerationInstantiation(generationResult, generationInstantiationState)}</summary>
-          {generationResult.snapshot?.has_instantiation === true && generationInstantiationState.error && <Callout variant="warning" title="实例差异不可用" description={generationInstantiationState.error} />}
-          {generationResult.snapshot?.has_instantiation === true && generationResult.instantiation && <ScenarioInstanceChangeList changes={generationResult.instantiation.diff ?? []} emptyText="该快照与模板字段一致，无实例覆盖差异。" />}
-          {generationResult.snapshot?.has_instantiation === true && !generationInstantiationState.loading && !generationInstantiationState.error && !generationResult.instantiation && <p className="secondary-text">尚未读取到已保存的实例差异。</p>}
-          {generationResult.snapshot?.has_instantiation !== true && <p className="secondary-text">历史快照未记录实例差异。</p>}
-        </details>}
-        {generationFailureReason && <p className="provenance-line">未生成样本原因：{generationFailureReason}</p>}
-        {generationResult?.status === 'failed' && <GenerationFailureDiagnostics diagnostic={resolveGenerationDiagnostic({ result: generationResult })} taskId={generationResult.task_id} />}
-        <details className="generation-coverage-details">
-          <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
-          <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
-          <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
-          <div className="provenance-line">覆盖迭代策略：{describeGenerationIterationPolicy(generationResult)} · 问题生成调用 {describeGenerationMetric(generationResult.question_generation_call_count)} 次 · 候选尝试 {describeGenerationAttemptCount(generationResult)}</div>
-          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系；单元覆盖只来自已入库样本的答案证据，不代表人工已接受。</div>
-          {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
-          <GenerationCoverageInventories result={generationResult} />
-          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '单元覆盖', '轮次', '状态']}>
-            {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
-              <TableCell><strong>{item.goal}</strong></TableCell>
-              <TableCell>{item.matched ? '是' : '否'}</TableCell>
-              <TableCell>{describeGenerationMetric(item.evidence_count)}</TableCell>
-              <TableCell>{describeGenerationMetric(item.generated_question_count)}</TableCell>
-              <TableCell>{describeGenerationMetric(item.duplicate_question_count)}</TableCell>
-              <TableCell>{describeGenerationMetric(item.unsupported_question_count)}</TableCell>
-              <TableCell>{describeGenerationMetric(item.supported_sample_count)}</TableCell>
-              <TableCell>{describeGenerationGoalUnitCoverage(item)}</TableCell>
-              <TableCell>{describeGenerationMetric(item.generation_rounds)}</TableCell>
-              <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
-            </TableRow>)}
-            {!generationResult.coverage?.length && <EmptyRow colSpan={10}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
-          </DataTable>
-          {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
-        </details>
-      </section> : <div className="empty-state">生成任务完成后，覆盖报告和来源信息会显示在这里。</div>}
-        </TabsContent>
-        <TabsContent value="tasks" forceMount>
-          <section className="panel page-panel">
-            <div className="panel-heading"><div><h2>生成任务</h2></div></div>
-            {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
-            <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态', '详情']}>
-              {generationTaskState.loading && <EmptyRow colSpan={8}>正在读取任务状态…</EmptyRow>}
-              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <GenerationFailureDiagnostics compact diagnostic={resolveGenerationDiagnostic({ task })} taskId={task.task_id} />}</TableCell><TableCell><IconButton icon={<Eye size={15} />} aria-label={`查看任务 ${task.task_id} 详情`} title="查看任务详情" variant="tertiary" onClick={() => openGenerationTaskDetails(task.task_id)} /></TableCell></TableRow>)}
-              {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={8}>当前授权范围内没有生成任务。</EmptyRow>}
-            </DataTable>
-          </section>
-        </TabsContent>
-      </Tabs>
-      {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={closeGenerationTaskDetails}>
-        {generationTaskDetail.loading && <div className="loading-state">正在读取任务详情…</div>}
-        {generationTaskDetail.error && <Callout variant="danger" title="任务详情不可用" description={generationTaskDetail.error} />}
-        {generationTaskDetail.task && <div className="generation-task-detail">
-          <div className="generation-task-facts">
-            <div><span>状态</span><StatusTag status={generationTaskDetail.task.status} /></div>
-            <div><span>任务类型</span><strong>{generationTaskDetail.task.task_type}</strong></div>
-            <div><span>图谱范围</span><strong>{generationTaskDetail.task.graph_scope}</strong></div>
-            <div><span>场景快照</span><strong>{generationTaskDetail.task.scenario_id} · v{generationTaskDetail.task.scenario_snapshot_version}</strong></div>
-            <div><span>进度</span><strong>{generationTaskDetail.task.progress}%</strong></div>
-            <div><span>样本数</span><strong>{generationTaskDetail.total ?? generationTaskDetail.samples.length}</strong></div>
-          </div>
-          {generationTaskDetail.task.error && <GenerationFailureDiagnostics diagnostic={resolveGenerationDiagnostic({ task: generationTaskDetail.task })} taskId={generationTaskDetail.task.task_id} />}
-          <DataTable headers={['样本 ID', '问题', '状态']}>
-            {generationTaskDetail.samples.map((sample) => <TableRow key={sample.sample_id}><TableCell>{sample.sample_id}</TableCell><TableCell><span className="task-sample-question">{sample.question}</span></TableCell><TableCell><StatusTag status={sample.status} /></TableCell></TableRow>)}
-            {!generationTaskDetail.samples.length && <EmptyRow colSpan={3}>该任务尚未生成样本。</EmptyRow>}
-          </DataTable>
-          <div className="table-footer">
-            <span>{pageRangeLabel({ offset: 0, itemCount: generationTaskDetail.samples.length, total: generationTaskDetail.total })}</span>
-            {generationTaskDetail.nextOffset !== null && <Button variant="secondary" size="small" onClick={loadMoreGenerationTaskSamples} disabled={generationTaskDetail.loadingMore}>{generationTaskDetail.loadingMore ? '正在读取…' : '加载更多样本'}</Button>}
-          </div>
-        </div>}
-      </Modal>}
-    </>
-  }
-
-  function renderReview() {
-    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
-    const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
-    const stageEvidence = selectedDetailReady ? resolveReviewStageEvidence(selectedSample) : null
-    const thinkDisabled = selectedSample?.metadata?.include_think === false
-    // Placeholder completion IDs are display-only: a preference pair must be
-    // backed by real, answered candidates or it would submit an ambiguous write.
-    const candidateOptions = selectedDetailReady
-      ? (selectedSample.completions ?? []).filter((item) => item.completion_id && item.answer)
-      : []
-    const batchSelectionCount = batchReviewSelection.size
-    const batchAtLimit = batchSelectionCount >= MAX_BATCH_REVIEW_SELECTION
-    const preferenceSelected = Boolean(preferenceSelection.chosen || preferenceSelection.rejected)
-    let preferenceProblem = ''
-    if (preferenceSelected) {
-      if (!preferenceSelection.chosen || !preferenceSelection.rejected) {
-        preferenceProblem = '请同时选择 chosen 和 rejected 两个候选。'
-      } else if (preferenceSelection.chosen === preferenceSelection.rejected) {
-        preferenceProblem = 'chosen 与 rejected 必须选择不同候选。'
-      } else {
-        const chosen = candidateOptions.find((item) => item.completion_id === preferenceSelection.chosen)
-        const rejected = candidateOptions.find((item) => item.completion_id === preferenceSelection.rejected)
-        if (!chosen || !rejected) preferenceProblem = '请选择两个已评分候选。'
-        else if (chosen.answer === rejected.answer) preferenceProblem = 'chosen 与 rejected 的答案文本必须不同。'
-      }
-      if (!preferenceProblem && !reviewReason.trim()) {
-        preferenceProblem = '设置 DPO 偏好对并批准时必须填写审核原因。'
-      }
-    }
-    const scoreList = selectedDetailReady && selectedSample.rubric
-      ? <div className="score-list"><h4>已保存评分</h4>{selectedSample.completions?.map((item, index) => <article key={item.completion_id || `completion-${index}`}><div><strong>{item.completion_id || '未命名候选'}</strong><Tag size="sm" variant="info" text={formatRewardScore(item.reward)} /></div><p>{item.reward?.rationale || '未提供评分说明'}</p><small>{item.reward?.reward_model_version || '未记录模型版本'} · {item.reward?.dimensions ? JSON.stringify(item.reward.dimensions) : '未提供维度详情'}</small></article>)}</div>
-      : null
-    return <>
-      <PageHeader eyebrow="质量控制" title="审核与评分" action={<Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button>} />
-      <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
-      <div className="review-workspace">
-      <section className="panel page-panel review-queue">
-        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleSearch(event.target.value) }} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
-        {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
-        {capabilities.sampleReview && <section className="batch-review-bar" aria-label="批量审核">
-          <div className="batch-review-heading"><strong>批量审核</strong><span className="secondary-text" aria-live="polite">已选择 {batchSelectionCount} / {MAX_BATCH_REVIEW_SELECTION} 条（仅限当前可见的待审核样本）</span></div>
-          <Field label="批量拒绝原因（仅拒绝时记录，拒绝必填）"><TextArea value={batchReviewReason} onChange={(event) => setBatchReviewReason(event.target.value)} rows={2} maxLength={2000} placeholder="共享的拒绝原因；批量批准不使用并记录此原因" /></Field>
-          <div className="batch-review-actions">
-            <Button variant="primary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady} onClick={() => submitBatchReview('approved')} iconLeft={<Check size={15} />}>{batchReviewState.running && batchReviewState.action === 'approved' ? '批量提交中…' : '批量批准所选'}</Button>
-            <Button variant="secondary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady || !batchReviewReason.trim()} onClick={() => submitBatchReview('rejected')} iconLeft={<X size={15} />}>{batchReviewState.running && batchReviewState.action === 'rejected' ? '批量提交中…' : '批量拒绝所选'}</Button>
-            <Button variant="tertiary" size="small" disabled={!batchSelectionCount || batchReviewState.running} onClick={resetBatchReviewSelection}>清除选择</Button>
-          </div>
-          {batchReviewState.error && <Callout variant="danger" title="批量审核未开始" description={batchReviewState.error} />}
-          {batchReviewState.summary && <Callout variant={batchReviewState.summary.unknown || batchReviewState.summary.unauthorized ? 'warning' : 'info'} title="批量审核结果" description={formatBatchReviewSummary(batchReviewState.summary)} />}
-          {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.result === 'completed' && outcome.reason && <span className="secondary-text">拒绝原因：{outcome.reason}</span>}{outcome.message && <span className="secondary-text">{outcome.message}</span>}</li>)}</ul>}
-        </section>}
-        <div className="review-queue-list" role="group" aria-label="待审核样本">
-          {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
-          {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample, sampleIndex) => {
-            const bestScoreLabel = formatBestCompletionReward(sample.completions)
-            const selectable = Boolean(sample.sample_id)
-            const batchEligible = capabilities.sampleReview && isBatchReviewEligible(sample, reviewTokens)
-            const batchChecked = batchEligible && batchReviewSelection.has(sample.sample_id)
-            const batchSelectable = batchEligible && batchReviewWindowReady && !batchReviewState.running && (batchChecked || !batchAtLimit)
-            return <div className="review-queue-row" key={sample.sample_id || `sample-${sampleIndex}`}>
-              {capabilities.sampleReview && <label className="review-batch-checkbox" title={batchSelectable ? '选择此样本进行批量审核' : '只有成功加载的当前窗口中的待审核样本可批量审核'}>
-                <input
-                  type="checkbox"
-                  checked={batchChecked}
-                  disabled={!batchSelectable}
-                  aria-label={`选择样本 ${sample.sample_id || sampleIndex + 1} 进行批量审核`}
-                  onChange={() => {
-                    if (!batchReviewWindowAcceptsInput() || batchReviewRun.current) return
-                    setBatchReviewSelection((current) => toggleBatchReviewSelection(current, sample.sample_id, reviewTokens[sample.sample_id]))
-                  }}
-                />
-              </label>}
-              <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
-                <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
-                <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
-              </button>
-            </div>
-          })}
-          {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
-        </div>
-        <div className="table-footer">
-          <span>{pageRangeLabel({ offset: 0, itemCount: reviewSamples.length, total: samplePage.total })}</span>
-          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading || batchReviewState.running}>{batchReviewState.running ? '批量审核中…' : sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
-        </div>
-      </section>
-      {selectedSampleId && <section className="panel review-detail-panel">
-        <div className="panel-heading"><div><h2>样本审核详情</h2><p>{selectedDetailReady ? selectedSample.sample_id : selectedSampleId}</p></div>{selectedDetailReady && <StatusTag status={selectedSample.status} />}</div>
-        {sampleDetailState.loading && <div className="loading-state">正在读取样本详情…</div>}
-        {sampleDetailState.error && <div className="detail-error-row"><Callout variant="danger" title="样本详情不可用" description={sampleDetailState.error} /><Button variant="secondary" size="small" onClick={() => setSampleDetailReload((current) => current + 1)}>重试读取</Button></div>}
-        {selectedDetailReady && <div className="review-detail-grid">
-          <div className="review-content">
-            <div className="detail-block"><h3>问题</h3><p>{selectedSample.question}</p></div>
-            <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
-            {selectedSample.think && !thinkDisabled && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
-            <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
-            <div className="detail-block review-stage-evidence">
-              <h3>阶段输入证据</h3>
-              {stageEvidence?.status === 'unrecorded' && <p className="muted-copy">{STAGE_EVIDENCE_UNRECORDED}</p>}
-              {stageEvidence?.status === 'unavailable' && <Callout variant="warning" title="阶段输入证据不可用" description={STAGE_EVIDENCE_UNAVAILABLE} />}
-              {stageEvidence?.status === 'recorded' && <>
-                {stageEvidence.note && <p className="review-stage-evidence-note">{stageEvidence.note}</p>}
-                {stageEvidence.stages.map((stage) => <section className="review-stage-section" key={stage.stage} aria-label={`${stage.title}输入证据`}>
-                  <div className="review-stage-heading"><h4>{stage.title}</h4></div>
-                  {stage.versionLine && <div className="provenance-line">{stage.versionLine}</div>}
-                  {stage.goalLine && <div className="provenance-line">{stage.goalLine}</div>}
-                  {stage.sources.map((source) => <article className="evidence-item review-stage-source" data-stage={stage.stage} data-source-key={source.key} key={`${stage.stage}:${source.key}`}>
-                    <div><Tag size="sm" variant="neutral" text={source.ref.kind} /><GraphEvidenceSourceMeta title={source.ref.source_title || source.ref.document_id || source.ref.source_id} pageStart={source.ref.page_start} pageEnd={source.ref.page_end} locators={source.ref.source_locators} /></div>
-                    {source.ref.field_path && <p className="review-evidence-field-path">场景字段：{source.ref.field_path}</p>}
-                    {source.ref.excerpt && <p className="review-evidence-excerpt">摘录：{source.ref.excerpt}</p>}
-                  </article>)}
-                </section>)}
-              </>}
-            </div>
-            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><GraphEvidenceSourceMeta title={ref.source_title || ref.document_id || ref.source_id} pageStart={ref.page_start} pageEnd={ref.page_end} locators={ref.source_locators} /></div>{ref.field_path && <p className="review-evidence-field-path">场景字段：{ref.field_path}</p>}<p className="review-evidence-excerpt">{ref.excerpt ? `摘录：${ref.excerpt}` : ref.field_path ? '未记录摘录文本' : '无摘录文本'}</p>{(ref.authorization_note || ref.usage_note) && <div className="source-declaration-line">{ref.authorization_note ? `授权说明：${ref.authorization_note}` : ''}{ref.authorization_note && ref.usage_note ? ' · ' : ''}{ref.usage_note ? `用途说明：${ref.usage_note}` : ''}</div>}</article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
-            <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
-            {selectedSample.metadata?.preference_reason && <div className="detail-block preference-summary">
-              <h3>偏好选择理由</h3>
-              <p>{selectedSample.metadata.preference_reason}</p>
-              <div className="provenance-line">chosen {selectedSample.metadata.chosen_completion_id || '未记录'} · rejected {selectedSample.metadata.rejected_completion_id || '未记录'}{selectedSample.metadata.preference_reviewer ? ` · 选择人 ${selectedSample.metadata.preference_reviewer}` : ''}</div>
-            </div>}
-          </div>
-          <div className="review-actions">
-            {!capabilities.teacherScoring && !capabilities.sampleReview && <Callout variant="info" title="只读模式" description="当前账号可查看样本与证据，不能评分或审核。" />}
-            {capabilities.teacherScoring && <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>至少提交两个候选答案，评分结果记录模型版本。</p></div></div>
-              <form className="form-grid" key={selectedSample.sample_id} onSubmit={scoreSelectedSample}>
-                <Field label="评分标准版本"><Input name="rubric_version" defaultValue={selectedSample.rubric?.version ?? 'rubric.v1'} required maxLength={100} /></Field>
-                <details className="advanced-fields"><summary>高级评分标准</summary><div className="form-grid">
-                  <Field label="维度名称与说明 JSON"><TextArea name="dimensions" rows={4} defaultValue={JSON.stringify(selectedSample.rubric?.dimensions ?? { evidence: '是否准确使用给定图谱证据', format: '是否符合指定表达格式', scope: '是否遵守场景和证据范围' }, null, 2)} required /></Field>
-                  <Field label="维度权重 JSON，可留空使用等权"><TextArea name="weights" rows={3} defaultValue={JSON.stringify(selectedSample.rubric?.weights ?? {}, null, 2)} /></Field>
-                </div></details>
-                <Field label="最低通过分，可选（0–1）"><Input name="minimum_score" type="number" min="0" max="1" step="0.01" defaultValue={selectedSample.rubric?.minimum_score ?? ''} /></Field>
-                {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={50000} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={50000} /></Field></div>)}
-                <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: nextCandidateCompletionId(current), answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
-                {scoreError && <Callout variant="danger" title="评分失败" description={scoreError} />}
-                <Button variant="primary" type="submit" disabled={scoreSaving || ['approved', 'rejected'].includes(selectedSample.status)}>{scoreSaving ? '正在评分…' : '确认发送至教师模型评分'}</Button>
-              </form>
-              {scoreList}
-            </section>}
-            {!capabilities.teacherScoring && <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>当前账号仅可查看评分结果。</p></div></div>{scoreList || <p className="muted-copy">尚无教师评分。</p>}</section>}
-            {capabilities.sampleReview ? <section className="review-subpanel"><div className="panel-heading"><div><h3>人工审核</h3><p>只允许人工明确更新样本状态。</p></div></div>
-              {candidateOptions.length >= 2 ? <div className="form-two-col"><DropdownField label="DPO chosen 候选" value={preferenceSelection.chosen || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, chosen: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /><DropdownField label="DPO rejected 候选" value={preferenceSelection.rejected || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, rejected: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /></div> : <p className="secondary-text">至少需要两个已评分候选才能设置 DPO 偏好对。</p>}
-              <Field label="审核原因（拒绝或设置 DPO 偏好对时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="拒绝或设置 DPO 偏好对时保存；普通批准不记录原因" /></Field>
-              {preferenceProblem && <p className="error-note">{preferenceProblem}</p>}
-              {selectedSample.review_reason && <div className="secondary-text">{selectedSample.status === 'rejected' ? '拒绝原因' : '上次拒绝原因'}：{selectedSample.review_reason}</div>}
-              {reviewError && <Callout variant="danger" title="审核状态未更新" description={reviewError} />}
-              <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved' || Boolean(preferenceProblem)} onClick={() => submitSampleReview('approved')} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected' || !reviewReason.trim()} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
-            </section> : capabilities.teacherScoring && <p className="secondary-text">当前账号仅可进行教师评分，不能审核样本。</p>}
-          </div>
-        </div>}
-      </section>}
-      </div>
-    </>
-  }
-
-  function renderExports() {
-    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
-    const canExport = capabilities.exportPreview
-    const canDownloadExports = capabilities.exportDownload
-    const canRevokeExports = capabilities.exportRevoke
-    const request = currentDatasetExportRequest()
-    const filterOptions = deriveExportFilterOptions(samples, documents, identity?.graph_scopes)
-    const approvedSamples = filterApprovedExportSamples(samples, request, documents)
-    const approvedCount = approvedSamples.length
-    const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
-    const currentMatchingCount = Number.isInteger(currentExportPreview?.matching_approved_sample_count)
-      ? currentExportPreview.matching_approved_sample_count
-      : null
-    const displayedMatchingCount = currentMatchingCount ?? approvedCount
-    const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
-    const exportPreviewWarnings = formatExportPreviewWarnings(
-      currentExportPreview?.warnings,
-      currentExportPreview?.warning_codes ?? currentExportPreview?.warning_reason_codes,
-    )
-    const previewSampleIssues = currentExportPreview?.sample_issues
-    const exportPreviewSampleIssues = Array.isArray(previewSampleIssues)
-      ? previewSampleIssues.map(formatExportSampleIssue)
-      : []
-    return <>
-      <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
-      <section className="panel">
-        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div>{!currentExportPreview && <Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准（估算）`} />}</div>
-        {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
-        {documentState.error && <Callout variant="danger" title="语料或图谱选项读取失败" description={documentState.error} />}
-        {!canExport && <Callout variant="info" title="只读导出历史" description="当前账号仅可查看导出记录，不能运行预检或下载数据集。" />}
-        {canExport && <form className="form-grid" onSubmit={exportDataset}>
-          <div className="form-two-col">
-            <DropdownField label="数据格式" value={exportFormat} onValueChange={(value) => changeExportFilter(setExportFormat, value)} options={[{ value: 'alpaca', label: 'Alpaca SFT（JSONL）' }, { value: 'sharegpt', label: 'ShareGPT SFT（JSONL）' }, { value: 'grpo', label: 'GRPO（Parquet）' }, { value: 'dpo', label: 'DPO（JSONL）' }, { value: 'llamafactory_sft', label: 'LLaMA-Factory SFT（ZIP）' }, { value: 'llamafactory_dpo', label: 'LLaMA-Factory DPO（ZIP）' }]} />
-            <DropdownField label="任务范围" value={exportTaskId || '__all__'} onValueChange={(value) => changeExportFilter(setExportTaskId, value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部任务' }, ...filterOptions.tasks.map((taskId) => ({ value: taskId, label: taskId }))]} />
-          </div>
-          <div className="form-two-col">
-            <DropdownField label="场景 / 快照版本" value={exportScenarioSnapshotKey || '__all__'} onValueChange={(value) => changeExportFilter(setExportScenarioSnapshotKey, value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部场景快照' }, ...filterOptions.scenarioSnapshots]} />
-            <MultiSelectField label="覆盖单元" values={exportCoverageUnits} onValuesChange={(values) => changeExportFilter(setExportCoverageUnits, values)} options={filterOptions.coverageUnits} />
-          </div>
-          <div className="form-two-col">
-            <MultiSelectField label="样本 ID（可选定范围）" values={exportSampleIds} onValuesChange={(values) => changeExportFilter(setExportSampleIds, values)} options={filterOptions.sampleIds} />
-            <MultiSelectField label="语料库" values={exportCorpusIds} onValuesChange={(values) => changeExportFilter(setExportCorpusIds, values)} options={filterOptions.corpusIds} />
-          </div>
-          <div className="form-two-col">
-            <MultiSelectField label="图谱范围" values={exportGraphScopes} onValuesChange={(values) => changeExportFilter(setExportGraphScopes, values)} options={filterOptions.graphScopes ?? []} />
-            <div className="checkbox-field">
-              <span className="field-label">think 导出策略</span>
-              <label className="checkbox-row"><input type="checkbox" checked={includeThink} onChange={(event) => changeExportFilter(setIncludeThink, event.target.checked)} />{includeThink ? '在支持的格式中包含 think 字段（取消勾选将跳过 think 步骤）' : '跳过 think 步骤：不导出 think 字段（仅影响支持的格式）'}</label>
-            </div>
-          </div>
-          {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
-          {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
-          {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
-          <div className="export-summary"><strong>{displayedMatchingCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（估算；图谱范围按样本元数据，语料按样本证据与修订依赖文档匹配）。运行预检后显示服务端结果。'}</span></div>
-          {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
-          {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
-          {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
-          {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
-          {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
-          {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
-          {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
-          <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
-        </form>}
-      </section>
-      <section className="panel page-panel">
-        <div className="panel-heading"><div><h2>导出历史</h2><p>已保存的清单及可用下载</p></div><Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={() => reloadExportHistory()} disabled={exportHistoryState.loading}>刷新</Button></div>
-        {exportHistoryState.error && <Callout variant="danger" title="导出记录操作失败" description={exportHistoryState.error} />}
-        {exportHistoryState.refreshError && <Callout variant="danger" title="导出历史刷新失败" description={exportHistoryState.refreshError} />}
-        <DataTable headers={['导出 ID', '格式 / Schema', '样本', '创建时间', '有效期', '文件 SHA-256', '操作']}>
-          {exportHistoryState.loading && exportHistory.length === 0 && <EmptyRow colSpan={7}>正在读取导出清单…</EmptyRow>}
-          {!exportHistoryState.loading && !exportHistoryState.error && !exportHistoryState.refreshError && exportHistory.length === 0 && <EmptyRow colSpan={7}>当前授权范围内没有导出记录。</EmptyRow>}
-          {exportHistory.map((manifest) => {
-            const expired = new Date(manifest.expires_at).getTime() <= Date.now()
-            const revoked = Boolean(manifest.revoked_at)
-            const available = !expired && !revoked
-            const busy = exportHistoryState.actionId === manifest.export_id
-            return <TableRow key={manifest.export_id}>
-              <TableCell><strong>{manifest.export_id}</strong><div className="secondary-text">{manifest.actor}</div></TableCell>
-              <TableCell>{manifest.format}<div className="secondary-text">{manifest.schema_version}</div></TableCell>
-              <TableCell>{manifest.sample_count}</TableCell>
-              <TableCell>{formatDisplayDateTime(manifest.created_at)}</TableCell>
-              <TableCell><Tag size="sm" variant={available ? 'success' : 'neutral'} text={revoked ? '已撤销' : expired ? '已过期' : formatDisplayDateTime(manifest.expires_at)} /></TableCell>
-              <TableCell><span className="export-file-hash">{manifest.file_sha256}</span></TableCell>
-              <TableCell><div className="export-history-actions">
-                <IconButton icon={<FileText size={14} />} aria-label="查看导出清单" title="查看导出清单" variant="tertiary" onClick={() => setSelectedExportManifest(manifest)} />
-                {canDownloadExports && <IconButton icon={<Download size={14} />} aria-label="下载此导出" title={available ? '下载此导出' : '此导出已过期或撤销'} variant="tertiary" disabled={!available || busy} onClick={() => downloadExportRecord(manifest)} />}
-                {canRevokeExports && available && <IconButton icon={<Ban size={14} />} aria-label="撤销此导出" title="撤销此导出" variant="tertiary" disabled={busy} onClick={() => openExportRevoke(manifest)} />}
-              </div></TableCell>
-            </TableRow>
-          })}
-        </DataTable>
-        <div className="table-footer">
-          <span>{pageRangeLabel({ offset: exportHistoryPage.offset, itemCount: exportHistory.length })}{exportHistoryPage.hasMore ? ' · 还有更早的导出记录' : ''}</span>
-          <div className="page-navigation">
-            <Button variant="secondary" size="small" disabled={exportHistoryPage.offset === 0 || exportHistoryState.loading} onClick={() => reloadExportHistory({ offset: previousPageOffset({ offset: exportHistoryPage.offset, pageSize: EXPORT_HISTORY_PAGE_SIZE }) })}>上一页</Button>
-            <Button variant="secondary" size="small" disabled={!exportHistoryPage.hasMore || exportHistoryState.loading} onClick={() => reloadExportHistory({ offset: exportHistoryPage.offset + EXPORT_HISTORY_PAGE_SIZE })}>下一页</Button>
-          </div>
-          <span>范围按当前身份权限过滤</span>
-        </div>
-      </section>
-      {selectedExportManifest && <Modal title="导出清单" description={`${selectedExportManifest.format} · ${selectedExportManifest.sample_count} 条样本`} onClose={() => setSelectedExportManifest(null)} className="export-manifest-modal">
-        <pre className="export-manifest-json">{JSON.stringify(selectedExportManifest, null, 2)}</pre>
-      </Modal>}
-      {exportRevokeTarget && <Modal title="撤销导出下载" description="撤销后后续下载会被拒绝，原始清单仍保留在审计记录中。" onClose={() => setExportRevokeTarget(null)} closeDisabled={exportRevokeSaving}>
-        <form className="form-grid" onSubmit={revokeExportRecord}>
-          <Field label="撤销原因"><TextArea value={exportRevokeReason} onChange={(event) => setExportRevokeReason(event.target.value)} rows={3} minLength={1} maxLength={500} required /></Field>
-          {exportRevokeError && <Callout variant="danger" title="撤销失败" description={exportRevokeError} />}
-          <div className="modal-actions"><Button variant="secondary" type="button" onClick={() => setExportRevokeTarget(null)} disabled={exportRevokeSaving}>取消</Button><Button variant="secondary" type="submit" iconLeft={<Ban size={14} />} disabled={!exportRevokeReason.trim() || exportRevokeSaving}>{exportRevokeSaving ? '正在撤销…' : '确认撤销'}</Button></div>
-        </form>
-      </Modal>}
-    </>
-  }
-
   function renderAccount() {
     const roleLabels = normalizeRoleList(identity?.roles)
       .map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role)
@@ -5849,18 +4677,414 @@ export function AppContent({ sessionEpoch }) {
     </>
   }
 
+  const documentsPageApi = {
+    DataTable,
+    DocumentDetailView,
+    DocumentListRow,
+    DocumentRegistrationScopeFields,
+    DropdownField,
+    EmptyRow,
+    ExtractionProfilePanel,
+    Field,
+    GRAPH_ENTITY_FILTER_OPTIONS_ID,
+    GRAPH_FILTER_MAX_LENGTH,
+    GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID,
+    GRAPH_SCOPE_OPTIONS_ID,
+    GraphReviewSourcePreview,
+    Modal,
+    PAGE_ENRICHMENT_JOB_TYPE,
+    PageHeader,
+    StatusTag,
+    canSubmitGraphReview,
+    cancelDocumentUpload,
+    cancelJob,
+    changeGraphScope,
+    closeDocumentDetails,
+    closeGraphReview,
+    createExtractionProfile,
+    detailPageOffset,
+    documentChunkStrategy,
+    documentCorpusIdError,
+    documentCorpusIdInput,
+    documentCorpusInput,
+    documentDetail,
+    documentDetailOpen,
+    documentDetailState,
+    documentDialogOpen,
+    documentError,
+    documentFormats,
+    documentFormatsError,
+    documentFormatsLoading,
+    documentGraphScopeIdError,
+    documentGraphScopeIdInput,
+    documentMaxBytes,
+    documentPage,
+    documentPageItems,
+    documentSaving,
+    documentSearch,
+    documentState,
+    documentTab,
+    documentUploadButtonLabel,
+    documentUploadProgress,
+    documentUploadProgressLabel,
+    documents,
+    enrichPages,
+    exportPreviewRequest,
+    extractionProfileDraft,
+    extractionProfileErrors,
+    extractionProfileMeta,
+    extractionProfileSavingScopes,
+    extractionProfileState,
+    getWorkspaceCapabilities,
+    graphEntityFilter,
+    graphFilterCatalog,
+    graphQuery,
+    graphRelationTypeFilter,
+    graphResults,
+    graphReviewDialog,
+    graphReviewError,
+    graphReviewEvidenceState,
+    graphReviewNote,
+    graphReviewSaving,
+    graphReviewSourceStates,
+    graphReviewStatus,
+    graphScope,
+    graphScopeOptions,
+    graphSearchEpoch,
+    graphState,
+    handleDocumentCorpusIdChange,
+    handleDocumentFileChange,
+    handleDocumentGraphScopeIdChange,
+    handleDocumentScopeInvalid,
+    handleEndpointCorrectionSaved,
+    identity,
+    identityKey,
+    ingestDocument,
+    ingestSubmittingIds,
+    jobs,
+    navigation,
+    openDocumentDetails,
+    openDocumentDialog,
+    openGraphReview,
+    page,
+    refreshDocumentDetails,
+    reloadDocuments,
+    reloadExtractionProfile,
+    rerunGraphSearch,
+    searchGraph,
+    selectedDetailPageNumber,
+    selectedGraphRelation,
+    selectedGraphRelationId,
+    setDetailPageOffset,
+    setDocumentChunkStrategy,
+    setDocumentCorpus,
+    setDocumentCorpusInput,
+    setDocumentDialogOpen,
+    setDocumentSearch,
+    setDocumentTab,
+    setExportPreview,
+    setExportPreviewState,
+    setExtractionProfileDraft,
+    setGraphEntityFilter,
+    setGraphQuery,
+    setGraphRelationTypeFilter,
+    setGraphReviewNote,
+    setGraphReviewSourceStates,
+    setGraphReviewStatus,
+    setSelectedDetailPageNumber,
+    setSelectedGraphRelationId,
+    shouldRenderGraphReviewDialog,
+    submitGraphReview,
+    updateGraphScope,
+    uploadDocument,
+    visibleDocuments,
+  }
+
+  const generationPageApi = {
+    DataTable,
+    DropdownField,
+    EmptyRow,
+    Field,
+    GenerationCoverageInventories,
+    GenerationUncoveredUnits,
+    JobProgress,
+    Modal,
+    PageHeader,
+    StatusTag,
+    cancelJob,
+    closeGenerationTaskDetails,
+    createGenerationTask,
+    generationCoverageIteration,
+    generationError,
+    generationFailure,
+    generationIncludeThink,
+    generationInstantiationState,
+    generationResult,
+    generationSaving,
+    generationSnapshotPanelState,
+    generationSnapshotState,
+    generationTab,
+    generationTaskDetail,
+    generationTaskState,
+    generationTasks,
+    generationTemplateKey,
+    generationTemplatePanelState,
+    getWorkspaceCapabilities,
+    graphScope,
+    identity,
+    jobs,
+    loadGenerationSnapshot,
+    loadMoreGenerationTaskSamples,
+    navigate,
+    openGenerationTaskDetails,
+    page,
+    publishedTemplates,
+    refreshGenerationTasks,
+    reloadGenerationTemplates,
+    samples,
+    scenarioInstanceFormState,
+    selectedGenerationTemplate,
+    selectedGenerationTemplateKey,
+    setGenerationCoverageIteration,
+    setGenerationIncludeThink,
+    setGenerationTab,
+    setGenerationTemplateKey,
+    setScenarioInstanceFormState,
+    templateState,
+  }
+
+  const exportsPageApi = {
+    DataTable,
+    DropdownField,
+    EmptyRow,
+    Field,
+    Modal,
+    MultiSelectField,
+    PageHeader,
+    changeExportFilter,
+    currentDatasetExportRequest,
+    deriveExportFilterOptions,
+    documentState,
+    documents,
+    downloadExportRecord,
+    exportCorpusIds,
+    exportCoverageUnits,
+    exportDataset,
+    exportFormat,
+    exportGraphScopes,
+    exportHistory,
+    exportHistoryPage,
+    exportHistoryState,
+    exportPreview,
+    exportPreviewState,
+    exportRevokeError,
+    exportRevokeReason,
+    exportRevokeSaving,
+    exportRevokeTarget,
+    exportSampleIds,
+    exportScenarioSnapshotKey,
+    exportState,
+    exportTaskId,
+    filterApprovedExportSamples,
+    getWorkspaceCapabilities,
+    identity,
+    includeThink,
+    navigate,
+    navigation,
+    openExportRevoke,
+    page,
+    previewDatasetExport,
+    reloadExportHistory,
+    reloadSamples,
+    resolveDatasetExportAvailability,
+    revokeExportRecord,
+    sampleState,
+    samples,
+    selectCurrentExportPreview,
+    selectedExportManifest,
+    setExportCorpusIds,
+    setExportCoverageUnits,
+    setExportFormat,
+    setExportGraphScopes,
+    setExportRevokeReason,
+    setExportRevokeTarget,
+    setExportSampleIds,
+    setExportScenarioSnapshotKey,
+    setExportTaskId,
+    setIncludeThink,
+    setSelectedExportManifest,
+  }
+
+  const scenariosPageApi = {
+    DataTable,
+    DropdownField,
+    EmptyRow,
+    Field,
+    Modal,
+    PageHeader,
+    ScenarioDraftForm,
+    StatusTag,
+    closeScenarioInstantiation,
+    confirmDeactivateScenario,
+    decideScenarioReview,
+    graphScope,
+    handleScenarioNameChange,
+    handleScenarioNameInvalid,
+    identity,
+    loadScenarioDiff,
+    loadScenarios,
+    navigation,
+    openScenarioForm,
+    openScenarioReview,
+    page,
+    publishScenario,
+    reloadScenarios,
+    requestDeactivateScenario,
+    requestInstantiateScenario,
+    saveScenario,
+    scenarioAction,
+    scenarioDeactivateReturnFocus,
+    scenarioDeactivateTarget,
+    scenarioDialog,
+    scenarioDiff,
+    scenarioError,
+    scenarioInstantiateTarget,
+    scenarioInstantiationScopes,
+    scenarioNameError,
+    scenarioNameInput,
+    scenarioPage,
+    scenarioReviewDialog,
+    scenarioReviewError,
+    scenarioReviewNote,
+    scenarioReviewSaving,
+    scenarioSaving,
+    scenarioSearch,
+    scenarioState,
+    scenarios,
+    setScenarioDeactivateTarget,
+    setScenarioDialog,
+    setScenarioDiff,
+    setScenarioReviewDialog,
+    setScenarioReviewNote,
+    submitScenarioForReview,
+    submitScenarioInstantiation,
+    updateScenarioInstantiationField,
+    updateScenarioSearch,
+  }
+
+  const reviewPageApi = {
+    DropdownField,
+    Field,
+    PageHeader,
+    StatusTag,
+    batchReviewReason,
+    batchReviewRun,
+    batchReviewSelection,
+    batchReviewState,
+    batchReviewWindowAcceptsInput,
+    batchReviewWindowReady,
+    candidateInputs,
+    getWorkspaceCapabilities,
+    identity,
+    invalidateReviewWindow,
+    isSelectedSampleDetailReady,
+    loadSamplePage,
+    page,
+    preferenceSelection,
+    reloadSamples,
+    resetBatchReviewSelection,
+    reviewError,
+    reviewReason,
+    reviewSamples,
+    reviewSaving,
+    reviewTokens,
+    sampleDetailState,
+    sampleFilter,
+    samplePage,
+    sampleSearch,
+    sampleState,
+    scoreError,
+    scoreSaving,
+    scoreSelectedSample,
+    selectedSample,
+    selectedSampleId,
+    setBatchReviewReason,
+    setBatchReviewSelection,
+    setCandidateInputs,
+    setPreferenceSelection,
+    setReviewError,
+    setReviewReason,
+    setSampleDetailReload,
+    setSampleFilter,
+    setSampleSearch,
+    setScoreError,
+    setSelectedSampleId,
+    submitBatchReview,
+    submitSampleReview,
+    updateCandidate,
+    visibleReviewSamples,
+  }
+
+  const lazyPageApis = {
+    documents: documentsPageApi,
+    generation: generationPageApi,
+    exports: exportsPageApi,
+    scenarios: scenariosPageApi,
+    review: reviewPageApi,
+  }
+
+  const [lazyPageState, setLazyPageState] = useState({ route: '', Component: null, error: '', attempt: 0 })
+  const lazyPageRequested = lazyPageLoader.has(page)
+  const cachedLazyPage = lazyPageRequested ? lazyPageLoader.peek(page) : null
+  const lazyPageView = resolveLazyPageView({
+    page,
+    hasRoute: lazyPageRequested,
+    cachedComponent: cachedLazyPage,
+    state: lazyPageState,
+  })
+
+  useEffect(() => {
+    if (!lazyPageRequested || cachedLazyPage) return undefined
+    let cancelled = false
+    lazyPageLoader.load(page)
+      .then((Component) => {
+        if (!cancelled) setLazyPageState({ route: page, Component, error: '', attempt: 0 })
+      })
+      .catch(() => {
+        if (!cancelled) setLazyPageState((current) => ({
+          route: page,
+          Component: null,
+          error: '页面资源加载失败，请检查网络连接后重试。',
+          attempt: current.attempt,
+        }))
+      })
+    return () => { cancelled = true }
+  }, [page, lazyPageState.attempt])
+
   const pageBody = {
     overview: renderOverview,
-    scenarios: renderScenarios,
-    documents: renderDocuments,
-    generation: renderGeneration,
-    review: renderReview,
-    exports: renderExports,
     account: renderAccount,
     help: renderHelp,
     settings: renderSettings,
   }
-  const renderCurrentPage = () => (pageBody[page] ?? renderOverview)()
+  const renderCurrentPage = () => {
+    if (!lazyPageRequested) return (pageBody[page] ?? renderOverview)()
+    if (lazyPageView.kind === 'ready') return lazyPageView.Component(lazyPageApis[page])
+    if (lazyPageView.kind === 'error') {
+      return <section className="panel workspace-error-panel" role="alert">
+        <div className="panel-heading">
+          <div>
+            <h2>{currentNav?.label ?? '页面'}加载失败</h2>
+            <p>{lazyPageView.error}</p>
+          </div>
+        </div>
+        <div className="workspace-error-actions">
+          <Button type="button" variant="primary" size="small" onClick={() => setLazyPageState((current) => ({ ...current, error: '', attempt: current.attempt + 1 }))}>重试加载</Button>
+        </div>
+      </section>
+    }
+    return <div className="loading-state" role="status" aria-live="polite">正在加载{currentNav?.label ?? '页面'}…</div>
+  }
 
   if (authView !== 'workspace') {
     return (
