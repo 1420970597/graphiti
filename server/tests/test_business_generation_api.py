@@ -5329,6 +5329,40 @@ async def test_export_preview_reports_format_failures_for_visible_samples(client
 
 
 @pytest.mark.asyncio
+async def test_export_surfaces_isolated_surrogate_as_validation_error(
+    client, app_state, monkeypatch
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    stored = samples.get(sample.sample_id)
+    assert stored is not None
+    tampered = stored.model_copy(update={'answer': 'answer with lone surrogate \ud800'})
+
+    async def matching_samples(*_args, **_kwargs):
+        return [tampered], False
+
+    monkeypatch.setattr(generation_router, '_matching_export_samples', matching_samples)
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    exported = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+
+    assert preview.status_code == 200, preview.text
+    preview_payload = preview.json()
+    assert preview_payload['invalid_sample_count'] == 1
+    assert 'not valid UTF-8' in preview_payload['sample_issues'][0]['errors'][0]
+    assert exported.status_code == 422, exported.text
+    assert 'not valid UTF-8' in exported.json()['detail']
+
+
+@pytest.mark.asyncio
 async def test_export_preview_reports_missing_parquet_dependency_as_service_unavailable(
     client, app_state, monkeypatch
 ):
