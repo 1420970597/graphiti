@@ -28,9 +28,9 @@
 
 ### 2.2 当前例外与非隔离事实
 
-1. **worker 的直接 HTTP 例外依赖**：`worker.py` 已从 `page_enrichment_work.py` 和 `ingestion_work.py` 导入 work 函数，并从 `storage.py` 导入 `get_document_store`，不再导入 `documents_router.py`；但它仍直接 `from fastapi import HTTPException` 用于通用供应商错误的重试分类。该兼容边缘保留，因为移除它会改动其他任务类型的既有重试/`Retry-After` 契约。`documents_router.py` 不在纯模块扫描范围内，并继续作为 HTTP 适配层把 `IngestionWorkError` 的固定诊断映射为公开 HTTP 错误。
+1. **worker 的直接 HTTP 例外依赖**：`worker.py` 已从 `page_enrichment_work.py` 和 `ingestion_work.py` 导入 work 函数，并从 `storage.py` 导入 `get_document_store`，不再导入 `documents_router.py`；但它仍直接 `from fastapi import HTTPException` 用于通用供应商错误的重试分类。该兼容边缘保留，因为移除它会改动其他任务类型的既有重试/`Retry-After` 契约。`documents_router.py` 不在纯模块扫描范围内。入图路由负责入队，执行诊断由 worker 写入作业记录。
 2. **router 耦合与延迟导入**：`documents_router.py` 导入 `jobs_router` 的 `JobQueueDep`/`JobResponse`，`jobs_router.py` 在 `_get_document_store` 内延迟导入 `storage.get_document_store`。`generation_router.py`、`graph_router.py`、`source_policy.py` 导入 `documents_router.DocumentStoreDep`，`generation_router.py` 还导入 `documents_router.ModelCallAdmissionDep` 并从 `source_policy.py` 导入 `disabled_export_sources`。
-3. **混合模块**：`documents_router.py` 仍是文档 HTTP 路由与入图诊断 HTTP 映射的适配层（入图 work 已移出），`source_policy.py` 同含 HTTP 路由与来源策略/导出撤销逻辑。`auth.py` 是 FastAPI 依赖适配层，`worker.py` 是队列编排与适配层。
+3. **混合模块**：`documents_router.py` 同含文档 HTTP 路由、入图准入与单页增强编排，`source_policy.py` 同含 HTTP 路由与来源策略/导出撤销逻辑。`auth.py` 是 FastAPI 依赖适配层，`worker.py` 是队列编排与适配层。
 4. **私有连接、锁和跨表 SQL**：`DatasetSampleRepository`、`DatasetExportRepository`、`BusinessRetention`、`source_policy`、`graph_corrections` 直接访问 `BusinessRepository._connection`/`_lock`；`BusinessUserStore` 在传入 `audit_repository` 时复用其连接与锁。`DatasetSampleRepository` 在同一个仓储事务内写 `dataset_samples` 并更新 `business_jobs.result`（同时读取 job 的 `status`/lease/`cancellation_requested` 与 payload 校验任务和样本一致性）；`document_store.py` 在 `claim_ingestion`、带 `expected_job_id`/`expected_lease_token` 的 `set_ingest_status`、页面增强写入租约校验以及终态取消/失败对账中读取 `business_jobs`；`jobs.py` 在生成终态校验读取 `dataset_samples`。`set_ingest_status` 仍用于 `ingest_document_work` 的 job/lease 围栏状态更新（完成、失败及 `allow_cancelled_lease` 取消），保留 `only_if_unclaimed` 参数但不被取消路由使用；取消路由改用 `DocumentStore.reconcile_cancelled_ingestion`。
 5. **跨模块状态更新不是统一事务**：文档、队列与仓储各自持有 SQLite 连接/锁，模块间没有全局事务协调器、外键约束或 outbox。队列先在自己的事务中将取消/失败写入 `business_jobs` 终态并置 `domain_reconciled=0`；当队列返回 `cancelled` 时，HTTP 取消路由随后在独立事务同步领域状态：取消前 job 非终态时任务经 `BusinessRepository.update_task` 转为 `CANCELLED`（保留进度、错误 `Cancelled by user`，不改已 `CANCELLED`/`FAILED` 任务），`document_ingest` 调 `DocumentStore.reconcile_cancelled_ingestion`，未对账时再调 `mark_domain_reconciled`。任一步失败（如路由内领域同步抛错）都留下 `domain_reconciled=0`，由 worker 启动/轮询时的 `_reconcile_terminal_jobs` 用持久 job 类型/状态/作用域/来源快照与所有权复核后重试；取消/失败对账细节见 4.3。生成样本与任务/作业结果、来源策略与导出撤销/审计、图谱修订与旧复核清除/审计各自同事务，但模块间无全局事务。
 6. **模块内局部迁移**：各模块在各自 SQLite 连接上初始化或迁移表，`source_export_policies` 由 `source_policy` 经仓储连接懒创建。没有统一迁移锁或版本编排，边界见决策记录 0.3/0.11。
@@ -137,7 +137,7 @@
 
 ### 4.5 文档入图失败诊断与重试分类
 
-入图异常在来源处分类并携带 `IngestionDiagnostic`，worker 仅对该显式诊断使用来源给出的是否可重试结论，不改变其他任务类型的通用重试规则。HTTP-free `ingestion_work.py` 中的预检失败（文档缺失/范围不匹配、来源或快照完整性、嵌入/抽取配置、前置条件）与分块处理失败均转成固定错误码、阶段、可空文档/分块定位、摘要和修复建议；`IngestionWorkError` 只携带该诊断与有界 `Retry-After` 提示，`documents_router.py` 作为 HTTP 适配层再映射为同一组固定公开 HTTP 错误。仅稳定标识（受限字符集）与页码进入诊断，不包含原始供应商响应、文档正文、章节标题、URL 或凭据。`graph_ingestion.py` 标记图谱查询/写入/校验阶段，并把已有事实内容、来源或范围冲突定义为确定性冲突错误。
+入图异常在来源处分类并携带 `IngestionDiagnostic`，worker 仅对该显式诊断使用来源给出的是否可重试结论，不改变其他任务类型的通用重试规则。HTTP-free `ingestion_work.py` 中的预检失败（文档缺失/范围不匹配、来源或快照完整性、嵌入/抽取配置、前置条件）与分块处理失败均转成固定错误码、阶段、可空文档/分块定位、摘要和修复建议；`IngestionWorkError` 只携带该诊断与有界 `Retry-After` 提示，worker 将固定诊断写入作业记录，作业 API 展示脱敏后的诊断。仅稳定标识（受限字符集）与页码进入诊断，不包含原始供应商响应、文档正文、章节标题、URL 或凭据。`graph_ingestion.py` 标记图谱查询/写入/校验阶段，并把已有事实内容、来源或范围冲突定义为确定性冲突错误。
 
 - **确定性失败（不自动重试）**：模型拒绝、模型输出 JSON 结构/内容校验失败（含无效 JSON 或结构异常）、模型 4xx 认证/请求拒绝、来源快照/完整性校验失败、嵌入/抽取配置漂移、向量维度冲突、入图前置条件失败、模式范围冲突、图谱状态歧义（不重复抽取）等。
 - **临时失败（保留有界重试）**：429、5xx、连接/超时、空响应、以及通用图谱读写暂时失败，仍按队列 `max_attempts` 与退避/`Retry-After` 重试；取消、租约围栏与现有范围/来源检查不改变。

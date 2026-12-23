@@ -3352,7 +3352,6 @@ async def test_document_ingest_failure_progress_identifies_source_pages(
     diagnostic = error.value.ingestion_diagnostic
     assert diagnostic.code == INGEST_CHUNK_FAILED
     assert diagnostic.retryable is True
-    assert documents_router_module.ingestion_http_exception(error.value).status_code == 502
     failed = progress_events[-1]
     assert failed[0] == 'ingestion_chunk_failed'
     assert failed[2]['chunk_status'] == 'failed'

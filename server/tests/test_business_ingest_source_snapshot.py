@@ -29,11 +29,11 @@ from graph_service.business.document_store import (
     DocumentStore,
     StoredDocument,
 )
-from graph_service.business.documents_router import (
-    get_document_store,
-    ingestion_http_exception,
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.ingestion_diagnostics import (
+    INGEST_DOCUMENT_NOT_READY,
+    INGEST_SOURCE_SNAPSHOT_MISMATCH,
 )
-from graph_service.business.ingestion_diagnostics import INGEST_SOURCE_SNAPSHOT_MISMATCH
 from graph_service.business.ingestion_work import (
     DocumentIngestionResult,
     IngestionWorkError,
@@ -278,7 +278,6 @@ async def test_queued_job_rejects_strategy_or_parameter_change_even_with_same_ch
             ingestion_lease_token=claimed.lease_token,
         )
     assert error.value.ingestion_diagnostic.code == INGEST_SOURCE_SNAPSHOT_MISMATCH
-    assert ingestion_http_exception(error.value).status_code == 409
     assert 'snapshot' in error.value.ingestion_diagnostic.public_message()
     assert calls == {'validate_dimension': 0, 'ingest_chunk': 0}
     stored = document_store.get(document_id)
@@ -488,7 +487,6 @@ async def test_preflight_race_between_read_and_claim_rejects_without_state_chang
             return stale
         return original_get(requested_id)
 
-    monkeypatch.setattr(document_store, 'get', return_stale_once)
     calls = await _patch_ingest_external_calls(monkeypatch)
     preview = await client.post(
         f'/api/v1/documents/{document_id}/chunk-preview',
@@ -511,6 +509,7 @@ async def test_preflight_race_between_read_and_claim_rejects_without_state_chang
     assert adopted.status_code == 200, adopted.text
     payload_before = _stored_payload(document_store, document_id)
 
+    monkeypatch.setattr(document_store, 'get', return_stale_once)
     with pytest.raises(IngestionWorkError) as error:
         await ingest_document_work(
             document_id,
@@ -522,9 +521,11 @@ async def test_preflight_race_between_read_and_claim_rejects_without_state_chang
             ingestion_lease_token=claimed.lease_token,
         )
 
-    assert error.value.ingestion_diagnostic.code == INGEST_SOURCE_SNAPSHOT_MISMATCH
-    assert ingestion_http_exception(error.value).status_code == 409
-    assert calls == {'validate_dimension': 0, 'ingest_chunk': 0}
+    assert error.value.ingestion_diagnostic.code == INGEST_DOCUMENT_NOT_READY
+    claim_error = error.value.__cause__
+    assert isinstance(claim_error, DocumentIngestionPreconditionError)
+    assert claim_error.status_code == 409
+    assert calls == {'validate_dimension': 1, 'ingest_chunk': 0}
     assert _stored_payload(document_store, document_id) == payload_before
     stored = document_store.get(document_id)
     assert stored is not None

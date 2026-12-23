@@ -92,8 +92,7 @@ from graph_service.business.document_store import (
     require_matching_document_identity,
     resolve_chunking_strategy_version,
 )
-from graph_service.business.ingestion_diagnostics import ingestion_http_status
-from graph_service.business.ingestion_work import DocumentSummary, IngestionWorkError, _summary
+from graph_service.business.ingestion_work import DocumentSummary, _summary
 from graph_service.business.jobs import (
     ActiveResourceConflictError,
     ActiveResourceOverlapError,
@@ -619,21 +618,6 @@ def get_model_call_admission(
 
 
 ModelCallAdmissionDep = Annotated[ModelCallAdmission, Depends(get_model_call_admission)]
-
-
-def ingestion_http_exception(error: IngestionWorkError) -> HTTPException:
-    """Render a queued ingestion failure as the documents API's fixed HTTP error.
-
-    The worker-facing carrier is HTTP-free; status, public detail and the bounded
-    Retry-After hint are applied only here, in the HTTP adapter.
-    """
-
-    diagnostic = error.ingestion_diagnostic
-    return HTTPException(
-        status_code=ingestion_http_status(diagnostic),
-        detail=diagnostic.public_message(),
-        headers=error.retry_after_headers,
-    )
 
 
 def _require_matching_document_id(
