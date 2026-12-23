@@ -330,6 +330,13 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .generation-coverage-details > .provenance-line { margin-top: 0; }
 .generation-coverage-details .coverage-uncovered { margin-top: 0; }
 .generation-coverage-details .coverage-uncovered h3 { margin: 0; color: #526063; font-size: 11px; font-weight: 600; }
+.coverage-inventories { display: grid; gap: 10px; margin-top: 10px; }
+.coverage-inventory { color: #586669; font-size: 11px; }
+.coverage-inventory h3 { margin: 0; color: #526063; font-size: 11px; font-weight: 600; }
+.coverage-inventory p { margin: 4px 0 0; }
+.coverage-inventory ul { display: grid; gap: 6px; margin: 8px 0 0; padding-left: 18px; }
+.coverage-inventory li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.coverage-inventory code { color: #637173; overflow-wrap: anywhere; }
 .generation-task-modal { width: min(860px, calc(100vw - 28px)); }
 .generation-task-detail { display: grid; gap: 15px; min-width: 0; }
 .generation-task-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcfb; }

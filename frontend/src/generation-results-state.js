@@ -67,6 +67,43 @@ export function describeGenerationUncoveredCoverageUnits(result) {
   })
 }
 
+const GENERATION_COVERAGE_INVENTORY_FIELDS = {
+  relation: { listKey: 'relation_type_coverage', identityKey: 'relation_type' },
+  source: { listKey: 'source_coverage', identityKey: 'document_id' },
+}
+
+function describeGenerationCount(value) {
+  const count = parseGenerationCount(value)
+  return count === null ? GENERATION_UNAVAILABLE_TEXT : String(count)
+}
+
+export function describeGenerationCoverageInventory(result, kind) {
+  const config = Object.hasOwn(GENERATION_COVERAGE_INVENTORY_FIELDS, kind)
+    ? GENERATION_COVERAGE_INVENTORY_FIELDS[kind]
+    : null
+  if (!config || result == null || !Object.hasOwn(result, config.listKey)) {
+    return { status: 'missing', entries: [] }
+  }
+  const items = result[config.listKey]
+  if (!Array.isArray(items)) return { status: 'invalid', entries: [] }
+  const entries = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { status: 'invalid', entries: [] }
+    }
+    const rawIdentity = item[config.identityKey]
+    const identity = typeof rawIdentity === 'string' ? rawIdentity : ''
+    entries.push({
+      identity,
+      identityAvailable: identity.trim().length > 0,
+      candidateCount: describeGenerationCount(item.candidate_unit_count),
+      coveredCount: describeGenerationCount(item.covered_unit_count),
+      uncoveredCount: describeGenerationCount(item.uncovered_unit_count),
+    })
+  }
+  return { status: 'available', entries }
+}
+
 export function describeGenerationCoverageSummary(result) {
   const covered = result?.covered_coverage_unit_ids
   const candidates = result?.candidate_coverage_units

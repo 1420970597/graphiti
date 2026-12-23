@@ -32,14 +32,15 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 
 ## Agent Roles and Model Selection
 
-For active business development on this fork, use the provider, model, and reasoning options selected for the current session.
+Use Codex `gpt-6.2-sol` with `reasoningEffort=xhigh` for planning, requirements and TODO tracking, architecture, task instructions, code review, and adjudicating review findings. Use OpenCode Go SubQ Savant 1.4 Free (`opencode-go/subq-savant-1.4-free`) as the required default for implementation, container-based execution, and Git operations. Do not silently substitute either model. If the required model is unavailable, report the limitation before assigning or continuing implementation.
 
-- A planning and review agent handles planning, architecture, task instructions, review, and adjudication of review findings.
-- An implementation agent handles implementation, container-based execution, and Git operations.
-- The review agent reviews the implementation agent's changes and test evidence, then gives focused follow-up instructions when corrections are needed.
-- The implementation agent must follow the Git safeguards above, stage explicit paths, inspect the staged diff, and verify `origin` before every push. The review agent must review the resulting branch and commit before the work is reported complete.
+- Codex directs OpenCode to implement scoped work that follows the business requirements and TODO plan. Keep issue fixes and TODO progress moving in parallel when their dependencies and shared files allow it.
+- Keep OpenCode implementation, review follow-ups, and related delegation inside the current T3 conversation as context-retaining child agents/subagents. Do not create separate T3 conversations or standalone task threads.
+- OpenCode runs the applicable container checks, stages only task files, inspects the staged diff, verifies `origin` before every fetch or push, and pushes a task-scoped branch as a ready pull request.
+- Codex reviews the exact pushed head, implementation, tests, and requirement/TODO scope. Codex sends focused corrections to the same in-conversation OpenCode work when needed.
+- After Codex review finds no blockers and required checks pass, Codex automatically merges the PR at the reviewed head. If no checks are configured, Codex records that and merges only after the applicable container checks and review pass. Never merge a moved or unreviewed head.
 
-Confirm the selected provider, model, and reasoning option on delegated work. If a requested provider or model is unavailable, report that limitation and do not claim it was used.
+Confirm the selected provider and model on delegated work. If the required provider or model is unavailable, report that limitation and do not claim it was used.
 
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.
