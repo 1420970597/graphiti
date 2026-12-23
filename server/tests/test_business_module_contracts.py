@@ -51,6 +51,7 @@ PURE_BUSINESS_MODULES = (
     'provider_config',
     'model_admission',
     'retention',
+    'question_review',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',

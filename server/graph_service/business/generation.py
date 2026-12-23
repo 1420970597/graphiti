@@ -1008,6 +1008,57 @@ class DatasetSampleRepository:
         ).fetchall()
         return [row['sample_id'] for row in rows]
 
+    def list_question_candidate_records(
+        self,
+        *,
+        task_id: str,
+        sample_ids: list[str],
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+        require_authorized_corrections: bool = False,
+    ) -> list[tuple[str, str, str, int]]:
+        """Return bounded candidate row metadata without hydrating stored payloads.
+
+        The returned ``(sample_id, status, updated_at, payload_bytes)`` rows use
+        the same SQL authorization predicates as ``list`` and ``count`` so the
+        caller can bound and paginate before parsing any sample evidence.
+        """
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            sample_ids=sample_ids,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        rows = self.connection.execute(
+            'SELECT sample_id, status, updated_at, '
+            'LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+            f'FROM dataset_samples AS sample_record{where} '
+            'ORDER BY created_at, sample_id',
+            values,
+        ).fetchall()
+        return [
+            (
+                str(row['sample_id']),
+                str(row['status']),
+                str(row['updated_at']),
+                int(row['payload_bytes']),
+            )
+            for row in rows
+        ]
+
     def _filter_sql(
         self,
         *,

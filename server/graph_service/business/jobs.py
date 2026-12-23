@@ -162,6 +162,40 @@ def generation_task_id(job: Job) -> UUID | None:
         return None
 
 
+def job_visible_to_scopes(
+    job: Job,
+    *,
+    can_access_all_scopes: bool,
+    graph_scopes: set[str] | None,
+    corpus_ids: set[str] | None,
+) -> bool:
+    """Apply the public job visibility rules without constructing an HTTP error.
+
+    Missing or malformed scope values are hidden for every caller. Non-admin
+    callers must hold the job graph scope, cannot see all-scope jobs, and must
+    cover every queued corpus id; legacy single ``corpus_id`` payloads use the
+    same one-item rule.
+    """
+    graph_scope = job.payload.get('graph_scope')
+    if not isinstance(graph_scope, str):
+        return False
+    if can_access_all_scopes:
+        return True
+    if graph_scope not in (graph_scopes or set()):
+        return False
+    if job.payload.get('all_scopes') is True:
+        return False
+    queued_corpus_ids = job.payload.get('corpus_ids')
+    if queued_corpus_ids is None:
+        corpus_id = job.payload.get('corpus_id')
+        queued_corpus_ids = [corpus_id] if isinstance(corpus_id, str) else None
+    return (
+        isinstance(queued_corpus_ids, list)
+        and all(isinstance(item, str) for item in queued_corpus_ids)
+        and set(queued_corpus_ids).issubset(corpus_ids or set())
+    )
+
+
 class JobEvent(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 

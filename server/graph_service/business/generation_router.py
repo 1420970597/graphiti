@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
-from collections.abc import Mapping
 from contextlib import suppress
-from typing import Annotated, Any, Literal, TypeGuard
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from business_core.datasets import (
+    MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
@@ -58,12 +59,9 @@ from graph_service.business.exports import (
 )
 from graph_service.business.generation import (
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
-    QUESTION_PROMPT_VERSION,
-    QUESTION_REFILL_PROMPT_VERSION,
     SCENARIO_EVIDENCE_VERSION_V1,
     SCENARIO_EVIDENCE_VERSION_V2,
     SCENARIO_EVIDENCE_VERSIONS,
-    STAGE_SOURCES_VERSION,
     BoundedGenerationRequest,
     DatasetSampleConflictError,
     DatasetSamplePayloadTooLarge,
@@ -74,8 +72,6 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
-    _evidence_digest,
-    _source_key,
     document_sources_share_sqlite,
     generation_request_identity_payload,
     has_unverifiable_generation_stop_reason,
@@ -106,6 +102,7 @@ from graph_service.business.jobs import (
     ActorQuotaExceededError,
     IdempotencyConflictError,
     QueueCapacityExceededError,
+    job_visible_to_scopes,
 )
 from graph_service.business.jobs_router import (
     JobQueueDep,
@@ -130,6 +127,21 @@ from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
     bind_provider_config,
+)
+from graph_service.business.question_review import (
+    MAX_QUESTION_CANDIDATE_PAGE_SIZE,
+    MAX_QUESTION_CANDIDATE_WORKING_SET_BYTES,
+    QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+    QUESTION_CANDIDATE_VIEW_STALE_ERROR,
+    QuestionCandidate,
+    QuestionCandidatePage,
+    QuestionCandidateViewError,
+    _stage_source_validation_errors,
+    build_question_candidate,
+    question_candidate_page_slice,
+    question_candidate_revision,
+    select_question_candidate_job,
+    select_question_candidate_result,
 )
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import BusinessRepositoryDep
@@ -451,263 +463,6 @@ def _production_code_version() -> tuple[str | None, str | None]:
     if not version or version.casefold() == 'unknown':
         return None, 'production code version must be explicitly configured and cannot be unknown'
     return version, None
-
-
-GenerationStageName = Literal['question', 'think', 'answer']
-
-
-def _is_nonblank_text(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _is_generation_stage_name(value: object) -> TypeGuard[GenerationStageName]:
-    return value in ('question', 'think', 'answer')
-
-
-DEFAULT_COVERAGE_GOAL = 'scenario-relevant graph evidence'
-
-
-def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
-    metadata = sample.metadata
-    has_version = 'stage_sources_version' in metadata
-    has_sources = 'stage_sources' in metadata
-    if not has_version and not has_sources:
-        return []
-    if has_version != has_sources:
-        return ['stage source provenance marker is incomplete']
-    if metadata.get('stage_sources_version') != STAGE_SOURCES_VERSION:
-        return ['stage_sources_version is unknown or unsupported']
-    stage_sources_payload = metadata.get('stage_sources')
-    if not isinstance(stage_sources_payload, Mapping):
-        return ['stage_sources metadata must be an object']
-    stage_sources = dict(stage_sources_payload)
-
-    errors: list[str] = []
-    scenario_evidence_version = metadata.get('scenario_evidence_version')
-    if not isinstance(scenario_evidence_version, str) or (
-        scenario_evidence_version not in SCENARIO_EVIDENCE_VERSIONS
-    ):
-        errors.append('stage source sample must bind supported scenario evidence')
-    include_think = metadata.get('include_think')
-    include_think_valid = isinstance(include_think, bool)
-    if not include_think_valid:
-        errors.append('stage source metadata must declare a boolean include_think')
-
-    expected_stage_prompt_versions: dict[str, frozenset[str]] = {
-        'question': frozenset({QUESTION_PROMPT_VERSION, QUESTION_REFILL_PROMPT_VERSION}),
-    }
-    for stage, version_field, snapshot_field in (
-        ('think', 'think_template_version', 'think_template_snapshot'),
-        ('answer', 'answer_template_version', 'answer_template_snapshot'),
-    ):
-        version = metadata.get(version_field)
-        snapshot = metadata.get(snapshot_field)
-        if (
-            stage == 'think'
-            and include_think is False
-            and version_field not in metadata
-            and snapshot_field not in metadata
-        ):
-            continue
-        if version_field not in metadata or not _is_nonblank_text(version):
-            errors.append(f'stage source metadata {version_field} is missing or invalid')
-            continue
-        if snapshot_field not in metadata or not _is_nonblank_text(snapshot):
-            errors.append(f'stage source metadata {snapshot_field} is missing or invalid')
-            continue
-        # Legacy include_think=false samples may retain both template fields; validate them.
-        if stage == 'think' and include_think is False:
-            continue
-        expected_stage_prompt_versions[stage] = frozenset(
-            {f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'}
-        )
-
-    expected_stages: set[str] | None = None
-    if include_think_valid:
-        expected_stages = (
-            {'question', 'think', 'answer'} if include_think else {'question', 'answer'}
-        )
-        if set(stage_sources) != expected_stages:
-            errors.append('stage_sources keys must match the configured generation stages')
-        if set(sample.provenance.generation_stages) != expected_stages:
-            errors.append('generation stages must match the include_think policy')
-    elif set(stage_sources) != set(sample.provenance.generation_stages):
-        errors.append('stage_sources keys must match generation stages')
-
-    def stage_fields(stage_name: GenerationStageName) -> tuple[object, object]:
-        stage_value = sample.provenance.generation_stages.get(stage_name)
-        if isinstance(stage_value, Mapping):
-            return stage_value.get('prompt_version'), stage_value.get('model_id')
-        return (
-            getattr(stage_value, 'prompt_version', None),
-            getattr(stage_value, 'model_id', None),
-        )
-
-    for stage in sample.provenance.generation_stages:
-        stage_prompt_version, stage_model_id = stage_fields(stage)
-        expected_prompt_versions = expected_stage_prompt_versions.get(stage)
-        if expected_prompt_versions is None:
-            errors.append(f'generation stage {stage} is unsupported')
-            continue
-        if stage_prompt_version not in expected_prompt_versions:
-            errors.append(f'{stage} generation stage prompt_version does not match metadata')
-        if stage_model_id != sample.provenance.model_id:
-            errors.append(f'{stage} generation stage model_id does not match provenance')
-
-    if include_think_valid and all(
-        stage in expected_stage_prompt_versions
-        for stage in (('question', 'think', 'answer') if include_think else ('question', 'answer'))
-    ):
-        question_stage_prompt, _ = stage_fields('question')
-        expected_prompt_version = (
-            question_stage_prompt
-            if isinstance(question_stage_prompt, str)
-            else QUESTION_PROMPT_VERSION
-        )
-        if include_think:
-            think_stage_prompt, _ = stage_fields('think')
-            expected_prompt_version += f';think.{think_stage_prompt}'
-        answer_stage_prompt, _ = stage_fields('answer')
-        expected_prompt_version += f';answer.{answer_stage_prompt}'
-        if sample.provenance.prompt_version != expected_prompt_version:
-            errors.append('sample prompt_version does not match generation metadata')
-
-    if include_think_valid:
-        if include_think:
-            if not _is_nonblank_text(sample.think):
-                errors.append('sample think field is required when include_think is enabled')
-        elif sample.think is not None:
-            errors.append('sample think field must be omitted when include_think is disabled')
-
-    coverage_goals = metadata.get('coverage_goals')
-    coverage_goals_valid = (
-        isinstance(coverage_goals, list)
-        and all(_is_nonblank_text(goal) for goal in coverage_goals)
-        and len(coverage_goals) == len(set(coverage_goals))
-    )
-    if not coverage_goals_valid:
-        errors.append('stage source metadata coverage_goals is missing or invalid')
-
-    graph_evidence = [
-        reference for reference in sample.evidence if reference.kind != 'scenario_field'
-    ]
-    records_by_key: dict[str, EvidenceRef] = {}
-    for reference in graph_evidence:
-        key = _source_key(reference)
-        if key in records_by_key:
-            errors.append(f'graph evidence contains duplicate source key {key}')
-            continue
-        records_by_key[key] = reference
-
-    allowed_stage_fields: dict[GenerationStageName, set[str]] = {
-        'question': {'prompt_version', 'source_keys', 'source_sha256', 'goal', 'budget'},
-        'think': {'prompt_version', 'source_keys', 'source_sha256'},
-        'answer': {'prompt_version', 'source_keys', 'source_sha256'},
-    }
-    parsed_stage_keys: dict[str, list[str]] = {}
-    for stage, record in stage_sources.items():
-        if not _is_generation_stage_name(stage):
-            errors.append(f'stage_sources contains unsupported stage {stage}')
-            continue
-        if not isinstance(record, Mapping):
-            errors.append(f'stage_sources.{stage} must be an object')
-            continue
-        if set(record) != allowed_stage_fields[stage]:
-            errors.append(f'stage_sources.{stage} has missing or unexpected fields')
-            continue
-        prompt_version = record.get('prompt_version')
-        if not _is_nonblank_text(prompt_version):
-            errors.append(f'stage_sources.{stage}.prompt_version is missing or invalid')
-        else:
-            expected_prompt_versions = expected_stage_prompt_versions.get(stage)
-            if (
-                expected_prompt_versions is not None
-                and prompt_version not in expected_prompt_versions
-            ):
-                errors.append(f'stage_sources.{stage}.prompt_version does not match metadata')
-            stage_prompt, _ = stage_fields(stage)
-            if stage_prompt is not None and prompt_version != stage_prompt:
-                errors.append(
-                    f'stage_sources.{stage}.prompt_version does not match generation stage'
-                )
-
-        source_keys = record.get('source_keys')
-        if (
-            not isinstance(source_keys, list)
-            or not source_keys
-            or any(not _is_nonblank_text(key) for key in source_keys)
-        ):
-            errors.append(f'stage_sources.{stage}.source_keys are missing or invalid')
-        elif len(source_keys) != len(set(source_keys)):
-            errors.append(f'stage_sources.{stage}.source_keys contain duplicates')
-        else:
-            parsed_stage_keys[stage] = source_keys
-            if any(key not in records_by_key for key in source_keys):
-                errors.append(
-                    f'stage_sources.{stage}.source_keys reference undeclared graph evidence'
-                )
-            else:
-                restored = [records_by_key[key] for key in source_keys]
-                source_sha256 = record.get('source_sha256')
-                if not _is_nonblank_text(source_sha256) or source_sha256 != _evidence_digest(
-                    restored
-                ):
-                    errors.append(
-                        f'stage_sources.{stage}.source_sha256 does not match its evidence'
-                    )
-
-        if stage == 'question':
-            goal = record.get('goal')
-            if not _is_nonblank_text(goal):
-                errors.append('stage_sources.question.goal is missing or invalid')
-            elif coverage_goals_valid:
-                if coverage_goals:
-                    if goal not in coverage_goals:
-                        errors.append(
-                            'stage_sources.question.goal is not in configured coverage_goals'
-                        )
-                elif goal != DEFAULT_COVERAGE_GOAL:
-                    errors.append(
-                        'stage_sources.question.goal does not match the default coverage goal'
-                    )
-            budget = record.get('budget')
-            if isinstance(budget, bool) or not isinstance(budget, int) or not 1 <= budget <= 50:
-                errors.append('stage_sources.question.budget is invalid')
-
-    if (
-        include_think is True
-        and 'think' in parsed_stage_keys
-        and 'answer' in parsed_stage_keys
-        and parsed_stage_keys['think'] != parsed_stage_keys['answer']
-    ):
-        errors.append('stage_sources.think must match stage_sources.answer sources')
-
-    if 'question' in parsed_stage_keys and 'answer' in parsed_stage_keys:
-        merged_keys = list(
-            dict.fromkeys([*parsed_stage_keys['question'], *parsed_stage_keys['answer']])
-        )
-        actual_graph_keys = [_source_key(reference) for reference in graph_evidence]
-        if set(merged_keys) != set(actual_graph_keys):
-            errors.append('stage sources must cover every graph evidence source')
-        elif merged_keys != actual_graph_keys:
-            errors.append('stage sources must preserve the ordered graph evidence union')
-
-    expected_graph_version = f'evidence-sha256:{_evidence_digest(graph_evidence)}'
-    if sample.provenance.graph_version != expected_graph_version:
-        errors.append('sample graph_version does not match the ordered graph evidence union')
-
-    if 'teacher_scoring' in metadata:
-        teacher_scoring = metadata.get('teacher_scoring')
-        if not isinstance(teacher_scoring, Mapping):
-            errors.append('teacher_scoring metadata must be an object')
-        else:
-            evidence_sha256 = teacher_scoring.get('evidence_sha256')
-            if not _is_nonblank_text(evidence_sha256) or evidence_sha256 != _evidence_digest(
-                sample.evidence
-            ):
-                errors.append('teacher_scoring evidence_sha256 does not match full sample evidence')
-
-    return errors[:20]
 
 
 def _scenario_evidence_version(sample: DatasetSample) -> str | None:
@@ -1685,6 +1440,164 @@ async def list_sample_page(
         limit=limit,
         offset=offset,
         next_offset=scan_offset if scan_offset < total else None,
+    )
+
+
+@router.get(
+    '/tasks/{task_id}/question-candidates',
+    response_model=QuestionCandidatePage,
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
+async def list_task_question_candidates(
+    task_id: UUID,
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+    queue: JobQueueDep,
+    limit: int = Query(default=25, ge=1, le=MAX_QUESTION_CANDIDATE_PAGE_SIZE),
+    offset: int = Query(default=0, ge=0),
+    revision: str | None = Query(default=None, min_length=1, max_length=128),
+) -> QuestionCandidatePage:
+    """Return one bounded, read-only page of authorized question candidates.
+
+    Candidates come only from an already persisted generation result and its
+    anchored samples. The view never edits, locks, accepts, rejects, or
+    continues generation. Unauthorized scopes are hidden before counting, and
+    legacy/malformed results or evidence fail with fixed safe messages.
+    """
+    task = business_repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail='dataset task not found')
+    try:
+        require_graph_scope(principal, task.graph_scope)
+    except HTTPException as error:
+        raise HTTPException(status_code=404, detail='dataset task not found') from error
+    if task.task_type != 'dataset_generation':
+        raise HTTPException(
+            status_code=409,
+            detail='question candidate view is unavailable for this task',
+        )
+    sample_ids = repository.list_sample_ids(task_id=str(task_id))
+    jobs = queue.list_generation_jobs(str(task_id))
+    try:
+        candidate_job = select_question_candidate_job(jobs)
+    except QuestionCandidateViewError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if not job_visible_to_scopes(
+        candidate_job,
+        can_access_all_scopes=principal.can_access_all_scopes,
+        graph_scopes=principal.graph_scopes,
+        corpus_ids=principal.corpus_ids,
+    ):
+        raise HTTPException(status_code=404, detail='dataset task not found')
+    try:
+        job, result = select_question_candidate_result(
+            jobs,
+            task_id=str(task_id),
+            task_graph_scope=task.graph_scope,
+            sample_ids=sample_ids,
+        )
+    except QuestionCandidateViewError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    filters = _sample_list_access(
+        principal,
+        document_store,
+        business_repository,
+        None,
+        task_id=str(task_id),
+    )
+    if filters is None:
+        raise HTTPException(status_code=404, detail='dataset task not found')
+    records = repository.list_question_candidate_records(
+        task_id=filters['task_id'],
+        status=filters['status'],
+        sample_ids=list(result['sample_ids']),
+        allowed_graph_scopes=filters['allowed_graph_scopes'],
+        allowed_corpus_ids=filters['allowed_corpus_ids'],
+        filter_document_sources=filters['filter_document_sources'],
+        require_document_authorization=filters['require_document_authorization'],
+        require_graph_scope=filters['require_graph_scope'],
+        require_evidence=filters['require_evidence'],
+        require_document_group_match=filters['require_document_group_match'],
+        require_authorized_corrections=True,
+    )
+    if any(
+        payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES for _, _, _, payload_bytes in records
+    ) or sum(payload_bytes for _, _, _, payload_bytes in records) > (
+        MAX_QUESTION_CANDIDATE_WORKING_SET_BYTES
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+        )
+    try:
+        view_revision = question_candidate_revision(
+            task_id=str(task_id),
+            task_graph_scope=task.graph_scope,
+            job=job,
+            result=result,
+            candidate_records=records,
+        )
+    except QuestionCandidateViewError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if revision is not None and not hmac.compare_digest(
+        revision.encode('utf-8'), view_revision.encode('utf-8')
+    ):
+        raise HTTPException(status_code=409, detail=QUESTION_CANDIDATE_VIEW_STALE_ERROR)
+    page_records, total, next_offset = question_candidate_page_slice(
+        records, limit=limit, offset=offset
+    )
+    items: list[QuestionCandidate] = []
+    for sample_id, record_status, record_updated_at, _ in page_records:
+        try:
+            loaded = repository.get_with_updated_at(sample_id)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+            ) from error
+        if loaded is None or loaded[1] != record_updated_at:
+            raise HTTPException(status_code=409, detail=QUESTION_CANDIDATE_VIEW_STALE_ERROR)
+        sample, sample_updated_at = loaded
+        if (
+            sample.sample_id != sample_id
+            or sample.task_id != str(task_id)
+            or sample.status.value != record_status
+            or sample.metadata.get('graph_scope') != task.graph_scope
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+            )
+        try:
+            _require_sample_scope(sample, principal, document_store, business_repository)
+            await _verify_graph_edges(sample, graphiti, business_repository)
+        except HTTPException as error:
+            raise HTTPException(
+                status_code=409,
+                detail=QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+            ) from error
+        try:
+            items.append(build_question_candidate(sample, revision=sample_updated_at))
+        except QuestionCandidateViewError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=QUESTION_CANDIDATE_EVIDENCE_INVALID_ERROR,
+            ) from error
+    return QuestionCandidatePage(
+        task_id=str(task_id),
+        job_id=job.job_id,
+        graph_scope=task.graph_scope,
+        revision=view_revision,
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        next_offset=next_offset,
     )
 
 

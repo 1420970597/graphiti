@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { datasetsApi, documentsApi, samplesApi, scenariosApi } from '../src/api.js'
+import { datasetsApi, documentsApi, generationApi, samplesApi, scenariosApi } from '../src/api.js'
 
 function setupFetchFixture() {
   const previousSessionStorage = globalThis.sessionStorage
@@ -49,6 +49,8 @@ test('list APIs send explicit bounded page parameters', async () => {
     await scenariosApi.list('synthetic', '', { limit: 25, offset: 50 })
     await datasetsApi.listExports({ limit: 21, offset: 20 })
     await datasetsApi.listExports()
+    await generationApi.questionCandidates('task-1', { limit: 25, offset: 50, revision: 'rev-1' })
+    await generationApi.questionCandidates('task-1')
     assert.deepEqual(fixture.calls, [
       { url: '/api/v1/samples?task_id=task-1&status=approved', method: 'GET' },
       {
@@ -66,6 +68,11 @@ test('list APIs send explicit bounded page parameters', async () => {
       { url: '/api/v1/scenarios/templates?search=synthetic&limit=25&offset=50', method: 'GET' },
       { url: '/api/v1/datasets/exports?limit=21&offset=20', method: 'GET' },
       { url: '/api/v1/datasets/exports?limit=100', method: 'GET' },
+      {
+        url: '/api/v1/tasks/task-1/question-candidates?limit=25&offset=50&revision=rev-1',
+        method: 'GET',
+      },
+      { url: '/api/v1/tasks/task-1/question-candidates?limit=25', method: 'GET' },
     ])
   } finally {
     fixture.restore()

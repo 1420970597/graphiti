@@ -85,6 +85,7 @@ test('reopening the same task ignores a page from the previous dialog', async ()
     emptyGenerationTaskDetail,
     generationTaskDetail: emptyGenerationTaskDetail(),
     generationTaskDetailRequest: { current: createRequestState() },
+    generationCandidateRequest: { current: createRequestState() },
     sessionEpoch: { current: 1 },
     setGenerationTaskDetail(update) {
       context.generationTaskDetail = typeof update === 'function'
@@ -112,4 +113,103 @@ test('reopening the same task ignores a page from the previous dialog', async ()
 
   assert.deepEqual(context.generationTaskDetail.samples, [{ sample_id: 'second-open' }])
   assert.equal(context.generationTaskDetail.nextOffset, 1)
+})
+
+test('question evidence paging keeps revision and ignores stale session results', async () => {
+  const body = flowBody(
+    'async function openGenerationTaskDetails(',
+    'async function createGenerationTask(',
+  )
+  const makeHandlers = new Function('context', `with (context) {
+    ${body}
+    return { loadQuestionCandidates: loadGenerationQuestionCandidates }
+  }`)
+  const emptyGenerationTaskDetail = () => ({
+    taskId: 'task-a',
+    candidates: [],
+    candidateRevision: '',
+    candidateTotal: null,
+    candidateNextOffset: null,
+    candidateLoaded: false,
+    candidateLoading: false,
+    candidateLoadingMore: false,
+    candidateError: '',
+  })
+  const calls = []
+  const pending = []
+  const context = {
+    DEFAULT_PAGE_SIZE,
+    beginRequest,
+    invalidateRequest,
+    settleRequest,
+    pageRequestKey,
+    emptyGenerationTaskDetail,
+    generationTaskDetail: emptyGenerationTaskDetail(),
+    generationCandidateRequest: { current: createRequestState() },
+    sessionEpoch: { current: 1 },
+    setGenerationTaskDetail(update) {
+      context.generationTaskDetail = typeof update === 'function'
+        ? update(context.generationTaskDetail)
+        : update
+    },
+    generationApi: {
+      questionCandidates: (taskId, options) => {
+        calls.push({ taskId, options })
+        return new Promise((resolve) => pending.push(resolve))
+      },
+    },
+  }
+  const handlers = makeHandlers(context)
+
+  const first = handlers.loadQuestionCandidates({ append: false })
+  assert.equal(calls[0].taskId, 'task-a')
+  assert.deepEqual(calls[0].options, {
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+    revision: '',
+  })
+  pending[0]({
+    items: [{ sample_id: 'candidate-1' }],
+    total: 2,
+    next_offset: 1,
+    revision: 'revision-1',
+  })
+  await first
+  assert.equal(context.generationTaskDetail.candidateRevision, 'revision-1')
+  assert.equal(context.generationTaskDetail.candidateNextOffset, 1)
+  assert.deepEqual(context.generationTaskDetail.candidates, [{ sample_id: 'candidate-1' }])
+
+  const more = handlers.loadQuestionCandidates({ append: true })
+  assert.deepEqual(calls[1].options, {
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 1,
+    revision: 'revision-1',
+  })
+  pending[1]({
+    items: [{ sample_id: 'candidate-2' }],
+    total: 2,
+    next_offset: null,
+    revision: 'revision-1',
+  })
+  await more
+  assert.deepEqual(context.generationTaskDetail.candidates, [
+    { sample_id: 'candidate-1' },
+    { sample_id: 'candidate-2' },
+  ])
+  assert.equal(context.generationTaskDetail.candidateNextOffset, null)
+
+  const stale = handlers.loadQuestionCandidates({ append: false })
+  context.sessionEpoch.current = 2
+  pending[2]({
+    items: [{ sample_id: 'stale-candidate' }],
+    total: 1,
+    next_offset: null,
+    revision: 'revision-2',
+  })
+  await stale
+  assert.equal(context.generationTaskDetail.candidateRevision, 'revision-1')
+  assert.deepEqual(context.generationTaskDetail.candidates, [
+    { sample_id: 'candidate-1' },
+    { sample_id: 'candidate-2' },
+  ])
 })

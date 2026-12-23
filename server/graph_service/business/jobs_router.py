@@ -11,7 +11,6 @@ from pydantic import BaseModel
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
-    require_graph_scope,
     require_roles,
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
@@ -23,6 +22,7 @@ from graph_service.business.jobs import (
     JobStatus,
     SQLiteJobQueue,
     generation_task_id,
+    job_visible_to_scopes,
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.public_errors import public_cancellation_error, public_job_error
@@ -253,26 +253,13 @@ def _get_job(queue: SQLiteJobQueue, job_id: UUID) -> Job:
 
 
 def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
-    graph_scope = job.payload.get('graph_scope')
-    if not isinstance(graph_scope, str):
+    if not job_visible_to_scopes(
+        job,
+        can_access_all_scopes=principal.can_access_all_scopes,
+        graph_scopes=principal.graph_scopes,
+        corpus_ids=principal.corpus_ids,
+    ):
         raise HTTPException(status_code=404, detail='job not found')
-    try:
-        require_graph_scope(principal, graph_scope)
-    except HTTPException as error:
-        raise HTTPException(status_code=404, detail='job not found') from error
-    if not principal.can_access_all_scopes:
-        if job.payload.get('all_scopes') is True:
-            raise HTTPException(status_code=404, detail='job not found')
-        corpus_ids = job.payload.get('corpus_ids')
-        if corpus_ids is None:
-            corpus_id = job.payload.get('corpus_id')
-            corpus_ids = [corpus_id] if isinstance(corpus_id, str) else None
-        if (
-            not isinstance(corpus_ids, list)
-            or not all(isinstance(item, str) for item in corpus_ids)
-            or not set(corpus_ids).issubset(principal.corpus_ids or set())
-        ):
-            raise HTTPException(status_code=404, detail='job not found')
 
 
 def job_response(job: Job, **overrides: Any) -> JobResponse:

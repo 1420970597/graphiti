@@ -81,6 +81,7 @@ import {
   createRequestState,
   invalidateRequest,
   isCurrentRequest,
+  settleRequest,
 } from './request-state.js'
 import {
   INGESTION_STAGE_LABELS,
@@ -1117,6 +1118,14 @@ function emptyGenerationTaskDetail() {
     total: null,
     nextOffset: null,
     loadingMore: false,
+    candidates: [],
+    candidateRevision: '',
+    candidateTotal: null,
+    candidateNextOffset: null,
+    candidateLoaded: false,
+    candidateLoading: false,
+    candidateLoadingMore: false,
+    candidateError: '',
   }
 }
 
@@ -1260,6 +1269,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
   const generationTaskDetailRequest = useRef(createRequestState())
+  const generationCandidateRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
   const [generationResult, setGenerationResult] = useState(null)
@@ -3256,6 +3266,7 @@ export function AppContent({ sessionEpoch }) {
 
   async function openGenerationTaskDetails(taskId) {
     const settle = beginGenerationTaskPageRequest(taskId, 0)
+    invalidateRequest(generationCandidateRequest.current)
     setGenerationTaskDetail({ ...emptyGenerationTaskDetail(), open: true, loading: true, taskId })
     try {
       const [task, samplePageResult] = await Promise.all([
@@ -3312,6 +3323,53 @@ export function AppContent({ sessionEpoch }) {
     }
   }
 
+  async function loadGenerationQuestionCandidates({ append = false } = {}) {
+    const { taskId, candidateNextOffset, candidateRevision } = generationTaskDetail
+    if (!taskId || (append && candidateNextOffset === null)) return
+    const offset = append ? candidateNextOffset : 0
+    const epoch = sessionEpoch.current
+    const key = pageRequestKey({ taskId, filter: 'question-candidates', offset })
+    const state = generationCandidateRequest.current
+    const candidateRequest = beginRequest(state, { sessionEpoch: epoch, key })
+    setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
+      ...current,
+      candidateLoading: !append,
+      candidateLoadingMore: append,
+      candidateError: '',
+    })
+    try {
+      const result = await generationApi.questionCandidates(taskId, {
+        limit: DEFAULT_PAGE_SIZE,
+        offset,
+        revision: append ? candidateRevision : '',
+      })
+      if (!settleRequest(state, candidateRequest, { sessionEpoch: sessionEpoch.current, key })) return
+      setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
+        ...current,
+        candidateLoading: false,
+        candidateLoadingMore: false,
+        candidateError: '',
+        candidateLoaded: true,
+        candidateRevision: typeof result?.revision === 'string' ? result.revision : '',
+        candidateTotal: Number.isInteger(result?.total) && result.total >= 0 ? result.total : null,
+        candidateNextOffset: Number.isInteger(result?.next_offset) && result.next_offset >= 0
+          ? result.next_offset
+          : null,
+        candidates: append
+          ? [...current.candidates, ...(Array.isArray(result?.items) ? result.items : [])]
+          : (Array.isArray(result?.items) ? result.items : []),
+      })
+    } catch (error) {
+      if (!settleRequest(state, candidateRequest, { sessionEpoch: sessionEpoch.current, key })) return
+      setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
+        ...current,
+        candidateLoading: false,
+        candidateLoadingMore: false,
+        candidateError: error.message,
+      })
+    }
+  }
+
   function beginGenerationTaskPageRequest(taskId, offset) {
     const key = pageRequestKey({ taskId, offset })
     const state = generationTaskDetailRequest.current
@@ -3321,6 +3379,7 @@ export function AppContent({ sessionEpoch }) {
 
   function closeGenerationTaskDetails() {
     invalidateRequest(generationTaskDetailRequest.current)
+    invalidateRequest(generationCandidateRequest.current)
     setGenerationTaskDetail(emptyGenerationTaskDetail())
   }
 
@@ -4868,6 +4927,26 @@ export function AppContent({ sessionEpoch }) {
             <span>{pageRangeLabel({ offset: 0, itemCount: generationTaskDetail.samples.length, total: generationTaskDetail.total })}</span>
             {generationTaskDetail.nextOffset !== null && <Button variant="secondary" size="small" onClick={loadMoreGenerationTaskSamples} disabled={generationTaskDetail.loadingMore}>{generationTaskDetail.loadingMore ? '正在读取…' : '加载更多样本'}</Button>}
           </div>
+          <section className="generation-question-evidence" aria-label="问题准备证据（只读）">
+            <div className="panel-heading">
+              <div><h3>问题准备证据（只读）</h3><p>仅读取已持久化生成结果中的候选题、阶段来源与证据；不支持编辑、锁定、接受、拒绝或继续生成。</p></div>
+              <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={() => loadGenerationQuestionCandidates({ append: false })} disabled={generationTaskDetail.candidateLoading || generationTaskDetail.candidateLoadingMore}>{generationTaskDetail.candidateLoading ? '正在读取…' : generationTaskDetail.candidateLoaded ? '刷新问题证据' : '读取问题证据'}</Button>
+            </div>
+            {generationTaskDetail.candidateError && <Callout variant="danger" title="问题准备证据不可用" description={generationTaskDetail.candidateError} />}
+            {generationTaskDetail.candidateLoaded && <DataTable headers={['问题与样本', '状态', '阶段来源', '证据']}>
+              {generationTaskDetail.candidates.map((candidate) => <TableRow key={candidate.sample_id}>
+                <TableCell><span className="task-sample-question">{candidate.question}</span><div className="secondary-text">{candidate.sample_id} · 修订 {candidate.revision}</div></TableCell>
+                <TableCell><StatusTag status={candidate.status} /></TableCell>
+                <TableCell><div>目标：{candidate.stage_sources?.question?.goal || '未返回'}</div><div>预算：{candidate.stage_sources?.question?.budget ?? '未返回'}</div><div className="secondary-text">{candidate.stage_sources?.question?.prompt_version || '提示版本未返回'}</div><div className="secondary-text">{Array.isArray(candidate.coverage_units) && candidate.coverage_units.length ? candidate.coverage_units.join(' · ') : '无覆盖单元'}</div></TableCell>
+                <TableCell><details className="generation-coverage-details"><summary>{Array.isArray(candidate.evidence) ? candidate.evidence.length : 0} 条证据</summary>{Array.isArray(candidate.evidence) && candidate.evidence.length ? candidate.evidence.map((reference, index) => <article className="evidence-item" key={`${candidate.sample_id}-${reference.kind}-${reference.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={reference.kind} /><GraphEvidenceSourceMeta title={reference.source_title || reference.document_id || reference.source_id} pageStart={reference.page_start} pageEnd={reference.page_end} locators={reference.source_locators} /></div><p>{reference.excerpt || reference.field_path || '无摘录文本'}</p></article>) : <p className="muted-copy">未返回来源证据。</p>}</details></TableCell>
+              </TableRow>)}
+              {!generationTaskDetail.candidates.length && <EmptyRow colSpan={4}>该任务没有当前授权范围内的问题准备证据。</EmptyRow>}
+            </DataTable>}
+            {generationTaskDetail.candidateLoaded && <div className="table-footer">
+              <span>{pageRangeLabel({ offset: 0, itemCount: generationTaskDetail.candidates.length, total: generationTaskDetail.candidateTotal })}</span>
+              {generationTaskDetail.candidateNextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadGenerationQuestionCandidates({ append: true })} disabled={generationTaskDetail.candidateLoadingMore || generationTaskDetail.candidateLoading}>{generationTaskDetail.candidateLoadingMore ? '正在读取…' : '加载更多问题证据'}</Button>}
+            </div>}
+          </section>
         </div>}
       </Modal>}
     </>
