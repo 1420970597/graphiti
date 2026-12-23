@@ -765,8 +765,12 @@ export const graphApi = {
       body: JSON.stringify({ graph_scope: graphScope, profile }),
     })
   },
-  search(graphScope, query, limit = 10) {
+  search(graphScope, query, limit = 10, filters = {}) {
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
+    const entityUuid = typeof filters.entity_uuid === 'string' ? filters.entity_uuid.trim() : ''
+    const relationType = typeof filters.relation_type === 'string' ? filters.relation_type.trim() : ''
+    if (entityUuid) parameters.set('entity_uuid', entityUuid)
+    if (relationType) parameters.set('relation_type', relationType)
     return request(`/graph/search?${parameters}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS })
   },
   reviewRelation(edgeUuid, graphScope, values) {
