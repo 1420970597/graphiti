@@ -70,6 +70,107 @@ def test_pdf_toc_page_numbers_require_matching_parentheses() -> None:
     ]
 
 
+def test_pdf_decimal_numbered_headings_nest_section_paths() -> None:
+    pages = [
+        PageContent(
+            document_id='standard',
+            page_number=1,
+            text_blocks=(
+                '1 总则',
+                '1.1 范围',
+                '1.1.1 目的',
+                '正文段落内容。',
+                '1.2 规范性引用文件',
+                '2 术语和定义',
+            ),
+        )
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+
+    headings = [block for block in blocks if block.block_type == 'heading']
+    assert [block.text for block in headings] == [
+        '1 总则',
+        '1.1 范围',
+        '1.1.1 目的',
+        '1.2 规范性引用文件',
+        '2 术语和定义',
+    ]
+    assert [block.section_path for block in headings] == [
+        ('1 总则',),
+        ('1 总则', '1.1 范围'),
+        ('1 总则', '1.1 范围', '1.1.1 目的'),
+        ('1 总则', '1.2 规范性引用文件'),
+        ('2 术语和定义',),
+    ]
+    body = next(block for block in blocks if block.text == '正文段落内容。')
+    assert body.block_type == 'paragraph'
+    assert body.section_path == ('1 总则', '1.1 范围', '1.1.1 目的')
+    assert body.locator.page_start == body.locator.page_end == 1
+
+
+def test_pdf_numbered_heading_with_body_is_split() -> None:
+    pages = [
+        PageContent(
+            document_id='standard',
+            page_number=1,
+            text_blocks=('1.1 范围\n\n本文件规定了编号标题的识别规则。',),
+        )
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+
+    assert [block.block_type for block in blocks] == ['heading', 'paragraph']
+    assert blocks[0].text == '1.1 范围'
+    assert blocks[1].text == '本文件规定了编号标题的识别规则。'
+    assert blocks[1].section_path == ('1.1 范围',)
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        '2024 年度报告',
+        '0.5 米以上的间距',
+        '12 月 31 日的记录',
+        '100 万元的预算',
+    ],
+)
+def test_pdf_numeric_quantities_and_years_are_not_numbered_headings(text: str) -> None:
+    pages = [PageContent(document_id='book', page_number=1, text_blocks=(text,))]
+
+    blocks = source_blocks_from_pages(pages)
+
+    assert [block.block_type for block in blocks] == ['paragraph']
+
+
+@pytest.mark.parametrize('text', ['2 分析与讨论', '3 时间安排', '4 个人防护'])
+def test_pdf_numbered_titles_starting_with_unit_character_are_headings(text: str) -> None:
+    pages = [PageContent(document_id='book', page_number=1, text_blocks=(text, '正文内容。'))]
+
+    blocks = source_blocks_from_pages(pages)
+
+    heading = next(block for block in blocks if block.text == text)
+    assert heading.block_type == 'heading'
+
+
+def test_pdf_chapter_headings_keep_existing_section_levels() -> None:
+    pages = [
+        PageContent(
+            document_id='book',
+            page_number=1,
+            text_blocks=('第一章 总则', '第一节 范围', '第二章 术语', '正文内容。'),
+        )
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+
+    assert [block.section_path for block in blocks if block.block_type == 'heading'] == [
+        ('第一章 总则',),
+        ('第一章 总则', '第一节 范围'),
+        ('第二章 术语',),
+    ]
+
+
 def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:
     arguments = {
         'chunk_min_characters': 100,
