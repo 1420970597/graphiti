@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
 from business_core.datasets import (
+    LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
     DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
@@ -23,6 +24,7 @@ from business_core.datasets import (
     duplicate_training_content_groups,
     duplicate_training_content_message,
     iter_jsonl_export_records,
+    project_llamafactory_trainer_zip,
     validate_dpo_preference,
     validate_export_content,
     validate_export_sample_limits,
@@ -226,6 +228,7 @@ class DatasetExportSampleIssue(BaseModel):
 class DatasetExportPreview(BaseModel):
     format: str
     schema_version: str
+    trainer_only: bool = False
     matching_approved_sample_count: int
     eligible_sample_count: int
     invalid_sample_count: int
@@ -1417,6 +1420,12 @@ async def preview_dataset_export(
     issues = issues[:MAX_EXPORT_PREVIEW_ISSUES]
     _, code_version_issue = _production_code_version()
     warnings = ['Only approved samples within the caller’s accessible scopes are considered.']
+    if request.trainer_only:
+        warnings.append(
+            'The trainer-only copy removes the non-training metadata_json column. '
+            'Sizes and validation here describe the canonical package; the canonical '
+            'package is still retained in export history.'
+        )
     if selection_truncated:
         warnings.append(
             'Matching samples were truncated at the export sample limit '
@@ -1432,6 +1441,7 @@ async def preview_dataset_export(
     return DatasetExportPreview(
         format=request.format,
         schema_version=_dataset_schema_version(request.format),
+        trainer_only=request.trainer_only,
         matching_approved_sample_count=len(samples),
         eligible_sample_count=eligible_count,
         invalid_sample_count=invalid_count,
@@ -2596,6 +2606,24 @@ async def export_dataset(
         ) from error
     except RuntimeError as error:
         raise HTTPException(status_code=501, detail=str(error)) from error
+    # The canonical package above is the artifact that gets retained. When the
+    # caller opts in, derive the trainer-only copy from those same validated
+    # bytes; the projection is never a substitute for the canonical archive.
+    trainer_projection: bytes | None = None
+    if request.trainer_only:
+        try:
+            trainer_projection = project_llamafactory_trainer_zip(
+                content, format_name=request.format
+            )
+        except DatasetValidationError as error:
+            raise HTTPException(
+                status_code=422, detail=f'trainer-only projection failed: {error}'
+            ) from error
+        if len(trainer_projection) > MAX_EXPORT_ARTIFACT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail='trainer-only projection exceeds the allowed artifact size',
+            )
     sample_source_document_ids: dict[str, set[str]] = {}
     for sample in export_samples:
         document_ids = {
@@ -2664,6 +2692,12 @@ async def export_dataset(
             status_code=422, detail='export source provenance bindings could not be verified'
         )
     file_name = f'dataset.{extension}'
+    # The retained manifest always describes the canonical artifact. The
+    # projection is a derived response with its own hash recorded in the
+    # manifest validation block.
+    response_file_name = (
+        f'dataset-trainer-only.{extension}' if trainer_projection is not None else file_name
+    )
     export_filters = {
         'task_id': request.task_id,
         'format': request.format,
@@ -2678,6 +2712,24 @@ async def export_dataset(
     }
     if request.instruction is not None:
         export_filters['instruction'] = request.instruction
+    if request.trainer_only:
+        export_filters['trainer_only'] = True
+    canonical_sha256 = hashlib.sha256(content).hexdigest()
+    validation: dict[str, Any] = {
+        'passed': True,
+        'approved_only': True,
+        'source_provenance_verified': source_provenance_verified,
+        'schema_validated': True,
+    }
+    if trainer_projection is not None:
+        validation['trainer_only_projection'] = {
+            'schema_version': LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
+            'source_schema_version': schema_version,
+            'source_file_sha256': canonical_sha256,
+            'file_sha256': hashlib.sha256(trainer_projection).hexdigest(),
+            'removed_columns': ['metadata_json'],
+            'canonical_artifact_retained': True,
+        }
     manifest = new_export_manifest(
         actor=principal.subject,
         format=request.format,
@@ -2698,12 +2750,7 @@ async def export_dataset(
         ),
         template_versions=template_versions,
         code_version=code_version,
-        validation={
-            'passed': True,
-            'approved_only': True,
-            'source_provenance_verified': source_provenance_verified,
-            'schema_validated': True,
-        },
+        validation=validation,
         file_name=file_name,
         media_type=media_type,
         content=content,
@@ -2752,14 +2799,25 @@ async def export_dataset(
         raise HTTPException(status_code=429, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    response_content = trainer_projection if trainer_projection is not None else content
+    headers = {
+        'Content-Disposition': f'attachment; filename="{response_file_name}"',
+        'X-Dataset-Schema-Version': schema_version,
+        'X-Dataset-Export-ID': str(stored_manifest.export_id),
+        'X-Dataset-Artifact-Kind': (
+            'trainer-only-projection' if trainer_projection is not None else 'canonical'
+        ),
+    }
+    if trainer_projection is not None:
+        headers['X-Dataset-Projection-Schema-Version'] = (
+            LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION
+        )
+        headers['X-Dataset-Projection-Of'] = canonical_sha256
+        headers['X-Dataset-Projection-File-SHA256'] = hashlib.sha256(trainer_projection).hexdigest()
     return Response(
-        content=content,
+        content=response_content,
         media_type=media_type,
-        headers={
-            'Content-Disposition': f'attachment; filename="{file_name}"',
-            'X-Dataset-Schema-Version': schema_version,
-            'X-Dataset-Export-ID': str(stored_manifest.export_id),
-        },
+        headers=headers,
     )
 
 

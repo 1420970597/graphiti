@@ -38,6 +38,7 @@ export default function renderExportsPage(app) {
     exportScenarioSnapshotKey,
     exportState,
     exportTaskId,
+    exportTrainerOnly,
     identity,
     includeThink,
     navigate,
@@ -60,6 +61,7 @@ export default function renderExportsPage(app) {
     setExportSampleIds,
     setExportScenarioSnapshotKey,
     setExportTaskId,
+    setExportTrainerOnly,
     setIncludeThink,
     setSelectedExportManifest,
   } = app
@@ -139,14 +141,21 @@ export default function renderExportsPage(app) {
         </div>}
         {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
         {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
-        {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
+        {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；SFT 的 instruction 映射为 prompt（官方默认模板中的 user 内容，SFT 没有 system 列），DPO 的 instruction 映射为 system。metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
+        {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <div className="checkbox-field">
+          <span className="field-label">下载内容</span>
+          <label className="checkbox-row"><input type="checkbox" aria-label="仅训练列副本" checked={exportTrainerOnly} onChange={(event) => changeExportFilter(setExportTrainerOnly, event.target.checked)} />仅训练列副本（去除 metadata_json；规范包仍保留在导出历史）</label>
+          <p className="secondary-text">默认下载含 metadata_json 的规范包。副本只移除该非训练列，不脱敏训练文本，也不是权威归档；manifest 记录副本与规范包的来源哈希。</p>
+        </div>}
         <div className="export-summary"><strong>{displayedMatchingCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（估算；图谱范围按样本元数据，语料按样本证据与修订依赖文档匹配）。运行预检后显示服务端结果。'}</span></div>
         {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
         {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
         {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
         {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
         {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
-        {exportState.fileName && <Callout variant="success" title="文件已下载" description={`${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
+        {exportState.fileName && <Callout variant="success" title="文件已下载" description={exportState.artifactKind === 'trainer-only-projection'
+          ? `${exportState.fileName} · 仅训练列副本 · 投影 schema ${exportState.projectionSchemaVersion || '服务端未返回版本号'} · 规范包 ${exportState.schemaVersion || '版本未知'} 已保留在导出历史${exportState.exportId ? `（导出 ID ${exportState.exportId}）` : ''}`
+          : `${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
         {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
         <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button><Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button></div></div>
       </form>}
@@ -165,7 +174,7 @@ export default function renderExportsPage(app) {
           const busy = exportHistoryState.actionId === manifest.export_id
           return <TableRow key={manifest.export_id}>
             <TableCell><strong>{manifest.export_id}</strong><div className="secondary-text">{manifest.actor}</div></TableCell>
-            <TableCell>{manifest.format}<div className="secondary-text">{manifest.schema_version}</div></TableCell>
+            <TableCell>{manifest.format}<div className="secondary-text">{manifest.schema_version}</div>{manifest.validation?.trainer_only_projection && <div className="secondary-text">规范包（曾派生仅训练列副本）</div>}</TableCell>
             <TableCell>{manifest.sample_count}</TableCell>
             <TableCell>{formatDisplayDateTime(manifest.created_at)}</TableCell>
             <TableCell><Tag size="sm" variant={available ? 'success' : 'neutral'} text={revoked ? '已撤销' : expired ? '已过期' : formatDisplayDateTime(manifest.expires_at)} /></TableCell>

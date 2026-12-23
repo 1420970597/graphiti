@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from business_core.datasets import (
+    LLAMAFACTORY_TRAINER_PROJECTION_FORMATS,
     MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     CandidateCompletion,
     DatasetSample,
@@ -930,6 +931,11 @@ class ExportRequest(BaseModel):
     task_id: str | None = None
     include_think: bool = True
     instruction: str | None = Field(default=None, max_length=5_000)
+    # Opt-in derived output: the canonical LLaMA-Factory package is still built,
+    # validated, and retained, while the response carries a trainer-only copy
+    # without the non-training ``metadata_json`` column. Defaults to False so
+    # the metadata-rich canonical artifact stays the default.
+    trainer_only: bool = False
     sample_ids: list[str] = Field(default_factory=list, max_length=500)
     scenario_id: UUID | None = None
     scenario_snapshot_version: int | None = Field(default=None, ge=1)
@@ -964,6 +970,10 @@ class ExportRequest(BaseModel):
         }:
             raise ValueError(
                 'instruction is only supported for alpaca and llamafactory_sft exports'
+            )
+        if self.trainer_only and self.format not in LLAMAFACTORY_TRAINER_PROJECTION_FORMATS:
+            raise ValueError(
+                'trainer_only is only supported for llamafactory_sft and llamafactory_dpo exports'
             )
         max_entries = {
             'sample_ids': 500,

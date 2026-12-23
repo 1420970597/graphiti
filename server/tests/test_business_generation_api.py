@@ -5960,6 +5960,121 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
         assert downloaded.headers['content-disposition'] == 'attachment; filename="dataset.zip"'
 
 
+def _llamafactory_zip_payload(package: bytes) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    with ZipFile(BytesIO(package)) as archive:
+        assert archive.namelist() == ['data.jsonl', 'dataset_info.json']
+        records = [
+            json.loads(line)
+            for line in archive.read('data.jsonl').decode('utf-8').split('\n')
+            if line.strip()
+        ]
+        dataset_info = json.loads(archive.read('dataset_info.json'))
+    return records, dataset_info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format_name', ['llamafactory_sft', 'llamafactory_dpo'])
+async def test_llamafactory_trainer_only_export_is_opt_in_and_keeps_canonical_archive(
+    client, app_state, format_name
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(
+        str(task.task_id),
+        with_dpo=format_name == 'llamafactory_dpo',
+        snapshot=snapshot,
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={
+            'format': format_name,
+            'task_id': str(task.task_id),
+            'trainer_only': True,
+        },
+    )
+    canonical = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': format_name, 'task_id': str(task.task_id)},
+    )
+    projected = await client.post(
+        '/api/v1/datasets/export',
+        json={
+            'format': format_name,
+            'task_id': str(task.task_id),
+            'trainer_only': True,
+        },
+    )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['trainer_only'] is True
+    assert any('canonical package' in warning for warning in preview.json()['warnings'])
+    assert canonical.status_code == 200, canonical.text
+    assert projected.status_code == 200, projected.text
+    assert canonical.headers['x-dataset-artifact-kind'] == 'canonical'
+    assert projected.headers['x-dataset-artifact-kind'] == 'trainer-only-projection'
+    assert projected.headers['content-disposition'] == (
+        'attachment; filename="dataset-trainer-only.zip"'
+    )
+    assert projected.headers['x-dataset-projection-schema-version'] == (
+        'llamafactory.trainer-only.zip.v1'
+    )
+    canonical_sha256 = hashlib.sha256(canonical.content).hexdigest()
+    projected_sha256 = hashlib.sha256(projected.content).hexdigest()
+    assert projected.headers['x-dataset-projection-of'] == canonical_sha256
+    assert projected.headers['x-dataset-projection-file-sha256'] == projected_sha256
+
+    canonical_records, canonical_info = _llamafactory_zip_payload(canonical.content)
+    projected_records, projected_info = _llamafactory_zip_payload(projected.content)
+    assert projected_info == canonical_info
+    assert all('metadata_json' in record for record in canonical_records)
+    assert all('metadata_json' not in record for record in projected_records)
+    assert [
+        {key: value for key, value in record.items() if key != 'metadata_json'}
+        for record in canonical_records
+    ] == projected_records
+
+    manifests = (await client.get('/api/v1/datasets/exports')).json()
+    canonical_manifest = next(
+        item for item in manifests if item['export_id'] == canonical.headers['x-dataset-export-id']
+    )
+    projection_manifest = next(
+        item for item in manifests if item['export_id'] == projected.headers['x-dataset-export-id']
+    )
+    assert 'trainer_only' not in canonical_manifest['filters']
+    assert 'trainer_only_projection' not in canonical_manifest['validation']
+    assert projection_manifest['filters']['trainer_only'] is True
+    projection = projection_manifest['validation']['trainer_only_projection']
+    assert projection == {
+        'schema_version': 'llamafactory.trainer-only.zip.v1',
+        'source_schema_version': canonical_manifest['schema_version'],
+        'source_file_sha256': canonical_sha256,
+        'file_sha256': projected_sha256,
+        'removed_columns': ['metadata_json'],
+        'canonical_artifact_retained': True,
+    }
+    # The retained archive and every history download stay metadata-rich.
+    assert projection_manifest['file_sha256'] == canonical_sha256
+    downloaded = await client.get(
+        f'/api/v1/datasets/exports/{projection_manifest["export_id"]}/download'
+    )
+    assert downloaded.status_code == 200
+    assert downloaded.content == canonical.content
+    assert hashlib.sha256(downloaded.content).hexdigest() == projection_manifest['file_sha256']
+
+
+@pytest.mark.asyncio
+async def test_export_rejects_trainer_only_for_non_llamafactory_formats(client):
+    for format_name in ('alpaca', 'sharegpt', 'grpo', 'dpo'):
+        response = await client.post(
+            '/api/v1/datasets/export/preview',
+            json={'format': format_name, 'trainer_only': True},
+        )
+        assert response.status_code == 422, format_name
+        assert response.json()['detail']
+
+
 def _admission_settings() -> SimpleNamespace:
     return SimpleNamespace(
         model_name='test-model',

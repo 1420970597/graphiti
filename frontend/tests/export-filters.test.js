@@ -286,6 +286,41 @@ test('passes LLaMA-Factory ZIP formats through without a status override', () =>
   }
 })
 
+test('requests the trainer-only projection only on explicit opt-in for LLaMA-Factory formats', () => {
+  const base = {
+    includeThink: true, taskId: '', sampleIds: [],
+    scenarioSnapshotKey: '', coverageUnits: [], corpusIds: [],
+  }
+  for (const format of ['llamafactory_sft', 'llamafactory_dpo']) {
+    assert.equal('trainer_only' in buildDatasetExportRequest({ ...base, format }), false)
+    assert.equal(
+      'trainer_only' in buildDatasetExportRequest({ ...base, format, trainerOnly: false }),
+      false,
+    )
+    assert.equal(
+      buildDatasetExportRequest({ ...base, format, trainerOnly: true }).trainer_only,
+      true,
+    )
+  }
+  for (const format of ['alpaca', 'sharegpt', 'grpo', 'dpo']) {
+    assert.equal(
+      'trainer_only' in buildDatasetExportRequest({ ...base, format, trainerOnly: true }),
+      false,
+      format,
+    )
+  }
+  const canonical = buildDatasetExportRequest({ ...base, format: 'llamafactory_sft' })
+  const preview = { requestKey: JSON.stringify(canonical), eligible_sample_count: 1 }
+  assert.equal(selectCurrentExportPreview(preview, canonical), preview)
+  assert.equal(
+    selectCurrentExportPreview(
+      preview,
+      buildDatasetExportRequest({ ...base, format: 'llamafactory_sft', trainerOnly: true }),
+    ),
+    null,
+  )
+})
+
 test('help manual pins current and legacy LLaMA-Factory package versions and files', () => {
   const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
   const helpStart = mainSource.indexOf('function renderHelp()')
@@ -296,9 +331,13 @@ test('help manual pins current and legacy LLaMA-Factory package versions and fil
   for (const fragment of [
     '当前版本 llamafactory.sft.zip.v2。',
     '当前版本 llamafactory.dpo.zip.v2。',
+    '在官方默认 SFT 模板中作为 user 轮内容，SFT 记录没有 system 列',
+    '与 SFT 不同，样本 instruction 进入 system 列',
+    'LLaMA-Factory 仅训练列副本',
+    '服务端始终生成、校验并保留含 metadata_json 的规范包',
     '旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。',
   ]) {
-    assert.ok(help.includes(fragment))
+    assert.ok(help.includes(fragment), fragment)
   }
   assert.equal(help.includes('data.json（标准 JSON 数组）'), false)
 })
