@@ -708,6 +708,63 @@ test('a 401 during a batch ends the session and leaves no follow-on write', asyn
   )
 })
 
+test('a 403 during a batch stops the writes but still reports and reconciles what settled', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a'), sampleRecord('sample-b'), sampleRecord('sample-c')]
+  const tokens = Object.fromEntries(
+    samples.map((sample) => [sample.sample_id, `token-${sample.sample_id}`]),
+  )
+  await openReview(harness, { samples, tokens })
+
+  // Count the queue reloads so the batch's own list reconciliation is visible.
+  const pageCalls = []
+  const loadedPage = samplesApi.page
+  samplesApi.page = async (parameters = {}) => {
+    pageCalls.push(parameters)
+    return loadedPage(parameters)
+  }
+
+  // Open a detail so the batch has to reconcile it from the live selection.
+  const detailReads = []
+  samplesApi.get = async (sampleId) => {
+    detailReads.push(sampleId)
+    return sampleRecord(sampleId)
+  }
+  sampleRowButton(harness, 'sample-a').props.onClick()
+  harness.flushEffects()
+  await flushPromises()
+  assert.deepEqual(detailReads, ['sample-a'])
+
+  const calls = []
+  samplesApi.review = async (sampleId) => {
+    calls.push(sampleId)
+    if (sampleId === 'sample-b') {
+      throw Object.assign(new Error('insufficient business role'), { status: 403 })
+    }
+    return sampleRecord(sampleId, 'approved')
+  }
+  selectSample(harness, 'sample-a')
+  selectSample(harness, 'sample-b')
+  selectSample(harness, 'sample-c')
+  const pageCallsBefore = pageCalls.length
+  await submitBatch(harness, '批量批准所选')
+  harness.flushEffects()
+  await flushPromises()
+
+  // A 403 is still unauthorized and stops the serial loop, but it denies the
+  // action rather than ending the session: the settled results stay visible.
+  assert.deepEqual(calls, ['sample-a', 'sample-b'], 'no write follows a 403')
+  const summary = findElement(currentPage(harness), (element) => (
+    typeof element.props?.description === 'string'
+    && element.props.description.includes('已完成 1 条')
+  ))
+  assert.ok(summary, 'the settled outcomes are published')
+  assert.match(summary.props.description, /无权限 1 条/)
+  assert.match(summary.props.description, /剩余 1 条未提交/)
+  assert.equal(pageCalls.length, pageCallsBefore + 1, 'the review queue reloads after the batch')
+  assert.deepEqual(detailReads, ['sample-a', 'sample-a'], 'the open detail reloads after the batch')
+})
+
 test('a late batch response after logout cannot touch the newer workspace', async (t) => {
   const harness = await renderApp(t)
   const samples = [sampleRecord('sample-a'), sampleRecord('sample-b')]
