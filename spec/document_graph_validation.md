@@ -216,7 +216,7 @@
 
 ## 10. 同一事实双文档 provenance 验收（可重复、真实 Neo4j、确定性模型替身）
 
-- **测试与契约：** `server/tests/test_business_same_fact_provenance_acceptance.py`（`integration` 标记；`DISABLE_NEO4J` 已设置或 `NEO4J_URI` 不可达时整模块跳过）。两份中性的合成 Markdown 文档在同一图范围、各自独立语料：来源甲含共享事实和一条甲独有事实，来源乙含同一共享事实。文档经真实 `DocumentStore` 登记，逐分块走正常 `ingest_document_chunk`（与 worker 一样启用严格实体上下文），检索走正常业务 `_search_verified_relations`，图谱为真实 `ZepGraphiti`/Neo4j。LLM 与嵌入为确定性替身（按提示名路由、哈希词袋向量），无外部模型调用；运行使用唯一图范围、一次性容器网络与 tmpfs 数据目录，不发布端口、不使用持久卷。
+- **测试与契约：** `server/tests/test_business_same_fact_provenance_acceptance.py`（`integration` 标记。仅在隔离开发容器中设置 `RUN_BUSINESS_SAME_FACT_ACCEPTANCE=1` 和一次性 Neo4j 的 `NEO4J_URI`/`NEO4J_USER`/`NEO4J_PASSWORD` 后运行；`DISABLE_NEO4J` 优先跳过）。两份中性的合成 Markdown 文档在同一图范围、各自独立语料：来源甲含共享事实和一条甲独有事实，来源乙含同一共享事实。文档经真实 `DocumentStore` 登记，逐分块走正常 `ingest_document_chunk`（与 worker 一样启用严格实体上下文），检索走正常业务 `_search_verified_relations`，图谱为真实 `ZepGraphiti`/Neo4j。LLM 与嵌入为确定性替身（按提示名路由、哈希词袋向量），无外部模型调用；运行使用唯一图范围、一次性容器网络与 tmpfs 数据目录，不发布端口、不使用持久卷。
 - **本次容器实测：** 验收 `1 passed`。图中共享事实只有一条 `RELATES_TO` 边，`episodes` 依首见顺序为甲、乙两个 episode；甲独有事实一条边、一个 episode。全范围管理员检索返回两条关系，共享关系证据数为 2，每个证据的文档、分块、`source_locators`、摘录、`chunk_sha256` 与 episode 均与两份原始登记分块一致。仅授权甲语料的读者只返回甲独有事实，`unverified_source_count=1`，响应中不含乙的文档 ID、标题、分块 ID 或 episode ID。重放两份文档的全部分块均返回 `None`（已完成短路），边数、边 UUID、`episodes` 与检索证据指纹不变。
 - **同容器回归：** 在该检出构建的 `Dockerfile.dev` 镜像内以 CI 相同环境（`LLM_API_KEY=ci-placeholder`、`DISABLE_FALKORDB=1 DISABLE_NEO4J=1 DISABLE_NEPTUNE=1`、telemetry 关闭）运行服务端默认套件 `tests -m "not integration"`：1695 passed、2 skipped（本文件按标记反选）。
-- **边界：** 这是两条合成文档、两个实体、两条事实和单个图范围的可重复结构/来源验收，使用真实图写入与检索，但不含人工复核/批准、金标、语义准确率、实体或来源冲突、缓存过期/淘汰、OCR/PDF、更大语料或端到端业务签字；不等于第 3 节的双书运行，也不代表总体检索质量或 Graphiti 事实抽取准确率。
+- **边界：** 这是两份合成文档、三个实体、两条事实和单个图范围的可重复结构/来源验收，使用真实图写入与检索，但不含人工复核/批准、金标、语义准确率、实体或来源冲突、缓存过期/淘汰、OCR/PDF、更大语料或端到端业务签字；不等于第 3 节的双书运行，也不代表总体检索质量或 Graphiti 事实抽取准确率。

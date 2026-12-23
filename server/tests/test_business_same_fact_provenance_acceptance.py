@@ -16,9 +16,9 @@ the embedding model, so it makes no external model call:
 - replaying the ingestion keeps edge counts, UUIDs, provenance and search
   fingerprints unchanged.
 
-The module is gated on a reachable Neo4j (``NEO4J_URI``/``NEO4J_USER``/
-``NEO4J_PASSWORD``) and is marked ``integration``, so the default container test
-job skips it and it runs when a disposable database is provided.
+Run this integration test with ``RUN_BUSINESS_SAME_FACT_ACCEPTANCE=1`` and
+``NEO4J_URI``/``NEO4J_USER``/``NEO4J_PASSWORD`` for a disposable database.
+Normal test collection does not connect to Neo4j.
 """
 
 from __future__ import annotations
@@ -28,10 +28,8 @@ import json
 import math
 import os
 import re
-import socket
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
-from urllib.parse import urlparse
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
@@ -53,10 +51,6 @@ from graph_service.zep_graphiti import ZepGraphiti
 
 pytestmark = [pytest.mark.integration]
 
-NEO4J_URI = os.environ.get('NEO4J_URI', 'bolt://localhost:7687')
-NEO4J_USER = os.environ.get('NEO4J_USER', 'neo4j')
-NEO4J_PASSWORD = os.environ.get('NEO4J_PASSWORD', 'test')
-
 FACT_SHARED = 'The Harbor Office is maintained by the Building Authority.'
 FACT_RECORDS = 'The Records Room is inside the Harbor Office.'
 QUERY = 'Harbor Office Building Authority Records Room'
@@ -64,30 +58,6 @@ ENTITY_NAMES = ('Harbor Office', 'Building Authority', 'Records Room')
 EMBEDDING_DIMENSION = 1024
 PARSER_VERSION = 'neutral-acceptance-v1'
 CHUNKING_STRATEGY_VERSION = 'recursive-boundaries-v2'
-
-
-def _bolt_reachable(uri: str) -> bool:
-    parsed = urlparse(uri)
-    host = parsed.hostname or 'localhost'
-    port = parsed.port or 7687
-    try:
-        with socket.create_connection((host, port), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-if os.environ.get('DISABLE_NEO4J'):
-    pytest.skip(
-        'DISABLE_NEO4J is set; skipping real-graph provenance acceptance',
-        allow_module_level=True,
-    )
-if not _bolt_reachable(NEO4J_URI):
-    pytest.skip(
-        f'Neo4j not reachable at {NEO4J_URI}; '
-        'run this acceptance with a disposable Neo4j (see the module docstring)',
-        allow_module_level=True,
-    )
 
 
 def _tokens(text: str) -> list[str]:
@@ -365,10 +335,19 @@ async def _edge_snapshot(driver: GraphDriver, scope: str) -> dict[str, tuple[str
 
 @pytest_asyncio.fixture
 async def acceptance_graph(tmp_path: Any) -> AsyncIterator[dict[str, Any]]:
+    opted_in = os.environ.get('RUN_BUSINESS_SAME_FACT_ACCEPTANCE') == '1'
+    if not opted_in or os.environ.get('DISABLE_NEO4J'):
+        pytest.skip('same-fact provenance acceptance requires explicit disposable Neo4j opt-in')
+    uri = os.environ.get('NEO4J_URI')
+    user = os.environ.get('NEO4J_USER')
+    password = os.environ.get('NEO4J_PASSWORD')
+    if not uri or not user or not password:
+        pytest.fail('set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD for a disposable Neo4j')
+
     scope = f'acceptance-{uuid4().hex[:12]}'
     corpus_a = f'{scope}-alpha'
     corpus_b = f'{scope}-beta'
-    driver = Neo4jDriver(uri=NEO4J_URI, user=NEO4J_USER, password=NEO4J_PASSWORD)
+    driver = Neo4jDriver(uri=uri, user=user, password=password)
     llm = AcceptanceLLM()
     graphiti = ZepGraphiti(
         graph_driver=driver,
