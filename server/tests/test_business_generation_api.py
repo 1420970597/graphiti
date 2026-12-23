@@ -6068,6 +6068,69 @@ async def test_generation_policy_stops_at_candidate_attempt_budget(app_state):
 
 
 @pytest.mark.asyncio
+async def test_generation_policy_reports_goal_budget_exhaustion_with_uncovered_units(app_state):
+    repository, samples, snapshot, task = app_state
+    edge_facts = {
+        'edge-a': '目标甲关系。',
+        'edge-b1': '目标乙关系一。',
+        'edge-b2': '目标乙关系二。',
+    }
+    graphiti = ScriptedCoverageGraph(
+        goal_edges={'目标甲': ['edge-a'], '目标乙': ['edge-b1', 'edge-b2']},
+        answer_edges={
+            '问题甲一？': ['edge-a'],
+            '问题甲二？': ['edge-a'],
+            '问题乙一？': ['edge-b1'],
+            '问题乙二？': ['edge-b1'],
+        },
+        edge_facts=edge_facts,
+    )
+    document_store = FakeDocumentStore()
+    _save_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, _prompts = _scripted_llm(
+        ['["问题甲一？", "问题甲二？"]', '["问题乙一？", "问题乙二？"]']
+    )
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot,
+        question_count=4,
+        max_rounds_per_goal=2,
+        max_candidate_attempts=4,
+        coverage_threshold=0.75,
+    ).model_copy(update={'coverage_goals': ['目标甲', '目标乙']})
+
+    result = await service.generate(str(task.task_id), request)
+
+    # Each goal was asked once and returned both requested questions. The first
+    # goal met its threshold after one admitted sample; the second admitted both
+    # samples but covered only one of its two units.
+    assert result.status is TaskStatus.REVIEW, result.coverage_note
+    assert result.question_count == 3
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 4
+    first, second = result.coverage
+    assert first.supported_sample_count == 1
+    assert first.coverage_threshold_met is True
+    assert first.covered_coverage_unit_ids == ['graph_edge:edge-a']
+    assert second.supported_sample_count == 2
+    assert second.coverage_threshold_met is False
+    assert second.covered_coverage_unit_ids == ['graph_edge:edge-b1']
+    assert second.uncovered_coverage_unit_ids == ['graph_edge:edge-b2']
+    # The second goal used its whole allocation while a unit stayed uncovered,
+    # so the run must report that allocation exhaustion instead of blaming a
+    # short model reply.
+    assert result.stop_reason == 'goal_question_budget_exhausted'
+
+
+@pytest.mark.asyncio
 async def test_generation_policy_deduplicates_across_rounds_and_existing_scope(app_state):
     repository, samples, snapshot, task = app_state
     graphiti = BoundedIterationGraph(default_answer_edges=['edge-1'])
@@ -6244,6 +6307,50 @@ class ScriptedCoverageGraph(FakeGraphiti):
         return SimpleNamespace(edges=edges, episodes=episodes)
 
 
+class MultiSourceCoverageGraph(ScriptedCoverageGraph):
+    """Script per-edge verified source episodes for goal and answer retrieval."""
+
+    def __init__(
+        self,
+        *,
+        goal_edges: dict[str, list[str]],
+        answer_edges: dict[str, list[str]],
+        edge_facts: dict[str, str],
+        edge_episodes: dict[str, list[str]],
+    ) -> None:
+        super().__init__(
+            goal_edges=goal_edges,
+            answer_edges=answer_edges,
+            edge_facts=edge_facts,
+        )
+        self.edge_episodes = edge_episodes
+
+    def _edge(self, edge_uuid: str) -> SimpleNamespace:
+        edge = super()._edge(edge_uuid)
+        edge.episodes = self.edge_episodes[edge_uuid]
+        return edge
+
+    async def get_edges(self, uuids, group_id):
+        return [self._edge(edge_uuid) for edge_uuid in uuids if edge_uuid in self.edge_facts]
+
+    async def search(self, *, group_ids, query, scope, limit):
+        self.group_ids.append(group_ids)
+        self.search_queries.append(query)
+        edge_ids: list[str] | None = None
+        for goal, configured in self.goal_edges.items():
+            if query.startswith(goal):
+                edge_ids = configured
+                break
+        if edge_ids is None:
+            edge_ids = self.answer_edges.get(query, self.default_answer_edges)
+        # Relation episodes stay out of the search payload on purpose: the
+        # service must load them through the verified get_by_uuids path.
+        return SimpleNamespace(
+            edges=[self._edge(edge_uuid) for edge_uuid in edge_ids],
+            episodes=[],
+        )
+
+
 def _save_relation_reviews(
     repository: BusinessRepository,
     graphiti: ScriptedCoverageGraph,
@@ -6257,6 +6364,42 @@ def _save_relation_reviews(
             document_store,
             edge_uuid=edge_uuid,
             fact=fact,
+        )
+
+
+def _save_multi_source_relation_reviews(
+    repository: BusinessRepository,
+    graphiti: MultiSourceCoverageGraph,
+    document_store: FakeDocumentStore,
+    edge_facts: dict[str, str],
+) -> None:
+    for edge_uuid, fact in edge_facts.items():
+        references = [
+            verified_episode_reference(
+                graphiti.episode_nodes[episode_id],
+                document_store=document_store,
+                graph_scope='books-graph',
+                allowed_corpus_ids={'books'},
+            )
+            for episode_id in graphiti.edge_episodes[edge_uuid]
+        ]
+        assert all(reference is not None for reference in references)
+        sources = [reference for reference in references if reference is not None]
+        repository.save_graph_relation_review(
+            graph_scope='books-graph',
+            edge_uuid=edge_uuid,
+            status='supported',
+            reviewer='test-reviewer',
+            note='Reviewed against the source snapshot.',
+            evidence_sha256=relation_evidence_hash(
+                fact,
+                sources,
+                graph_scope='books-graph',
+                edge_uuid=edge_uuid,
+                edge_name=graphiti.edge_name,
+                source_node_uuid=graphiti.source_node_uuid,
+                target_node_uuid=graphiti.target_node_uuid,
+            ),
         )
 
 
@@ -6477,7 +6620,9 @@ async def test_generation_policy_refill_targets_uncovered_units_with_actual_stag
     assert 'graph_edge:edge-2' in first_source['source_keys']
     assert refill_source['prompt_version'] == 'question.refill.v1'
     assert refill_source['budget'] == 1
-    assert refill_source['source_keys'] == ['graph_edge:edge-2']
+    # The refill keeps its uncovered edge and that edge's verified episode in
+    # canonical goal-retrieval order; the covered edge and its source are out.
+    assert refill_source['source_keys'] == [f'episode:{EPISODE_ID}', 'graph_edge:edge-2']
     assert (
         stored['问题乙？'].provenance.generation_stages['question'].prompt_version
         == 'question.refill.v1'
@@ -6498,6 +6643,122 @@ async def test_generation_policy_refill_targets_uncovered_units_with_actual_stag
     assert question_progress[1][1]['completed_goals'] == 1
     assert question_progress[1][1]['question_generation_calls'] == 2
     assert question_progress[1][0] == question_progress[0][0]
+
+
+@pytest.mark.asyncio
+async def test_generation_refill_keeps_linked_episodes_for_review_and_export(
+    client, app_state, api_app
+):
+    repository, samples, snapshot, task = app_state
+    document_store = FakeDocumentStore()
+    second_episode_id, second_text = configure_mixed_document_store(document_store)
+    edge_facts = {
+        'edge-1': '关系证据甲。',
+        'edge-2': '关系证据乙。',
+        'edge-3': '关系证据丙。',
+    }
+    graphiti = MultiSourceCoverageGraph(
+        goal_edges={'关系识别': ['edge-1', 'edge-2', 'edge-3']},
+        answer_edges={'问题甲？': ['edge-1'], '问题乙？': ['edge-2']},
+        edge_facts=edge_facts,
+        edge_episodes={
+            'edge-1': [EPISODE_ID],
+            'edge-2': [EPISODE_ID],
+            'edge-3': [EPISODE_ID, second_episode_id],
+        },
+    )
+    graphiti.episode_nodes[second_episode_id] = FakeGraphiti._episode(
+        second_episode_id, 'book-2', second_text
+    )
+    _save_multi_source_relation_reviews(repository, graphiti, document_store, edge_facts)
+    llm_call, prompts = _scripted_llm(['["问题甲？"]', '["问题乙？"]'])
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    api_app.dependency_overrides[get_graphiti] = lambda: graphiti
+    api_app.dependency_overrides[get_document_store] = lambda: document_store
+    request = _iteration_request(
+        snapshot,
+        question_count=2,
+        max_rounds_per_goal=2,
+        max_candidate_attempts=4,
+        coverage_threshold=1.0,
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert result.status is TaskStatus.REVIEW
+    stored = {sample.question: sample for sample in samples.list(task_id=str(task.task_id))}
+    refill_sample = stored['问题乙？']
+    reviewed = await client.patch(
+        f'/api/v1/samples/{refill_sample.sample_id}/review',
+        json={'status': 'approved'},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    assert preview.status_code == 200, preview.text
+    payload = preview.json()
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 1
+    assert payload['invalid_sample_count'] == 0
+    exported = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    assert exported.status_code == 200, exported.text
+    assert '问题乙？' in exported.text
+
+    records = {
+        f'{reference.kind}:{reference.source_id}': reference
+        for reference in refill_sample.evidence
+        if reference.kind != 'scenario_field'
+    }
+    expected_question_keys = [
+        f'episode:{EPISODE_ID}',
+        'graph_edge:edge-2',
+        'graph_edge:edge-3',
+        f'episode:{second_episode_id}',
+    ]
+    question_source = refill_sample.metadata['stage_sources']['question']
+    assert question_source['prompt_version'] == 'question.refill.v1'
+    assert question_source['budget'] == 1
+    assert question_source['source_keys'] == expected_question_keys
+    assert question_source['source_sha256'] == _evidence_sha256(
+        [records[key] for key in expected_question_keys]
+    )
+    assert (
+        refill_sample.provenance.generation_stages['question'].prompt_version
+        == 'question.refill.v1'
+    )
+    answer_source = refill_sample.metadata['stage_sources']['answer']
+    assert answer_source['source_keys'] == [
+        'graph_edge:edge-2',
+        f'episode:{EPISODE_ID}',
+    ]
+    refill_prompts = [prompt for prompt in prompts if '这是有界补充轮次' in prompt]
+    assert len(refill_prompts) == 1
+    refill_prompt = refill_prompts[0]
+    # The provider saw exactly the refs recorded for the refill question: both
+    # uncovered edges and every episode they cite, but no covered edge.
+    assert '关系证据乙。' in refill_prompt
+    assert '关系证据丙。' in refill_prompt
+    assert '关系证据甲。' not in refill_prompt
+    assert CHUNK_TEXT in refill_prompt
+    assert second_text in refill_prompt
+    expected_context = json.dumps(
+        [records[key].model_dump(mode='json') for key in expected_question_keys],
+        ensure_ascii=False,
+    )
+    assert f'证据：{expected_context}' in refill_prompt
 
 
 @pytest.mark.asyncio

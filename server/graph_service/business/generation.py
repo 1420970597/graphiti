@@ -1982,8 +1982,18 @@ class GenerationService:
             attempt_counts_by_goal = dict.fromkeys(goals, 0)
             candidate_attempt_count = 0
             attempt_limit = _candidate_attempt_limit(request)
-            iteration_stop: str | None = None
+            goal_stop_reasons: dict[str, set[str]] = {goal: set() for goal in covered_goals}
             prepared: list[DatasetSample] = []
+
+            def record_goal_stop(goal: str, reason: str) -> None:
+                goal_stop_reasons[goal].add(reason)
+
+            def aggregate_iteration_stop() -> str | None:
+                reasons = set().union(*goal_stop_reasons.values())
+                return next(
+                    (reason for reason in _ITERATION_STOP_PRECEDENCE if reason in reasons),
+                    None,
+                )
 
             def finalize_result(
                 *,
@@ -2042,6 +2052,11 @@ class GenerationService:
                 ]
                 if failure is None:
                     if stop_reason is None:
+                        iteration_stop = (
+                            aggregate_iteration_stop()
+                            if request.coverage_iteration is not None
+                            else None
+                        )
                         if any(item.status == 'no_evidence' for item in coverage):
                             stop_reason = 'coverage_goals_unresolved'
                         elif request.coverage_iteration is not None and all(
@@ -2150,21 +2165,39 @@ class GenerationService:
             def uncovered_goal_evidence(
                 goal: str,
             ) -> tuple[list[EvidenceRef], list[CoverageUnit]]:
-                """Return verified refs and units not yet covered by admitted samples."""
+                """Return verified refs and units not yet covered by admitted samples.
 
-                uncovered_ids = {
-                    unit.unit_id
+                Only uncovered relation units are targeted, but every target
+                edge keeps all of its verified source episodes. Sample access,
+                review, and export verify each edge against the episode
+                references carried by the sample, so an edge without them is
+                unusable even when its own relation reference is present.
+                References keep the canonical goal-retrieval order, and
+                unrelated references (covered edges and their episodes) are
+                omitted.
+                """
+
+                units = [
+                    unit
                     for unit in goal_units[goal]
                     if unit.unit_id not in covered_units_by_goal[goal]
-                }
-                if not uncovered_ids:
+                ]
+                if not units:
                     return [], []
-                units = [unit for unit in goal_units[goal] if unit.unit_id in uncovered_ids]
+                uncovered_edge_ids = {unit.source_id for unit in units}
+                linked_episode_ids = {
+                    episode_id
+                    for reference in goal_evidence[goal]
+                    if reference.kind == 'graph_edge' and reference.source_id in uncovered_edge_ids
+                    for episode_id in reference.episode_source_ids
+                }
                 references = [
                     reference
                     for reference in goal_evidence[goal]
-                    if reference.kind == 'graph_edge'
-                    and f'graph_edge:{reference.source_id}' in uncovered_ids
+                    if (
+                        reference.kind == 'graph_edge' and reference.source_id in uncovered_edge_ids
+                    )
+                    or (reference.kind == 'episode' and reference.source_id in linked_episode_ids)
                 ]
                 return references, units
 
@@ -2286,23 +2319,32 @@ class GenerationService:
                 previous candidates were checked against answer evidence.
                 """
 
-                nonlocal iteration_stop
                 while True:
                     while pending_questions[goal]:
                         yield pending_questions[goal].pop(0)
                     if supported_counts[goal] >= budgets[goal]:
+                        if policy is not None:
+                            if not goal_threshold_met(goal) and any(
+                                unit.unit_id not in covered_units_by_goal[goal]
+                                for unit in goal_units[goal]
+                            ):
+                                record_goal_stop(goal, 'goal_question_budget_exhausted')
+                            if len(prepared) >= request.question_count:
+                                record_goal_stop(goal, 'question_budget_exhausted')
                         return
                     if len(prepared) >= request.question_count:
-                        iteration_stop = iteration_stop or 'question_budget_exhausted'
+                        if policy is not None:
+                            record_goal_stop(goal, 'question_budget_exhausted')
                         return
                     if goal_threshold_met(goal):
                         return
                     if question_call_counts[goal] >= max_rounds:
                         if policy is not None:
-                            iteration_stop = iteration_stop or 'retry_budget_exhausted'
+                            record_goal_stop(goal, 'retry_budget_exhausted')
                         return
                     if attempt_limit - candidate_attempt_count <= 0:
-                        iteration_stop = iteration_stop or 'candidate_attempt_budget_exhausted'
+                        if policy is not None:
+                            record_goal_stop(goal, 'candidate_attempt_budget_exhausted')
                         return
                     calls_before = question_call_counts[goal]
                     await fill_goal_questions(goal)
@@ -3265,6 +3307,19 @@ def _question_refill_prompt(
 def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str, int]:
     base, remainder = divmod(question_count, len(goals))
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
+
+
+# Fixed precedence for aggregate iteration stop reasons. A reached question
+# budget describes a completed run first, then the hard provider bounds, and
+# finally a goal allocation that ran out while relation units stayed
+# uncovered. Per-goal reasons are recorded in a set, so this order, not goal
+# processing order, decides the reported aggregate.
+_ITERATION_STOP_PRECEDENCE = (
+    'question_budget_exhausted',
+    'candidate_attempt_budget_exhausted',
+    'retry_budget_exhausted',
+    'goal_question_budget_exhausted',
+)
 
 
 def _candidate_attempt_limit(request: GenerationRequest) -> int:
