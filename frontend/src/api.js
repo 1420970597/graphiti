@@ -522,9 +522,10 @@ export const samplesApi = {
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
-  review(sampleId, values) {
+  review(sampleId, values, { ifMatch = '' } = {}) {
     return request(`/samples/${encodeURIComponent(sampleId)}/review`, {
       method: 'PATCH',
+      ...(ifMatch ? { headers: { 'If-Match': ifMatch } } : {}),
       body: JSON.stringify(values),
     })
   },

@@ -1500,6 +1500,53 @@ class DatasetSamplePage(BaseModel):
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
     next_offset: int | None = Field(default=None, ge=0)
+    # Content revision tokens for rendered rows that the caller may batch
+    # review. Clients echo one back as a strong If-Match precondition so a
+    # review cannot silently overwrite content they never saw. The map stays
+    # optional for older clients and other list consumers.
+    review_tokens: dict[str, str] = Field(default_factory=dict)
+
+
+DATASET_SAMPLE_STALE_REVIEW_DETAIL = 'dataset sample changed; reload before reviewing'
+
+
+def _sample_review_token(sample: DatasetSample) -> str:
+    """Return the strong content revision token for one persisted sample."""
+
+    return content_digest(sample.model_dump(mode='json'))
+
+
+def _batch_review_tokens(items: list[DatasetSample]) -> dict[str, str]:
+    """Token only the visible authorized rows that are eligible for batch review."""
+
+    return {
+        sample.sample_id: _sample_review_token(sample)
+        for sample in items
+        if sample.status is DatasetStatus.NEEDS_REVIEW
+    }
+
+
+def _require_sample_review_precondition(sample: DatasetSample, if_match: str | None) -> None:
+    """Reject a stale strong If-Match precondition with a fixed 412 response.
+
+    ``If-Match`` is a comma-separated list of entity tags. Only a strong tag
+    that equals the current content revision (or ``*`` for an existing row)
+    satisfies the precondition; weak and malformed tags never do. The normal
+    repository CAS on ``updated_at`` still guards the write after this check.
+    """
+
+    if if_match is None:
+        return
+    revision = _sample_review_token(sample)
+    for raw_tag in if_match.split(','):
+        tag = raw_tag.strip()
+        if tag == '*':
+            return
+        if tag.startswith('W/'):
+            continue
+        if len(tag) >= 2 and tag.startswith('"') and tag.endswith('"') and tag[1:-1] == revision:
+            return
+    raise HTTPException(status_code=412, detail=DATASET_SAMPLE_STALE_REVIEW_DETAIL)
 
 
 def _sample_list_access(
@@ -1673,6 +1720,7 @@ async def list_sample_page(
         limit=limit,
         offset=offset,
         next_offset=scan_offset if scan_offset < total else None,
+        review_tokens=_batch_review_tokens(items),
     )
 
 
@@ -1863,6 +1911,7 @@ async def review_sample(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
+    if_match: Annotated[str | None, Header(alias='If-Match')] = None,
 ) -> DatasetSample:
     versioned_sample = repository.get_with_updated_at(sample_id)
     if versioned_sample is None:
@@ -1870,6 +1919,9 @@ async def review_sample(
     sample, sample_updated_at = versioned_sample
     _require_sample_scope(sample, principal, document_store, business_repository)
     await _verify_graph_edges(sample, graphiti, business_repository)
+    # The precondition is checked only after the caller is authorized to see
+    # the row, so a stale token can never distinguish hidden samples.
+    _require_sample_review_precondition(sample, if_match)
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))
