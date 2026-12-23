@@ -695,7 +695,7 @@ node_a -> node_b
         'table_row',
         'code_block',
     ]
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     relation_heading = parsed.source_blocks[1]
     assert relation_heading.section_path == ('Chapter One', 'Relations')
     assert parsed.source_blocks[2].section_path == ('Chapter One', 'Relations')
@@ -1630,7 +1630,7 @@ def test_markdown_chunk_locators_recover_normalized_text_and_heading_context() -
     )
     parsed = parse_text_document('book.md', source.encode(), document_id='book')
 
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
@@ -2026,7 +2026,174 @@ Detail paragraph.
     )
 
 
-def test_markdown_block_quotes_normalize_markers_and_keep_code_and_html_literal() -> None:
+def test_markdown_frontmatter_is_structured_metadata_not_a_setext_heading() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""---
+title: Fleet Overview
+tags:
+  - alpha
+  - beta
+---
+
+# Body
+Body paragraph.
+""",
+        document_id='book',
+    )
+
+    assert parsed.parser_version == 'markdown-structure-v4'
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('paragraph', 'title: Fleet Overview', ()),
+        ('paragraph', 'tags:', ()),
+        ('paragraph', '- alpha', ()),
+        ('paragraph', '- beta', ()),
+        ('heading', 'Body', ('Body',)),
+        ('paragraph', 'Body paragraph.', ('Body',)),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_unterminated_frontmatter_stays_literal_text() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b'---\ntitle: Fleet\n',
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', '---\ntitle: Fleet'),
+    ]
+
+
+def test_markdown_reference_links_use_display_text_and_drop_definitions() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Guide
+Read [the guide][docs], [docs], [collapsed][] and ![badge][img].
+Undefined [missing][nope] stays literal.
+
+[docs]: https://example.test/docs "Docs"
+[COLLAPSED]: /collapsed
+[img]: badge.png
+
+```text
+[docs]: literal inside code
+```
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Guide'),
+        (
+            'paragraph',
+            'Read the guide, docs, collapsed and badge.\nUndefined [missing][nope] stays literal.',
+        ),
+        ('code_block', '[docs]: literal inside code'),
+    ]
+
+
+def test_markdown_reference_definition_continuing_a_paragraph_stays_text() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b'Closing paragraph.\n[inline]: stays text\n',
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Closing paragraph.\n[inline]: stays text'),
+    ]
+
+
+def test_markdown_footnotes_normalize_markers_and_keep_note_text() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Body[^1] and[^note].
+
+[^1]: First note.
+[^note]: Second note
+    continued line.
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Body[1] and[note].'),
+        ('paragraph', '[1] First note.'),
+        ('paragraph', '[note] Second note\ncontinued line.'),
+    ]
+
+
+def test_markdown_embedded_html_keeps_text_and_drops_tags_comments_and_scripts() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""<div class="wrapper">Alpha <span>Beta</span></div>
+
+Alpha<br>Beta
+
+<!-- hidden comment -->
+
+<script>secret()</script>Visible text.
+
+Visit <https://example.test> and <user@example.test>.
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Alpha Beta'),
+        ('paragraph', 'Alpha Beta'),
+        ('paragraph', 'Visible text.'),
+        ('paragraph', 'Visit <https://example.test> and <user@example.test>.'),
+    ]
+
+
+def test_markdown_self_closing_script_and_style_tags_still_drop_their_bodies() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""<script/>secret()</script>Visible text.
+
+<style/>.hidden { display: none }</style>Styled text.
+
+Alpha<br/>Beta
+
+Keep `<script/>literal()</script>` and <https://example.test>.
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Visible text.'),
+        ('paragraph', 'Styled text.'),
+        ('paragraph', 'Alpha Beta'),
+        ('paragraph', 'Keep `<script/>literal()</script>` and <https://example.test>.'),
+    ]
+
+
+def test_markdown_adjacent_ignored_html_blocks_keep_only_visible_text() -> None:
+    source = (
+        ''.join(f'<script>hidden{i}()</script>' for i in range(12))
+        + ''.join(f'<style>.hidden{i} {{ color: red }}</style>' for i in range(12))
+        + 'Visible text.'
+    )
+    parsed = parse_text_document('source.md', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Visible text.'),
+    ]
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len('Visible text.')
+
+
+def test_markdown_block_quotes_normalize_markers_and_keep_code_literal() -> None:
     parsed = parse_text_document(
         'source.md',
         b"""> Quoted [Alpha](https://example.test)
@@ -2054,7 +2221,7 @@ Title
             'code_block',
             '> literal quote\n[not a link](https://example.test)\nTitle\n=====\n# Not heading',
         ),
-        ('paragraph', '<div data-link="[raw](https://example.test)">Raw <span>HTML</span></div>'),
+        ('paragraph', 'Raw HTML'),
     ]
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
@@ -2190,7 +2357,7 @@ def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
     parsed = parse_text_document('book.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.section_path == block.section_path
@@ -2381,7 +2548,7 @@ def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> N
     parsed = parse_text_document('source.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     assert [block.block_type for block in parsed.source_blocks] == [
         'heading',
         'paragraph',
@@ -2392,10 +2559,7 @@ def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> N
         'Inline fidelity',
         'Unfinished [draft](https://example.test and later Guide.',
         'Unfinished <span title="still open and later Notes.',
-        (
-            'Kept `[code](https://example.test)` and '
-            '<span data-note="[literal](https://example.test)">text</span>.'
-        ),
+        ('Kept `[code](https://example.test)` and text.'),
     ]
     assert all(
         block.locator.section_path == block.section_path
@@ -2420,7 +2584,7 @@ def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> No
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(text)
@@ -2433,7 +2597,7 @@ def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() ->
 
     expected = f'{prose}See Guide for details.'
     assert [block.text for block in parsed.source_blocks] == [expected]
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(expected)
@@ -2448,7 +2612,7 @@ def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch)
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v3'
+    assert parsed.parser_version == 'markdown-structure-v4'
 
 
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:

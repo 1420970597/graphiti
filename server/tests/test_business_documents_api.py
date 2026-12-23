@@ -1211,7 +1211,7 @@ async def test_markdown_upload_applies_fidelity_rules_and_preserves_source_bytes
     assert summary['file_sha256'] == sha256_bytes(source)
     document = document_store.get(summary['document_id'])
     assert document is not None
-    assert document.parser_version == 'markdown-structure-v3'
+    assert document.parser_version == 'markdown-structure-v4'
     assert (document_store.storage_path / document.storage_key).read_bytes() == source
 
     detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
@@ -1257,7 +1257,7 @@ async def test_markdown_upload_scopes_blockquote_headings_and_fences(client, doc
     assert summary['file_sha256'] == sha256_bytes(source)
     document = document_store.get(summary['document_id'])
     assert document is not None
-    assert document.parser_version == 'markdown-structure-v3'
+    assert document.parser_version == 'markdown-structure-v4'
     assert (document_store.storage_path / document.storage_key).read_bytes() == source
 
     detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
@@ -1273,6 +1273,60 @@ async def test_markdown_upload_scopes_blockquote_headings_and_fences(client, doc
             'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
             ['Outer Section'],
         ),
+    ]
+    for block in blocks:
+        locator = block['locator']
+        assert locator['section_path'] == block['section_path']
+        assert locator['char_start'] == 0
+        assert locator['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_markdown_upload_structures_frontmatter_and_normalizes_references(
+    client, document_store
+):
+    source = (
+        b'---\n'
+        b'title: Fleet Handbook\n'
+        b'tags:\n'
+        b'  - alpha\n'
+        b'---\n'
+        b'# Fleet\n\n'
+        b'Read [the handbook][hb] and note[^1].\n\n'
+        b'<div class="callout">Embedded <span>HTML</span></div>\n\n'
+        b'[hb]: https://example.test/handbook\n'
+        b'[^1]: Kept note text.\n'
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('handbook.md', source, 'text/markdown')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['file_sha256'] == sha256_bytes(source)
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.parser_version == 'markdown-structure-v4'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [(block['block_type'], block['text'], block['section_path']) for block in blocks] == [
+        ('paragraph', 'title: Fleet Handbook', []),
+        ('paragraph', 'tags:', []),
+        ('paragraph', '- alpha', []),
+        ('heading', 'Fleet', ['Fleet']),
+        ('paragraph', 'Read the handbook and note[1].', ['Fleet']),
+        ('paragraph', 'Embedded HTML', ['Fleet']),
+        ('paragraph', '[1] Kept note text.', ['Fleet']),
     ]
     for block in blocks:
         locator = block['locator']
