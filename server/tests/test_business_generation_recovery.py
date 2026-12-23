@@ -19,6 +19,7 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationResult,
     GenerationService,
+    validate_stored_generation_result,
 )
 from graph_service.business.jobs import JobCancelledError, JobStatus, SQLiteJobQueue
 from graph_service.business.models import (
@@ -212,6 +213,29 @@ def _expire_lease(queue: SQLiteJobQueue, job_id) -> None:
             ('2000-01-01T00:00:00.000000+00:00', str(job_id)),
         )
         queue._connection.commit()
+
+
+def test_validate_stored_generation_result_accepts_legacy_result_without_inventories(tmp_path):
+    queue, repository, snapshot, task, request, job = _initialize_database(tmp_path)
+    samples = [_sample(task, snapshot, 'sample-a')]
+    result = _generation_result(task, samples, coverage_goals=request.coverage_goals)
+    legacy = {
+        key: value
+        for key, value in result.items()
+        if key not in {'relation_type_coverage', 'source_coverage'}
+    }
+
+    recovered = validate_stored_generation_result(
+        legacy,
+        task_id=str(task.task_id),
+        sample_ids=['sample-a'],
+    )
+
+    assert recovered['relation_type_coverage'] == []
+    assert recovered['source_coverage'] == []
+    assert recovered['sample_ids'] == ['sample-a']
+    queue.close()
+    repository.close()
 
 
 class _StaticEvidenceGenerationService(GenerationService):

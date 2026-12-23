@@ -42,6 +42,7 @@ from graph_service.business.generation import (
     SCENARIO_FIELD_MAX_DEPTH,
     SCENARIO_ROOT_FIELD_PATH,
     CoverageIterationPolicy,
+    CoverageUnit,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
@@ -50,6 +51,7 @@ from graph_service.business.generation import (
     ScoreCandidatesRequest,
     ScoringCandidateInput,
     _candidate_attempt_limit,
+    _coverage_dimension_inventories,
     _coverage_meets_threshold,
     _coverage_threshold_basis_points,
     _parse_questions,
@@ -967,6 +969,55 @@ def test_question_parser_requires_structured_json():
 
     assert _parse_questions('[" 问题一？ ", "问题二？"]') == ['问题一？', '问题二？']
     assert _parse_questions('{"questions": ["问题一？"]}') == ['问题一？']
+
+
+def test_coverage_dimension_inventories_require_relation_and_document_identities():
+    relation_only = EvidenceRef(
+        kind='graph_edge',
+        source_id='edge-relation-only',
+        relation_name='relates_to',
+        source_node_uuid='entity-a',
+        target_node_uuid='entity-b',
+        excerpt='fact',
+    )
+    source_only = EvidenceRef(
+        kind='graph_edge',
+        source_id='edge-source-only',
+        document_id='book-1',
+        excerpt='fact',
+    )
+    units = {
+        'graph_edge:edge-relation-only': CoverageUnit(
+            unit_id='graph_edge:edge-relation-only',
+            unit_type='graph_edge',
+            graph_scope='books-graph',
+            source_id='edge-relation-only',
+            label='fact',
+            evidence_ref_sha256='0' * 64,
+        ),
+        'graph_edge:edge-source-only': CoverageUnit(
+            unit_id='graph_edge:edge-source-only',
+            unit_type='graph_edge',
+            graph_scope='books-graph',
+            source_id='edge-source-only',
+            label='fact',
+            evidence_ref_sha256='0' * 64,
+        ),
+    }
+
+    relation_coverage, source_coverage = _coverage_dimension_inventories(
+        ['goal'],
+        {'goal': [relation_only, source_only]},
+        units,
+        set(),
+    )
+
+    assert [entry.relation_type for entry in relation_coverage] == ['relates_to']
+    assert relation_coverage[0].candidate_unit_ids == ['graph_edge:edge-relation-only']
+    assert relation_coverage[0].uncovered_unit_ids == ['graph_edge:edge-relation-only']
+    assert [entry.document_id for entry in source_coverage] == ['book-1']
+    assert source_coverage[0].candidate_unit_ids == ['graph_edge:edge-source-only']
+    assert source_coverage[0].uncovered_unit_ids == ['graph_edge:edge-source-only']
 
 
 def test_score_parser_requires_exact_dimensions_and_non_empty_rationale():
@@ -2632,11 +2683,20 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
     assert failed_unit.evidence_source_ids == [EPISODE_ID]
     assert result.covered_coverage_unit_ids == []
     assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert [entry.relation_type for entry in result.relation_type_coverage] == [EDGE_NAME]
+    assert result.relation_type_coverage[0].candidate_unit_ids == ['graph_edge:edge-1']
+    assert result.relation_type_coverage[0].covered_unit_ids == []
+    assert result.relation_type_coverage[0].uncovered_unit_ids == ['graph_edge:edge-1']
+    assert [entry.document_id for entry in result.source_coverage] == ['book-1']
+    assert result.source_coverage[0].candidate_unit_ids == ['graph_edge:edge-1']
+    assert result.source_coverage[0].covered_unit_ids == []
+    assert result.source_coverage[0].uncovered_unit_ids == ['graph_edge:edge-1']
     assert result.coverage_scope == 'configured_goal_retrieval_results'
     assert result.coverage_exhaustive is False
     assert 'no samples were stored' in result.coverage_note.lower()
     assert 'Stop reason: no_usable_questions.' in result.coverage_note
     assert 'does not assert exhaustive graph coverage' in result.coverage_note
+    assert 'are not exhaustive' in result.coverage_note
     serialized = result.model_dump_json()
     assert '实体甲与实体乙存在关系。' not in serialized
     assert CHUNK_TEXT not in serialized
@@ -2657,6 +2717,8 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'candidate_coverage_units',
         'covered_coverage_unit_ids',
         'uncovered_coverage_unit_ids',
+        'relation_type_coverage',
+        'source_coverage',
         'coverage_scope',
         'coverage_exhaustive',
         'coverage_iteration',
@@ -3076,6 +3138,14 @@ async def test_generation_reports_candidate_edges_without_claiming_they_were_cov
     assert result.covered_coverage_unit_ids == []
     assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-1']
     assert result.coverage[0].uncovered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert [entry.relation_type for entry in result.relation_type_coverage] == [EDGE_NAME]
+    assert result.relation_type_coverage[0].candidate_unit_ids == ['graph_edge:edge-1']
+    assert result.relation_type_coverage[0].covered_unit_ids == []
+    assert result.relation_type_coverage[0].uncovered_unit_ids == ['graph_edge:edge-1']
+    assert [entry.document_id for entry in result.source_coverage] == ['book-1']
+    assert result.source_coverage[0].candidate_unit_ids == ['graph_edge:edge-1']
+    assert result.source_coverage[0].covered_unit_ids == []
+    assert result.source_coverage[0].uncovered_unit_ids == ['graph_edge:edge-1']
     sample = samples.list(task_id=str(task.task_id))[0]
     assert sample.coverage_units == ['关系识别', 'graph_edge:edge-2']
     assert [
@@ -3105,6 +3175,205 @@ async def test_generation_reports_candidate_edges_without_claiming_they_were_cov
         'graph_edge:edge-2',
         f'episode:{EPISODE_ID}',
     ]
+
+
+@pytest.mark.asyncio
+async def test_generation_reports_relation_type_and_source_coverage_inventory(app_state):
+    repository, samples, snapshot, task = app_state
+    document_store = FakeDocumentStore()
+    second_episode_id, second_text = configure_mixed_document_store(document_store)
+
+    class TwoRelationGraph(FakeGraphiti):
+        def __init__(self):
+            super().__init__()
+            self.episode_nodes[second_episode_id] = self._episode(
+                second_episode_id, 'book-2', second_text
+            )
+
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            edges = [
+                SimpleNamespace(
+                    uuid='edge-1',
+                    group_id='books-graph',
+                    fact='实体甲与实体乙存在关系。',
+                    name='relates_to',
+                    source_node_uuid=SOURCE_NODE_UUID,
+                    target_node_uuid=TARGET_NODE_UUID,
+                    episodes=[EPISODE_ID],
+                ),
+                SimpleNamespace(
+                    uuid='edge-2',
+                    group_id='books-graph',
+                    fact='第二本书支持另一关系。',
+                    name='supports',
+                    source_node_uuid=SOURCE_NODE_UUID,
+                    target_node_uuid=TARGET_NODE_UUID,
+                    episodes=[second_episode_id],
+                ),
+            ]
+            if query.startswith('关系识别'):
+                return SimpleNamespace(
+                    edges=edges,
+                    episodes=[
+                        self.episode_nodes[EPISODE_ID],
+                        self.episode_nodes[second_episode_id],
+                    ],
+                )
+            return SimpleNamespace(
+                edges=[edges[0]],
+                episodes=[self.episode_nodes[EPISODE_ID]],
+            )
+
+    graphiti = TwoRelationGraph()
+    graphiti.edge_name = 'relates_to'
+    graphiti.edge_episode_ids = [EPISODE_ID]
+    save_relation_review_for_test(
+        repository,
+        graphiti,
+        document_store,
+        edge_uuid='edge-1',
+        fact='实体甲与实体乙存在关系。',
+    )
+    graphiti.edge_name = 'supports'
+    graphiti.edge_episode_ids = [second_episode_id]
+    save_relation_review_for_test(
+        repository,
+        graphiti,
+        document_store,
+        edge_uuid='edge-2',
+        fact='第二本书支持另一关系。',
+    )
+    outputs = iter(['["受证据支持的问题？"]', '依据图谱证据整理。', '形成回答。'])
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.status is TaskStatus.REVIEW
+    assert result.covered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-2']
+    assert [entry.relation_type for entry in result.relation_type_coverage] == [
+        'relates_to',
+        'supports',
+    ]
+    relates, supports = result.relation_type_coverage
+    assert relates.candidate_unit_ids == ['graph_edge:edge-1']
+    assert relates.covered_unit_ids == ['graph_edge:edge-1']
+    assert relates.uncovered_unit_ids == []
+    assert relates.candidate_unit_count == 1
+    assert relates.covered_unit_count == 1
+    assert relates.uncovered_unit_count == 0
+    assert supports.candidate_unit_ids == ['graph_edge:edge-2']
+    assert supports.covered_unit_ids == []
+    assert supports.uncovered_unit_ids == ['graph_edge:edge-2']
+    assert supports.candidate_unit_count == 1
+    assert supports.covered_unit_count == 0
+    assert supports.uncovered_unit_count == 1
+    assert [entry.document_id for entry in result.source_coverage] == ['book-1', 'book-2']
+    first_source, second_source = result.source_coverage
+    assert first_source.candidate_unit_ids == ['graph_edge:edge-1']
+    assert first_source.covered_unit_ids == ['graph_edge:edge-1']
+    assert first_source.uncovered_unit_ids == []
+    assert first_source.candidate_unit_count == 1
+    assert first_source.covered_unit_count == 1
+    assert first_source.uncovered_unit_count == 0
+    assert second_source.candidate_unit_ids == ['graph_edge:edge-2']
+    assert second_source.covered_unit_ids == []
+    assert second_source.uncovered_unit_ids == ['graph_edge:edge-2']
+    assert second_source.candidate_unit_count == 1
+    assert second_source.covered_unit_count == 0
+    assert second_source.uncovered_unit_count == 1
+    assert 'neither inventory is exhaustive' in result.coverage_note
+    dumped = result.model_dump(mode='json')
+    assert dumped['relation_type_coverage'][0]['relation_type'] == 'relates_to'
+    assert dumped['relation_type_coverage'][0]['candidate_unit_count'] == 1
+    assert dumped['source_coverage'][0]['document_id'] == 'book-1'
+    assert dumped['source_coverage'][0]['candidate_unit_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_inventory_excludes_restricted_candidate_sources(app_state):
+    repository, samples, snapshot, task = app_state
+
+    class RestrictedCandidateGraph(FakeGraphiti):
+        async def search(self, *, group_ids, query, scope, limit):
+            self.group_ids.append(group_ids)
+            restricted_id = 'restricted-episode'
+            self.episode_nodes[restricted_id] = self._episode(
+                restricted_id, 'restricted-book', 'Restricted source text'
+            )
+            return SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid='restricted-edge',
+                        group_id='books-graph',
+                        fact='Restricted corpus relation',
+                        name='restricted_relation',
+                        source_node_uuid=SOURCE_NODE_UUID,
+                        target_node_uuid=TARGET_NODE_UUID,
+                        episodes=[restricted_id],
+                    ),
+                    SimpleNamespace(
+                        uuid='edge-1',
+                        group_id='books-graph',
+                        fact='实体甲与实体乙存在关系。',
+                        name=EDGE_NAME,
+                        source_node_uuid=SOURCE_NODE_UUID,
+                        target_node_uuid=TARGET_NODE_UUID,
+                        episodes=[EPISODE_ID],
+                    ),
+                ],
+                episodes=[self.episode_nodes[restricted_id], self.episode_nodes[EPISODE_ID]],
+            )
+
+    graphiti = RestrictedCandidateGraph()
+    document_store = FakeDocumentStore()
+    get_document = document_store.get
+    book = get_document('book-1')
+    assert book is not None
+    restricted_book = SimpleNamespace(**(vars(book) | {'corpus_id': 'restricted-books'}))
+    document_store.get = lambda document_id: (
+        restricted_book if document_id == 'restricted-book' else get_document(document_id)
+    )
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["受证据支持的问题？"]', '依据图谱证据整理。', '形成回答。'])
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=document_store,
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.status is TaskStatus.REVIEW
+    assert [unit.unit_id for unit in result.candidate_coverage_units] == ['graph_edge:edge-1']
+    assert [entry.relation_type for entry in result.relation_type_coverage] == [EDGE_NAME]
+    assert [entry.document_id for entry in result.source_coverage] == ['book-1']
+    serialized = result.model_dump_json()
+    assert 'restricted-edge' not in serialized
+    assert 'restricted-book' not in serialized
+    assert 'restricted_relation' not in serialized
+    assert 'Restricted' not in serialized
 
 
 @pytest.mark.asyncio
