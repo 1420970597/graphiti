@@ -81,22 +81,27 @@ export function describeGenerationCoverageInventory(result, kind) {
   const config = Object.hasOwn(GENERATION_COVERAGE_INVENTORY_FIELDS, kind)
     ? GENERATION_COVERAGE_INVENTORY_FIELDS[kind]
     : null
-  const items = config ? result?.[config.listKey] : undefined
-  if (!config || !Array.isArray(items)) return { available: false, entries: [] }
+  if (!config || result == null || !Object.hasOwn(result, config.listKey)) {
+    return { status: 'missing', entries: [] }
+  }
+  const items = result[config.listKey]
+  if (!Array.isArray(items)) return { status: 'invalid', entries: [] }
   const entries = []
   for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { status: 'invalid', entries: [] }
+    }
     const rawIdentity = item[config.identityKey]
-    const identity = typeof rawIdentity === 'string' ? rawIdentity.trim() : ''
+    const identity = typeof rawIdentity === 'string' ? rawIdentity : ''
     entries.push({
       identity,
-      identityAvailable: identity.length > 0,
+      identityAvailable: identity.trim().length > 0,
       candidateCount: describeGenerationCount(item.candidate_unit_count),
       coveredCount: describeGenerationCount(item.covered_unit_count),
       uncoveredCount: describeGenerationCount(item.uncovered_unit_count),
     })
   }
-  return { available: true, entries }
+  return { status: 'available', entries }
 }
 
 export function describeGenerationCoverageSummary(result) {

@@ -1019,6 +1019,12 @@ test('restored generation results render the relation and source coverage invent
           covered_unit_count: 0,
           uncovered_unit_count: 1,
         },
+        {
+          relation_type: ' RELATES_TO ',
+          candidate_unit_count: 1,
+          covered_unit_count: 1,
+          uncovered_unit_count: 0,
+        },
       ],
       source_coverage: [
         {
@@ -1042,7 +1048,7 @@ test('restored generation results render the relation and source coverage invent
   navigate(harness, '数据生成')
   const { result: wiredResult, markup } = coverageInventoryMarkup(harness)
   assert.equal(wiredResult.task_id, 'task-1')
-  assert.equal(wiredResult.relation_type_coverage?.length, 2, 'server inventories reach the wired result')
+  assert.equal(wiredResult.relation_type_coverage?.length, 3, 'server inventories reach the wired result')
   assert.equal(wiredResult.source_coverage?.length, 1)
 
   assert.match(markup, /关系类型覆盖清单/)
@@ -1053,16 +1059,43 @@ test('restored generation results render the relation and source coverage invent
   assert.match(markup, /非穷尽/)
   const relationSection = markup.slice(markup.indexOf('关系类型覆盖清单'), markup.indexOf('来源覆盖清单'))
   const relationRows = relationSection.split('<li>').slice(1)
-  assert.equal(relationRows.length, 2, 'entries without identity stay visible without a label')
+  assert.equal(relationRows.length, 3, 'entries without identity stay visible without a label')
   const identityMissingRow = relationRows[1].slice(0, relationRows[1].indexOf('</li>'))
   assert.match(identityMissingRow, /不可用/)
   assert.doesNotMatch(identityMissingRow, /关系|来源|未知/)
+  assert.match(relationRows[2], /<code> RELATES_TO <\/code>/, 'nonblank identities stay exact')
 
   const sourceSection = markup.slice(markup.indexOf('来源覆盖清单'))
   assert.match(sourceSection, /document-1/)
   assert.match(sourceSection, /候选单元 2/)
   assert.match(sourceSection, /非穷尽/)
   assert.equal((sourceSection.match(/<li>/g) ?? []).length, 1)
+  harness.unmount()
+})
+
+test('malformed restored coverage inventories render invalid-data feedback', async (t) => {
+  const harness = await renderApp(t)
+  jobsApi.list = async () => [{
+    job_id: 'job-generation',
+    job_type: 'dataset_generation',
+    status: 'succeeded',
+    result: {
+      task_id: 'task-1',
+      sample_ids: ['sample-1'],
+      relation_type_coverage: [null],
+      source_coverage: null,
+    },
+    updated_at: '2026-01-02T03:04:05.000000Z',
+  }]
+  await stubGenerationPageApis()
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
+
+  navigate(harness, '数据生成')
+  const { markup } = coverageInventoryMarkup(harness)
+  assert.equal((markup.match(/覆盖清单数据格式无效，无法展示。/g) ?? []).length, 2)
+  assert.doesNotMatch(markup, /旧结果未记录该清单|服务端未返回可归属的候选单元/)
   harness.unmount()
 })
 

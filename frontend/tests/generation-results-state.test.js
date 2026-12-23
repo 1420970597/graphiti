@@ -286,18 +286,24 @@ test('uncovered coverage units render a missing label as one unit id and keep av
 
 test('coverage inventories keep legacy missing fields unavailable and never infer identities', () => {
   assert.deepEqual(describeGenerationCoverageInventory({}, 'relation'), {
-    available: false,
+    status: 'missing',
     entries: [],
   })
   assert.deepEqual(describeGenerationCoverageInventory({
     relation_type_coverage: null,
     source_coverage: {},
   }, 'source'), {
-    available: false,
+    status: 'invalid',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: [null],
+  }, 'relation'), {
+    status: 'invalid',
     entries: [],
   })
   assert.deepEqual(describeGenerationCoverageInventory({ source_coverage: [] }, 'source'), {
-    available: true,
+    status: 'available',
     entries: [],
   })
   assert.deepEqual(describeGenerationCoverageInventory({
@@ -322,7 +328,7 @@ test('coverage inventories keep legacy missing fields unavailable and never infe
       },
     ],
   }, 'relation'), {
-    available: true,
+    status: 'available',
     entries: [
       {
         identity: 'relates_to',
@@ -339,7 +345,7 @@ test('coverage inventories keep legacy missing fields unavailable and never infe
         uncoveredCount: '1',
       },
       {
-        identity: 'future_relation',
+        identity: '  future_relation  ',
         identityAvailable: true,
         candidateCount: '不可用',
         coveredCount: '不可用',
@@ -363,7 +369,7 @@ test('coverage inventories keep legacy missing fields unavailable and never infe
       },
     ],
   }, 'source'), {
-    available: true,
+    status: 'available',
     entries: [
       {
         identity: 'book-1',
@@ -373,7 +379,7 @@ test('coverage inventories keep legacy missing fields unavailable and never infe
         uncoveredCount: '1',
       },
       {
-        identity: '',
+        identity: '   ',
         identityAvailable: false,
         candidateCount: '0',
         coveredCount: '0',

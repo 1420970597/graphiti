@@ -6468,8 +6468,10 @@ export function GenerationCoverageInventories({ result }) {
       return <section className="coverage-inventory" key={kind} aria-label={title}>
         <h3>{title}</h3>
         <p className="secondary-text">{note}</p>
-        {!inventory.available
+        {inventory.status === 'missing'
           ? <p className="secondary-text">旧结果未记录该清单，不能视为零覆盖。</p>
+          : inventory.status === 'invalid'
+            ? <p className="secondary-text">覆盖清单数据格式无效，无法展示。</p>
           : inventory.entries.length
             ? <ul>{inventory.entries.map((entry, index) => <li key={`${entry.identity || 'missing'}:${index}`}>
               <code>{entry.identityAvailable ? entry.identity : GENERATION_UNAVAILABLE_TEXT}</code>
