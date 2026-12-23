@@ -36,7 +36,8 @@ Use Codex `gpt-6.2-sol` with `reasoningEffort=xhigh` for planning, requirements 
 
 - Codex directs OpenCode to implement scoped work that follows the business requirements and TODO plan. Keep issue fixes and TODO progress moving in parallel when their dependencies and shared files allow it.
 - Keep OpenCode implementation, review follow-ups, and related delegation inside the current T3 conversation as context-retaining child agents/subagents. Do not create separate T3 conversations or standalone task threads.
-- OpenCode runs the applicable container checks, stages only task files, inspects the staged diff, verifies `origin` before every fetch or push, and pushes a task-scoped branch as a ready pull request.
+- The user has authorized up to 128 child agents for project work. Delegate scoped, non-conflicting tasks and observe the active runtime's concurrency limits without treating the authorization as a requirement to use every agent.
+- OpenCode runs the applicable container checks, stages only task files by explicit path, inspects the staged diff, verifies `origin` before every fetch or push, and pushes a task-scoped branch as a ready pull request.
 - Codex reviews the exact pushed head, implementation, tests, and requirement/TODO scope. Codex sends focused corrections to the same in-conversation OpenCode work when needed.
 - After Codex review finds no blockers and required checks pass, Codex automatically merges the PR at the reviewed head. If no checks are configured, Codex records that and merges only after the applicable container checks and review pass. Never merge a moved or unreviewed head.
 
