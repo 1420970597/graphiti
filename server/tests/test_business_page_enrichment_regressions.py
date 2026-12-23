@@ -19,15 +19,16 @@ from business_core.documents import (
 )
 
 from graph_service.business import document_store as document_store_module
-from graph_service.business import documents_router as documents_router_module
+from graph_service.business import page_enrichment_work as page_enrichment_work_module
 from graph_service.business.document_store import (
     DocumentStore,
     StoredDocument,
     page_needs_enrichment,
 )
-from graph_service.business.documents_router import _summary, enrich_document_pages_work
+from graph_service.business.documents_router import _summary
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
+from graph_service.business.page_enrichment_work import enrich_document_pages_work
 
 
 @pytest.fixture
@@ -384,8 +385,8 @@ async def test_page_enrichment_attempt_rebuilds_and_persists_document_once(
                 enrichment_model_id=self.model_id,
             )
 
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     rebuild_counts = {'source_blocks': 0, 'chunks': 0}
     real_source_blocks = document_store_module.source_blocks_from_pages
     real_chunk_source_blocks = document_store_module.chunk_source_blocks
@@ -525,8 +526,8 @@ async def test_page_enrichment_worker_rejects_mismatched_stored_pdf_without_page
         def __init__(self, **kwargs: Any) -> None:
             calls['enricher'] += 1
 
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     queued = job_queue.enqueue(
         'page_enrichment',
         {
