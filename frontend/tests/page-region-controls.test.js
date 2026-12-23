@@ -228,10 +228,48 @@ test('document detail PDF source view renders the region entry point', () => {
   assert.match(html, /重置为整页/)
 })
 
+test('an applied region stays with its original document at the same page number', () => {
+  const props = detailProps({ onLoadPageImage: () => new Promise(() => {}) })
+  const harness = createHookHarness(DocumentDetailView, props, { runEffects: false })
+  const controls = () => findElement(harness.tree, (element) => element.type === PageRegionControls)
+  const region = [0.1, 0.2, 0.8, 0.9]
+  controls().props.onApply(region)
+  assert.deepEqual(controls().props.appliedRegion, region)
+  harness.update({ ...props, document: { ...props.document, document_id: 'other-pdf' } })
+  assert.equal(controls().props.appliedRegion, null)
+  harness.unmount()
+})
+
 function PageImagePreviewProbe(props) {
   const state = usePageImagePreview(props)
   return React.createElement('output', { 'data-state': JSON.stringify(state) })
 }
+
+test('a previous preview is hidden before effects run for a different document', async (t) => {
+  const previousURL = globalThis.URL
+  const revoked = []
+  globalThis.URL = {
+    createObjectURL: () => 'blob:first-document',
+    revokeObjectURL: (url) => revoked.push(url),
+  }
+  t.after(() => { globalThis.URL = previousURL })
+  const props = {
+    documentId: 'document-pdf',
+    pageNumber: 1,
+    loadPageImage: async () => ({ blob: 'first-page' }),
+  }
+  const harness = createHookHarness(PageImagePreviewProbe, props, { runEffects: false })
+  const preview = () => JSON.parse(harness.tree.props['data-state'])
+  harness.flushEffects()
+  await Promise.resolve()
+  assert.equal(preview().url, 'blob:first-document')
+
+  harness.update({ ...props, documentId: 'other-pdf' })
+  assert.deepEqual(preview(), { url: '', loading: true, error: '' })
+  harness.flushEffects()
+  assert.deepEqual(revoked, ['blob:first-document'])
+  harness.unmount()
+})
 
 test('page image preview ignores stale responses after the page or region changes', async () => {
   const pending = []

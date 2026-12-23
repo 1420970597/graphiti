@@ -6106,7 +6106,8 @@ export function DocumentDetailView({
   const pageStart = pageOffset * pagesPerView
   const visiblePages = pages.slice(pageStart, pageStart + pagesPerView)
   const selectedPage = pages.find((page) => page.page_number === selectedPageNumber)
-  const activePageRegion = pageRegion && selectedPage && pageRegion.pageNumber === selectedPage.page_number
+  const activePageRegion = pageRegion && pageRegion.documentId === document.document_id
+    && selectedPage && pageRegion.pageNumber === selectedPage.page_number
     ? pageRegion.region
     : null
   const pageImagePreview = usePageImagePreview({
@@ -6467,7 +6468,11 @@ export function DocumentDetailView({
         <PageRegionControls
           key={`${document.document_id}:${selectedPage.page_number}`}
           appliedRegion={activePageRegion}
-          onApply={(region) => setPageRegion({ pageNumber: selectedPage.page_number, region })}
+          onApply={(region) => setPageRegion({
+            documentId: document.document_id,
+            pageNumber: selectedPage.page_number,
+            region,
+          })}
           onReset={() => setPageRegion(null)}
         />
       </div>

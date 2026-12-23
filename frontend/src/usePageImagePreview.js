@@ -9,17 +9,15 @@ export function usePageImagePreview({
   region = null,
   loadPageImage,
 }) {
-  const [state, setState] = useState({ url: '', loading: false, error: '' })
+  const [settled, setSettled] = useState(null)
   const regionKey = Array.isArray(region) ? region.join(',') : ''
+  const requestKey = documentId && pageNumber ? JSON.stringify([documentId, pageNumber, regionKey]) : ''
 
   useEffect(() => {
-    if (!documentId || !pageNumber) {
-      setState({ url: '', loading: false, error: '' })
-      return undefined
-    }
+    setSettled(null)
+    if (!requestKey) return undefined
     let active = true
     let objectUrl = ''
-    setState((current) => ({ url: current.url, loading: true, error: '' }))
     loadPageImage(documentId, pageNumber, regionKey ? { region } : undefined)
       .then(({ blob }) => {
         objectUrl = URL.createObjectURL(blob)
@@ -27,17 +25,20 @@ export function usePageImagePreview({
           URL.revokeObjectURL(objectUrl)
           return
         }
-        setState({ url: objectUrl, loading: false, error: '' })
+        setSettled({ requestKey, loadPageImage, url: objectUrl, error: '' })
       })
       .catch((error) => {
-        if (active) setState({ url: '', loading: false, error: error.message })
+        if (active) setSettled({ requestKey, loadPageImage, url: '', error: error.message })
       })
     return () => {
       active = false
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
     // regionKey covers the array's contents; the array itself is rebuilt on render.
-  }, [documentId, pageNumber, regionKey, loadPageImage])
+  }, [requestKey, documentId, pageNumber, regionKey, loadPageImage])
 
-  return state
+  if (settled?.requestKey === requestKey && settled.loadPageImage === loadPageImage) {
+    return { url: settled.url, loading: false, error: settled.error }
+  }
+  return { url: '', loading: Boolean(requestKey), error: '' }
 }
