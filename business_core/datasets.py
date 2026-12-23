@@ -564,17 +564,20 @@ def _validate_evidence_refs(evidence_refs: Any, *, context: str) -> None:
         _validate_evidence_reference_payload(reference, context=context)
 
 
+PROVENANCE_REQUIRED_FIELDS = (
+    'graph_version',
+    'scenario_snapshot_id',
+    'model_id',
+    'prompt_version',
+    'generator_version',
+    'schema_version',
+)
+
+
 def _validate_provenance_fields(payload: Any, *, context: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: provenance must be an object')
-    for field in (
-        'graph_version',
-        'scenario_snapshot_id',
-        'model_id',
-        'prompt_version',
-        'generator_version',
-        'schema_version',
-    ):
+    for field in PROVENANCE_REQUIRED_FIELDS:
         if not _is_nonblank(payload.get(field)):
             raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
     return payload
@@ -1281,17 +1284,12 @@ def validate_sample(
         failures.append('at least one evidence reference is required')
     if require_evidence and sample.evidence:
         for reference in sample.evidence:
-            if not _has_evidence_provenance(
-                kind=reference.kind,
-                document_id=reference.document_id,
-                page_start=reference.page_start,
-                page_end=reference.page_end,
-                field_path=reference.field_path,
-                locators=reference.source_locators,
-            ):
-                failures.append(
-                    'every evidence reference must identify a document page or scenario field'
+            try:
+                _validate_evidence_reference_payload(
+                    reference.model_dump(mode='json'), context='evidence'
                 )
+            except DatasetValidationError as error:
+                failures.append(str(error).removeprefix('evidence: '))
                 break
     if require_answer and not sample.answer.strip():
         failures.append('answer must not be empty')
@@ -1306,9 +1304,18 @@ def validate_sample(
             failures.append('completion_id values must be unique')
             break
         seen_completion_ids.add(completion.completion_id)
+    for field_name in PROVENANCE_REQUIRED_FIELDS:
+        if not _is_nonblank(getattr(sample.provenance, field_name)):
+            failures.append(f'provenance {field_name} must not be blank')
+            break
     if _has_non_finite_json_number(sample.metadata):
         failures.append('metadata must not contain non-finite JSON numbers (NaN or Infinity)')
     for stage_name, stage in sample.provenance.generation_stages.items():
+        if not _is_nonblank(stage.model_id) or not _is_nonblank(stage.prompt_version):
+            failures.append(
+                f'provenance generation stage {stage_name} requires model_id and prompt_version'
+            )
+            break
         if _has_non_finite_json_number(stage.parameters):
             failures.append(
                 f'provenance {stage_name} parameters must not contain '

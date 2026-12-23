@@ -34,7 +34,6 @@ from graph_service.business.document_store import (
 )
 from graph_service.business.documents_router import (
     IngestionWorkError,
-    enrich_document_pages_work,
     get_document_store,
     ingest_document_work,
 )
@@ -83,6 +82,7 @@ from graph_service.business.jobs import (
     generation_task_id,
 )
 from graph_service.business.models import TaskStatus
+from graph_service.business.page_enrichment_work import enrich_document_pages_work
 from graph_service.business.provider_config import validate_queued_provider_config
 from graph_service.business.public_errors import (
     public_cancellation_error,
@@ -137,7 +137,7 @@ JOB_TIMEOUT_ERRORS = {
 _COMPLETED_UNITS_BY_STAGE = {
     'ingesting': 'completed_chunks',
     'page_enrichment': 'page_index',
-    'generating_questions': 'completed_goals',
+    'generating_questions': 'question_generation_calls',
     'generating_answers': 'completed_samples',
 }
 

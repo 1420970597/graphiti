@@ -1434,6 +1434,63 @@ def test_every_evidence_reference_requires_provenance() -> None:
         SftAlpacaExporter.to_records([sample])
 
 
+def test_export_rejects_blank_evidence_source_before_serialization() -> None:
+    sample = _sample(
+        evidence=[
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='   ',
+                document_id='book',
+                page_start=1,
+                page_end=1,
+            )
+        ]
+    )
+
+    with pytest.raises(DatasetValidationError, match='evidence reference requires source_id'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_export_rejects_blank_provenance_fields_before_serialization() -> None:
+    provenance = _sample().provenance.model_copy(update={'model_id': '   '})
+    with pytest.raises(DatasetValidationError, match='provenance model_id must not be blank'):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+    stage = (
+        _sample()
+        .provenance.generation_stages['question']
+        .model_copy(update={'prompt_version': '   '})
+    )
+    provenance = _sample().provenance.model_copy(
+        update={
+            'generation_stages': {
+                **_sample().provenance.generation_stages,
+                'question': stage,
+            }
+        }
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match='provenance generation stage question requires model_id and prompt_version',
+    ):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+
+@pytest.mark.parametrize(
+    ('reader', 'format_name'),
+    [
+        (read_alpaca_jsonl, 'Alpaca'),
+        (read_sharegpt_jsonl, 'ShareGPT'),
+        (read_dpo_jsonl, 'DPO'),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_empty_export_artifacts(reader, format_name) -> None:
+    for content in (b'', b'\n  \n'):
+        with pytest.raises(DatasetValidationError, match=f'{format_name} export must contain'):
+            reader(content)
+
+
 def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
     sample = _sample(
         rubric=Rubric(
@@ -2803,6 +2860,90 @@ def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match
     content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
     with pytest.raises(DatasetValidationError, match=match):
         read_grpo_parquet(content)
+
+
+LLAMAFACTORY_MIXED_VALUES: tuple[str, int] = ('00042', 424242)
+
+
+def _llamafactory_reader_samples(
+    kind: str, include_think: bool
+) -> tuple[list[DatasetSample], list[str | int], list[str], list[str]]:
+    """Build the shared LLaMA-Factory reader fixture with metadata canaries.
+
+    The mixed string/integer scalar and the sentinel live in a generation-stage
+    parameter object: a legitimate free-valued provenance field that canonical
+    exports retain. The unexported canary sits at the metadata top level and
+    must be dropped by the export allowlist.
+    """
+
+    dpo_metadata = _dpo_sample().metadata if kind == 'dpo' else {}
+    mixed_values: list[str | int] = list(LLAMAFACTORY_MIXED_VALUES)
+    sentinels = [f'META_{kind}_{include_think}_{index}' for index in (1, 2)]
+    unexported = [f'UNEXPORTED_{kind}_{include_think}_{index}' for index in (1, 2)]
+    samples: list[DatasetSample] = []
+    for index, sample_id in enumerate(f'{kind}-{include_think}-{i}' for i in (0, 1)):
+        metadata = {**dpo_metadata, 'unexported_canary': unexported[index]}
+        sample = (
+            _sample(sample_id=sample_id, metadata=metadata)
+            if kind == 'sft'
+            else _dpo_sample(sample_id=sample_id, metadata=metadata)
+        )
+        samples.append(
+            _with_provenance_parameters(
+                sample,
+                {
+                    'temperature': 0.2,
+                    'mixed': mixed_values[index],
+                    'meta_only': sentinels[index],
+                },
+            )
+        )
+    return samples, mixed_values, sentinels, unexported
+
+
+@pytest.mark.parametrize('kind', ['sft', 'dpo'])
+@pytest.mark.parametrize('include_think', [True, False])
+def test_llamafactory_v2_reader_retains_provenance_and_drops_unknown_metadata(
+    kind: str, include_think: bool
+) -> None:
+    samples, mixed_values, sentinels, unexported = _llamafactory_reader_samples(kind, include_think)
+    if kind == 'sft':
+        exporter: Any = LlamaFactorySftExporter
+        logical_exporter: Any = SftAlpacaExporter
+        reader: Callable[[bytes], list[dict[str, Any]]] = read_llamafactory_sft_zip
+        text_fields = ('instruction', 'input', 'output')
+    else:
+        exporter = LlamaFactoryDpoExporter
+        logical_exporter = DpoExporter
+        reader = read_llamafactory_dpo_zip
+        text_fields = ('prompt', 'chosen', 'rejected')
+
+    expected = logical_exporter.to_records(samples, include_think=include_think)
+    exported = exporter.to_zip_bytes(samples, include_think=include_think)
+    payloads = _llamafactory_payloads(exported)
+    raw_records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    read_back = reader(exported)
+
+    assert read_back == expected
+    assert len(read_back) == len(raw_records) == 2
+    assert json.loads(payloads['dataset_info.json']) == exporter.dataset_info()
+    for record, raw, mixed, sentinel, unknown in zip(
+        read_back, raw_records, mixed_values, sentinels, unexported, strict=True
+    ):
+        parameters = record['metadata']['provenance']['generation_stages']['question']['parameters']
+        assert parameters == {'temperature': 0.2, 'mixed': mixed, 'meta_only': sentinel}
+        assert type(parameters['mixed']) is type(mixed)
+        assert not isinstance(parameters['mixed'], bool)
+        metadata = json.loads(raw['metadata_json'])
+        assert metadata == record['metadata']
+        assert metadata['provenance']['generation_stages']['question']['parameters'] == (parameters)
+        assert 'unexported_canary' not in metadata
+        assert unknown not in raw['metadata_json']
+        expected_keys = {*text_fields, 'metadata_json'} | ({'system'} if kind == 'dpo' else set())
+        assert set(raw) == expected_keys
+        assert all(raw[field] == record[field] for field in text_fields)
+        if kind == 'dpo':
+            assert raw['system'] == (record['system'] or '')
 
 
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
