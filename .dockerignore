@@ -14,12 +14,20 @@ __pycache__
 .pyright
 *.py[cod]
 
-# Local secrets, credentials and runtime databases must never enter a build
-# context. Patterns are unanchored so nested files (server/.env, frontend/.env.local,
-# data/business.db-wal, ...) are covered too. Tracked *.example templates stay.
+# Local secrets, credentials, keys, runtime databases, documents and exports
+# must never enter a build context. Patterns are unanchored so nested files
+# (server/.env, frontend/.env.local, data/business.db-wal, ...) are covered too.
+# Tracked *.example templates stay.
 **/.env*
+**/.envrc
 **/.llm_config*
 **/*.pem
 **/*.key
+**/*.p12
+**/id_rsa*
+**/credentials*.json
 **/business.db*
+**/*.sqlite*
+**/*.pdf
+**/*.zip
 !**/*.example
