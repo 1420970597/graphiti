@@ -3,6 +3,9 @@ services:
     profiles: [""]
     build:
       context: .
+      args:
+        # Empty builds this checkout; set to a published version to install that release.
+        GRAPHITI_VERSION: ${GRAPHITI_VERSION:-}
     ports:
       # The container listens on 8000 (Dockerfile CMD); change only the host port here.
       - "127.0.0.1:8000:8000"
@@ -66,6 +69,7 @@ services:
     build:
       args:
         INSTALL_FALKORDB: "true"
+        GRAPHITI_VERSION: ${GRAPHITI_VERSION:-}
       context: .
     profiles: ["falkordb"]
     ports:

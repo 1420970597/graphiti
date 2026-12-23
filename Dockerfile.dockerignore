@@ -1,0 +1,37 @@
+# Minimal build-context allowlist for the root reference REST image only.
+# This file is Dockerfile-specific: other images built from this repository keep
+# their own ignore rules.
+#
+# Start from an empty context, then allow only what this Dockerfile copies or
+# mounts. Inside the package directories, allow only the files the Python
+# packages ship (Python modules plus py.typed). Exclude known developer-local
+# Python files and environments after allowing the package trees.
+*
+!Dockerfile
+!Dockerfile.dockerignore
+!pyproject.toml
+!README.md
+!graphiti_core
+graphiti_core/**
+!graphiti_core/**/*.py
+!graphiti_core/py.typed
+!server
+server/**
+!server/pyproject.toml
+!server/README.md
+!server/uv.lock
+!server/graph_service
+server/graph_service/**
+!server/graph_service/**/*.py
+**/local_settings.py
+**/ipython_config.py
+**/__pycache__/**
+**/.venv/**
+**/env/**
+**/venv/**
+**/ENV/**
+**/env.bak/**
+**/venv.bak/**
+**/__pypackages__/**
+**/.tox/**
+**/.nox/**
