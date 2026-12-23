@@ -1741,6 +1741,136 @@ async def test_template_list_filters_counts_and_pages_before_hydration(
 
 
 @pytest.mark.asyncio
+async def test_template_search_matches_name_or_description_literally(
+    synthetic_api: SyntheticApi,
+) -> None:
+    repository = synthetic_api.repository
+    named = repository.create_template(ScenarioTemplateCreate(name='Alpha named'))
+    described = repository.create_template(
+        ScenarioTemplateCreate(name='Bravo', description='Alpha 说明 100% a_b')
+    )
+    other = repository.create_template(
+        ScenarioTemplateCreate(name='Charlie', description='Unrelated axb')
+    )
+    for template in (named, described, other):
+        _publish(repository, template)
+    _set_updated_at(
+        repository,
+        {
+            str(named.template_id): '2026-01-01T00:00:00+00:00',
+            str(described.template_id): '2026-01-02T00:00:00+00:00',
+            str(other.template_id): '2026-01-03T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    matched = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha'}
+    )
+    assert matched.status_code == 200, matched.text
+    assert matched.json()['total'] == 2
+    assert [item['template_id'] for item in matched.json()['items']] == [
+        str(described.template_id),
+        str(named.template_id),
+    ]
+
+    first = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha', 'limit': 1}
+    )
+    second = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha', 'limit': 1, 'offset': 1}
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()['total'] == second.json()['total'] == 2
+    assert [item['template_id'] for item in first.json()['items']] == [str(described.template_id)]
+    assert [item['template_id'] for item in second.json()['items']] == [str(named.template_id)]
+
+    chinese = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': '说明'}
+    )
+    assert chinese.status_code == 200, chinese.text
+    assert [item['template_id'] for item in chinese.json()['items']] == [str(described.template_id)]
+
+    # SQL wildcard characters stay literal substrings, not LIKE patterns.
+    percent = await synthetic_api.client.get('/api/v1/scenarios/templates', params={'search': '%'})
+    underscore = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'a_b'}
+    )
+    assert percent.status_code == 200, percent.text
+    assert underscore.status_code == 200, underscore.text
+    assert [item['template_id'] for item in percent.json()['items']] == [str(described.template_id)]
+    assert [item['template_id'] for item in underscore.json()['items']] == [
+        str(described.template_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_template_search_excludes_hidden_templates_and_returns_each_match_once(
+    synthetic_api: SyntheticApi,
+) -> None:
+    repository = synthetic_api.repository
+    published = repository.create_template(
+        ScenarioTemplateCreate(name='Shared keyword', description='Shared keyword evidence')
+    )
+    _publish(repository, published)
+    draft = repository.create_template(ScenarioTemplateCreate(name='Shared keyword draft'))
+    in_review = repository.create_template(
+        ScenarioTemplateCreate(name='Review template', description='Shared keyword review')
+    )
+    repository.submit_template_for_review(
+        in_review.template_id, in_review.version, actor='synthetic-admin'
+    )
+    _set_updated_at(
+        repository,
+        {
+            str(published.template_id): '2026-01-01T00:00:00+00:00',
+            str(draft.template_id): '2026-01-02T00:00:00+00:00',
+            str(in_review.template_id): '2026-01-03T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    preparer = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'shared keyword'}
+    )
+    assert preparer.status_code == 200, preparer.text
+    assert preparer.json()['total'] == 1
+    assert [item['template_id'] for item in preparer.json()['items']] == [
+        str(published.template_id)
+    ]
+
+    hidden_status = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'draft'},
+    )
+    assert hidden_status.status_code == 200, hidden_status.text
+    assert hidden_status.json() == {'items': [], 'total': 0}
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    reviewer = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'in_review'},
+    )
+    assert reviewer.status_code == 200, reviewer.text
+    assert reviewer.json()['total'] == 1
+    assert [item['template_id'] for item in reviewer.json()['items']] == [
+        str(in_review.template_id)
+    ]
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    draft_only = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'draft'},
+    )
+    assert draft_only.status_code == 200, draft_only.text
+    assert draft_only.json()['total'] == 1
+    assert [item['template_id'] for item in draft_only.json()['items']] == [str(draft.template_id)]
+
+
+@pytest.mark.asyncio
 async def test_template_role_filter_and_tie_break_stay_in_sql(
     synthetic_api: SyntheticApi,
 ) -> None:
