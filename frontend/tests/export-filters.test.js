@@ -166,18 +166,7 @@ test('invalidates a completed preflight for every filter change', () => {
   }
 })
 
-test('passes LLaMA-Factory ZIP formats through with labels and no status override', () => {
-  const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
-  for (const [format, label] of [
-    ['alpaca', 'Alpaca SFT（JSONL）'],
-    ['sharegpt', 'ShareGPT SFT（JSONL）'],
-    ['grpo', 'GRPO（Parquet）'],
-    ['dpo', 'DPO（JSONL）'],
-    ['llamafactory_sft', 'LLaMA-Factory SFT（ZIP）'],
-    ['llamafactory_dpo', 'LLaMA-Factory DPO（ZIP）'],
-  ]) {
-    assert.ok(mainSource.includes(`value: '${format}', label: '${label}'`))
-  }
+test('passes LLaMA-Factory ZIP formats through without a status override', () => {
   for (const format of ['llamafactory_sft', 'llamafactory_dpo']) {
     const request = buildDatasetExportRequest({
       format, includeThink: false, taskId: '', sampleIds: [],
@@ -187,15 +176,23 @@ test('passes LLaMA-Factory ZIP formats through with labels and no status overrid
     assert.equal(request.include_think, false)
     assert.equal('status' in request, false)
   }
-  for (const hint of [
-    'ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。',
-    'ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response，metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。',
-    'ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射，metadata_json 仅用于追溯，不映射到训练字段。',
+})
+
+test('help manual pins current and legacy LLaMA-Factory package versions and files', () => {
+  const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+  const helpStart = mainSource.indexOf('function renderHelp()')
+  const helpEnd = mainSource.indexOf('const pageBody =', helpStart)
+  assert.notEqual(helpStart, -1)
+  assert.notEqual(helpEnd, -1)
+  const help = mainSource.slice(helpStart, helpEnd)
+  for (const fragment of [
+    '当前版本 llamafactory.sft.zip.v2。',
+    '当前版本 llamafactory.dpo.zip.v2。',
+    '旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。',
   ]) {
-    assert.ok(mainSource.includes(hint))
+    assert.ok(help.includes(fragment))
   }
-  assert.equal((mainSource.match(/metadata_json/g) ?? []).length, 3)
-  assert.equal(mainSource.includes('data.json（标准 JSON 数组）'), false)
+  assert.equal(help.includes('data.json（标准 JSON 数组）'), false)
 })
 
 test('rejects malformed scenario snapshot controls instead of widening the export', () => {

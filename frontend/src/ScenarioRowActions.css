@@ -1,0 +1,13 @@
+.scenario-row-actions { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
+.scenario-row-menu-trigger[data-state="open"] { background: var(--openui-highlight); }
+.scenario-row-menu-content { z-index: 40; display: grid; min-width: 176px; gap: 2px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); box-shadow: 0 10px 28px rgba(21, 38, 37, .16); }
+.scenario-row-menu-item.openui-button-base { display: flex; width: 100%; min-height: 32px; justify-content: flex-start; padding: 6px 9px; border: 1px solid transparent; border-radius: 4px; box-shadow: none; font-size: 12px; line-height: 1.35; text-align: left; white-space: nowrap; }
+.scenario-row-menu-item.openui-button-base svg { flex: 0 0 auto; }
+.scenario-row-menu-item.openui-button-base:hover,
+.scenario-row-menu-item.openui-button-base[data-highlighted],
+.scenario-row-menu-item.openui-button-base:focus-visible { box-shadow: none; }
+.scenario-row-menu-item.openui-button-base[data-highlighted] { background: var(--openui-highlight); }
+.scenario-row-menu-item--danger.openui-button-base[data-highlighted] { background: var(--openui-interactive-destructive-hover); }
+.scenario-row-menu-item.openui-button-base:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
+.scenario-row-menu-item--danger.openui-button-base:focus-visible { outline-color: var(--red); }
+.scenario-row-menu-separator { height: 1px; margin: 3px 4px; background: var(--line); }

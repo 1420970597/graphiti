@@ -4,6 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 import { documentsApi } from '../src/api.js'
+import { FakeXMLHttpRequest } from './helpers/fake-xhr.js'
 
 let vite
 let buildDatasetExportRequest
@@ -19,7 +20,9 @@ let filterScopedDocuments
 let generationSnapshotPanelState
 let generationTemplatePanelState
 let getWorkspaceCapabilities
+let GRAPH_REVIEW_PAGE_RANGE_LIMIT
 let GraphReviewSourcePreview
+let graphReviewPageRange
 let isSelectedSampleDetailReady
 let pageNumbersForEvidence
 let selectCurrentExportPreview
@@ -56,7 +59,9 @@ before(async () => {
     generationSnapshotPanelState,
     generationTemplatePanelState,
     getWorkspaceCapabilities,
+    GRAPH_REVIEW_PAGE_RANGE_LIMIT,
     GraphReviewSourcePreview,
+    graphReviewPageRange,
     isSelectedSampleDetailReady,
     pageNumbersForEvidence,
     selectCurrentExportPreview,
@@ -80,6 +85,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     exportPreview: false,
     exportDownload: false,
     exportRevoke: false,
+    systemSettings: false,
   })
 
   const reviewer = getWorkspaceCapabilities(['reviewer'])
@@ -89,6 +95,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
   assert.equal(reviewer.teacherScoring, false)
   assert.equal(reviewer.exportPreview, false)
   assert.equal(reviewer.exportDownload, false)
+  assert.equal(reviewer.systemSettings, false)
 
   for (const role of ['data_preparer']) {
     const capabilities = getWorkspaceCapabilities([role])
@@ -100,6 +107,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.graphReview, false)
     assert.equal(capabilities.graphProfileWrites, false)
     assert.equal(capabilities.exportRevoke, false)
+    assert.equal(capabilities.systemSettings, false)
   }
 
   for (const role of ['data_admin', 'system_admin']) {
@@ -112,12 +120,14 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.sampleReview, true)
     assert.equal(capabilities.graphReview, true)
     assert.equal(capabilities.graphProfileWrites, true)
+    assert.equal(capabilities.systemSettings, role === 'system_admin')
   }
 
   const combined = getWorkspaceCapabilities(['read_only', 'reviewer', 'data_preparer'])
   assert.equal(combined.sampleReview, true)
   assert.equal(combined.documentWrites, true)
   assert.equal(combined.exportRevoke, false)
+  assert.equal(combined.systemSettings, false)
 })
 
 test('new sample details default both DPO selectors to no selection', () => {
@@ -163,6 +173,29 @@ test('approval defaults to no DPO pair and only submits an explicit distinct cho
     chosen: 'answer B',
     rejected: 'answer A',
   })
+})
+
+test('approval never pairs placeholder completion identities', () => {
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved',
+    reason: 'why',
+    chosen: 'candidate-a',
+    rejected: 'candidate-b',
+    completions: [
+      { completion_id: '', answer: 'answer A' },
+      { completion_id: '', answer: 'answer B' },
+    ],
+  }), /已评分候选/)
+  assert.throws(() => buildSampleReviewUpdate({
+    status: 'approved',
+    reason: 'why',
+    chosen: 'candidate-a',
+    rejected: 'candidate-b',
+    completions: [
+      { completion_id: 'candidate-a', answer: '' },
+      { completion_id: 'candidate-b', answer: 'answer B' },
+    ],
+  }), /已评分候选/)
 })
 
 test('rejection keeps its reason and never inherits an incomplete preference pair', () => {
@@ -251,6 +284,161 @@ test('PDF source pages and locators render inline in the evidence dialog compone
   assert.match(html, /source excerpt/)
   assert.match(html, /用途说明：Internal evaluation only\./)
   assert.match(html, /复核保存前请对照原始页面与来源定位/)
+})
+
+test('evidence page ranges reject invalid or unsafe numeric endpoints', () => {
+  assert.equal(GRAPH_REVIEW_PAGE_RANGE_LIMIT, 10000)
+  assert.equal(typeof graphReviewPageRange, 'function')
+  const single = {
+    episode_id: 'episode-single',
+    document_id: 'doc-single',
+    page_start: 4,
+    page_end: null,
+  }
+  assert.deepEqual(pageNumbersForEvidence(single), [4])
+  assert.deepEqual(pageNumbersForEvidence({ ...single, page_end: 4 }), [4])
+  assert.deepEqual(pageNumbersForEvidence({ ...single, page_end: 6 }), [4, 5, 6])
+  assert.equal(graphReviewPageRange(single).status, 'ready')
+  assert.equal(
+    graphReviewPageRange({ episode_id: 'episode-none', document_id: 'doc-none' }).status,
+    'none',
+  )
+  assert.deepEqual(pageNumbersForEvidence(), [])
+
+  for (const pageStart of [0, -1, 1.5, '4', NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, 1e20]) {
+    const evidence = { ...single, page_start: pageStart, page_end: undefined }
+    const range = graphReviewPageRange(evidence)
+    assert.equal(range.status, 'invalid')
+    assert.deepEqual(range.pageNumbers, [])
+    assert.deepEqual(pageNumbersForEvidence(evidence), [])
+  }
+  for (const pageEnd of [3, 4.5, '6', NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, 1e20]) {
+    const evidence = { ...single, page_start: 4, page_end: pageEnd }
+    const range = graphReviewPageRange(evidence)
+    assert.equal(range.status, 'invalid')
+    assert.deepEqual(range.pageNumbers, [])
+  }
+  const missingDocument = graphReviewPageRange({
+    episode_id: 'episode-no-doc',
+    page_start: 4,
+    page_end: 5,
+  })
+  assert.equal(missingDocument.status, 'invalid')
+  assert.deepEqual(missingDocument.pageNumbers, [])
+  assert.equal(graphReviewPageRange(null).status, 'invalid')
+})
+
+test('evidence page ranges are bounded before allocation and report a localized limit status', () => {
+  const evidence = {
+    episode_id: 'episode-range',
+    document_id: 'doc-range',
+    page_start: 2,
+    page_end: 5,
+  }
+  const exceeded = graphReviewPageRange(evidence, 3)
+  assert.equal(exceeded.status, 'exceeded')
+  assert.deepEqual(exceeded.pageNumbers, [])
+  assert.match(exceeded.message, /超过支持上限/)
+  assert.match(exceeded.message, /最多 3 页/)
+  assert.deepEqual(pageNumbersForEvidence(evidence, 3), [])
+  assert.equal(graphReviewPageRange(evidence, 4).status, 'ready')
+  assert.deepEqual(pageNumbersForEvidence(evidence, 4), [2, 3, 4, 5])
+
+  const overDefaultLimit = {
+    ...evidence,
+    page_start: 1,
+    page_end: GRAPH_REVIEW_PAGE_RANGE_LIMIT + 1,
+  }
+  const bounded = graphReviewPageRange(overDefaultLimit)
+  assert.equal(bounded.status, 'exceeded')
+  assert.deepEqual(bounded.pageNumbers, [])
+  assert.match(bounded.message, /最多 10000 页/)
+  assert.deepEqual(pageNumbersForEvidence(overDefaultLimit), [])
+
+  const beyondArrayLength = { ...evidence, page_start: 1, page_end: 2 ** 32 }
+  assert.equal(graphReviewPageRange(beyondArrayLength).status, 'exceeded')
+  assert.deepEqual(pageNumbersForEvidence(beyondArrayLength), [])
+
+  const unsafe = { ...evidence, page_start: 1, page_end: Number.MAX_SAFE_INTEGER + 1 }
+  assert.equal(graphReviewPageRange(unsafe).status, 'invalid')
+  assert.deepEqual(pageNumbersForEvidence(unsafe), [])
+})
+
+test('invalid or oversized evidence ranges block review submission and show localized status', () => {
+  const readyState = { loading: false, error: '' }
+  const readySourceStates = { 'episode-1': { loading: false, error: '' } }
+  const validEvidence = {
+    episode_id: 'episode-1',
+    document_id: 'doc-1',
+    page_start: 4,
+    page_end: 5,
+  }
+  assert.equal(canSubmitGraphReview({
+    saving: false,
+    evidenceState: readyState,
+    sourceStates: readySourceStates,
+    evidence: [validEvidence],
+  }), true)
+  for (const evidence of [
+    { episode_id: 'episode-1', document_id: 'doc-1', page_start: 0, page_end: 2 },
+    {
+      episode_id: 'episode-1',
+      document_id: 'doc-1',
+      page_start: 1,
+      page_end: Number.MAX_SAFE_INTEGER + 1,
+    },
+    {
+      episode_id: 'episode-1',
+      document_id: 'doc-1',
+      page_start: 1,
+      page_end: GRAPH_REVIEW_PAGE_RANGE_LIMIT + 1,
+    },
+  ]) {
+    assert.equal(canSubmitGraphReview({
+      saving: false,
+      evidenceState: readyState,
+      sourceStates: readySourceStates,
+      evidence: [evidence],
+    }), false)
+  }
+
+  const exceededEvidence = {
+    episode_id: 'episode-limit',
+    document_id: 'doc-limit',
+    source_title: 'Synthetic Limit Manual',
+    page_start: 1,
+    page_end: GRAPH_REVIEW_PAGE_RANGE_LIMIT + 1,
+    excerpt: 'Synthetic limit excerpt',
+  }
+  let imageCalls = 0
+  const exceededMarkup = renderToStaticMarkup(React.createElement(GraphReviewSourcePreview, {
+    evidence: exceededEvidence,
+    onLoadPageImage: async () => {
+      imageCalls += 1
+      throw new Error('not run during SSR')
+    },
+    onStateChange: () => {},
+  }))
+  assert.equal(imageCalls, 0)
+  assert.match(exceededMarkup, /页码范围超出支持上限/)
+  assert.match(exceededMarkup, /最多 10000 页/)
+  assert.match(exceededMarkup, /role="alert"/)
+  assert.doesNotMatch(exceededMarkup, /graph-review-page-controls/)
+  assert.doesNotMatch(exceededMarkup, /正在加载第/)
+
+  const invalidMarkup = renderToStaticMarkup(React.createElement(GraphReviewSourcePreview, {
+    evidence: {
+      ...exceededEvidence,
+      page_start: Number.MAX_SAFE_INTEGER + 1,
+      page_end: undefined,
+    },
+    onLoadPageImage: async () => { throw new Error('not run during SSR') },
+    onStateChange: () => {},
+  }))
+  assert.match(invalidMarkup, /来源页码无效/)
+  assert.match(invalidMarkup, /无效或不安全/)
+  assert.match(invalidMarkup, /role="alert"/)
+  assert.doesNotMatch(invalidMarkup, /graph-review-page-controls/)
 })
 
 test('template failures are errors with retry state rather than empty or loading results', () => {
@@ -352,21 +540,14 @@ test('document upload metadata includes optional usage_note and trims provided v
   assert.equal(legacyValueMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
 })
 
-test('document upload request sends the chunk strategy version query parameter', async () => {
+test('document upload request sends the chunk strategy version as a multipart field', async () => {
   const previousSessionStorage = globalThis.sessionStorage
-  const previousFetch = globalThis.fetch
-  const calls = []
+  const previousXhr = globalThis.XMLHttpRequest
   globalThis.sessionStorage = {
     getItem: (key) => (key === 'graphitiBusinessToken' ? 'token-1' : null),
   }
-  globalThis.fetch = async (url, options) => {
-    calls.push({ url: String(url), options })
-    return {
-      ok: true,
-      status: 201,
-      json: async () => ({ document_id: 'doc-1', file_name: 'book.txt', chunk_count: 1 }),
-    }
-  }
+  globalThis.XMLHttpRequest = FakeXMLHttpRequest
+  FakeXMLHttpRequest.reset()
   try {
     const metadata = buildDocumentUploadMetadata({
       get: (key) => ({
@@ -379,23 +560,32 @@ test('document upload request sends the chunk strategy version query parameter',
         chunking_strategy_version: 'recursive-sentence-first-v1',
       })[key] ?? null,
     })
-    const result = await documentsApi.upload(new Blob(['hello'], { type: 'text/plain' }), metadata)
+    const pending = documentsApi.upload(new Blob(['hello'], { type: 'text/plain' }), metadata)
+    const [xhr] = FakeXMLHttpRequest.instances
+    assert.equal(xhr.method, 'POST')
+    assert.equal(xhr.url, '/api/v1/documents')
+    assert.equal(new URL(xhr.url, 'http://localhost').search, '')
+    assert.equal(xhr.body.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
+    assert.equal(xhr.body.get('title'), 'Field manual')
+    assert.ok(xhr.body.get('file') instanceof Blob)
+    xhr.respond({ status: 201, body: { document_id: 'doc-1', file_name: 'book.txt', chunk_count: 1 } })
+    const result = await pending
     assert.equal(result.document_id, 'doc-1')
-    assert.equal(calls.length, 1)
-    const url = new URL(calls[0].url, 'http://localhost')
-    assert.equal(url.pathname, '/api/v1/documents')
-    assert.equal(url.searchParams.get('chunking_strategy_version'), 'recursive-sentence-first-v1')
-    assert.equal(url.searchParams.get('title'), 'Field manual')
-    assert.equal(calls[0].options.method, 'POST')
 
     const legacyMetadata = buildDocumentUploadMetadata({ get: () => null })
-    await documentsApi.upload(new Blob(['legacy'], { type: 'text/plain' }), legacyMetadata)
-    const legacyUrl = new URL(calls[1].url, 'http://localhost')
-    assert.equal(legacyUrl.searchParams.get('chunking_strategy_version'), 'recursive-boundaries-v2')
-    assert.notEqual(legacyUrl.searchParams.get('chunking_strategy_version'), 'unversioned-legacy')
+    const legacyPending = documentsApi.upload(
+      new Blob(['legacy'], { type: 'text/plain' }),
+      legacyMetadata,
+    )
+    const legacyXhr = FakeXMLHttpRequest.instances[1]
+    assert.equal(legacyXhr.body.get('chunking_strategy_version'), 'recursive-boundaries-v2')
+    assert.notEqual(legacyXhr.body.get('chunking_strategy_version'), 'unversioned-legacy')
+    legacyXhr.respond({ status: 201, body: { document_id: 'doc-2' } })
+    await legacyPending
   } finally {
     globalThis.sessionStorage = previousSessionStorage
-    globalThis.fetch = previousFetch
+    globalThis.XMLHttpRequest = previousXhr
+    FakeXMLHttpRequest.reset()
   }
 })
 

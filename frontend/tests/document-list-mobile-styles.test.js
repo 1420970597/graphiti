@@ -1,12 +1,42 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { after, before, test } from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
 const documentNameSelector = '.ops-table:has(.document-name)'
 const documentHeadSelector = `${documentNameSelector} .openui-table-head:first-child`
 const documentCellSelector = `${documentNameSelector} .openui-table-cell:first-child`
+
+let vite
+let DocumentListRow
+
+before(async () => {
+  vite = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    appType: 'custom',
+    logLevel: 'error',
+    plugins: [{
+      name: 'document-list-mobile-styles-test-entrypoint',
+      enforce: 'pre',
+      transform(code, id) {
+        return id.endsWith('/src/main.jsx')
+          ? code.replace("createRoot(document.getElementById('app')).render(<App />)", '')
+          : undefined
+      },
+    }],
+    optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, watch: null, hmr: false },
+    ssr: { noExternal: ['@openuidev/react-ui'] },
+  })
+  ;({ DocumentListRow } = await vite.ssrLoadModule('/src/main.jsx'))
+})
+
+after(async () => {
+  await vite?.close()
+})
 
 function normalizeSelector(value) {
   return value.trim().replace(/\s+/g, ' ')
@@ -86,8 +116,29 @@ function evaluateLength(expression, viewportWidth) {
 }
 
 test('mobile document list cancels sticky first column and wraps long document names', () => {
+  const rowHtml = renderToStaticMarkup(React.createElement(DocumentListRow, {
+    document: {
+      document_id: 'document-1',
+      title: '一份很长的合成文档标题，用来验证移动端换行',
+      file_name: 'synthetic-source.md',
+      file_sha256: 'a'.repeat(64),
+      corpus_id: 'corpus-1',
+      group_id: 'group-1',
+      source_format: 'md',
+      chunk_count: 3,
+      ingest_status: 'not_started',
+      status: 'parsed',
+      unresolved_pages: [],
+    },
+    jobs: [],
+    canWrite: false,
+    submitting: false,
+    onOpenDetails: () => {},
+    onIngest: () => {},
+    onCancelJob: () => {},
+  }))
   assert.equal(
-    (mainSource.match(/className="document-name"/g) ?? []).length,
+    (rowHtml.match(/class="document-name"/g) ?? []).length,
     1,
     'document-list selector anchor should match the unique .document-name structure',
   )

@@ -9,6 +9,9 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient, Response
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -701,6 +704,33 @@ async def test_scenario_api_accepts_unmarked_template_and_rejects_unpublished_in
     assert 'simulated' not in unmarked.json()
     assert created.status_code == 201
     assert unpublished.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_scenario_template_list_pages_with_stable_total_and_order(client):
+    for index in range(3):
+        created = await client.post(
+            '/api/v1/scenarios/templates', json={'name': f'Paged template {index}'}
+        )
+        assert created.status_code == 201
+    full = await client.get('/api/v1/scenarios/templates')
+    assert full.status_code == 200
+    total = full.json()['total']
+    full_ids = [item['template_id'] for item in full.json()['items']]
+    assert total == len(full_ids)
+    assert total >= 3
+
+    first = await client.get('/api/v1/scenarios/templates', params={'limit': 1})
+    second = await client.get('/api/v1/scenarios/templates', params={'limit': 1, 'offset': 1})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()['total'] == total
+    assert second.json()['total'] == total
+    assert [item['template_id'] for item in first.json()['items']] == full_ids[:1]
+    assert [item['template_id'] for item in second.json()['items']] == full_ids[1:2]
+    beyond = await client.get('/api/v1/scenarios/templates', params={'limit': 5, 'offset': total})
+    assert beyond.status_code == 200
+    assert beyond.json() == {'items': [], 'total': total}
 
 
 @pytest.mark.asyncio
@@ -1702,6 +1732,135 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         },
     )
     assert cross_scope_snapshot_create.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_task_status_is_not_publicly_writable(client, repository):
+    template = repository.create_template(ScenarioTemplateCreate(name='Status ownership'))
+    published = publish_template(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=published.template_id,
+            template_version=published.version,
+            graph_scope='books-a',
+        )
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-a',
+        )
+    )
+    forged_payload = {'status': 'completed', 'progress': 100, 'error': 'forged by preparer'}
+
+    admin_forged = await client.patch(f'/api/v1/tasks/{task.task_id}', json=forged_payload)
+    missing_task_forged = await client.patch(f'/api/v1/tasks/{uuid4()}', json=forged_payload)
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='scoped-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-a'},
+        corpus_ids={'corpus-a'},
+    )
+    scoped_forged = await client.patch(
+        f'/api/v1/tasks/{task.task_id}',
+        json={'status': 'failed', 'progress': 5, 'error': 'x' * 4000},
+    )
+    readable = await client.get(f'/api/v1/tasks/{task.task_id}')
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='other-scope-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-b'},
+        corpus_ids={'corpus-a'},
+    )
+    cross_scope_read = await client.get(f'/api/v1/tasks/{task.task_id}')
+    cross_scope_forged = await client.patch(f'/api/v1/tasks/{task.task_id}', json=forged_payload)
+    task_operations = app.openapi()['paths']['/api/v1/tasks/{task_id}']
+
+    assert admin_forged.status_code == 405
+    assert missing_task_forged.status_code == 405
+    assert scoped_forged.status_code == 405
+    assert cross_scope_forged.status_code == 405
+    assert set(task_operations) == {'get'}
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert (stored.status, stored.progress, stored.error) == (TaskStatus.QUEUED, 0, None)
+    assert readable.status_code == 200
+    assert readable.json()['status'] == 'queued'
+    assert cross_scope_read.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_job_cancel_remains_the_task_status_owner_after_patch_removal(tmp_path):
+    database_path = str(tmp_path / 'task-status-ownership.db')
+    repository = BusinessRepository(database_path)
+    queue = SQLiteJobQueue(database_path)
+    document_store = DocumentStore(database_path, str(tmp_path / 'documents'))
+    overrides = {
+        get_business_repository: lambda: repository,
+        get_business_principal: lambda: BusinessPrincipal(
+            subject='scoped-preparer',
+            roles={BusinessRole.DATA_PREPARER},
+            graph_scopes={'books-a'},
+            corpus_ids={'corpus-a'},
+        ),
+        get_job_queue: lambda: queue,
+        _get_document_store: lambda: document_store,
+    }
+    app.dependency_overrides.update(overrides)
+    try:
+        template = repository.create_template(ScenarioTemplateCreate(name='Queue ownership'))
+        published = publish_template(repository, template)
+        snapshot = repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=published.template_id,
+                template_version=published.version,
+                graph_scope='books-a',
+            )
+        )
+        task = repository.create_task(
+            TaskCreate(
+                task_type='generation',
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
+                graph_scope='books-a',
+                idempotency_key='queue-owned-task',
+            )
+        )
+        job = queue.enqueue(
+            'dataset_generation',
+            {
+                'task_id': str(task.task_id),
+                'graph_scope': 'books-a',
+                'corpus_ids': ['corpus-a'],
+            },
+        )
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            cancelled = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')
+            forged = await client.patch(
+                f'/api/v1/tasks/{task.task_id}',
+                json={'status': 'completed', 'progress': 100},
+            )
+            readable = await client.get(f'/api/v1/tasks/{task.task_id}')
+
+        stored = repository.get_task(task.task_id)
+        assert cancelled.status_code == 200
+        assert cancelled.json()['status'] == 'cancelled'
+        assert forged.status_code == 405
+        assert stored is not None
+        assert stored.status is TaskStatus.CANCELLED
+        assert stored.progress == 0
+        assert stored.error == 'Cancelled by user'
+        assert readable.status_code == 200
+        assert readable.json()['status'] == 'cancelled'
+    finally:
+        for dependency in overrides:
+            app.dependency_overrides.pop(dependency, None)
+        document_store.close()
+        queue.close()
+        repository.close()
 
 
 @pytest.mark.asyncio

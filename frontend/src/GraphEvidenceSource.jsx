@@ -23,11 +23,11 @@ function hasChunkReference(evidence) {
 }
 
 export function validPageRange(pageStart, pageEnd) {
-  if (!Number.isInteger(pageStart) || pageStart < 1) return null
+  if (!Number.isSafeInteger(pageStart) || pageStart < 1) return null
   if (pageEnd == null) {
     return { start: pageStart, end: pageStart, label: `第 ${pageStart} 页` }
   }
-  if (!Number.isInteger(pageEnd) || pageEnd < pageStart) return null
+  if (!Number.isSafeInteger(pageEnd) || pageEnd < pageStart) return null
   return {
     start: pageStart,
     end: pageEnd,

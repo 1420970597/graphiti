@@ -4,16 +4,22 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Awaitable, Callable
+import unicodedata
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
 from business_core.datasets import (
+    MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     CandidateCompletion,
     DatasetSample,
     DatasetStatus,
+    DatasetValidationError,
     GenerationProvenance,
     GenerationStageProvenance,
     RewardScore,
@@ -22,8 +28,18 @@ from business_core.datasets import (
 from business_core.documents import EvidenceRef
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from graph_service.business.document_store import DocumentStore
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
     EndpointCorrection,
@@ -35,13 +51,35 @@ from graph_service.business.graph_review import (
     relation_evidence_hash,
     relation_review_blocks_evidence,
 )
-from graph_service.business.jobs import JobCancelledError, LeaseLostError
+from graph_service.business.jobs import (
+    Job,
+    JobCancelledError,
+    LeaseLostError,
+    SQLiteJobQueue,
+)
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import (
     verified_episode_reference,
     verified_stored_episode_reference,
 )
+from graph_service.business.provider_config import PROVIDER_CONFIG_FINGERPRINT_KEY
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.request_limits import (
+    MAX_COVERAGE_GOAL_LENGTH,
+    MAX_COVERAGE_GOALS,
+    MAX_COVERAGE_GOALS_BYTES,
+    MAX_EXPORT_FILTER_BYTES,
+    MAX_EXPORT_FILTER_ENTRY_LENGTH,
+    MAX_EXPORT_TASK_ID_LENGTH,
+    MAX_RUBRIC_JSON_BYTES,
+    MAX_RUBRIC_JSON_DEPTH,
+    MAX_RUBRIC_JSON_NODES,
+    MAX_RUBRIC_VERSION_LENGTH,
+    MAX_SAMPLE_PREFERENCE_LENGTH,
+    request_limit_error,
+    validate_json_value,
+    validate_text_list,
+)
 from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
@@ -52,6 +90,7 @@ JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
+QUESTION_DUPLICATE_THRESHOLD = 0.92
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 _GRAPH_EDGE_SOURCE_FIELDS = (
@@ -67,6 +106,27 @@ _GRAPH_EDGE_SOURCE_FIELDS = (
     'chunking_strategy_version',
     'enrichment_model_ids',
 )
+
+
+def _document_payload_text_sql(expression: str, field: str) -> str:
+    return (
+        f'CASE WHEN json_valid({expression}) THEN '
+        f"CASE WHEN json_type({expression}) = 'object' "
+        f"AND json_type({expression}, '$.{field}') = 'text' "
+        f"THEN json_extract({expression}, '$.{field}') END END"
+    )
+
+
+def _valid_document_payload_sql(expression: str) -> str:
+    return (
+        f'CASE WHEN json_valid({expression}) THEN CASE WHEN '
+        f"json_type({expression}) = 'object' "
+        f"AND json_type({expression}, '$.document_id') = 'text' "
+        f"AND json_type({expression}, '$.corpus_id') = 'text' "
+        f"AND json_type({expression}, '$.group_id') = 'text' "
+        f"AND json_type({expression}, '$.file_sha256') = 'text' "
+        'THEN 1 ELSE 0 END ELSE 0 END = 1'
+    )
 
 
 @dataclass(frozen=True)
@@ -203,6 +263,23 @@ def correction_dependencies_valid(
     return True
 
 
+def document_sources_share_sqlite(
+    document_store: Any, business_repository: BusinessRepository
+) -> bool:
+    """Whether the document store reads the same SQLite file as the repository."""
+
+    if not isinstance(document_store, DocumentStore):
+        return False
+    repository_path = business_repository.database_path
+    document_path = document_store.database_path
+    if repository_path == ':memory:' or document_path == ':memory:':
+        return False
+    try:
+        return Path(repository_path).resolve() == Path(document_path).resolve()
+    except OSError:
+        return repository_path == document_path
+
+
 class GenerationModelParameters(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -213,13 +290,17 @@ class DatasetSampleConflictError(ValueError):
     """Raised when a sample changed while a scoring or review action was in flight."""
 
 
+class DatasetSamplePayloadTooLarge(ValueError):
+    """Raised when a stored sample payload exceeds the supported resource bounds."""
+
+
 class GenerationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     scenario_id: UUID
     scenario_snapshot_version: int = Field(ge=1)
     question_count: int = Field(default=1, ge=1, le=50)
-    coverage_goals: list[str] = Field(default_factory=list, max_length=30)
+    coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
     think_template: str | None = Field(default=None, max_length=10_000)
     think_template_version: str | None = Field(default=None, max_length=100)
     answer_template: str = Field(min_length=1, max_length=10_000)
@@ -260,6 +341,24 @@ class GenerationRequest(BaseModel):
         return self
 
 
+def validate_generation_request_limits(request: GenerationRequest) -> GenerationRequest:
+    """Bound the API request without constraining stored-payload hydration."""
+
+    validate_text_list(
+        request.coverage_goals,
+        field_name='coverage_goals',
+        max_entries=MAX_COVERAGE_GOALS,
+        max_entry_length=MAX_COVERAGE_GOAL_LENGTH,
+        max_bytes=MAX_COVERAGE_GOALS_BYTES,
+    )
+    return request
+
+
+BoundedGenerationRequest = Annotated[
+    GenerationRequest, AfterValidator(validate_generation_request_limits)
+]
+
+
 class SampleReview(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -267,6 +366,15 @@ class SampleReview(BaseModel):
     chosen: str | None = None
     rejected: str | None = None
     reason: str | None = Field(default=None, max_length=2_000)
+
+    @field_validator('chosen', 'rejected')
+    @classmethod
+    def validate_preference_length(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and len(value) > MAX_SAMPLE_PREFERENCE_LENGTH:
+            raise request_limit_error(
+                f'{info.field_name} must be at most {MAX_SAMPLE_PREFERENCE_LENGTH} characters'
+            )
+        return value
 
 
 class ScoringCandidateInput(BaseModel):
@@ -288,6 +396,21 @@ class ScoreCandidatesRequest(BaseModel):
         identifiers = [candidate.completion_id for candidate in self.candidates]
         if len(identifiers) != len(set(identifiers)):
             raise ValueError('completion_id values must be unique')
+        return self
+
+    @model_validator(mode='after')
+    def validate_payload_limits(self) -> ScoreCandidatesRequest:
+        if len(self.rubric.version) > MAX_RUBRIC_VERSION_LENGTH:
+            raise request_limit_error(
+                f'rubric.version must be at most {MAX_RUBRIC_VERSION_LENGTH} characters'
+            )
+        validate_json_value(
+            self.rubric.model_dump(mode='json'),
+            field_name='rubric',
+            max_bytes=MAX_RUBRIC_JSON_BYTES,
+            max_depth=MAX_RUBRIC_JSON_DEPTH,
+            max_nodes=MAX_RUBRIC_JSON_NODES,
+        )
         return self
 
 
@@ -335,6 +458,14 @@ class GenerationResult(BaseModel):
     coverage_exhaustive: Literal[False] = False
 
 
+class StoredGenerationResultError(ValueError):
+    """A persisted generation result failed fixed structural validation.
+
+    Messages are authored fixed text: never include stored payload values,
+    document text, provider responses, or paths in this error.
+    """
+
+
 def validate_stored_generation_result(
     stored_result: Any,
     *,
@@ -342,20 +473,287 @@ def validate_stored_generation_result(
     sample_ids: list[str],
 ) -> dict[str, Any]:
     if not isinstance(stored_result, dict):
-        raise ValueError('stored generation result is invalid')
+        raise StoredGenerationResultError('stored generation result is invalid')
     try:
         recovered = GenerationResult.model_validate(stored_result)
     except ValueError as error:
-        raise ValueError('stored generation result is invalid') from error
+        raise StoredGenerationResultError('stored generation result is invalid') from error
     if recovered.task_id != task_id:
-        raise ValueError('stored generation result task id does not match the job')
+        raise StoredGenerationResultError('stored generation result task id does not match the job')
     if recovered.status != TaskStatus.REVIEW:
-        raise ValueError('stored generation result status must be review')
+        raise StoredGenerationResultError('stored generation result status must be review')
+    if recovered.stop_reason in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS:
+        raise StoredGenerationResultError('stored generation result is unavailable')
     if recovered.question_count != len(recovered.sample_ids):
-        raise ValueError('stored generation result question_count does not match sample_ids')
+        raise StoredGenerationResultError(
+            'stored generation result question_count does not match sample_ids'
+        )
     if not sample_ids or sorted(recovered.sample_ids) != sorted(sample_ids):
-        raise ValueError('stored generation result sample ids do not match persisted samples')
+        raise StoredGenerationResultError(
+            'stored generation result sample ids do not match persisted samples'
+        )
     return recovered.model_dump(mode='json')
+
+
+GENERATION_REQUEST_MISMATCH_ERROR = (
+    'task already has generated samples for a different generation request; '
+    'create a new task to generate different samples'
+)
+GENERATION_REQUEST_UNVERIFIABLE_ERROR = (
+    'task already has generated samples whose generation request cannot be verified; '
+    'create a new task to generate samples'
+)
+GENERATION_TASK_NOT_READY_ERROR = (
+    'task is not in a generation-ready state; create a new task to generate samples'
+)
+LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON = 'original_result_unavailable'
+RECOVERED_GENERATION_RESULT_STOP_REASON = 'recovered_after_worker_interruption'
+SYNTHESIZED_GENERATION_RESULT_STOP_REASONS = frozenset(
+    {
+        LEGACY_GENERATION_RESULT_UNAVAILABLE_STOP_REASON,
+        RECOVERED_GENERATION_RESULT_STOP_REASON,
+    }
+)
+
+
+def has_unverifiable_generation_stop_reason(result: dict[str, Any]) -> bool:
+    """Reject malformed stop reasons and markers for results synthesized during recovery."""
+    stop_reason = result.get('stop_reason')
+    return (
+        not isinstance(stop_reason, str)
+        or stop_reason in SYNTHESIZED_GENERATION_RESULT_STOP_REASONS
+    )
+
+
+GENERATION_REQUEST_CONFLICT_ERRORS = frozenset(
+    {
+        GENERATION_REQUEST_MISMATCH_ERROR,
+        GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    }
+)
+
+
+def is_generation_request_conflict_error(message: str | None) -> bool:
+    return message in GENERATION_REQUEST_CONFLICT_ERRORS
+
+
+_GENERATION_REQUEST_PAYLOAD_FIELDS = frozenset(
+    {
+        'task_id',
+        'request',
+        'graph_scope',
+        'corpus_ids',
+        'all_scopes',
+        'generation_parameters',
+        'actor',
+        'model_id',
+        'base_url',
+    }
+)
+_GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER = _GENERATION_REQUEST_PAYLOAD_FIELDS | {
+    PROVIDER_CONFIG_FINGERPRINT_KEY
+}
+_GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
+_GENERATION_PARAMETER_FIELDS = frozenset(GenerationModelParameters.model_fields)
+_GENERATION_SAMPLE_RECOVERY_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.QUESTION_GENERATION,
+        TaskStatus.THINK_GENERATION,
+        TaskStatus.ANSWER_GENERATION,
+        TaskStatus.REVIEW,
+        TaskStatus.COMPLETED,
+    }
+)
+
+
+class GenerationRequestConflictError(ValueError):
+    """A new generation request cannot reuse existing samples for a task."""
+
+
+def _is_full_request_hash(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in '0123456789abcdef' for character in value)
+    )
+
+
+def _generation_job_identity_verifiable(job: Job) -> bool:
+    if not _is_full_request_hash(job.request_hash):
+        return False
+    payload = job.payload
+    if not isinstance(payload, dict):
+        return False
+    request_payload = payload.get('request')
+    if not isinstance(request_payload, dict):
+        return False
+    if frozenset(request_payload) != _GENERATION_REQUEST_FIELDS:
+        return False
+    parameters = payload.get('generation_parameters')
+    if not isinstance(parameters, dict):
+        return False
+    if frozenset(parameters) != _GENERATION_PARAMETER_FIELDS:
+        return False
+    keys = frozenset(payload)
+    if PROVIDER_CONFIG_FINGERPRINT_KEY in keys:
+        if keys != _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER:
+            return False
+        for field in (
+            'task_id',
+            'graph_scope',
+            'actor',
+            'model_id',
+            'base_url',
+            PROVIDER_CONFIG_FINGERPRINT_KEY,
+        ):
+            if not isinstance(payload.get(field), str) or not payload[field]:
+                return False
+    else:
+        if keys != _GENERATION_REQUEST_PAYLOAD_FIELDS:
+            return False
+        for field in ('task_id', 'graph_scope', 'actor', 'model_id'):
+            if not isinstance(payload.get(field), str) or not payload[field]:
+                return False
+        base_url = payload.get('base_url')
+        if base_url is not None and not isinstance(base_url, str):
+            return False
+        if not isinstance(payload.get('all_scopes'), bool):
+            return False
+        corpus_ids = payload.get('corpus_ids')
+        if not isinstance(corpus_ids, list) or any(
+            not isinstance(corpus_id, str) for corpus_id in corpus_ids
+        ):
+            return False
+    try:
+        GenerationRequest.model_validate(request_payload)
+        GenerationModelParameters.model_validate(parameters)
+    except ValueError:
+        return False
+    return True
+
+
+def validate_generation_job_identity(job: Job, *, task_id: str) -> None:
+    if job.payload.get('task_id') != task_id or not _generation_job_identity_verifiable(job):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+
+
+def validate_generation_result_owner(job: Job, *, task_id: str) -> None:
+    if job.payload.get('task_id') != task_id or not _is_full_request_hash(job.request_hash):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+
+
+def _generation_job_result_matches_samples(
+    job: Job, *, task_id: str, sample_ids: list[str]
+) -> bool:
+    if job.payload.get('task_id') != task_id:
+        return False
+    result = job.result
+    if not isinstance(result, dict):
+        return False
+    if has_unverifiable_generation_stop_reason(result):
+        return False
+    if result.get('task_id') != task_id:
+        return False
+    result_sample_ids = result.get('sample_ids')
+    if not isinstance(result_sample_ids, list) or any(
+        not isinstance(sample_id, str) for sample_id in result_sample_ids
+    ):
+        return False
+    if not sample_ids or sorted(result_sample_ids) != sorted(sample_ids):
+        return False
+    try:
+        validate_stored_generation_result(result, task_id=task_id, sample_ids=sample_ids)
+    except ValueError:
+        return False
+    return True
+
+
+def _matching_generation_request_jobs(
+    jobs: list[Job],
+    *,
+    task_id: str,
+    sample_ids: list[str],
+    expected_request_hash: str,
+) -> list[Job]:
+    anchored = [
+        job
+        for job in jobs
+        if _generation_job_result_matches_samples(job, task_id=task_id, sample_ids=sample_ids)
+    ]
+    if not anchored:
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+    if any(not _generation_job_identity_verifiable(job) for job in anchored):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR)
+    if any(job.request_hash != expected_request_hash for job in anchored):
+        raise GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR)
+    return anchored
+
+
+def validate_generation_enqueue_request(
+    *,
+    business_repository: BusinessRepository,
+    sample_repository: DatasetSampleRepository,
+    queue: SQLiteJobQueue,
+    task_id: str,
+    expected_request_hash: str,
+) -> None:
+    """Validate task state and existing samples atomically inside queue enqueue."""
+    try:
+        task_uuid = UUID(task_id)
+    except ValueError as error:
+        raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR) from error
+    task = business_repository.get_task(task_uuid)
+    if task is None or task.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+        raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR)
+    existing_sample_ids = sample_repository.list_sample_ids(task_id=task_id)
+    if not existing_sample_ids:
+        if task.status is not TaskStatus.QUEUED:
+            raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR)
+        return
+    if task.status not in _GENERATION_SAMPLE_RECOVERY_STATUSES:
+        raise GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR)
+    jobs = queue.list_generation_jobs(task_id)
+    _matching_generation_request_jobs(
+        jobs,
+        task_id=task_id,
+        sample_ids=existing_sample_ids,
+        expected_request_hash=expected_request_hash,
+    )
+
+
+def resolve_existing_generation_request(
+    *,
+    queue: SQLiteJobQueue,
+    job: Job,
+    task_id: str,
+    sample_ids: list[str],
+) -> list[Job]:
+    """Return jobs whose atomically persisted result owns the current samples."""
+    validate_generation_job_identity(job, task_id=task_id)
+    jobs = queue.list_generation_jobs(task_id)
+    return _matching_generation_request_jobs(
+        jobs,
+        task_id=task_id,
+        sample_ids=sample_ids,
+        expected_request_hash=job.request_hash,
+    )
+
+
+def recover_existing_generation_result(
+    matched_jobs: list[Job],
+    *,
+    task_id: str,
+    sample_ids: list[str],
+) -> dict[str, Any] | None:
+    for candidate in matched_jobs:
+        if candidate.result is not None:
+            return validate_stored_generation_result(
+                candidate.result,
+                task_id=task_id,
+                sample_ids=sample_ids,
+            )
+    return None
 
 
 class ExportRequest(BaseModel):
@@ -378,6 +776,28 @@ class ExportRequest(BaseModel):
         if len(normalized) != len(set(normalized)):
             raise ValueError('export filter values must be unique')
         return normalized
+
+    @model_validator(mode='after')
+    def validate_filter_limits(self) -> ExportRequest:
+        if self.task_id is not None and len(self.task_id) > MAX_EXPORT_TASK_ID_LENGTH:
+            raise request_limit_error(
+                f'task_id must be at most {MAX_EXPORT_TASK_ID_LENGTH} characters'
+            )
+        max_entries = {
+            'sample_ids': 500,
+            'coverage_units': 100,
+            'corpus_ids': 100,
+            'graph_scopes': 100,
+        }
+        for field_name, entry_limit in max_entries.items():
+            validate_text_list(
+                getattr(self, field_name),
+                field_name=field_name,
+                max_entries=entry_limit,
+                max_entry_length=MAX_EXPORT_FILTER_ENTRY_LENGTH,
+                max_bytes=MAX_EXPORT_FILTER_BYTES,
+            )
+        return self
 
 
 class OpenAICompatibleGenerator:
@@ -491,6 +911,15 @@ class DatasetSampleRepository:
                             )
             if before_persist is not None:
                 before_persist()
+            serialized_samples: list[tuple[DatasetSample, str]] = []
+            for sample in samples:
+                payload = sample.model_dump_json()
+                if len(payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                    raise DatasetValidationError(
+                        'dataset sample exceeds the allowed stored payload size of '
+                        f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                    )
+                serialized_samples.append((sample, payload))
             self.connection.executemany(
                 'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
                 [
@@ -498,11 +927,11 @@ class DatasetSampleRepository:
                         sample.sample_id,
                         sample.task_id,
                         sample.status.value,
-                        sample.model_dump_json(),
+                        payload,
                         now,
                         now,
                     )
-                    for sample in samples
+                    for sample, payload in serialized_samples
                 ],
             )
             if result_payload is not None:
@@ -531,22 +960,690 @@ class DatasetSampleRepository:
             return None
         return DatasetSample.model_validate_json(row['payload']), row['updated_at']
 
-    def list(
-        self, *, task_id: str | None = None, status: DatasetStatus | None = None
-    ) -> list[DatasetSample]:
+    def list_sample_ids(self, *, task_id: str) -> list[str]:
+        if not isinstance(task_id, str) or not task_id:
+            return []
+        rows = self.connection.execute(
+            'SELECT sample_id FROM dataset_samples WHERE task_id = ? ORDER BY sample_id',
+            (task_id,),
+        ).fetchall()
+        return [row['sample_id'] for row in rows]
+
+    def _filter_sql(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+        require_authorized_corrections: bool = False,
+    ) -> tuple[str, list[Any]]:
+        if sample_ids is not None and not sample_ids:
+            return ' WHERE 0', []
+        if coverage_units is not None and not coverage_units:
+            return ' WHERE 0', []
+        if graph_scopes is not None and not graph_scopes:
+            return ' WHERE 0', []
+        if allowed_graph_scopes is not None and not allowed_graph_scopes:
+            return ' WHERE 0', []
+
         clauses: list[str] = []
-        values: list[str] = []
+        values: list[Any] = []
         if task_id is not None:
             clauses.append('task_id = ?')
             values.append(task_id)
         if status is not None:
             clauses.append('status = ?')
             values.append(status.value)
-        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        rows = self.connection.execute(
-            f'SELECT payload FROM dataset_samples{where} ORDER BY created_at, sample_id', values
-        ).fetchall()
+        if sample_ids is not None:
+            clauses.append('sample_id IN (SELECT value FROM json_each(?))')
+            values.append(json.dumps(sample_ids))
+
+        json_conditions: list[str] = []
+        json_values: list[Any] = []
+        if require_graph_scope:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+        if graph_scopes is not None:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+            json_conditions.append(
+                "json_extract(payload, '$.metadata.graph_scope') IN "
+                '(SELECT value FROM json_each(?))'
+            )
+            json_values.append(json.dumps(sorted(graph_scopes)))
+        if allowed_graph_scopes is not None:
+            json_conditions.append("json_type(payload, '$.metadata.graph_scope') = 'text'")
+            json_conditions.append(
+                "json_extract(payload, '$.metadata.graph_scope') IN "
+                '(SELECT value FROM json_each(?))'
+            )
+            json_values.append(json.dumps(sorted(allowed_graph_scopes)))
+        if require_evidence:
+            json_conditions.append(
+                "CASE WHEN json_type(payload, '$.evidence') = 'array' "
+                "THEN json_array_length(payload, '$.evidence') > 0 ELSE 0 END = 1"
+            )
+        if scenario_id is not None:
+            json_conditions.append("json_type(payload, '$.scenario_id') = 'text'")
+            json_conditions.append("json_extract(payload, '$.scenario_id') = ?")
+            json_values.append(scenario_id)
+        if scenario_version is not None:
+            json_conditions.append("json_type(payload, '$.scenario_version') = 'text'")
+            json_conditions.append("json_extract(payload, '$.scenario_version') = ?")
+            json_values.append(scenario_version)
+        if coverage_units is not None:
+            json_conditions.append(
+                "CASE WHEN json_type(payload, '$.coverage_units') = 'array' "
+                'THEN EXISTS ('
+                "SELECT 1 FROM json_each(payload, '$.coverage_units') AS coverage_unit "
+                "WHERE coverage_unit.type = 'text' AND coverage_unit.value IN "
+                '(SELECT value FROM json_each(?))) ELSE 0 END = 1'
+            )
+            json_values.append(json.dumps(sorted(coverage_units)))
+        if search:
+            # Match the workspace search fields over the full authorized set so
+            # pagination is not limited to whatever page happens to be loaded.
+            searchable = (
+                "CASE WHEN json_type(payload, '$.question') = 'text' "
+                "THEN json_extract(payload, '$.question') END",
+                'sample_id',
+                "CASE WHEN json_type(payload, '$.task_id') = 'text' "
+                "THEN json_extract(payload, '$.task_id') END",
+                "CASE WHEN json_type(payload, '$.scenario_id') = 'text' "
+                "THEN json_extract(payload, '$.scenario_id') END",
+            )
+            json_conditions.append(
+                '('
+                + ' OR '.join(
+                    f"instr(lower(COALESCE({expression}, '')), lower(?)) > 0"
+                    for expression in searchable
+                )
+                + ')'
+            )
+            json_values.extend([search] * len(searchable))
+        documents_table_exists = (
+            self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_documents'"
+            ).fetchone()
+            is not None
+        )
+        scenario_condition = (
+            "CASE WHEN evidence_item.type = 'object' THEN CASE WHEN "
+            "json_type(evidence_item.value, '$.kind') = 'text' "
+            "AND json_extract(evidence_item.value, '$.kind') = 'scenario_field' "
+            'THEN 1 ELSE 0 END ELSE 0 END = 1'
+        )
+        if filter_document_sources and documents_table_exists:
+            evidence_document_id = (
+                "CASE WHEN evidence_item.type = 'object' "
+                "THEN json_extract(evidence_item.value, '$.document_id') END"
+            )
+            evidence_document_id_is_text = (
+                "CASE WHEN evidence_item.type = 'object' "
+                "THEN json_type(evidence_item.value, '$.document_id') = 'text' "
+                'ELSE 0 END = 1'
+            )
+            sample_graph_scope = (
+                'CASE WHEN json_valid(sample_record.payload) THEN CASE WHEN '
+                "json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
+                "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') "
+                'END END'
+            )
+            source_payload = 'source_document.payload'
+            document_exists = (
+                'EXISTS (SELECT 1 FROM business_documents AS source_document WHERE '
+                + _valid_document_payload_sql(source_payload)
+                + f' AND {evidence_document_id_is_text}'
+                + f' AND source_document.document_id = {evidence_document_id}'
+            )
+            document_values: list[Any] = []
+            if require_document_group_match:
+                document_exists += (
+                    ' AND '
+                    + _document_payload_text_sql(source_payload, 'group_id')
+                    + ' = '
+                    + sample_graph_scope
+                )
+            if allowed_corpus_ids is not None:
+                document_exists += (
+                    ' AND '
+                    + _document_payload_text_sql(source_payload, 'corpus_id')
+                    + ' IN (SELECT value FROM json_each(?))'
+                )
+                document_values.append(json.dumps(sorted(allowed_corpus_ids)))
+            document_exists += ')'
+            json_conditions.append(
+                'CASE WHEN json_valid(sample_record.payload) THEN '
+                "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
+                "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
+                'THEN CASE WHEN NOT EXISTS ('
+                "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
+                'AS evidence_item WHERE NOT ('
+                + scenario_condition
+                + ' OR '
+                + document_exists
+                + ')) THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
+            )
+            json_values.extend(document_values)
+        elif require_document_authorization:
+            # The shared document table is unavailable, so a direct document
+            # reference cannot be authorized in SQL. Keep only evidence that
+            # needs no document as an aggregate candidate; /samples/list still
+            # authorizes every returned sample against the document store.
+            json_conditions.append(
+                'CASE WHEN json_valid(sample_record.payload) THEN '
+                "CASE WHEN json_type(sample_record.payload, '$.evidence') = 'array' "
+                "AND json_array_length(sample_record.payload, '$.evidence') > 0 "
+                'THEN CASE WHEN NOT EXISTS ('
+                "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') "
+                f'AS evidence_item WHERE NOT ({scenario_condition})) '
+                'THEN 1 ELSE 0 END ELSE 0 END ELSE 0 END = 1'
+            )
+        if json_conditions:
+            clauses.append(
+                'CASE WHEN json_valid(payload) THEN CASE WHEN '
+                + ' AND '.join(f'({condition})' for condition in json_conditions)
+                + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
+            )
+            values.extend(json_values)
+        if require_authorized_corrections:
+            condition, correction_values = self._authorized_corrections_condition(
+                allowed_corpus_ids,
+                documents_available=filter_document_sources and documents_table_exists,
+            )
+            clauses.append(condition)
+            values.extend(correction_values)
+        return (f' WHERE {" AND ".join(clauses)}' if clauses else ''), values
+
+    def _authorized_corrections_condition(
+        self,
+        allowed_corpus_ids: set[str] | None,
+        *,
+        documents_available: bool,
+    ) -> tuple[str, list[Any]]:
+        """Match only samples whose correction dependencies are provably authorized.
+
+        The predicate mirrors ``sample_correction_dependency_errors`` and the
+        per-sample scope check: the pinned list must equal the document ids of the
+        current (latest revision) endpoint corrections for the sample's graph edges,
+        and every dependency document must exist in the sample graph scope, have
+        completed ingestion, and (for a restricted caller) belong to an allowed
+        corpus. Legacy samples without a pinned list are eligible only while the
+        current corrections carry no document dependencies. When the shared
+        document table is unavailable, any dependency is unprovable and excluded.
+        """
+        sample_graph_scope = (
+            'CASE WHEN json_valid(sample_record.payload) THEN '
+            "CASE WHEN json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(sample_record.payload, '$.metadata.graph_scope') END END"
+        )
+        values: list[Any] = []
+        # Evidence edge elements are untrusted JSON: every json_extract is
+        # guarded by the element type so a scalar element cannot raise, and a
+        # non-text source id cannot silently pass as an uncorrected legacy edge.
+        edge_kind = (
+            "CASE WHEN edge_item.type = 'object' THEN json_extract(edge_item.value, '$.kind') END"
+        )
+        edge_source_id = (
+            "CASE WHEN edge_item.type = 'object' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.source_id') = 'text' "
+            "THEN json_extract(edge_item.value, '$.source_id') END END"
+        )
+        # One row per distinct requested edge id, matching get_corrections.
+        requested_edges = (
+            'SELECT DISTINCT requested_edge.edge_uuid FROM ('
+            f'SELECT {edge_source_id} AS edge_uuid '
+            "FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            f"WHERE {edge_kind} = 'graph_edge') AS requested_edge "
+            'WHERE requested_edge.edge_uuid IS NOT NULL'
+        )
+        latest_correction_join = (
+            'JOIN graph_relation_endpoint_corrections AS correction '
+            'ON correction.edge_uuid = requested_edge.edge_uuid '
+            f'AND correction.graph_scope = {sample_graph_scope} '
+            'AND correction.revision = ('
+            'SELECT MAX(latest_correction.revision) '
+            'FROM graph_relation_endpoint_corrections AS latest_correction '
+            'WHERE latest_correction.graph_scope = correction.graph_scope '
+            'AND latest_correction.edge_uuid = correction.edge_uuid)'
+        )
+        provenance_join = (
+            'JOIN graph_relation_endpoint_provenance AS provenance '
+            'ON provenance.graph_scope = correction.graph_scope '
+            'AND provenance.edge_uuid = correction.edge_uuid '
+            'AND provenance.revision = correction.revision'
+        )
+        guarded_provenance_ids = (
+            'CASE WHEN json_valid(provenance.document_ids_json) THEN '
+            "CASE WHEN json_type(provenance.document_ids_json) = 'array' "
+            "THEN provenance.document_ids_json ELSE '[]' END ELSE '[]' END"
+        )
+        # Distinct document ids of the latest correction revision on each
+        # distinct requested edge, exactly as get_corrections resolves them.
+        current_documents = (
+            'SELECT DISTINCT dependency.value AS value, dependency.type AS type '
+            f'FROM ({requested_edges}) AS requested_edge '
+            f'{latest_correction_join} {provenance_join} '
+            f'JOIN json_each({guarded_provenance_ids}) AS dependency'
+        )
+        # get_corrections rejects an edge whose latest revision has no
+        # provenance while an older revision has some.
+        latest_provenance_missing = (
+            'EXISTS ('
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
+            f'{latest_correction_join} '
+            'WHERE NOT EXISTS ('
+            'SELECT 1 FROM graph_relation_endpoint_provenance AS latest_provenance '
+            'WHERE latest_provenance.graph_scope = correction.graph_scope '
+            'AND latest_provenance.edge_uuid = correction.edge_uuid '
+            'AND latest_provenance.revision = correction.revision) '
+            'AND EXISTS ('
+            'SELECT 1 FROM graph_relation_endpoint_provenance AS prior_provenance '
+            'WHERE prior_provenance.graph_scope = correction.graph_scope '
+            'AND prior_provenance.edge_uuid = correction.edge_uuid))'
+        )
+        malformed_edge = (
+            'EXISTS ('
+            "SELECT 1 FROM json_each(sample_record.payload, '$.evidence') AS edge_item "
+            "WHERE CASE WHEN edge_item.type = 'object' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.kind') = 'text' "
+            "AND json_extract(edge_item.value, '$.kind') = 'graph_edge' THEN "
+            "CASE WHEN json_type(edge_item.value, '$.source_id') = 'text' "
+            "AND json_extract(edge_item.value, '$.source_id') != '' "
+            "AND json_extract(edge_item.value, '$.source_id') = "
+            "trim(json_extract(edge_item.value, '$.source_id')) "
+            "AND instr(json_extract(edge_item.value, '$.source_id'), ' ') = 0 "
+            "AND length(json_extract(edge_item.value, '$.source_id')) <= 500 "
+            'THEN 0 ELSE 1 END ELSE 0 END ELSE 0 END = 1)'
+        )
+        malformed_current = (
+            'EXISTS ('
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
+            f'{latest_correction_join} {provenance_join} '
+            'WHERE ('
+            'CASE WHEN json_valid(provenance.document_ids_json) '
+            "THEN json_type(provenance.document_ids_json) != 'array' "
+            'ELSE 1 END = 1 '
+            'OR (SELECT COUNT(*) FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision) NOT IN (0, 2) '
+            'OR (SELECT COUNT(DISTINCT side.side) '
+            'FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision) != ('
+            'SELECT COUNT(*) FROM graph_relation_endpoint_provenance AS side '
+            'WHERE side.graph_scope = correction.graph_scope '
+            'AND side.edge_uuid = correction.edge_uuid '
+            'AND side.revision = correction.revision)'
+            '))'
+            f' OR {latest_provenance_missing}'
+            f' OR {malformed_edge}'
+        )
+        # Requested edge ids are distinct, so a repeated document id can only
+        # come from duplicate entries inside one provenance row.
+        duplicate_current = (
+            'EXISTS ('
+            f'SELECT 1 FROM ({requested_edges}) AS requested_edge '
+            f'{latest_correction_join} {provenance_join} '
+            f'JOIN json_each({guarded_provenance_ids}) AS provenance_item '
+            'GROUP BY provenance.edge_uuid, provenance.revision, provenance.side, '
+            'provenance_item.value HAVING COUNT(*) > 1)'
+        )
+        document_authorized = (
+            'EXISTS (SELECT 1 FROM business_documents AS dependency_document '
+            'WHERE dependency_document.document_id = {document_id}'
+            + ' AND '
+            + _valid_document_payload_sql('dependency_document.payload')
+            + ' AND '
+            + _document_payload_text_sql('dependency_document.payload', 'group_id')
+            + f' = {sample_graph_scope}'
+            + ' AND '
+            + _document_payload_text_sql('dependency_document.payload', 'ingest_status')
+            + " = 'completed'"
+        )
+        if documents_available:
+            authorized_current = document_authorized.format(document_id='current_document.value')
+            authorized_pinned = document_authorized.format(document_id='pinned.value')
+            if allowed_corpus_ids is not None:
+                corpus_clause = (
+                    ' AND '
+                    + _document_payload_text_sql('dependency_document.payload', 'corpus_id')
+                    + ' IN (SELECT value FROM json_each(?))'
+                )
+                authorized_current += corpus_clause
+                authorized_pinned += corpus_clause
+                corpus_values = json.dumps(sorted(allowed_corpus_ids))
+                values.extend((corpus_values, corpus_values))
+            authorized_current += ')'
+            authorized_pinned += ')'
+        else:
+            # Without the shared document table no dependency can be proven safe.
+            authorized_current = '0'
+            authorized_pinned = '0'
+        pinned_array = (
+            'CASE WHEN json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') = 'array' THEN "
+            'json_extract(sample_record.payload, '
+            "'$.metadata.correction_document_ids') ELSE '[]' END"
+        )
+        pinned_documents = f'SELECT pinned.value FROM json_each({pinned_array}) AS pinned'
+        current_unauthorized = (
+            'EXISTS (SELECT 1 FROM '
+            f'({current_documents}) AS current_document '
+            "WHERE current_document.type != 'text' "
+            "OR current_document.value = '' "
+            'OR current_document.value != trim(current_document.value) '
+            "OR instr(current_document.value, ' ') > 0 "
+            f'OR NOT ({authorized_current}))'
+        )
+        pinned_invalid = (
+            'EXISTS (SELECT 1 FROM json_each('
+            f'{pinned_array}) AS pinned_item '
+            "WHERE pinned_item.type != 'text' OR pinned_item.value = '' "
+            'OR pinned_item.value != trim(pinned_item.value) '
+            "OR instr(pinned_item.value, ' ') > 0)"
+            ' OR (SELECT COUNT(*) FROM json_each('
+            f'{pinned_array}) AS pinned_item) != (SELECT COUNT(DISTINCT pinned_item.value) '
+            f'FROM json_each({pinned_array}) AS pinned_item)'
+            ' OR (json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') IS NOT NULL "
+            'AND json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') != 'array')"
+        )
+        pinned_unauthorized = (
+            f'EXISTS (SELECT 1 FROM ({pinned_documents}) AS pinned WHERE NOT ({authorized_pinned}))'
+        )
+        pinned_missing_current = (
+            'EXISTS (SELECT 1 FROM '
+            f'({pinned_documents}) AS pinned WHERE pinned.value NOT IN '
+            f'(SELECT current_document.value FROM ({current_documents}) AS current_document))'
+        )
+        current_missing_pinned = (
+            'EXISTS (SELECT 1 FROM '
+            f'({current_documents}) AS current_document WHERE current_document.value NOT IN '
+            f'(SELECT pinned.value FROM ({pinned_documents}) AS pinned))'
+        )
+        condition = (
+            'CASE WHEN json_valid(sample_record.payload) THEN '
+            "CASE WHEN json_type(sample_record.payload, '$.metadata.graph_scope') = 'text' THEN "
+            'CASE WHEN json_type(sample_record.payload, '
+            "'$.metadata.correction_document_ids') IS NULL THEN "
+            f'CASE WHEN EXISTS ({current_documents}) OR {malformed_current} '
+            'THEN 0 ELSE 1 END '
+            f'ELSE CASE WHEN NOT ({pinned_invalid}) AND NOT ({pinned_unauthorized}) '
+            f'AND NOT ({pinned_missing_current}) AND NOT ({current_missing_pinned}) '
+            f'AND NOT ({current_unauthorized}) AND NOT ({malformed_current}) '
+            f'AND NOT ({duplicate_current}) THEN 1 ELSE 0 END '
+            'END ELSE 0 END '
+            'ELSE 0 END = 1'
+        )
+        return condition, values
+
+    def list(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+        require_authorized_corrections: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DatasetSample]:
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            sample_ids=sample_ids,
+            scenario_id=scenario_id,
+            scenario_version=scenario_version,
+            coverage_units=coverage_units,
+            graph_scopes=graph_scopes,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            search=search,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        query = (
+            'SELECT payload FROM dataset_samples AS sample_record'
+            f'{where} ORDER BY created_at, sample_id'
+        )
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            values.append(offset)
+        rows = self.connection.execute(query, values).fetchall()
         return [DatasetSample.model_validate_json(row['payload']) for row in rows]
+
+    def count(self, **filters: Any) -> int:
+        """Return the total for the same candidates that list can fetch."""
+        where, values = self._filter_sql(**filters)
+        return int(
+            self.connection.execute(
+                f'SELECT COUNT(*) FROM dataset_samples AS sample_record{where}', values
+            ).fetchone()[0]
+        )
+
+    def counts(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        search: str | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+    ) -> list[Any]:
+        """Aggregate visible sample counts by status and task without hydrating payloads."""
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            search=search,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        return self.connection.execute(
+            'SELECT status, task_id, COUNT(*) AS sample_count '
+            f'FROM dataset_samples AS sample_record{where} GROUP BY status, task_id',
+            values,
+        ).fetchall()
+
+    def iter_list(
+        self,
+        *,
+        batch_rows: int,
+        batch_bytes: int,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        sample_ids: list[str] | None = None,
+        scenario_id: str | None = None,
+        scenario_version: str | None = None,
+        coverage_units: set[str] | None = None,
+        graph_scopes: set[str] | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_graph_scope: bool = False,
+        require_evidence: bool = False,
+        require_document_group_match: bool = False,
+    ) -> Iterator[tuple[DatasetSample, int]]:
+        """Yield matching samples in stable order without OFFSET or aggregate copies.
+
+        Rows are read through one ordered keyset ``(created_at, sample_id)``.
+        Both columns are immutable for a sample, so approvals that change
+        between pages can neither skip nor duplicate the remaining survivors,
+        unlike OFFSET over fresh SELECTs. A page selects at most ``batch_rows``
+        identities and lengths without returning ``payload``; each payload is
+        then hydrated with its own statement bounded by the remaining
+        ``batch_bytes`` budget, and every statement is closed before the caller
+        processes a row. A page therefore never buffers more than
+        ``batch_bytes`` stored payload bytes, and a stored payload larger than
+        ``MAX_STORED_SAMPLE_PAYLOAD_BYTES`` is rejected before it is returned to
+        Python or parsed. ``batch_bytes`` must be at least
+        ``MAX_STORED_SAMPLE_PAYLOAD_BYTES`` so any accepted sample fits one
+        empty batch. Yields ``(sample, stored payload bytes)``.
+        """
+
+        if batch_rows < 1:
+            raise ValueError('batch_rows must be positive')
+        if batch_bytes < MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+            raise ValueError('batch_bytes must be at least MAX_STORED_SAMPLE_PAYLOAD_BYTES')
+        if sample_ids is not None and not sample_ids:
+            return
+        if coverage_units is not None and not coverage_units:
+            return
+        if graph_scopes is not None and not graph_scopes:
+            return
+        if allowed_graph_scopes is not None and not allowed_graph_scopes:
+            return
+
+        last_created_at: str | None = None
+        last_sample_id: str | None = None
+        exhausted = False
+        while not exhausted:
+            where, values = self._filter_sql(
+                task_id=task_id,
+                status=status,
+                sample_ids=sample_ids,
+                scenario_id=scenario_id,
+                scenario_version=scenario_version,
+                coverage_units=coverage_units,
+                graph_scopes=graph_scopes,
+                allowed_graph_scopes=allowed_graph_scopes,
+                allowed_corpus_ids=allowed_corpus_ids,
+                filter_document_sources=filter_document_sources,
+                require_graph_scope=require_graph_scope,
+                require_evidence=require_evidence,
+                require_document_group_match=require_document_group_match,
+            )
+            parameters: list[Any] = list(values)
+            if last_created_at is not None and last_sample_id is not None:
+                keyset = '(created_at > ? OR (created_at = ? AND sample_id > ?))'
+                where = f'{where} AND {keyset}' if where else f' WHERE {keyset}'
+                parameters.extend((last_created_at, last_created_at, last_sample_id))
+            cursor = self.connection.execute(
+                'SELECT created_at, sample_id, '
+                'LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                f'FROM dataset_samples AS sample_record{where} '
+                'ORDER BY created_at, sample_id',
+                parameters,
+            )
+            page: list[tuple[str, str]] = []
+            page_bytes = 0
+            try:
+                while len(page) < batch_rows:
+                    row = cursor.fetchone()
+                    if row is None:
+                        exhausted = True
+                        break
+                    payload_bytes = int(row['payload_bytes'])
+                    if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                        raise DatasetSamplePayloadTooLarge(
+                            'stored dataset sample exceeds the supported payload size of '
+                            f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                        )
+                    if page and page_bytes + payload_bytes > batch_bytes:
+                        # Leave this identity for the next page so the buffered
+                        # bytes never exceed the documented batch budget.
+                        break
+                    page.append((row['created_at'], row['sample_id']))
+                    page_bytes += payload_bytes
+            finally:
+                cursor.close()
+            if not page:
+                if exhausted:
+                    return
+                raise ValueError('batch_bytes cannot hold one stored sample')
+            buffered_bytes = 0
+            for created_at, sample_id in page:
+                read_limit = min(batch_bytes - buffered_bytes, MAX_STORED_SAMPLE_PAYLOAD_BYTES)
+                cursor = self.connection.execute(
+                    'SELECT payload, LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                    'FROM dataset_samples WHERE sample_id = ? '
+                    'AND LENGTH(CAST(payload AS BLOB)) <= ?',
+                    (sample_id, read_limit),
+                )
+                try:
+                    row = cursor.fetchone()
+                finally:
+                    cursor.close()
+                if row is None:
+                    current = self.connection.execute(
+                        'SELECT LENGTH(CAST(payload AS BLOB)) AS payload_bytes '
+                        'FROM dataset_samples WHERE sample_id = ?',
+                        (sample_id,),
+                    ).fetchone()
+                    if current is None:
+                        # The sample was removed after the page was read; the
+                        # keyset moves past it so it is never selected twice.
+                        last_created_at, last_sample_id = created_at, sample_id
+                        continue
+                    if int(current['payload_bytes']) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                        raise DatasetSamplePayloadTooLarge(
+                            'stored dataset sample exceeds the supported payload size of '
+                            f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                        )
+                    # The payload grew past this page's remaining budget;
+                    # retry it on a new page even if the keyset read reached EOF.
+                    exhausted = False
+                    break
+                payload = row['payload']
+                payload_bytes = int(row['payload_bytes'])
+                buffered_bytes += payload_bytes
+                last_created_at, last_sample_id = created_at, sample_id
+                try:
+                    sample = DatasetSample.model_validate_json(payload)
+                except ValidationError as error:
+                    raise DatasetSamplePayloadTooLarge(
+                        'stored dataset sample is invalid or exceeds the supported resource bounds'
+                    ) from error
+                yield sample, payload_bytes
+            # A row that no longer fits the remaining budget stays unread for
+            # the next page, which starts from the last accepted keyset entry.
 
     def update_review(
         self,
@@ -557,9 +1654,34 @@ class DatasetSampleRepository:
         commit: bool = True,
     ) -> DatasetSample:
         conditions = ['sample_id = ?']
+        payload = sample.model_dump_json()
+        payload_bytes = len(payload.encode('utf-8'))
+        if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+            # Legacy rows stored before the payload cap stay reviewable: a
+            # status-only change rewrites the same oversized payload instead of
+            # being rejected, while any other edit still has to fit the cap.
+            existing = self.connection.execute(
+                'SELECT payload FROM dataset_samples WHERE sample_id = ?',
+                (sample.sample_id,),
+            ).fetchone()
+            existing_payload = existing['payload'] if existing is not None else ''
+            status_only_legacy_update = False
+            if len(existing_payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                try:
+                    stored = DatasetSample.model_validate_json(existing_payload)
+                except ValidationError:
+                    stored = None
+                status_only_legacy_update = stored is not None and sample.model_dump(
+                    exclude={'status'}
+                ) == stored.model_dump(exclude={'status'})
+            if not status_only_legacy_update:
+                raise DatasetValidationError(
+                    'dataset sample exceeds the allowed stored payload size of '
+                    f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                )
         values: list[str] = [
             sample.status.value,
-            sample.model_dump_json(),
+            payload,
             utc_now().isoformat(),
             sample.sample_id,
         ]
@@ -829,6 +1951,8 @@ class GenerationService:
         goals = request.coverage_goals or ['scenario-relevant graph evidence']
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
+        existing_scope_questions = self._existing_scope_questions(scope)
+        question_deduplicator = _QuestionDeduplicator(existing_scope_questions)
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
@@ -987,11 +2111,10 @@ class GenerationService:
                 )
                 questions = _parse_questions(await self.llm_call(question_prompt))
                 self._check_cancelled()
-                unique_questions, duplicate_count = _unique_questions(
-                    questions, existing_questions=accepted_questions
-                )
+                unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
                 goal_questions[goal] = unique_questions[:budget]
                 accepted_questions.extend(goal_questions[goal])
+                question_deduplicator.remember(goal_questions[goal])
                 duplicate_counts[goal] = duplicate_count
                 self._progress(
                     'generating_questions',
@@ -1128,7 +2251,7 @@ class GenerationService:
                         'coverage_goals': request.coverage_goals,
                         'graph_scope': scope,
                         'generated_at': utc_now().isoformat(),
-                        'scenario_evidence_version': 'snapshot-fields.v1',
+                        'scenario_evidence_version': SCENARIO_EVIDENCE_VERSION,
                         'stage_sources_version': STAGE_SOURCES_VERSION,
                         'stage_sources': stage_sources,
                         'answer_template_snapshot': request.answer_template,
@@ -1470,6 +2593,93 @@ class GenerationService:
             allowed_corpus_ids=self.allowed_corpus_ids,
         )
 
+    def _existing_scope_questions(self, graph_scope: str) -> list[str]:
+        """Collect questions from existing samples in the same authorized scope.
+
+        Every status is compared because a question that already exists in the
+        dataset is a duplicate regardless of its review outcome. Only samples with
+        a persisted graph scope and evidence are considered, so legacy rows whose
+        scope cannot be verified are skipped rather than compared across scopes.
+
+        When the caller is corpus-restricted, the minimum authorization boundary
+        is the same one the sample list and export visibility use: every direct
+        evidence document plus every current and pinned relation correction
+        dependency must resolve to an allowed corpus in the document store before
+        its question is used. Samples whose corpus cannot be verified are skipped.
+        Scenario-field evidence carries no corpus, so such samples are scoped by
+        graph only. Samples from other graph scopes or corpora therefore neither
+        block a generated question nor reveal that they exist.
+
+        When the document store shares the business SQLite database, the sample
+        query prefilters direct document sources so out-of-scope rows are never
+        hydrated; correction dependencies are still verified in Python. Custom
+        document stores keep the fail-closed in-memory verification path.
+        """
+
+        if self.allowed_corpus_ids is None:
+            samples = self.sample_repository.list(
+                graph_scopes={graph_scope},
+                require_graph_scope=True,
+                require_evidence=True,
+            )
+            return [sample.question for sample in samples]
+        samples = self.sample_repository.list(
+            graph_scopes={graph_scope},
+            allowed_corpus_ids=self.allowed_corpus_ids,
+            filter_document_sources=document_sources_share_sqlite(
+                self.document_store, self.business_repository
+            ),
+            require_document_group_match=True,
+            require_graph_scope=True,
+            require_evidence=True,
+        )
+        document_corpora: dict[str, tuple[str | None, str | None]] = {}
+        return [
+            sample.question
+            for sample in samples
+            if self._sample_corpus_authorized(sample, graph_scope, document_corpora)
+        ]
+
+    def _sample_corpus_authorized(
+        self,
+        sample: DatasetSample,
+        graph_scope: str,
+        document_corpora: dict[str, tuple[str | None, str | None]],
+    ) -> bool:
+        if self.allowed_corpus_ids is None:
+            return True
+        document_ids: list[str] = []
+        for reference in sample.evidence:
+            if reference.kind == 'scenario_field':
+                continue
+            if reference.document_id is None:
+                return False
+            document_ids.append(reference.document_id)
+        try:
+            document_ids.extend(sample_correction_document_ids(sample, self.business_repository))
+            pinned = pinned_correction_document_ids(sample)
+        except ValueError:
+            return False
+        if pinned:
+            document_ids.extend(pinned)
+        for document_id in document_ids:
+            cached = document_corpora.get(document_id)
+            if cached is None:
+                document = self.document_store.get(document_id)
+                cached = (
+                    (None, None)
+                    if document is None
+                    else (
+                        getattr(document, 'group_id', None),
+                        getattr(document, 'corpus_id', None),
+                    )
+                )
+                document_corpora[document_id] = cached
+            group_id, corpus_id = cached
+            if group_id != graph_scope or corpus_id not in self.allowed_corpus_ids:
+                return False
+        return True
+
     def _validate_scope(
         self, task: DatasetTask, request: GenerationRequest
     ) -> tuple[ScenarioSnapshot, str]:
@@ -1544,38 +2754,228 @@ async def score_candidates(
     )
 
 
+SCENARIO_FIELD_MAX_DEPTH = 64
+SCENARIO_FIELD_MAX_PATH_LENGTH = 500
+SCENARIO_FIELD_EXCERPT_LIMIT = 2_000
+SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK = '…[truncated]'
+SCENARIO_EVIDENCE_VERSION_V1 = 'snapshot-fields.v1'
+SCENARIO_EVIDENCE_VERSION_V2 = 'snapshot-fields.v2'
+SCENARIO_EVIDENCE_VERSION = SCENARIO_EVIDENCE_VERSION_V2
+SCENARIO_EVIDENCE_VERSIONS = frozenset({SCENARIO_EVIDENCE_VERSION_V1, SCENARIO_EVIDENCE_VERSION_V2})
+# '#' is the JSON Pointer URI fragment of the empty pointer, so it names the
+# root value unambiguously. A child whose key is empty is '/', never '#'.
+SCENARIO_ROOT_FIELD_PATH = '#'
+_EXACT_JSON_STRING_CHUNK = 4_096
+
+
+def _iter_exact_json_string(value: str) -> Iterator[str]:
+    """Yield one JSON string literal exactly as ``json.dumps`` would, in bounded pieces.
+
+    Escaping is context-free per character, so encoding fixed-size chunks and
+    concatenating them is byte-identical to encoding the whole string while a
+    caller that stops early never materializes the full literal.
+    """
+
+    yield '"'
+    for start in range(0, len(value), _EXACT_JSON_STRING_CHUNK):
+        chunk = value[start : start + _EXACT_JSON_STRING_CHUNK]
+        yield json.dumps(chunk, ensure_ascii=False)[1:-1]
+    yield '"'
+
+
+def _iter_bounded_json_string(value: str) -> Iterator[str]:
+    yield json.dumps(value[:SCENARIO_FIELD_EXCERPT_LIMIT], ensure_ascii=False)
+
+
+def _iter_json_text(
+    value: Any, *, encode_string: Callable[[str], Iterator[str]] = _iter_exact_json_string
+) -> Iterator[str]:
+    """Yield ``json.dumps(value, ensure_ascii=False)`` text piece by piece.
+
+    The walk is an explicit stack machine: container children are pulled one at
+    a time and strings are handed to ``encode_string``, so a consumer that stops
+    early never materializes the full serialization of an arbitrarily large
+    value and never recurses on nesting depth.
+    """
+
+    # Frames are ('raw', text), ('key', key), ('value', item),
+    # ('dict_items', iterator, is_first) or ('list_items', iterator, is_first).
+    stack: list[tuple[Any, ...]] = [('value', value)]
+    while stack:
+        frame = stack.pop()
+        kind = frame[0]
+        if kind == 'raw':
+            yield frame[1]
+        elif kind == 'key':
+            yield from encode_string(str(frame[1]))
+        elif kind == 'value':
+            item = frame[1]
+            if isinstance(item, dict):
+                if not item:
+                    yield '{}'
+                    continue
+                yield '{'
+                stack.append(('raw', '}'))
+                stack.append(
+                    (
+                        'dict_items',
+                        iter(sorted(item.items(), key=lambda entry: str(entry[0]))),
+                        True,
+                    )
+                )
+            elif isinstance(item, (list, tuple)):
+                if not item:
+                    yield '[]'
+                    continue
+                yield '['
+                stack.append(('raw', ']'))
+                stack.append(('list_items', iter(item), True))
+            elif isinstance(item, str):
+                yield from encode_string(item)
+            else:
+                yield json.dumps(item, ensure_ascii=False)
+        elif kind == 'dict_items':
+            iterator, is_first = frame[1], frame[2]
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                continue
+            if not is_first:
+                yield ', '
+            stack.append(('dict_items', iterator, False))
+            stack.append(('value', child))
+            stack.append(('raw', ': '))
+            stack.append(('key', key))
+        else:
+            iterator, is_first = frame[1], frame[2]
+            try:
+                item = next(iterator)
+            except StopIteration:
+                continue
+            if not is_first:
+                yield ', '
+            stack.append(('list_items', iterator, False))
+            stack.append(('value', item))
+
+
+def _bounded_scenario_excerpt(value: Any) -> str:
+    """Serialize a scenario value up to the excerpt limit with a truncation mark."""
+
+    limit = SCENARIO_FIELD_EXCERPT_LIMIT
+    marker = SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK
+    pieces: list[str] = []
+    size = 0
+    for piece in _iter_json_text(value, encode_string=_iter_bounded_json_string):
+        remaining = limit - size
+        if len(piece) > remaining:
+            pieces.append(piece[:remaining])
+            return ''.join(pieces)[: limit - len(marker)] + marker
+        pieces.append(piece)
+        size += len(piece)
+    return ''.join(pieces)
+
+
+def scenario_field_source_id(snapshot: ScenarioSnapshot, field_path: str) -> str:
+    """Return the stable identity of one scenario-field reference."""
+
+    return (
+        f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
+        f'{_content_digest(field_path)}'
+    )
+
+
 def scenario_field_evidence(snapshot: ScenarioSnapshot) -> list[EvidenceRef]:
-    """Return stable, exact references for every value supplied from a scenario snapshot."""
+    """Return stable, exact references for every value supplied from a scenario snapshot.
+
+    This is the ``snapshot-fields.v2`` writer. Traversal is iterative depth-first
+    in sorted key order, so nested input cannot exhaust the Python stack. It
+    stops descending at ``SCENARIO_FIELD_MAX_DEPTH`` or when a child field path
+    would exceed the EvidenceRef path bound; the remaining subtree is then
+    represented by one reference at the deepest exact path with a bounded,
+    marked excerpt. Values that fit the excerpt limit serialize exactly as
+    before. The root value is identified by ``SCENARIO_ROOT_FIELD_PATH`` ('#'),
+    which is distinct from the '/' path of a child with an empty key.
+    """
+
     references: list[EvidenceRef] = []
+    pending: list[tuple[Any, str, int]] = [(snapshot.data, '', 0)]
+    while pending:
+        value, path, depth = pending.pop()
+        if isinstance(value, dict) and value and depth < SCENARIO_FIELD_MAX_DEPTH:
+            children = sorted(value.items(), key=lambda item: str(item[0]))
+            child_paths = [
+                (child, f'{path}/{str(key).replace("~", "~0").replace("/", "~1")}')
+                for key, child in children
+            ]
+            if all(
+                len(child_path) <= SCENARIO_FIELD_MAX_PATH_LENGTH for _, child_path in child_paths
+            ):
+                for child, child_path in reversed(child_paths):
+                    pending.append((child, child_path, depth + 1))
+                continue
+        elif isinstance(value, list) and value and depth < SCENARIO_FIELD_MAX_DEPTH:
+            last_path = f'{path}/{len(value) - 1}'
+            if len(last_path) <= SCENARIO_FIELD_MAX_PATH_LENGTH:
+                for index in range(len(value) - 1, -1, -1):
+                    pending.append((value[index], f'{path}/{index}', depth + 1))
+                continue
 
-    def visit(value: Any, path: str) -> None:
-        if isinstance(value, dict) and value:
-            for key, child in sorted(value.items(), key=lambda item: str(item[0])):
-                escaped_key = str(key).replace('~', '~0').replace('/', '~1')
-                visit(child, f'{path}/{escaped_key}')
-            return
-        if isinstance(value, list) and value:
-            for index, child in enumerate(value):
-                visit(child, f'{path}/{index}')
-            return
-
-        field_path = path or '/'
-        if len(field_path) > 500:
-            raise ValueError('scenario snapshot contains a field path exceeding 500 characters')
+        field_path = path or SCENARIO_ROOT_FIELD_PATH
         references.append(
             EvidenceRef(
                 kind='scenario_field',
-                source_id=(
-                    f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
-                    f'{_content_digest(field_path)}'
-                ),
+                source_id=scenario_field_source_id(snapshot, field_path),
                 field_path=field_path,
-                excerpt=json.dumps(value, ensure_ascii=False, sort_keys=True),
+                excerpt=_bounded_scenario_excerpt(value),
             )
         )
-
-    visit(snapshot.data, '')
     return references
+
+
+def iter_legacy_scenario_field_values(data: Any) -> Iterator[tuple[str, Any]]:
+    """Yield ``(field_path, value)`` exactly as the original ``snapshot-fields.v1`` writer.
+
+    The root value is '/', every other path is the escaped JSON Pointer built by
+    the original recursive walk, and a path longer than the evidence bound raises
+    ``ValueError`` just as v1 did. Traversal is iterative so deep input cannot
+    exhaust the stack; the caller turns the error into a validation failure
+    instead of letting it escape.
+    """
+
+    pending: list[tuple[Any, str]] = [(data, '')]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, dict) and value:
+            children = sorted(value.items(), key=lambda item: str(item[0]))
+            for key, child in reversed(children):
+                escaped = str(key).replace('~', '~0').replace('/', '~1')
+                pending.append((child, f'{path}/{escaped}'))
+            continue
+        if isinstance(value, list) and value:
+            for index in range(len(value) - 1, -1, -1):
+                pending.append((value[index], f'{path}/{index}'))
+            continue
+        field_path = path or '/'
+        if len(field_path) > SCENARIO_FIELD_MAX_PATH_LENGTH:
+            raise ValueError('scenario snapshot contains a field path exceeding 500 characters')
+        yield field_path, value
+
+
+def scenario_field_excerpt_matches(value: Any, excerpt: str) -> bool:
+    """Compare a stored v1 excerpt with the exact serialization, bounded by its length.
+
+    The exact text is streamed and matched against the stored excerpt, stopping
+    as soon as the two differ or the stored excerpt would be exceeded, so a
+    mismatching huge value is never fully materialized.
+    """
+
+    size = 0
+    limit = len(excerpt)
+    for piece in _iter_json_text(value):
+        if size + len(piece) > limit or not excerpt.startswith(piece, size):
+            return False
+        size += len(piece)
+    return size == limit
 
 
 def _scoring_prompt(sample: DatasetSample, rubric: Rubric, candidate: ScoringCandidateInput) -> str:
@@ -1635,34 +3035,111 @@ def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
 
 
+@dataclass(frozen=True)
+class _QuestionSignature:
+    text: str
+    bigrams: frozenset[str]
+    characters: Counter[str]
+    numeric_expressions: tuple[tuple[str, ...], ...]
+
+
+_QUESTION_NUMERIC_SPAN = re.compile(r'[\d+\-*/×÷^=<>≤≥≠±%(). \t]+')
+_QUESTION_EXPRESSION_TOKEN = re.compile(r'\d+(?:\.\d+)?|\.\d+|[+\-*/×÷^=<>≤≥≠±%()]')
+
+
+def _question_signature(question: str) -> _QuestionSignature:
+    normalized = unicodedata.normalize('NFKC', question).casefold().replace('−', '-')
+    text = ''.join(character for character in normalized if character.isalnum())
+    # Extract tokens before dropping whitespace and punctuation from the prose.
+    # Adjacent tokens retain their order and grouping without joining spaced numbers.
+    expressions = []
+    for span in _QUESTION_NUMERIC_SPAN.finditer(normalized):
+        tokens = _QUESTION_EXPRESSION_TOKEN.findall(span[0])
+        if any(token[-1].isdecimal() for token in tokens):
+            expressions.append(tuple(tokens))
+    return _QuestionSignature(
+        text=text,
+        bigrams=frozenset(text[index : index + 2] for index in range(len(text) - 1)),
+        characters=Counter(text),
+        numeric_expressions=tuple(expressions),
+    )
+
+
+class _QuestionDeduplicator:
+    """Compare generated questions against a history whose signatures are kept once.
+
+    ``generate`` calls this for every coverage goal, so recomputing signatures
+    for the whole history on each goal would grow quadratically with the number
+    of existing and accepted questions.
+    """
+
+    def __init__(self, existing_questions: list[str] | None = None) -> None:
+        self._seen = [_question_signature(question) for question in existing_questions or []]
+
+    def deduplicate(self, questions: list[str]) -> tuple[list[str], int]:
+        seen = list(self._seen)
+        unique: list[str] = []
+        duplicate_count = 0
+        for question in questions:
+            signature = _question_signature(question)
+            if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
+                duplicate_count += 1
+                continue
+            seen.append(signature)
+            unique.append(question)
+        return unique, duplicate_count
+
+    def remember(self, questions: list[str]) -> None:
+        self._seen.extend(_question_signature(question) for question in questions)
+
+
 def _unique_questions(
     questions: list[str], *, existing_questions: list[str] | None = None
 ) -> tuple[list[str], int]:
-    seen = [_normalize_question(question) for question in existing_questions or []]
-    unique: list[str] = []
-    duplicate_count = 0
-    for question in questions:
-        normalized = _normalize_question(question)
-        if not normalized or any(_question_similarity(normalized, prior) >= 0.92 for prior in seen):
-            duplicate_count += 1
-            continue
-        seen.append(normalized)
-        unique.append(question)
-    return unique, duplicate_count
+    return _QuestionDeduplicator(existing_questions).deduplicate(questions)
 
 
-def _normalize_question(question: str) -> str:
-    return ''.join(character for character in question.casefold() if character.isalnum())
+def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
+    """Decide whether two questions express the same request.
+
+    Matches must preserve numeric expressions. Near matches may only add
+    characters to the shorter question. Paraphrases with different wording may
+    be missed, while filler variants above the similarity threshold are merged.
+    """
+
+    if not left.text or not right.text:
+        return left.text == right.text
+    if left.numeric_expressions != right.numeric_expressions:
+        return False
+    if left.text == right.text:
+        return True
+    if sum(left.characters.values()) <= sum(right.characters.values()):
+        shorter, longer = left.characters, right.characters
+    else:
+        shorter, longer = right.characters, left.characters
+    if any(count > longer[character] for character, count in shorter.items()):
+        return False
+    return _question_similarity(left, right) >= QUESTION_DUPLICATE_THRESHOLD
 
 
-def _question_similarity(left: str, right: str) -> float:
-    if left == right:
+def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
+    if left.text == right.text:
         return 1.0
-    left_pairs = {left[index : index + 2] for index in range(len(left) - 1)}
-    right_pairs = {right[index : index + 2] for index in range(len(right) - 1)}
-    if not left_pairs or not right_pairs:
+    shorter_length = min(len(left.text), len(right.text))
+    longer_length = max(len(left.text), len(right.text))
+    # Require comparable lengths even when repeated bigrams make the sets similar.
+    if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
         return 0.0
-    return len(left_pairs & right_pairs) / len(left_pairs | right_pairs)
+    if left.bigrams and right.bigrams:
+        bigram_overlap = len(left.bigrams & right.bigrams) / len(left.bigrams | right.bigrams)
+    else:
+        bigram_overlap = 0.0
+    if bigram_overlap >= QUESTION_DUPLICATE_THRESHOLD:
+        return bigram_overlap
+    # SequenceMatcher stays meaningful for very short questions where bigram
+    # overlap collapses, while the caller's guards keep distinct facts apart.
+    sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()
+    return max(bigram_overlap, sequence_overlap)
 
 
 def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:

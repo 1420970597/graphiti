@@ -1,15 +1,26 @@
 import copy
+import importlib.util
 import json
+import os
+import stat
+import subprocess
+import sys
 import warnings
+import zipfile
 from collections.abc import Callable
+from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
+from uuid import UUID
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 import pytest
 
+import business_core.datasets as datasets_module
 from business_core.datasets import (
     CandidateCompletion,
+    DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
@@ -23,6 +34,9 @@ from business_core.datasets import (
     Rubric,
     SftAlpacaExporter,
     SftShareGptExporter,
+    duplicate_training_content_groups,
+    duplicate_training_content_message,
+    project_llamafactory_trainer_zip,
     read_alpaca_jsonl,
     read_dpo_jsonl,
     read_grpo_parquet,
@@ -30,6 +44,7 @@ from business_core.datasets import (
     read_llamafactory_sft_zip,
     read_sharegpt_jsonl,
     validate_export_content,
+    validate_export_sample_limits,
 )
 from business_core.documents import EvidenceRef, SourceLocator
 
@@ -153,6 +168,25 @@ def _jsonl(record: dict[str, object]) -> bytes:
     return json.dumps(record, ensure_ascii=False).encode('utf-8')
 
 
+def _dpo_with_metadata(metadata: dict[str, Any]) -> DatasetSample:
+    return _dpo_sample(metadata={**_dpo_sample().metadata, **metadata})
+
+
+def _with_provenance_parameters(sample: DatasetSample, parameters: dict[str, Any]) -> DatasetSample:
+    question = sample.provenance.generation_stages['question'].model_copy(
+        update={'parameters': parameters}
+    )
+    provenance = sample.provenance.model_copy(
+        update={
+            'generation_stages': {
+                **sample.provenance.generation_stages,
+                'question': question,
+            }
+        }
+    )
+    return sample.model_copy(update={'provenance': provenance})
+
+
 def _llamafactory_payloads(
     content: bytes, *, names: tuple[str, ...] = ('data.jsonl', 'dataset_info.json')
 ) -> dict[str, bytes]:
@@ -161,11 +195,20 @@ def _llamafactory_payloads(
         return {name: archive.read(name) for name in archive.namelist()}
 
 
-def _llamafactory_zip(payloads: dict[str, bytes]) -> bytes:
+def _llamafactory_zip(
+    payloads: dict[str, bytes],
+    *,
+    compression: int = ZIP_DEFLATED,
+    member_compression: dict[str, int] | None = None,
+) -> bytes:
     buffer = BytesIO()
-    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+    with ZipFile(buffer, 'w', compression) as archive:
         for name, content in payloads.items():
-            archive.writestr(name, content)
+            archive.writestr(
+                name,
+                content,
+                compress_type=(member_compression or {}).get(name, compression),
+            )
     return buffer.getvalue()
 
 
@@ -308,6 +351,124 @@ def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> N
     assert metadata['provenance'] == sample.provenance.model_dump(mode='json')
 
 
+def test_export_metadata_is_limited_to_the_documented_allowlist() -> None:
+    workflow_metadata: dict[str, Any] = {
+        'answer_template_snapshot': '按公文模板回答。',
+        'answer_template_version': 'answer-v1',
+        'chosen_completion_id': 'completion-a',
+        'coverage_goals': ['关系识别'],
+        'correction_document_ids': ['book-1'],
+        'generated_at': '2026-12-22T00:00:00+00:00',
+        'graph_scope': 'books-graph',
+        'preference_decided_at': '2026-12-18T09:00:00+00:00',
+        'preference_reason': '候选 A 证据更充分。',
+        'preference_reviewer': 'reviewer-1',
+        'preference_source': 'teacher_scored_candidates_human_selected',
+        'rejected_completion_id': 'completion-b',
+        'scenario_evidence_version': 'snapshot-fields.v1',
+        'stage_sources': {
+            'answer': {'prompt_version': 'answer-v1', 'source_keys': [], 'source_sha256': 'a' * 64}
+        },
+        'stage_sources_version': 'stage-sources.v1',
+        'teacher_scoring': {
+            'actor': 'reviewer-1',
+            'model_id': 'teacher-v1',
+            'prompt_version': 'teacher-score.v1',
+            'rubric_version': 'rubric-v1',
+            'evidence_sha256': 'b' * 64,
+            'scored_at': '2026-12-18T08:00:00+00:00',
+        },
+        'think_template_snapshot': '按步骤整理证据。',
+        'think_template_version': 'think-v1',
+    }
+    sample = _sample(metadata={**workflow_metadata, 'unlisted': {'think': 'secret'}})
+
+    metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
+
+    canonical = {
+        'sample_id',
+        'task_id',
+        'scenario_id',
+        'scenario_version',
+        'status',
+        'include_think',
+        'review_reason',
+        'evidence_refs',
+        'coverage_units',
+        'provenance',
+        'schema_version',
+    }
+    assert set(metadata) == canonical | set(datasets_module.EXPORT_METADATA_KEYS)
+    for key, value in workflow_metadata.items():
+        assert metadata[key] == value
+    assert 'unlisted' not in metadata
+    assert sample.metadata['unlisted'] == {'think': 'secret'}
+
+
+def test_omit_think_export_drops_think_template_snapshot_only() -> None:
+    snapshot_text = f'按步骤整理 {THINK_OPEN} 证据。'
+    sample = _sample(
+        think=None,
+        metadata={
+            'include_think': False,
+            'think_template_version': 'think-v1',
+            'think_template_snapshot': snapshot_text,
+            'answer_template_snapshot': '按公文模板回答。',
+        },
+    )
+
+    alpaca = SftAlpacaExporter.to_records([sample], include_think=False)[0]
+    sharegpt = SftShareGptExporter.to_records([sample], include_think=False)[0]
+    llamafactory = read_llamafactory_sft_zip(
+        LlamaFactorySftExporter.to_zip_bytes([sample], include_think=False)
+    )[0]
+
+    for record in (alpaca, sharegpt, llamafactory):
+        metadata = record['metadata']
+        assert metadata['think_template_version'] == 'think-v1'
+        assert 'think_template_snapshot' not in metadata
+        assert metadata['answer_template_snapshot'] == '按公文模板回答。'
+        serialized = json.dumps(record, ensure_ascii=False)
+        assert '按步骤整理' not in serialized
+        assert THINK_OPEN not in serialized
+    assert sample.metadata['think_template_snapshot'] == snapshot_text
+
+
+def test_omit_think_export_still_scrubs_nested_think_metadata() -> None:
+    sample = _dpo_with_metadata(
+        {
+            'teacher_scoring': {
+                **_dpo_sample().metadata['teacher_scoring'],
+                'think': 'SECRET_THINK',
+                'details': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            }
+        }
+    )
+
+    metadata = DpoExporter.to_records([sample], include_think=False)[0]['metadata']
+
+    assert 'think' not in metadata['teacher_scoring']
+    assert 'think' not in metadata['teacher_scoring']['details']
+    assert metadata['teacher_scoring']['details']['keep'] == 'kept'
+    serialized = json.dumps(metadata, ensure_ascii=False)
+    assert 'SECRET_THINK' not in serialized
+    assert 'SECRET_NESTED_THINK' not in serialized
+
+
+def test_include_think_export_keeps_think_template_provenance() -> None:
+    sample = _sample(
+        metadata={
+            'think_template_version': 'think-v1',
+            'think_template_snapshot': '按步骤整理证据。',
+        }
+    )
+
+    metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
+
+    assert metadata['think_template_version'] == 'think-v1'
+    assert metadata['think_template_snapshot'] == '按步骤整理证据。'
+
+
 def test_generation_stages_retain_each_model_and_parameter_snapshot() -> None:
     stages = _sample().provenance.generation_stages
 
@@ -319,6 +480,33 @@ def test_generation_stages_retain_each_model_and_parameter_snapshot() -> None:
 def test_sharegpt_exporter_emits_one_user_and_assistant_turn() -> None:
     record = SftShareGptExporter.to_records([_sample()])[0]
     assert [message['from'] for message in record['conversations']] == ['system', 'human', 'gpt']
+
+
+@pytest.mark.parametrize(
+    ('instruction', 'expected_turns', 'expected_system'),
+    [
+        ('', ['human', 'gpt'], None),
+        (' \t\n ', ['human', 'gpt'], None),
+        (' 按模板回答。 ', ['system', 'human', 'gpt'], ' 按模板回答。 '),
+    ],
+    ids=['empty', 'whitespace-only', 'nonblank'],
+)
+def test_sharegpt_export_omits_only_blank_system_instructions(
+    instruction: str, expected_turns: list[str], expected_system: str | None
+) -> None:
+    sample = _sample(instruction=instruction)
+    record = SftShareGptExporter.to_records([sample])[0]
+    assert [message['from'] for message in record['conversations']] == expected_turns
+    if expected_system is None:
+        assert all(message['from'] != 'system' for message in record['conversations'])
+    else:
+        assert record['conversations'][0]['value'] == expected_system
+    assert record['metadata']['schema_version'] == SftShareGptExporter.schema_version
+
+    content = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    exported_record = read_sharegpt_jsonl(content)[0]
+    assert exported_record['conversations'] == record['conversations']
+    validate_export_content('sharegpt', content)
 
 
 def test_jsonl_readers_round_trip_real_export_bytes() -> None:
@@ -345,6 +533,856 @@ def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
     )
     with pytest.raises(DatasetValidationError, match='line 1 is not valid JSON'):
         read_alpaca_jsonl(multiline)
+
+
+@pytest.mark.parametrize(
+    ('reader', 'content', 'match'),
+    [
+        (
+            read_alpaca_jsonl,
+            '{"instruction":"a","instruction":"b"}',
+            'duplicate JSON key',
+        ),
+        (
+            read_sharegpt_jsonl,
+            '{"conversations":[],"metadata":{"a":1,"a":2}}',
+            'duplicate JSON key',
+        ),
+        (read_dpo_jsonl, '{"prompt":"a","metadata":{"a":1,"a":2}}', 'duplicate JSON key'),
+        (read_alpaca_jsonl, '{"metadata":{"value":NaN}}', 'non-finite JSON number'),
+        (
+            read_sharegpt_jsonl,
+            '{"metadata":{"value":Infinity}}',
+            'non-finite JSON number',
+        ),
+        (read_dpo_jsonl, '{"metadata":{"value":-Infinity}}', 'non-finite JSON number'),
+        (read_alpaca_jsonl, '{"metadata":{"value":1e999}}', 'non-finite JSON number'),
+        (read_dpo_jsonl, '{"metadata":{"value":-1e999}}', 'non-finite JSON number'),
+    ],
+)
+def test_jsonl_readers_share_strict_json_decoding(
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    content: str,
+    match: str,
+) -> None:
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+
+
+@pytest.mark.parametrize('line_ending', ['\n', '\r\n'])
+@pytest.mark.parametrize(
+    ('bad_line', 'match'),
+    [
+        ('{"instruction":', 'line 4 is not valid JSON'),
+        (
+            '{"instruction":"a","instruction":"b"}',
+            'line 4 has duplicate JSON keys',
+        ),
+        (
+            '{"metadata":{"value":NaN}}',
+            'line 4 contains a non-finite JSON number',
+        ),
+        ('[]', 'line 4 must be a JSON object'),
+    ],
+)
+def test_jsonl_readers_report_physical_line_numbers(
+    line_ending: str, bad_line: str, match: str
+) -> None:
+    content = line_ending.join(
+        ['{"instruction":"a","input":"b","output":"c","metadata":{}}', '', '   ', bad_line]
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match=match):
+        read_alpaca_jsonl(content)
+
+
+def test_jsonl_readers_reject_invalid_utf8_with_dataset_error() -> None:
+    with pytest.raises(DatasetValidationError, match='UTF-8'):
+        read_alpaca_jsonl(b'\xff')
+
+
+def _mutate_metadata(record: dict[str, Any], mutate: Callable[[dict[str, Any]], None]) -> None:
+    mutate(record['metadata'])
+
+
+def _replace_generation_stages(metadata: dict[str, Any], value: Any) -> None:
+    metadata['provenance']['generation_stages'] = value
+
+
+def _move_generation_stages_to_json(metadata: dict[str, Any]) -> None:
+    provenance = metadata['provenance']
+    provenance['generation_stages_json'] = json.dumps(provenance.pop('generation_stages'))
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'make_record', 'reader'),
+    [
+        ('alpaca', lambda: SftAlpacaExporter.to_records([_sample()])[0], read_alpaca_jsonl),
+        (
+            'sharegpt',
+            lambda: SftShareGptExporter.to_records([_sample()])[0],
+            read_sharegpt_jsonl,
+        ),
+        ('dpo', lambda: DpoExporter.to_records([_dpo_sample()])[0], read_dpo_jsonl),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+@pytest.mark.parametrize(
+    ('mutate', 'match'),
+    [
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': []})
+            ),
+            'at least one evidence reference',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'evidence_refs': ['not-an-object']})
+            ),
+            'evidence reference must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: metadata.update(
+                    {'evidence_refs': [{'kind': 'document_chunk', 'source_id': 'source'}]}
+                ),
+            ),
+            'must identify a document page or scenario field',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'provenance': None})
+            ),
+            'provenance must be an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('graph_version')
+            ),
+            'provenance graph_version must not be blank',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata['provenance'].pop('generation_stages')
+            ),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(record, _move_generation_stages_to_json),
+            'provenance generation_stages is required',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    '{"question": {"model_id": "m", "prompt_version": "p"}}',
+                ),
+            ),
+            'generation_stages must encode an object',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata, {'question': {'model_id': 'm', 'prompt_version': 'p'}}
+                ),
+            ),
+            'generation_stages must include question and answer',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record,
+                lambda metadata: _replace_generation_stages(
+                    metadata,
+                    {
+                        'question': {'model_id': '', 'prompt_version': 'p'},
+                        'answer': {'model_id': 'm', 'prompt_version': 'p'},
+                    },
+                ),
+            ),
+            'generation stages require model_id and prompt_version',
+        ),
+        (
+            lambda record: _mutate_metadata(
+                record, lambda metadata: metadata.update({'include_think': 1})
+            ),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: _mutate_metadata(record, lambda metadata: metadata.pop('include_think')),
+            'include_think must be a boolean',
+        ),
+        (
+            lambda record: record.update({'unexpected': True}),
+            'unexpected fields',
+        ),
+    ],
+    ids=[
+        'empty-evidence',
+        'untyped-evidence',
+        'evidence-without-provenance',
+        'null-provenance',
+        'missing-provenance-field',
+        'missing-generation-stages',
+        'string-generation-stages',
+        'non-object-generation-stages',
+        'incomplete-generation-stages',
+        'blank-stage-model',
+        'non-boolean-include-think',
+        'missing-include-think',
+        'unexpected-record-field',
+    ],
+)
+def test_jsonl_readers_and_export_validation_reject_unverified_metadata(
+    format_name: str,
+    make_record: Callable[[], dict[str, Any]],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    mutate: Callable[[dict[str, Any]], None],
+    match: str,
+) -> None:
+    record = make_record()
+    mutate(record)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match=match):
+        reader(content)
+    with pytest.raises(DatasetValidationError, match=match):
+        validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize('instruction', ['', '   ', '\t\n'])
+def test_alpaca_export_replaces_blank_instruction_and_reader_requires_nonblank(
+    instruction: str,
+) -> None:
+    sample = _sample(instruction=instruction)
+    record = SftAlpacaExporter.to_records([sample])[0]
+    assert record['instruction'] == '请依据给定证据和场景信息生成规范回答。'
+
+    content = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_alpaca_jsonl(content)[0]['instruction'] == record['instruction']
+
+    tampered = json.loads(content)
+    tampered['instruction'] = '   '
+    with pytest.raises(DatasetValidationError, match='instruction must not be empty'):
+        read_alpaca_jsonl(_jsonl(tampered))
+
+
+def test_sharegpt_reader_preserves_optional_system_turn() -> None:
+    sample = _sample(instruction='')
+    record = SftShareGptExporter.to_records([sample])[0]
+    assert [message['from'] for message in record['conversations']] == ['human', 'gpt']
+
+    content = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_sharegpt_jsonl(content) == [record]
+    validate_export_content('sharegpt', content)
+
+
+def test_dpo_reader_preserves_absent_system_and_validates_present_value() -> None:
+    content = DpoExporter.to_jsonl([_dpo_sample()]).encode('utf-8')
+
+    without_system = json.loads(content)
+    without_system.pop('system')
+    assert 'system' not in read_dpo_jsonl(_jsonl(without_system))[0]
+    validate_export_content('dpo', _jsonl(without_system))
+
+    null_system = json.loads(content)
+    null_system['system'] = None
+    assert read_dpo_jsonl(_jsonl(null_system))[0]['system'] is None
+
+    string_system = json.loads(content)
+    string_system['system'] = '系统说明'
+    assert read_dpo_jsonl(_jsonl(string_system))[0]['system'] == '系统说明'
+
+    for invalid_system in (1, [], {}):
+        invalid = json.loads(content)
+        invalid['system'] = invalid_system
+        with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+            read_dpo_jsonl(_jsonl(invalid))
+
+
+def test_llamafactory_dpo_zip_still_requires_the_system_column() -> None:
+    records = DpoExporter.to_records([_dpo_sample()])
+    records[0].pop('system')
+
+    with pytest.raises(DatasetValidationError, match='system must be a string or null'):
+        read_llamafactory_dpo_zip(_llamafactory_v1_zip(records, dpo=True))
+
+
+def test_llamafactory_zip_entry_points_reject_unverified_metadata() -> None:
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_info = json.loads(sft_payloads['dataset_info.json'])
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])
+    sft_metadata = json.loads(sft_raw[0]['metadata_json'])
+    sft_metadata['evidence_refs'] = []
+    sft_raw[0]['metadata_json'] = json.dumps(
+        sft_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_sft = _llamafactory_v2_zip(sft_raw, sft_info)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        read_llamafactory_sft_zip(tampered_sft)
+    with pytest.raises(DatasetValidationError, match='at least one evidence reference'):
+        validate_export_content('llamafactory_sft', tampered_sft)
+
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_info = json.loads(dpo_payloads['dataset_info.json'])
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])
+    dpo_metadata = json.loads(dpo_raw[0]['metadata_json'])
+    dpo_metadata['provenance'] = None
+    dpo_raw[0]['metadata_json'] = json.dumps(
+        dpo_metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered_dpo = _llamafactory_v2_zip(dpo_raw, dpo_info)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        read_llamafactory_dpo_zip(tampered_dpo)
+    with pytest.raises(DatasetValidationError, match='provenance must be an object'):
+        validate_export_content('llamafactory_dpo', tampered_dpo)
+
+    legacy_records = SftAlpacaExporter.to_records([_sample()])
+    legacy_records[0]['metadata']['include_think'] = 'yes'
+    legacy_zip = _llamafactory_v1_zip(legacy_records, dpo=False)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        read_llamafactory_sft_zip(legacy_zip)
+    with pytest.raises(DatasetValidationError, match='include_think must be a boolean'):
+        validate_export_content('llamafactory_sft', legacy_zip)
+
+
+def _docx_part_evidence() -> EvidenceRef:
+    return EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:docx-parts',
+        document_id='book',
+        source_locators=(
+            SourceLocator(
+                kind='paragraph',
+                block_start=1,
+                block_end=2,
+                char_start=0,
+                char_end=12,
+                part_path='word/header1.xml',
+                part_role='header',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=3,
+                block_end=4,
+                part_path='word/footnotes.xml',
+                part_role='footnote',
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'export', 'reader', 'make_sample'),
+    [
+        (
+            'alpaca',
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'sharegpt',
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda: _sample(evidence=[_docx_part_evidence()]),
+        ),
+        (
+            'dpo',
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda: _dpo_sample(evidence=[_docx_part_evidence()]),
+        ),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_accept_canonical_docx_part_locators(
+    format_name: str,
+    export: Callable[[list[DatasetSample]], str],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    make_sample: Callable[[], DatasetSample],
+) -> None:
+    content = export([make_sample()]).encode('utf-8')
+
+    records = reader(content)
+    locators = records[0]['metadata']['evidence_refs'][0]['source_locators']
+    assert [(locator['part_path'], locator['part_role']) for locator in locators] == [
+        ('word/header1.xml', 'header'),
+        ('word/footnotes.xml', 'footnote'),
+    ]
+    validate_export_content(format_name, content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'part_role': None},
+        {'part_path': None},
+        {'part_role': 'footer'},
+        {'part_path': 'word/header.xml'},
+        {'part_role': 'body'},
+        {'part_role': 1},
+        {'part_path': 'x' * 201},
+    ],
+    ids=[
+        'path-without-role',
+        'role-without-path',
+        'role-path-mismatch',
+        'non-canonical-path',
+        'unsupported-role',
+        'non-string-role',
+        'overlong-path',
+    ],
+)
+def test_jsonl_readers_reject_inconsistent_docx_part_locators(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        {'kind': ['paragraph']},
+        {'kind': {'paragraph': True}},
+        {'kind': 1},
+        {'kind': None},
+        {'block_start': '1', 'block_end': 2},
+        {'block_start': True, 'block_end': 2},
+        {'page_start': True, 'page_end': 2},
+        {'char_start': 1.0, 'char_end': 2},
+        {'section_path': 'Chapter 1'},
+        {'table_index': '1'},
+        {'row_index': -1},
+        {'enrichment_model_ids': [1]},
+    ],
+    ids=[
+        'list-kind',
+        'object-kind',
+        'integer-kind',
+        'null-kind',
+        'string-block-start',
+        'boolean-block-start',
+        'boolean-page-start',
+        'float-char-start',
+        'string-section-path',
+        'string-table-index',
+        'negative-row-index',
+        'non-string-enrichment-model',
+    ],
+)
+def test_jsonl_readers_reject_locator_field_type_errors_as_dataset_errors(
+    mutation: dict[str, Any],
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['source_locators'][0].update(mutation)
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='invalid typed locator'):
+        validate_export_content('alpaca', content)
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['document_chunk', 'graph_node', 'graph_edge', 'episode', 'scenario_field'],
+)
+def test_jsonl_reader_accepts_every_evidence_kind_declared_by_the_contract(kind: str) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    exported = read_alpaca_jsonl(_jsonl(record))
+    assert exported[0]['metadata']['evidence_refs'][0]['kind'] == kind
+
+
+def test_jsonl_reader_roundtrips_root_and_empty_key_scenario_paths() -> None:
+    evidence = [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id='scenario-field:root',
+            field_path='#',
+            excerpt='{}',
+        ),
+        EvidenceRef(
+            kind='scenario_field',
+            source_id='scenario-field:empty-key',
+            field_path='/',
+            excerpt='"empty-key-child"',
+        ),
+    ]
+    record = SftAlpacaExporter.to_records([_sample(evidence=evidence)])[0]
+
+    exported = read_alpaca_jsonl(_jsonl(record))
+
+    assert [reference['field_path'] for reference in exported[0]['metadata']['evidence_refs']] == [
+        '#',
+        '/',
+    ]
+
+
+@pytest.mark.parametrize(
+    'kind',
+    ['made_up', 'DOCUMENT_CHUNK', ['document_chunk'], {'document_chunk': True}, 1, None],
+)
+def test_jsonl_reader_rejects_undeclared_evidence_kinds(kind: Any) -> None:
+    record = SftAlpacaExporter.to_records([_sample(evidence=[_docx_part_evidence()])])[0]
+    record['metadata']['evidence_refs'][0]['kind'] = kind
+
+    with pytest.raises(DatasetValidationError, match='evidence reference kind must be one of'):
+        read_alpaca_jsonl(_jsonl(record))
+
+
+@pytest.mark.parametrize(
+    'parameters',
+    ['not-an-object', [], None, 1, True],
+    ids=['string', 'list', 'null', 'integer', 'boolean'],
+)
+def test_jsonl_reader_rejects_non_object_generation_stage_parameters(
+    parameters: Any,
+) -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    record['metadata']['provenance']['generation_stages']['question']['parameters'] = parameters
+    content = _jsonl(record)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_alpaca_jsonl(content)
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        validate_export_content('alpaca', content)
+
+
+def test_grpo_reader_rejects_non_object_generation_stage_parameters() -> None:
+    pytest.importorskip('pyarrow')
+    row = GrpoExporter.to_rows([_grpo_sample()])[0]
+    stages = json.loads(row['provenance']['generation_stages_json'])
+    stages['question']['parameters'] = 'not-an-object'
+    row['provenance']['generation_stages_json'] = json.dumps(stages)
+
+    with pytest.raises(DatasetValidationError, match='parameters must be an object'):
+        read_grpo_parquet(_parquet_with_rows([row]))
+
+
+def test_jsonl_reader_preserves_empty_and_parameterless_generation_stages() -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    provenance = record['metadata']['provenance']
+
+    provenance['generation_stages'] = {}
+    assert read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages'] == {}
+
+    provenance['generation_stages'] = {
+        'question': {'model_id': 'question-model', 'prompt_version': 'question.v1'},
+        'answer': {'model_id': 'answer-model', 'prompt_version': 'answer.v1'},
+    }
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert set(stages) == {'question', 'answer'}
+
+
+def test_jsonl_reader_accepts_arbitrary_json_generation_stage_parameter_values() -> None:
+    parameters = {
+        'nested': {'items': [1, None, True, '文字'], 'empty': {}},
+        'flag': False,
+        'count': 0,
+    }
+    record = SftAlpacaExporter.to_records([_with_provenance_parameters(_sample(), parameters)])[0]
+
+    stages = read_alpaca_jsonl(_jsonl(record))[0]['metadata']['provenance']['generation_stages']
+    assert stages['question']['parameters'] == parameters
+
+
+@pytest.mark.parametrize(
+    'export',
+    [
+        pytest.param(SftAlpacaExporter.to_records, id='alpaca-records'),
+        pytest.param(SftAlpacaExporter.to_jsonl, id='alpaca-jsonl'),
+        pytest.param(SftShareGptExporter.to_records, id='sharegpt-records'),
+        pytest.param(SftShareGptExporter.to_jsonl, id='sharegpt-jsonl'),
+        pytest.param(GrpoExporter.to_rows, id='grpo-rows'),
+        pytest.param(GrpoExporter.to_parquet_bytes, id='grpo-parquet'),
+        pytest.param(DpoExporter.to_records, id='dpo-records'),
+        pytest.param(DpoExporter.to_jsonl, id='dpo-jsonl'),
+        pytest.param(LlamaFactorySftExporter.to_zip_bytes, id='llamafactory-sft-zip'),
+        pytest.param(LlamaFactoryDpoExporter.to_zip_bytes, id='llamafactory-dpo-zip'),
+    ],
+)
+@pytest.mark.parametrize(
+    'make_empty_samples',
+    [lambda: [], lambda: iter(())],
+    ids=['empty-list', 'empty-iterator'],
+)
+def test_all_exporters_reject_empty_sample_inputs(
+    export: Callable[..., Any], make_empty_samples: Callable[[], Any]
+) -> None:
+    with pytest.raises(DatasetValidationError, match='at least one sample'):
+        export(make_empty_samples())
+
+
+def test_exporters_keep_nonempty_iterator_and_approval_contracts() -> None:
+    assert len(SftAlpacaExporter.to_records(iter([_sample()]))) == 1
+    assert len(SftShareGptExporter.to_records(iter([_sample()]))) == 1
+    assert len(GrpoExporter.to_rows(iter([_grpo_sample()]))) == 1
+    assert len(DpoExporter.to_records(iter([_dpo_sample()]))) == 1
+    assert LlamaFactorySftExporter.to_zip_bytes(iter([_sample()]))
+    assert LlamaFactoryDpoExporter.to_zip_bytes(iter([_dpo_sample()]))
+    with pytest.raises(DatasetValidationError, match='at least one sample'):
+        SftAlpacaExporter.to_jsonl(iter(()), require_approved=False)
+    pending = _sample(status=DatasetStatus.NEEDS_REVIEW)
+    with pytest.raises(DatasetValidationError, match='status must be approved'):
+        SftAlpacaExporter.to_records(iter([pending]))
+    without_evidence = _sample(evidence=[])
+    with pytest.raises(DatasetValidationError, match='evidence reference is required'):
+        SftAlpacaExporter.to_records(iter([without_evidence]))
+
+
+def test_duplicate_training_content_groups_name_samples_in_export_order() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'task_id': 'task-2'})
+    third = first.model_copy(update={'sample_id': 'sample-3'})
+    distinct = first.model_copy(update={'sample_id': 'sample-4', 'answer': '另一个答案。'})
+
+    groups = duplicate_training_content_groups(
+        [first, distinct, second, third], format_name='alpaca', include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2', 'sample-3']]
+    message = duplicate_training_content_message(groups)
+    assert message.count('sha256') == 1
+    for sample_id in ('sample-1', 'sample-2', 'sample-3'):
+        assert f"'{sample_id}'" in message
+    assert 'sample-4' not in message
+
+
+def test_duplicate_training_content_ignores_identity_and_generation_metadata() -> None:
+    first = _sample()
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'task_id': 'task-2',
+            'metadata': {'generated_at': '2026-12-22T00:00:00+00:00'},
+            'review_reason': '已复核。',
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_respects_rendered_think() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'think': '另一个推理过程。'})
+
+    omitted = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=False
+    )
+    included = duplicate_training_content_groups(
+        [first, second], format_name='alpaca', include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in omitted] == [['sample-1', 'sample-2']]
+    assert included == []
+
+
+@pytest.mark.parametrize('format_name', ['alpaca', 'sharegpt', 'llamafactory_sft'])
+def test_duplicate_training_content_ignores_sft_scoring_only_fields(format_name: str) -> None:
+    first = _grpo_sample()
+    changed_completion = first.completions[0].model_copy(
+        update={
+            'reward': first.completions[0].reward.model_copy(
+                update={'total': 0.8, 'dimensions': {'quality': 0.8}, 'rationale': 'changed'}
+            )
+        }
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'completions': [changed_completion, *first.completions[1:]],
+            'rubric': first.rubric.model_copy(update={'version': 'rubric-v2'}),
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, second], format_name=format_name, include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+@pytest.mark.parametrize('format_name', ['dpo', 'llamafactory_dpo'])
+def test_duplicate_training_content_ignores_dpo_unused_candidates_and_trace_data(
+    format_name: str,
+) -> None:
+    first = _dpo_sample()
+    unused = CandidateCompletion(
+        completion_id='completion-c',
+        answer='not selected',
+        reward=RewardScore(
+            total=0.5,
+            dimensions={'quality': 0.5},
+            rationale='Unused candidate rationale',
+            reward_model_version='teacher-v1',
+        ),
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'metadata': {**first.metadata, 'preference_reason': 'changed'},
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': 'changed rationale'}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+                unused,
+            ],
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, second], format_name=format_name, include_think=True
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_keeps_grpo_training_and_reward_inputs() -> None:
+    first = _grpo_sample()
+    trace_only = first.model_copy(
+        update={
+            'sample_id': 'sample-2',
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'completion_id': 'renamed',
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': 'changed', 'reward_model_version': 'teacher-v2'}
+                        ),
+                    }
+                ),
+                *first.completions[1:],
+            ],
+        }
+    )
+    different_text = first.model_copy(
+        update={
+            'sample_id': 'sample-3',
+            'completions': [
+                first.completions[0].model_copy(update={'answer': '另一个候选答案'}),
+                *first.completions[1:],
+            ],
+        }
+    )
+    different_reward = first.model_copy(
+        update={
+            'sample_id': 'sample-4',
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'total': 0.8, 'dimensions': {'quality': 0.8}}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+            ],
+        }
+    )
+
+    groups = duplicate_training_content_groups(
+        [first, trace_only, different_text, different_reward],
+        format_name='grpo',
+        include_think=True,
+    )
+
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+
+
+def test_duplicate_training_content_message_bounds_groups_and_ids() -> None:
+    groups = [
+        (f'digest-{index}', [f'sample-{index}-{item}' for item in range(15)]) for index in range(12)
+    ]
+
+    message = duplicate_training_content_message(groups)
+
+    assert message.count('sha256') == 10
+    assert "'sample-0-9'" in message
+    assert "'sample-0-10'" not in message
+    assert '5 more samples' in message
+    assert '2 more groups' in message
+
+
+def test_exporters_keep_samples_with_distinct_training_content() -> None:
+    first = _sample()
+    second = first.model_copy(update={'sample_id': 'sample-2', 'answer': '另一个答案。'})
+
+    assert len(SftAlpacaExporter.to_records([first, second])) == 2
+
+
+def _non_finite_dpo_sample(value: float) -> DatasetSample:
+    metadata = {**_dpo_sample().metadata, 'invalid': {'nested': [value]}}
+    return _dpo_sample(metadata=metadata)
+
+
+@pytest.mark.parametrize(
+    ('export', 'sample'),
+    [
+        (SftAlpacaExporter.to_jsonl, _sample(metadata={'invalid': float('nan')})),
+        (
+            SftShareGptExporter.to_jsonl,
+            _sample(metadata={'invalid': [float('inf')]}),
+        ),
+        (DpoExporter.to_jsonl, _non_finite_dpo_sample(-float('inf'))),
+        (
+            LlamaFactorySftExporter.to_zip_bytes,
+            _sample(metadata={'invalid': float('nan')}),
+        ),
+        (
+            LlamaFactoryDpoExporter.to_zip_bytes,
+            _non_finite_dpo_sample(float('inf')),
+        ),
+        (SftAlpacaExporter.to_records, _sample(metadata={'invalid': float('-inf')})),
+    ],
+)
+def test_exporters_reject_non_finite_values_with_dataset_error(
+    export: Callable[..., Any], sample: DatasetSample
+) -> None:
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        export([sample])
+
+
+def test_grpo_exporter_rejects_non_finite_provenance_parameters() -> None:
+    sample = _grpo_sample()
+    question = sample.provenance.generation_stages['question'].model_copy(
+        update={'parameters': {'temperature': float('nan')}}
+    )
+    provenance = sample.provenance.model_copy(
+        update={
+            'generation_stages': {
+                **sample.provenance.generation_stages,
+                'question': question,
+            }
+        }
+    )
+    sample = sample.model_copy(update={'provenance': provenance})
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        GrpoExporter.to_rows([sample])
+    with pytest.raises(DatasetValidationError, match='non-finite JSON numbers'):
+        SftAlpacaExporter.to_jsonl([sample])
 
 
 def test_unreviewed_samples_are_not_exported_by_default() -> None:
@@ -681,10 +1719,12 @@ def test_dpo_reader_round_trip_and_rejects_equal_preferences() -> None:
 
 def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> None:
     secret_metadata = {
-        'think': 'SECRET_THINK',
-        'chosen_think': 'SECRET_CHOSEN_THINK',
-        'rejected_think': 'SECRET_REJECTED_THINK',
-        'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        'stage_sources': {
+            'think': 'SECRET_THINK',
+            'chosen_think': 'SECRET_CHOSEN_THINK',
+            'rejected_think': 'SECRET_REJECTED_THINK',
+            'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+        },
         'include_think': True,
     }
     sample = _sample(metadata=secret_metadata)
@@ -699,12 +1739,13 @@ def test_include_think_policy_across_all_formats_does_not_leak_metadata() -> Non
     for record in (alpaca_without_think, sharegpt_without_think):
         metadata = record['metadata']
         assert metadata['include_think'] is False
-        assert metadata['nested'] == {'keep': 'kept'}
+        assert metadata['stage_sources'] == {'nested': {'keep': 'kept'}}
         serialized = json.dumps(metadata, ensure_ascii=False)
         assert 'SECRET_THINK' not in serialized
         assert 'SECRET_CHOSEN_THINK' not in serialized
         assert 'SECRET_REJECTED_THINK' not in serialized
         assert 'SECRET_NESTED_THINK' not in serialized
+    assert sample.metadata['stage_sources']['think'] == 'SECRET_THINK'
 
     grpo_without_think = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
     assert [item['text'] for item in grpo_without_think['completions']] == [
@@ -741,6 +1782,306 @@ def test_include_think_policy_is_honored_by_grpo_parquet_round_trip() -> None:
     )
 
     assert grpo_rows[0]['completions'][0]['text'] == 'candidate A'
+
+
+# The reserved markers are assembled from fragments so this file never stores a
+# ready-made boundary sequence that could be mistaken for rendered content.
+THINK_OPEN = '<' + 'think>'
+THINK_CLOSE = '</' + 'think>'
+
+
+def test_think_boundary_markers_are_reserved_for_the_structural_think_field() -> None:
+    for think in (f'reasoning {THINK_CLOSE} more', f'reasoning {THINK_OPEN} more'):
+        sample = _sample(think=think)
+        for export in (
+            lambda item: SftAlpacaExporter.to_records([item]),
+            lambda item: SftShareGptExporter.to_records([item]),
+            lambda item: LlamaFactorySftExporter.to_zip_bytes([item]),
+        ):
+            with pytest.raises(DatasetValidationError, match='think must not contain reserved'):
+                export(sample)
+
+
+@pytest.mark.parametrize('include_think', [True, False])
+def test_embedded_think_blocks_are_rejected_in_rendered_answers(include_think: bool) -> None:
+    sample = _sample(answer=f'visible {THINK_OPEN} hidden {THINK_CLOSE} suffix')
+    with pytest.raises(DatasetValidationError, match='answer must not contain reserved'):
+        SftAlpacaExporter.to_records([sample], include_think=include_think)
+
+
+@pytest.mark.parametrize('field', ['question', 'instruction', 'scenario_context'])
+def test_reserved_markers_are_rejected_in_other_rendered_text(field: str) -> None:
+    sample = _sample(**{field: f'prefix {THINK_CLOSE} suffix'})
+    with pytest.raises(DatasetValidationError, match=f'{field} must not contain reserved'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_preference_and_ranking_exports_reject_candidate_markers() -> None:
+    grpo_sample = _grpo_sample()
+    bad_grpo_think = grpo_sample.model_copy(
+        update={
+            'completions': [
+                grpo_sample.completions[0].model_copy(
+                    update={'think': f'reasoning {THINK_CLOSE} more'}
+                ),
+                grpo_sample.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        GrpoExporter.to_rows([bad_grpo_think])
+    bad_grpo_answer = grpo_sample.model_copy(
+        update={
+            'completions': [
+                grpo_sample.completions[0].model_copy(
+                    update={'answer': f'candidate {THINK_OPEN} hidden'}
+                ),
+                grpo_sample.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        GrpoExporter.to_rows([bad_grpo_answer], include_think=False)
+
+    dpo_sample = _dpo_sample()
+    bad_dpo_answer = f'candidate {THINK_CLOSE} hidden'
+    bad_dpo = dpo_sample.model_copy(
+        update={
+            'completions': [
+                dpo_sample.completions[0].model_copy(update={'answer': bad_dpo_answer}),
+                dpo_sample.completions[1],
+            ],
+            'chosen': bad_dpo_answer,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        DpoExporter.to_records([bad_dpo], include_think=False)
+    with pytest.raises(DatasetValidationError, match='completion-a'):
+        LlamaFactoryDpoExporter.to_zip_bytes([bad_dpo], include_think=False)
+
+
+def test_metadata_think_markers_are_rejected_only_when_think_is_omitted() -> None:
+    trace = f'prefix {THINK_CLOSE} suffix'
+    sample = _sample(metadata={'answer_template_snapshot': trace, 'think_template_snapshot': trace})
+    with_think = SftAlpacaExporter.to_records([sample])[0]
+    assert with_think['metadata']['answer_template_snapshot'] == trace
+    assert with_think['metadata']['think_template_snapshot'] == trace
+
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        SftAlpacaExporter.to_records([sample], include_think=False)
+
+    scrubbed = _sample(metadata={'think_template_snapshot': f'secret {THINK_OPEN} value'})
+    record = SftAlpacaExporter.to_records([scrubbed], include_think=False)[0]
+    assert 'think_template_snapshot' not in record['metadata']
+
+
+def test_omitted_think_scans_fully_assembled_canonical_metadata() -> None:
+    base = _sample()
+    marked_excerpt = f'quote {THINK_CLOSE} tail'
+    sample = base.model_copy(
+        update={'evidence': [base.evidence[0].model_copy(update={'excerpt': marked_excerpt})]}
+    )
+
+    for export in (
+        lambda: SftAlpacaExporter.to_records([sample], include_think=False),
+        lambda: SftAlpacaExporter.to_jsonl([sample], include_think=False),
+        lambda: LlamaFactorySftExporter.to_zip_bytes([sample], include_think=False),
+    ):
+        with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+            export()
+
+    record = SftAlpacaExporter.to_records([sample])[0]
+    assert record['metadata']['evidence_refs'][0]['excerpt'] == marked_excerpt
+
+
+@pytest.mark.parametrize('injected', ['rubric', 'rewards'])
+def test_omitted_think_scans_dpo_metadata_added_after_assembly(injected: str) -> None:
+    sample = _dpo_sample()
+    if injected == 'rubric':
+        assert sample.rubric is not None
+        marked = sample.model_copy(
+            update={
+                'rubric': sample.rubric.model_copy(
+                    update={'dimensions': {'quality': f'quality {THINK_CLOSE} trace'}}
+                )
+            }
+        )
+    else:
+        reward = sample.completions[0].reward.model_copy(
+            update={'rationale': f'evidence {THINK_OPEN} trace'}
+        )
+        marked = sample.model_copy(
+            update={
+                'completions': [
+                    sample.completions[0].model_copy(update={'reward': reward}),
+                    sample.completions[1],
+                ]
+            }
+        )
+
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        DpoExporter.to_records([marked], include_think=False)
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        DpoExporter.to_jsonl([marked], include_think=False)
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        LlamaFactoryDpoExporter.to_zip_bytes([marked], include_think=False)
+    marker = THINK_CLOSE if injected == 'rubric' else THINK_OPEN
+    assert marker in json.dumps(DpoExporter.to_records([marked]), ensure_ascii=False)
+
+
+def test_omitted_think_scans_grpo_row_after_provenance_encoding() -> None:
+    marked_provenance = _with_provenance_parameters(
+        _grpo_sample(), {'trace': f'prefix {THINK_CLOSE} suffix'}
+    )
+    with pytest.raises(DatasetValidationError, match="export field 'provenance'"):
+        GrpoExporter.to_rows([marked_provenance], include_think=False)
+
+    reward = marked_provenance.completions[0].reward.model_copy(
+        update={'rationale': f'evidence {THINK_OPEN} trace'}
+    )
+    marked_rewards = marked_provenance.model_copy(
+        update={
+            'completions': [
+                marked_provenance.completions[0].model_copy(update={'reward': reward}),
+                marked_provenance.completions[1],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match="export field 'completions'"):
+        GrpoExporter.to_rows([marked_rewards], include_think=False)
+
+    row = GrpoExporter.to_rows([_grpo_sample()], include_think=False)[0]
+    stages = json.loads(row['provenance']['generation_stages_json'])
+    assert stages['think']['prompt_version'] == 'think.v2.sha256'
+    assert stages['question']['parameters'] == {'temperature': 0.2}
+
+
+def test_omitted_think_scans_grpo_parquet() -> None:
+    pytest.importorskip('pyarrow')
+    marked = _with_provenance_parameters(_grpo_sample(), {'trace': f'prefix {THINK_OPEN} suffix'})
+    with pytest.raises(DatasetValidationError, match="export field 'provenance'"):
+        GrpoExporter.to_parquet_bytes([marked], include_think=False)
+
+
+def test_omitted_think_marker_error_reports_only_trusted_field_names() -> None:
+    arbitrary_key = f'user-{THINK_CLOSE}-key'
+    sample = _dpo_with_metadata(
+        {
+            'teacher_scoring': {
+                **_dpo_sample().metadata['teacher_scoring'],
+                arbitrary_key: {'deep': [f'prefix {THINK_OPEN} suffix']},
+            }
+        }
+    )
+    with pytest.raises(DatasetValidationError) as error:
+        DpoExporter.to_records([sample], include_think=False)
+
+    message = str(error.value)
+    assert "export field 'metadata'" in message
+    assert arbitrary_key not in message
+    assert '.deep[0]' not in message
+
+
+def test_omitted_think_allows_ordinary_angle_brackets_in_metadata() -> None:
+    comparison = 'a < b and <thought> tags'
+    record = SftAlpacaExporter.to_records(
+        [_sample(metadata={'answer_template_snapshot': comparison})], include_think=False
+    )[0]
+
+    assert record['metadata']['answer_template_snapshot'] == comparison
+
+
+def test_complete_think_structure_round_trips_in_every_format() -> None:
+    pytest.importorskip('pyarrow')
+
+    sample = _sample()
+    expected_output = f'{THINK_OPEN}{sample.think}{THINK_CLOSE}\n{sample.answer}'
+    alpaca = SftAlpacaExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_alpaca_jsonl(alpaca)[0]['output'] == expected_output
+    sharegpt = SftShareGptExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_sharegpt_jsonl(sharegpt)[0]['conversations'][-1]['value'] == expected_output
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sample])
+    assert read_llamafactory_sft_zip(sft_zip)[0]['output'] == expected_output
+
+    dpo_sample = _dpo_sample()
+    expected_chosen = f'{THINK_OPEN}reasoning A{THINK_CLOSE}\ncandidate A'
+    dpo = DpoExporter.to_jsonl([dpo_sample]).encode('utf-8')
+    assert read_dpo_jsonl(dpo)[0]['chosen'] == expected_chosen
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    assert read_llamafactory_dpo_zip(dpo_zip)[0]['chosen'] == expected_chosen
+
+    parquet = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+    grpo_rows = read_grpo_parquet(parquet)
+    assert grpo_rows[0]['completions'][0]['text'] == (
+        f'{THINK_OPEN}reasoning A{THINK_CLOSE}\ncandidate A'
+    )
+
+
+def test_include_think_false_still_round_trips_without_reserved_markers() -> None:
+    sample = _sample()
+    record = read_alpaca_jsonl(
+        SftAlpacaExporter.to_jsonl([sample], include_think=False).encode('utf-8')
+    )[0]
+    assert record['output'] == sample.answer
+    assert record['metadata']['include_think'] is False
+
+    sharegpt = read_sharegpt_jsonl(
+        SftShareGptExporter.to_jsonl([sample], include_think=False).encode('utf-8')
+    )[0]
+    assert sharegpt['conversations'][-1]['value'] == sample.answer
+
+    dpo_record = read_dpo_jsonl(
+        DpoExporter.to_jsonl([_dpo_sample()], include_think=False).encode('utf-8')
+    )[0]
+    assert dpo_record['chosen'] == 'candidate A'
+    assert dpo_record['rejected'] == 'candidate B'
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'sample', 'exporter', 'reader', 'field'),
+    [
+        (
+            'llamafactory_sft',
+            _sample(),
+            LlamaFactorySftExporter,
+            read_llamafactory_sft_zip,
+            'output',
+        ),
+        (
+            'llamafactory_dpo',
+            _dpo_sample(),
+            LlamaFactoryDpoExporter,
+            read_llamafactory_dpo_zip,
+            'chosen',
+        ),
+    ],
+)
+def test_llamafactory_trainer_projection_preserves_think_contract(
+    format_name: str,
+    sample: DatasetSample,
+    exporter: Any,
+    reader: Callable[[bytes], list[dict[str, Any]]],
+    field: str,
+) -> None:
+    archive = exporter.to_zip_bytes([sample])
+    projected = project_llamafactory_trainer_zip(archive, format_name=format_name)
+    records = _llamafactory_jsonl_records(_llamafactory_payloads(projected)['data.jsonl'])
+
+    assert 'metadata_json' not in records[0]
+    assert records[0][field] == reader(archive)[0][field]
+
+
+def test_training_content_projection_shares_the_marker_contract() -> None:
+    sample = _sample(answer=f'prefix {THINK_CLOSE} suffix')
+    with pytest.raises(DatasetValidationError, match='reserved think boundary'):
+        duplicate_training_content_groups([sample], format_name='alpaca', include_think=True)
+
+
+def test_non_reserved_angle_brackets_are_preserved() -> None:
+    answer = 'compare <thinker> and </thought> tags'
+    record = SftAlpacaExporter.to_records([_sample(answer=answer)])[0]
+
+    assert record['output'].endswith(answer)
 
 
 def test_json_exports_retain_usage_declarations_and_review_provenance() -> None:
@@ -1259,6 +2600,37 @@ def test_grpo_parquet_readback_accepts_two_stage_or_empty_and_rejects_other_sets
             read_grpo_parquet(_parquet_with_rows([row]))
 
 
+@pytest.mark.parametrize(
+    ('stages_json', 'match'),
+    [
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1"},'
+            '"question":{"model_id":"other-model","prompt_version":"question.v2"}}',
+            'duplicate JSON key',
+        ),
+        (
+            '{"question":{"model_id":"question-model","prompt_version":"question.v1",'
+            '"parameters":{"temperature":NaN}}}',
+            'non-finite JSON number',
+        ),
+        (
+            '{"answer":{"model_id":"answer-model","prompt_version":"answer.v1",'
+            '"parameters":{"temperature":1e999}}}',
+            'non-finite JSON number',
+        ),
+    ],
+)
+def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match: str) -> None:
+    pytest.importorskip('pyarrow')
+
+    def mutate(rows: list[dict[str, Any]]) -> None:
+        rows[0]['provenance']['generation_stages_json'] = stages_json
+
+    content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
+    with pytest.raises(DatasetValidationError, match=match):
+        read_grpo_parquet(content)
+
+
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
     sft_sample = _sample()
     dpo_sample = _dpo_sample()
@@ -1322,26 +2694,540 @@ def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> N
         validate_export_content('llamafactory_unknown', sft_zip)
 
 
+def test_llamafactory_data_member_is_bounded_while_writing(monkeypatch) -> None:
+    sample = _sample()
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes([sample])
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        data_size = archive.getinfo('data.jsonl').file_size
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_size)
+        assert LlamaFactorySftExporter.to_zip_bytes([sample]) == zip_bytes
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_size - 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'data\.jsonl exceeds the allowed size',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+
+
+def test_llamafactory_v2_zip_bytes_are_stable_for_equivalent_json_key_orders() -> None:
+    def reverse_object_key_order(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: reverse_object_key_order(value[key]) for key in reversed(list(value))}
+        if isinstance(value, list):
+            return [reverse_object_key_order(item) for item in value]
+        return value
+
+    sft_metadata = {
+        '中文键': '保留值🙂',
+        'nested': {
+            'z': [1, {'right': '右', 'left': '左'}, None],
+            'a': {'second': True, 'first': False},
+        },
+        'typed': [7, 2.5, True, False, None, '0007', '1e5'],
+        'array_order': ['乙', {'later': 2, 'earlier': 1}, '甲'],
+    }
+    reordered_sft_metadata = reverse_object_key_order(sft_metadata)
+    assert reordered_sft_metadata == sft_metadata
+    assert list(reordered_sft_metadata) != list(sft_metadata)
+    assert list(reordered_sft_metadata['nested']) != list(sft_metadata['nested'])
+    assert list(reordered_sft_metadata['nested']['z'][1]) != list(sft_metadata['nested']['z'][1])
+
+    sft_sample = _sample(sample_id='sft-json-order', metadata={'stage_sources': sft_metadata})
+    reordered_sft_sample = _sample(
+        sample_id='sft-json-order', metadata={'stage_sources': reordered_sft_metadata}
+    )
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    reordered_sft_zip = LlamaFactorySftExporter.to_zip_bytes([reordered_sft_sample])
+    assert sft_zip == reordered_sft_zip
+
+    base_dpo_metadata = {
+        **_dpo_sample().metadata,
+        'stage_sources': {
+            'custom': {
+                '中文': '保留🙂',
+                'values': [3, {'right': '右', 'left': '左'}, False, None, '0007'],
+            },
+        },
+    }
+    reordered_dpo_metadata = reverse_object_key_order(base_dpo_metadata)
+    assert reordered_dpo_metadata == base_dpo_metadata
+    assert list(reordered_dpo_metadata) != list(base_dpo_metadata)
+    assert list(reordered_dpo_metadata['teacher_scoring']) != list(
+        base_dpo_metadata['teacher_scoring']
+    )
+    dpo_sample = _dpo_sample(sample_id='dpo-json-order', metadata=base_dpo_metadata)
+    reordered_dpo_sample = _dpo_sample(sample_id='dpo-json-order', metadata=reordered_dpo_metadata)
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    reordered_dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([reordered_dpo_sample])
+    assert dpo_zip == reordered_dpo_zip
+
+    expected_sft = SftAlpacaExporter.to_records([sft_sample])
+    expected_dpo = DpoExporter.to_records([dpo_sample])
+    assert read_llamafactory_sft_zip(sft_zip) == expected_sft
+    assert read_llamafactory_sft_zip(reordered_sft_zip) == expected_sft
+    assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
+    assert read_llamafactory_dpo_zip(reordered_dpo_zip) == expected_dpo
+
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])[0]
+    assert json.loads(sft_payloads['dataset_info.json']) == LlamaFactorySftExporter.dataset_info()
+    assert json.loads(dpo_payloads['dataset_info.json']) == LlamaFactoryDpoExporter.dataset_info()
+    assert set(sft_raw) == {'instruction', 'input', 'output', 'metadata_json'}
+    assert set(dpo_raw) == {'prompt', 'chosen', 'rejected', 'system', 'metadata_json'}
+    assert all(isinstance(value, str) for value in (*sft_raw.values(), *dpo_raw.values()))
+    for payload, raw in ((sft_payloads, sft_raw), (dpo_payloads, dpo_raw)):
+        metadata = json.loads(raw['metadata_json'])
+        assert raw['metadata_json'] == json.dumps(
+            metadata, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        )
+        assert '保留' in payload['data.jsonl'].decode('utf-8')
+
+    read_sft_metadata = read_llamafactory_sft_zip(sft_zip)[0]['metadata']['stage_sources']
+    assert read_sft_metadata['中文键'] == '保留值🙂'
+    assert read_sft_metadata['array_order'] == ['乙', {'later': 2, 'earlier': 1}, '甲']
+    typed = read_sft_metadata['typed']
+    assert type(typed[0]) is int and type(typed[1]) is float
+    assert typed[2] is True and typed[3] is False and typed[4] is None
+    assert type(typed[5]) is str and typed[5] == '0007'
+    read_dpo_metadata = read_llamafactory_dpo_zip(dpo_zip)[0]['metadata']['stage_sources']
+    assert read_dpo_metadata['custom'] == base_dpo_metadata['stage_sources']['custom']
+    assert type(read_dpo_metadata['custom']['values'][0]) is int
+    assert type(read_dpo_metadata['custom']['values'][4]) is str
+
+    array_swapped_sample = _sample(
+        sample_id='sft-json-order',
+        metadata={
+            'stage_sources': {
+                **sft_metadata,
+                'array_order': ['甲', {'later': 2, 'earlier': 1}, '乙'],
+            },
+        },
+    )
+    assert LlamaFactorySftExporter.to_zip_bytes([array_swapped_sample]) != sft_zip
+
+    ordered_sft_samples = [
+        _sample(sample_id='sft-order-1', metadata={'nested': {'b': 2, 'a': 1}}),
+        _sample(sample_id='sft-order-2', metadata={'nested': {'a': 1, 'b': 2}}),
+    ]
+    ordered_zip = LlamaFactorySftExporter.to_zip_bytes(ordered_sft_samples)
+    swapped_zip = LlamaFactorySftExporter.to_zip_bytes(list(reversed(ordered_sft_samples)))
+    assert ordered_zip != swapped_zip
+    assert [
+        record['metadata']['sample_id'] for record in read_llamafactory_sft_zip(ordered_zip)
+    ] == ['sft-order-1', 'sft-order-2']
+    assert [
+        record['metadata']['sample_id'] for record in read_llamafactory_sft_zip(swapped_zip)
+    ] == ['sft-order-2', 'sft-order-1']
+
+
+def test_llamafactory_v2_zip_bytes_canonicalize_mixed_nested_json_keys() -> None:
+    def reverse_object_key_order(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: reverse_object_key_order(value[key]) for key in reversed(list(value))}
+        if isinstance(value, list):
+            return [reverse_object_key_order(item) for item in value]
+        return value
+
+    mixed_nested = {
+        3: '整数键',
+        '中文键': '保留值🙂',
+        1.5: '浮点键',
+        True: '布尔键',
+        None: '空键',
+        'nested': {7: '七', 'a': {'z': 1, 2: 'two'}},
+        'items': [{'right': '右', 2: 'two'}, {'left': '左', 1: 'one'}, '甲'],
+    }
+    reordered_nested = reverse_object_key_order(mixed_nested)
+    assert reordered_nested == mixed_nested
+    assert list(reordered_nested) != list(mixed_nested)
+    assert list(reordered_nested['nested']) != list(mixed_nested['nested'])
+    assert list(reordered_nested['items'][0]) != list(mixed_nested['items'][0])
+
+    sft_sample = _sample(sample_id='sft-mixed-keys', metadata={'stage_sources': mixed_nested})
+    reordered_sft_sample = _sample(
+        sample_id='sft-mixed-keys', metadata={'stage_sources': reordered_nested}
+    )
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    reordered_sft_zip = LlamaFactorySftExporter.to_zip_bytes([reordered_sft_sample])
+    assert sft_zip == reordered_sft_zip
+    validate_export_content('llamafactory_sft', sft_zip)
+
+    expected_sft = json.loads(
+        json.dumps(SftAlpacaExporter.to_records([sft_sample]), ensure_ascii=False)
+    )
+    assert read_llamafactory_sft_zip(sft_zip) == expected_sft
+    assert read_llamafactory_sft_zip(reordered_sft_zip) == expected_sft
+    sft_payloads = _llamafactory_payloads(sft_zip)
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+    sft_metadata_json = json.loads(sft_raw['metadata_json'])
+    assert sft_raw['metadata_json'] == json.dumps(
+        sft_metadata_json, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    normalized_mixed = {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': [{'2': 'two', 'right': '右'}, {'1': 'one', 'left': '左'}, '甲'],
+        'nested': {'7': '七', 'a': {'2': 'two', 'z': 1}},
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert sft_metadata_json['stage_sources'] == normalized_mixed
+    assert list(sft_metadata_json['stage_sources']) == sorted(normalized_mixed)
+
+    base_dpo_metadata = {
+        **_dpo_sample().metadata,
+        'stage_sources': mixed_nested,
+    }
+    reordered_dpo_metadata = reverse_object_key_order(base_dpo_metadata)
+    assert reordered_dpo_metadata == base_dpo_metadata
+    assert list(reordered_dpo_metadata) != list(base_dpo_metadata)
+    dpo_sample = _dpo_sample(sample_id='dpo-mixed-keys', metadata=base_dpo_metadata)
+    reordered_dpo_sample = _dpo_sample(sample_id='dpo-mixed-keys', metadata=reordered_dpo_metadata)
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    reordered_dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([reordered_dpo_sample])
+    assert dpo_zip == reordered_dpo_zip
+    validate_export_content('llamafactory_dpo', dpo_zip)
+
+    expected_dpo = json.loads(json.dumps(DpoExporter.to_records([dpo_sample]), ensure_ascii=False))
+    assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
+    assert read_llamafactory_dpo_zip(reordered_dpo_zip) == expected_dpo
+    dpo_payloads = _llamafactory_payloads(dpo_zip)
+    dpo_raw = _llamafactory_jsonl_records(dpo_payloads['data.jsonl'])[0]
+    dpo_metadata_json = json.loads(dpo_raw['metadata_json'])
+    assert dpo_raw['metadata_json'] == json.dumps(
+        dpo_metadata_json, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    assert dpo_metadata_json['stage_sources'] == normalized_mixed
+
+    alias_sft_sample = _sample(
+        sample_id='sft-key-aliases',
+        metadata={'stage_sources': {'aliases': {3: '整数别名', '3': '字符串别名'}}},
+    )
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        LlamaFactorySftExporter.to_zip_bytes([alias_sft_sample])
+
+    alias_dpo_metadata = {
+        **_dpo_sample().metadata,
+        'stage_sources': {'aliases': {3: '整数别名', '3': '字符串别名'}},
+    }
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        LlamaFactoryDpoExporter.to_zip_bytes(
+            [_dpo_sample(sample_id='dpo-key-aliases', metadata=alias_dpo_metadata)]
+        )
+
+    unsupported_key_sample = _sample(
+        sample_id='sft-unsupported-key',
+        metadata={'stage_sources': {'invalid': {('tuple',): 'value'}}},
+    )
+    with pytest.raises(TypeError, match='keys must be str, int, float, bool or None'):
+        LlamaFactorySftExporter.to_zip_bytes([unsupported_key_sample])
+
+
+@pytest.mark.parametrize(
+    ('export', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (DpoExporter.to_jsonl, lambda metadata: _dpo_with_metadata({'stage_sources': metadata})),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+@pytest.mark.parametrize(
+    'aliases',
+    [
+        pytest.param({3: '整数', '3': '字符串'}, id='int-string'),
+        pytest.param({True: '布尔', 'true': '字符串'}, id='bool-string'),
+        pytest.param({None: '空值', 'null': '字符串'}, id='null-string'),
+        pytest.param({1.5: '浮点', '1.5': '字符串'}, id='float-string'),
+    ],
+)
+def test_jsonl_writers_reject_ambiguous_coerced_json_keys(
+    export: Callable[..., str],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+    aliases: dict[Any, str],
+) -> None:
+    sample = make_sample({'aliases': aliases})
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        export([sample])
+
+
+@pytest.mark.parametrize(
+    ('export', 'reader', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda metadata: _sample(metadata={'stage_sources': metadata}),
+        ),
+        (
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda metadata: _dpo_with_metadata({'stage_sources': metadata}),
+        ),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_writers_preserve_valid_mixed_key_coercion_unicode_and_list_order(
+    export: Callable[..., str],
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+) -> None:
+    mixed = {
+        3: '整数键',
+        '中文键': '保留值🙂',
+        1.5: '浮点键',
+        True: '布尔键',
+        None: '空键',
+        'nested': {7: '七', 'a': {'z': 1, 2: 'two'}},
+        'items': [{'right': '右', 2: 'two'}, {'left': '左', 1: 'one'}, '甲'],
+    }
+    sample = make_sample({'mixed': mixed})
+    content = export([sample])
+
+    assert '中文键' in content and '保留值🙂' in content
+    exported = reader(content.encode('utf-8'))[0]['metadata']['stage_sources']['mixed']
+    normalized = {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': [{'2': 'two', 'right': '右'}, {'1': 'one', 'left': '左'}, '甲'],
+        'nested': {'7': '七', 'a': {'2': 'two', 'z': 1}},
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert exported == normalized
+    assert list(exported) == ['3', '中文键', '1.5', 'true', 'null', 'nested', 'items']
+    assert list(exported['nested']) == ['7', 'a']
+    assert list(exported['nested']['a']) == ['z', '2']
+    assert exported['items'][-1] == '甲'
+
+
+@pytest.mark.parametrize(
+    ('export', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            DpoExporter.to_jsonl,
+            lambda parameters: _with_provenance_parameters(_dpo_sample(), parameters),
+        ),
+        (
+            LlamaFactorySftExporter.to_zip_bytes,
+            lambda parameters: _with_provenance_parameters(_sample(), parameters),
+        ),
+        (
+            LlamaFactoryDpoExporter.to_zip_bytes,
+            lambda parameters: _with_provenance_parameters(_dpo_sample(), parameters),
+        ),
+    ],
+    ids=['alpaca-jsonl', 'sharegpt-jsonl', 'dpo-jsonl', 'sft-zip', 'dpo-zip'],
+)
+def test_exporters_reject_ambiguous_nested_provenance_keys(
+    export: Callable[[list[DatasetSample]], str | bytes],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+) -> None:
+    sample = make_sample({'raw_parameters': {3: '整数', '3': '字符串'}})
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        export([sample])
+
+
+def test_grpo_serialized_provenance_rejects_ambiguous_and_preserves_mixed_keys() -> None:
+    alias_sample = _with_provenance_parameters(
+        _grpo_sample(), {'raw_parameters': {3: '整数', '3': '字符串'}}
+    )
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_rows([alias_sample])
+    pytest.importorskip('pyarrow')
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_parquet_bytes([alias_sample])
+
+    mixed_parameters = {
+        'raw_parameters': {
+            3: '整数键',
+            '中文键': '保留值🙂',
+            None: '空键',
+            True: '布尔键',
+            1.5: '浮点键',
+            'items': ['甲', {'right': '右', 2: 'two'}, '乙'],
+        }
+    }
+    mixed_sample = _with_provenance_parameters(_grpo_sample(), mixed_parameters)
+    rows = GrpoExporter.to_rows([mixed_sample])
+    stages = json.loads(rows[0]['provenance']['generation_stages_json'])
+    raw = stages['question']['parameters']['raw_parameters']
+    assert raw == {
+        '1.5': '浮点键',
+        '3': '整数键',
+        'items': ['甲', {'2': 'two', 'right': '右'}, '乙'],
+        'null': '空键',
+        'true': '布尔键',
+        '中文键': '保留值🙂',
+    }
+    assert list(raw) == sorted(raw)
+    sft_content = SftAlpacaExporter.to_jsonl(
+        [_with_provenance_parameters(_sample(), mixed_parameters)]
+    )
+    sft_params = read_alpaca_jsonl(sft_content.encode('utf-8'))[0]['metadata']['provenance'][
+        'generation_stages'
+    ]['question']['parameters']
+    assert sft_params['raw_parameters'] == raw
+    assert list(sft_params['raw_parameters']) == ['3', '中文键', 'null', 'true', '1.5', 'items']
+    assert sft_params['raw_parameters']['items'] == [
+        '甲',
+        {'right': '右', '2': 'two'},
+        '乙',
+    ]
+
+
+def test_provenance_parameters_convert_pydantic_json_values_across_exporters() -> None:
+    started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    request_id = UUID(int=1)
+    parameters = {
+        'started_at': started_at,
+        'request_id': request_id,
+        'nested': {
+            'started_at': started_at,
+            'request_id': request_id,
+            3: '整数键',
+            None: '空键',
+            True: '布尔键',
+        },
+        'items': [started_at, request_id, {2: 'two'}],
+    }
+    expected_parameters = {
+        'started_at': '2025-01-01T00:00:00Z',
+        'request_id': '00000000-0000-0000-0000-000000000001',
+        'nested': {
+            'started_at': '2025-01-01T00:00:00Z',
+            'request_id': '00000000-0000-0000-0000-000000000001',
+            '3': '整数键',
+            'null': '空键',
+            'true': '布尔键',
+        },
+        'items': [
+            '2025-01-01T00:00:00Z',
+            '00000000-0000-0000-0000-000000000001',
+            {'2': 'two'},
+        ],
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+
+    alpaca_record = SftAlpacaExporter.to_records([sft_sample])[0]
+    sharegpt_record = SftShareGptExporter.to_records([sft_sample])[0]
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    for record in (alpaca_record, sharegpt_record, dpo_record):
+        assert json.loads(json.dumps(record, ensure_ascii=False)) == record
+        assert (
+            record['metadata']['provenance']['generation_stages']['question']['parameters']
+            == expected_parameters
+        )
+
+    assert (
+        read_alpaca_jsonl(SftAlpacaExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == alpaca_record
+    )
+    assert (
+        read_sharegpt_jsonl(SftShareGptExporter.to_jsonl([sft_sample]).encode('utf-8'))[0]
+        == sharegpt_record
+    )
+    assert read_dpo_jsonl(DpoExporter.to_jsonl([dpo_sample]).encode('utf-8'))[0] == dpo_record
+
+    sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample])
+    assert LlamaFactorySftExporter.to_zip_bytes([sft_sample]) == sft_zip
+    assert read_llamafactory_sft_zip(sft_zip) == [alpaca_record]
+    dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    assert LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]) == dpo_zip
+    assert read_llamafactory_dpo_zip(dpo_zip) == [dpo_record]
+
+    rows = GrpoExporter.to_rows([grpo_sample])
+    stages = json.loads(rows[0]['provenance']['generation_stages_json'])
+    assert stages['question']['parameters'] == expected_parameters
+    assert rows[0]['provenance']['generation_stages_json'] == json.dumps(
+        stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    pytest.importorskip('pyarrow')
+    parquet_rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([grpo_sample]))
+    assert json.loads(parquet_rows[0]['provenance']['generation_stages_json']) == stages
+
+
+def test_provenance_parameters_reject_ambiguous_keys_beside_serializable_values() -> None:
+    parameters = {
+        'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+        'request_id': UUID(int=1),
+        'nested': {
+            'started_at': datetime(2025, 1, 1, tzinfo=UTC),
+            3: '整数键',
+            '3': '字符串键',
+        },
+    }
+    sft_sample = _with_provenance_parameters(_sample(), parameters)
+    dpo_sample = _with_provenance_parameters(_dpo_sample(), parameters)
+    grpo_sample = _with_provenance_parameters(_grpo_sample(), parameters)
+    for export, sample in [
+        (SftAlpacaExporter.to_jsonl, sft_sample),
+        (SftShareGptExporter.to_jsonl, sft_sample),
+        (DpoExporter.to_jsonl, dpo_sample),
+        (LlamaFactorySftExporter.to_zip_bytes, sft_sample),
+        (LlamaFactoryDpoExporter.to_zip_bytes, dpo_sample),
+        (GrpoExporter.to_rows, grpo_sample),
+    ]:
+        with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+            export([sample])
+    pytest.importorskip('pyarrow')
+    with pytest.raises(DatasetValidationError, match='ambiguous JSON object keys'):
+        GrpoExporter.to_parquet_bytes([grpo_sample])
+
+
 def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_arrow_drift() -> None:
     sft_samples = [
         _sample(
             sample_id='sft-hetero-1',
             review_reason='已核对来源证据。',
             metadata={
-                'custom_key': 'text',
-                'tags': ['a', 'b'],
-                'flag': True,
-                'source': {'document': 'book-1', 'rights': 'allowed'},
+                'stage_sources': {
+                    'custom_key': 'text',
+                    'tags': ['a', 'b'],
+                    'flag': True,
+                    'source': {'document': 'book-1', 'rights': 'allowed'},
+                }
             },
         ),
         _sample(
             sample_id='sft-hetero-2',
             metadata={
-                'custom_key': 42,
-                'tags': [1, 2],
-                'flag': False,
-                'nested': {'score': 1.5, 'none': None},
-                'source': {'document': 'book-2', 'rights': 'allowed', 'version': 3},
+                'stage_sources': {
+                    'custom_key': 42,
+                    'tags': [1, 2],
+                    'flag': False,
+                    'nested': {'score': 1.5, 'none': None},
+                    'source': {'document': 'book-2', 'rights': 'allowed', 'version': 3},
+                }
             },
         ),
     ]
@@ -1349,11 +3235,14 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
     dpo_samples = [
         _dpo_sample(
             sample_id='dpo-hetero-1',
-            metadata={**base_dpo_metadata, 'custom_key': 'text', 'tags': ['a']},
+            metadata={**base_dpo_metadata, 'stage_sources': {'custom_key': 'text', 'tags': ['a']}},
         ),
         _dpo_sample(
             sample_id='dpo-hetero-2',
-            metadata={**base_dpo_metadata, 'custom_key': 7, 'tags': [1, 2], 'flag': True},
+            metadata={
+                **base_dpo_metadata,
+                'stage_sources': {'custom_key': 7, 'tags': [1, 2], 'flag': True},
+            },
         ),
     ]
     sft_zip = LlamaFactorySftExporter.to_zip_bytes(sft_samples)
@@ -1368,13 +3257,16 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
         SftAlpacaExporter.to_records([sample])[0]['metadata'] for sample in sft_samples
     ]
     assert sft_metadata == expected_sft_metadata
-    assert type(sft_metadata[0]['custom_key']) is str
-    assert type(sft_metadata[1]['custom_key']) is int
-    assert sft_metadata[1]['custom_key'] == 42
-    assert sft_metadata[1]['tags'] == [1, 2]
-    assert sft_metadata[1]['nested'] == {'score': 1.5, 'none': None}
-    assert sft_metadata[0]['source'] == {'document': 'book-1', 'rights': 'allowed'}
-    assert sft_metadata[1]['source']['version'] == 3
+    assert type(sft_metadata[0]['stage_sources']['custom_key']) is str
+    assert type(sft_metadata[1]['stage_sources']['custom_key']) is int
+    assert sft_metadata[1]['stage_sources']['custom_key'] == 42
+    assert sft_metadata[1]['stage_sources']['tags'] == [1, 2]
+    assert sft_metadata[1]['stage_sources']['nested'] == {'score': 1.5, 'none': None}
+    assert sft_metadata[0]['stage_sources']['source'] == {
+        'document': 'book-1',
+        'rights': 'allowed',
+    }
+    assert sft_metadata[1]['stage_sources']['source']['version'] == 3
     assert sft_metadata[0]['evidence_refs'] == expected_sft_metadata[0]['evidence_refs']
     assert sft_metadata[0]['evidence_refs'][0]['document_id'] == 'book'
     assert sft_metadata[0]['review_reason'] == '已核对来源证据。'
@@ -1385,8 +3277,8 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
     assert dpo_metadata == [
         DpoExporter.to_records([sample])[0]['metadata'] for sample in dpo_samples
     ]
-    assert type(dpo_metadata[0]['custom_key']) is str
-    assert type(dpo_metadata[1]['custom_key']) is int
+    assert type(dpo_metadata[0]['stage_sources']['custom_key']) is str
+    assert type(dpo_metadata[1]['stage_sources']['custom_key']) is int
     assert read_llamafactory_sft_zip(sft_zip) == SftAlpacaExporter.to_records(sft_samples)
     assert read_llamafactory_dpo_zip(dpo_zip) == DpoExporter.to_records(dpo_samples)
 
@@ -1431,7 +3323,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
         question='1e5',
         scenario_context='42',
         answer='007',
-        metadata={'code': '00123', 'version_text': '2.0'},
+        metadata={'stage_sources': {'code': '00123', 'version_text': '2.0'}},
     )
     expected_sft = SftAlpacaExporter.to_records([sft_sample], include_think=False)
     sft_zip = LlamaFactorySftExporter.to_zip_bytes([sft_sample], include_think=False)
@@ -1439,7 +3331,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
     assert sft_raw[0]['instruction'] == '000123'
     assert sft_raw[0]['input'] == '42\n\n问题：1e5'
     assert sft_raw[0]['output'] == '007'
-    sft_metadata = json.loads(sft_raw[0]['metadata_json'])
+    sft_metadata = json.loads(sft_raw[0]['metadata_json'])['stage_sources']
     assert sft_metadata['code'] == '00123'
     assert type(sft_metadata['code']) is str
     assert sft_metadata['version_text'] == '2.0'
@@ -1450,7 +3342,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
         instruction='007',
         question='00042',
         scenario_context='1e2',
-        metadata={**_dpo_sample().metadata, 'code': '0007'},
+        metadata={**_dpo_sample().metadata, 'stage_sources': {'code': '0007'}},
     )
     expected_dpo = DpoExporter.to_records([dpo_sample], include_think=False)
     dpo_zip = LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample], include_think=False)
@@ -1459,7 +3351,7 @@ def test_llamafactory_v2_preserves_numeric_style_text_as_strings() -> None:
     assert dpo_raw[0]['system'] == '007'
     assert dpo_raw[0]['chosen'] == 'candidate A'
     assert dpo_raw[0]['rejected'] == 'candidate B'
-    assert json.loads(dpo_raw[0]['metadata_json'])['code'] == '0007'
+    assert json.loads(dpo_raw[0]['metadata_json'])['stage_sources']['code'] == '0007'
     assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
 
 
@@ -1467,8 +3359,10 @@ def test_llamafactory_v2_exports_include_only_requested_samples_and_honor_think_
     sft_second = _sample(
         sample_id='sft-2',
         metadata={
-            'think': 'SECRET_THINK',
-            'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            'stage_sources': {
+                'think': 'SECRET_THINK',
+                'nested': {'think': 'SECRET_NESTED_THINK', 'keep': 'kept'},
+            },
         },
     )
     sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sft_second]))
@@ -1481,12 +3375,15 @@ def test_llamafactory_v2_exports_include_only_requested_samples_and_honor_think_
     without_think_metadata = json.loads(without_think['metadata_json'])
     assert without_think['output'] == sft_second.answer
     assert without_think_metadata['include_think'] is False
-    assert without_think_metadata['nested'] == {'keep': 'kept'}
+    assert without_think_metadata['stage_sources'] == {'nested': {'keep': 'kept'}}
     serialized = without_think_payloads['data.jsonl'].decode('utf-8')
     assert 'SECRET_THINK' not in serialized
     assert 'SECRET_NESTED_THINK' not in serialized
 
-    dpo_metadata = {**_dpo_sample().metadata, 'chosen_think': 'SECRET_CHOSEN_THINK'}
+    dpo_metadata = {
+        **_dpo_sample().metadata,
+        'stage_sources': {'chosen_think': 'SECRET_CHOSEN_THINK'},
+    }
     dpo_second = _dpo_sample(sample_id='dpo-2', metadata=dpo_metadata)
     dpo_payloads = _llamafactory_payloads(
         LlamaFactoryDpoExporter.to_zip_bytes([dpo_second], include_think=False)
@@ -1946,6 +3843,152 @@ def test_llamafactory_v1_legacy_zip_readers_reject_tampered_packages_and_records
             )
 
 
+def test_llamafactory_archive_readers_share_strict_json_decoding() -> None:
+    sft_payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    sft_info = sft_payloads['dataset_info.json']
+    sft_raw = _llamafactory_jsonl_records(sft_payloads['data.jsonl'])[0]
+
+    duplicate_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":{},"graphiti_sft":{}}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_info_zip)
+
+    non_finite_info_zip = _llamafactory_zip(
+        {
+            'data.jsonl': sft_payloads['data.jsonl'],
+            'dataset_info.json': b'{"graphiti_sft":NaN}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_info_zip)
+
+    duplicate_metadata_zip = _llamafactory_v2_zip(
+        [{**sft_raw, 'metadata_json': '{"value":1,"value":2}'}],
+        json.loads(sft_info),
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_metadata_zip)
+
+    for metadata_json in ('{"value":NaN}', '{"value":-Infinity}', '{"value":1e999}'):
+        non_finite_metadata_zip = _llamafactory_v2_zip(
+            [{**sft_raw, 'metadata_json': metadata_json}],
+            json.loads(sft_info),
+        )
+        with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+            read_llamafactory_sft_zip(non_finite_metadata_zip)
+
+    duplicate_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (sft_payloads['data.jsonl'] + b'\n{"instruction":"a","instruction":"b"}'),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 has duplicate JSON keys'):
+        read_llamafactory_sft_zip(duplicate_record_zip)
+
+    non_finite_record_zip = _llamafactory_zip(
+        {
+            'data.jsonl': (
+                sft_payloads['data.jsonl'] + b'\n{"instruction":"a","metadata":{"value":Infinity}}'
+            ),
+            'dataset_info.json': sft_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='line 2 contains a non-finite'):
+        read_llamafactory_sft_zip(non_finite_record_zip)
+
+    numbered_lines = '\n'.join(
+        ['', sft_payloads['data.jsonl'].decode('utf-8'), '   ', '{"bad":']
+    ).encode('utf-8')
+    with pytest.raises(DatasetValidationError, match='data.jsonl line 4 is not valid JSON'):
+        read_llamafactory_sft_zip(
+            _llamafactory_zip({'data.jsonl': numbered_lines, 'dataset_info.json': sft_info})
+        )
+
+    legacy_info = json.dumps(_llamafactory_v1_info(dpo=False)).encode('utf-8')
+    duplicate_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","instruction":"b"}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        read_llamafactory_sft_zip(duplicate_legacy_zip)
+
+    non_finite_legacy_zip = _llamafactory_zip(
+        {
+            'data.json': b'[{"instruction":"a","metadata":{"value":1e999}}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='non-finite JSON number'):
+        read_llamafactory_sft_zip(non_finite_legacy_zip)
+
+
+@pytest.mark.parametrize(
+    ('reader', 'dpo'),
+    [
+        (read_llamafactory_sft_zip, False),
+        (read_llamafactory_dpo_zip, True),
+    ],
+    ids=['sft', 'dpo'],
+)
+def test_llamafactory_zip_readers_reject_small_synthetic_duplicate_json_keys(
+    reader: Callable[[bytes], list[dict[str, Any]]], dpo: bool
+) -> None:
+    v2_info = json.dumps(
+        LlamaFactoryDpoExporter.dataset_info() if dpo else LlamaFactorySftExporter.dataset_info(),
+        ensure_ascii=False,
+    ).encode('utf-8')
+    legacy_info = json.dumps(_llamafactory_v1_info(dpo=dpo), ensure_ascii=False).encode('utf-8')
+
+    duplicate_v2_record = _llamafactory_zip(
+        {
+            'data.jsonl': b'{"prompt":"a","prompt":"b"}',
+            'dataset_info.json': v2_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_v2_record)
+
+    duplicate_legacy_record = _llamafactory_zip(
+        {
+            'data.json': b'[{"prompt":"a","prompt":"b"}]',
+            'dataset_info.json': legacy_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_legacy_record)
+
+    duplicate_info = _llamafactory_zip(
+        {
+            'data.jsonl': b'{"a":1}',
+            'dataset_info.json': b'{"a":1,"a":2}',
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_info)
+
+    synthetic_record = (
+        {'prompt': 'a', 'chosen': 'b', 'rejected': 'c', 'system': ''}
+        if dpo
+        else {'instruction': 'a', 'input': 'b', 'output': 'c'}
+    )
+    synthetic_record['metadata_json'] = '{"value":1,"value":2}'
+    duplicate_metadata = _llamafactory_zip(
+        {
+            'data.jsonl': json.dumps(synthetic_record).encode('utf-8'),
+            'dataset_info.json': v2_info,
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='duplicate JSON key'):
+        reader(duplicate_metadata)
+
+
 @pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\u0085'])
 def test_sft_jsonl_and_llamafactory_zip_preserve_unicode_line_separators(
     separator: str,
@@ -2075,3 +4118,884 @@ def test_llamafactory_documented_columns_leave_metadata_unmapped_for_preprocessi
         assert set(record) - mapped_dpo_columns == {'metadata_json'}
         assert isinstance(record['metadata_json'], str)
         assert isinstance(json.loads(record['metadata_json']), dict)
+
+
+def test_llamafactory_sft_prompt_and_dpo_sharegpt_system_mapping_is_explicit() -> None:
+    """The same sample instruction is an SFT prompt but a ShareGPT/DPO system turn."""
+
+    instruction = '统一指令。'
+    sample = _sample(instruction=instruction)
+    dpo_sample = _dpo_sample(instruction=instruction)
+
+    sft_record = SftAlpacaExporter.to_records([sample])[0]
+    assert sft_record['instruction'] == instruction
+    assert 'system' not in sft_record
+    raw_sft = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([sample]))['data.jsonl']
+    )[0]
+    assert raw_sft['instruction'] == instruction
+    assert 'system' not in raw_sft
+
+    sharegpt = SftShareGptExporter.to_records([sample])[0]
+    assert sharegpt['conversations'][0] == {'from': 'system', 'value': instruction}
+    dpo_record = DpoExporter.to_records([dpo_sample])[0]
+    assert dpo_record['system'] == instruction
+    raw_dpo = _llamafactory_jsonl_records(
+        _llamafactory_payloads(LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample]))['data.jsonl']
+    )[0]
+    assert raw_dpo['system'] == instruction
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'format_name', 'dpo', 'training_fields'),
+    [
+        (
+            LlamaFactorySftExporter,
+            read_llamafactory_sft_zip,
+            'llamafactory_sft',
+            False,
+            ('instruction', 'input', 'output'),
+        ),
+        (
+            LlamaFactoryDpoExporter,
+            read_llamafactory_dpo_zip,
+            'llamafactory_dpo',
+            True,
+            ('prompt', 'chosen', 'rejected', 'system'),
+        ),
+    ],
+)
+def test_llamafactory_trainer_projection_removes_only_metadata_json(
+    exporter: Any,
+    reader: Callable[..., list[dict[str, Any]]],
+    format_name: str,
+    dpo: bool,
+    training_fields: tuple[str, ...],
+) -> None:
+    sample = _dpo_sample() if dpo else _sample()
+    canonical = exporter.to_zip_bytes([sample])
+    source_payloads = _llamafactory_payloads(canonical)
+    source_records = _llamafactory_jsonl_records(source_payloads['data.jsonl'])
+
+    projected = project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    assert projected == project_llamafactory_trainer_zip(canonical, format_name=format_name)
+    projected_payloads = _llamafactory_payloads(projected)
+    assert projected_payloads['dataset_info.json'] == source_payloads['dataset_info.json']
+    projected_records = _llamafactory_jsonl_records(projected_payloads['data.jsonl'])
+    assert len(projected_records) == len(source_records)
+    for source, result in zip(source_records, projected_records, strict=True):
+        assert set(source) == set(training_fields) | {'metadata_json'}
+        assert result == {field: source[field] for field in training_fields}
+        assert all(isinstance(result[field], str) for field in training_fields)
+
+    assert canonical != projected
+    assert reader(canonical)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        reader(projected)
+    with pytest.raises(DatasetValidationError, match='missing required fields'):
+        project_llamafactory_trainer_zip(projected, format_name=format_name)
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_is_arrow_readable_without_metadata_column(
+    exporter: Any, format_name: str
+) -> None:
+    pa_json = pytest.importorskip('pyarrow.json')
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    projected = project_llamafactory_trainer_zip(
+        exporter.to_zip_bytes([sample]), format_name=format_name
+    )
+    table = pa_json.read_json(BytesIO(_llamafactory_payloads(projected)['data.jsonl']))
+    assert table.num_rows == 1
+    assert 'metadata_json' not in table.column_names
+
+
+def test_llamafactory_trainer_projection_requires_canonical_validation() -> None:
+    payloads = _llamafactory_payloads(LlamaFactorySftExporter.to_zip_bytes([_sample()]))
+    info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['status'] = 'draft'
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+    tampered = _llamafactory_v2_zip(records, info)
+    with pytest.raises(DatasetValidationError, match='must have approved status'):
+        project_llamafactory_trainer_zip(tampered, format_name='llamafactory_sft')
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'dpo'),
+    [('llamafactory_sft', False), ('llamafactory_dpo', True)],
+)
+def test_llamafactory_trainer_projection_rejects_legacy_packages(
+    format_name: str, dpo: bool
+) -> None:
+    records = (
+        DpoExporter.to_records([_dpo_sample()])
+        if dpo
+        else SftAlpacaExporter.to_records([_sample()])
+    )
+    legacy = _llamafactory_v1_zip(records, dpo=dpo)
+    assert read_llamafactory_dpo_zip(legacy) if dpo else read_llamafactory_sft_zip(legacy)
+    with pytest.raises(
+        DatasetValidationError,
+        match=r'legacy data\.json packages are not projected',
+    ):
+        project_llamafactory_trainer_zip(legacy, format_name=format_name)
+
+
+def test_llamafactory_trainer_projection_rejects_unknown_format() -> None:
+    with pytest.raises(DatasetValidationError, match='unsupported dataset export format'):
+        project_llamafactory_trainer_zip(
+            LlamaFactorySftExporter.to_zip_bytes([_sample()]),
+            format_name='llamafactory_unknown',
+        )
+
+
+def test_llamafactory_trainer_projection_reuses_archive_budgets(monkeypatch) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package member data\.jsonl '
+            r'exceeds the allowed size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', len(canonical) - 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match=r'^LLaMA-Factory SFT ZIP package exceeds the allowed input size$',
+        ):
+            project_llamafactory_trainer_zip(canonical, format_name='llamafactory_sft')
+
+
+def test_llamafactory_trainer_projection_cli_writes_copy_without_replacing_input(
+    tmp_path: Path,
+) -> None:
+    canonical = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(canonical)
+    destination = tmp_path / 'trainer-only.zip'
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / 'scripts' / 'project_llamafactory_trainer.py'
+    env = {
+        **os.environ,
+        'PYTHONPATH': os.pathsep.join(filter(None, [str(repo_root), os.environ.get('PYTHONPATH')])),
+    }
+    command = [
+        sys.executable,
+        str(script),
+        str(source),
+        '--format',
+        'llamafactory_sft',
+        '--output',
+        str(destination),
+    ]
+    completed = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert destination.read_bytes() == project_llamafactory_trainer_zip(
+        canonical, format_name='llamafactory_sft'
+    )
+    assert source.read_bytes() == canonical
+
+    existing = destination.read_bytes()
+    repeated = subprocess.run(
+        command, cwd=repo_root, env=env, capture_output=True, text=True, check=False
+    )
+    assert repeated.returncode == 2
+    assert 'output already exists' in repeated.stderr
+    assert destination.read_bytes() == existing
+
+    fifo = tmp_path / 'fifo.zip'
+    os.mkfifo(fifo)
+    fifo_output = tmp_path / 'fifo-output.zip'
+    nonregular = subprocess.run(
+        [
+            command[0],
+            command[1],
+            str(fifo),
+            '--format',
+            'llamafactory_sft',
+            '--output',
+            str(fifo_output),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert nonregular.returncode == 1
+    assert 'input must be a regular file' in nonregular.stderr
+    assert not fifo_output.exists()
+
+    refused = subprocess.run(
+        [*command[:-1], str(source)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in refused.stderr
+    assert source.read_bytes() == canonical
+
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    linked_refused = subprocess.run(
+        [*command[:-1], str(hardlink)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert linked_refused.returncode == 2
+    assert 'must not replace the canonical input artifact' in linked_refused.stderr
+    assert source.read_bytes() == canonical
+
+
+def _load_projection_script():
+    path = Path(__file__).resolve().parents[2] / 'scripts' / 'project_llamafactory_trainer.py'
+    spec = importlib.util.spec_from_file_location('graphiti_llamafactory_projection', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'format_name'),
+    [
+        (LlamaFactorySftExporter, 'llamafactory_sft'),
+        (LlamaFactoryDpoExporter, 'llamafactory_dpo'),
+    ],
+)
+def test_llamafactory_trainer_projection_reads_zip_and_metadata_once(
+    monkeypatch, exporter: Any, format_name: str
+) -> None:
+    counts = {'zip_reads': 0, 'metadata_decodes': 0}
+    original_read = datasets_module._read_llamafactory_zip_documents
+    original_metadata = datasets_module._parse_llamafactory_metadata_json
+
+    def counting_read(*args: Any, **kwargs: Any) -> Any:
+        counts['zip_reads'] += 1
+        return original_read(*args, **kwargs)
+
+    def counting_metadata(*args: Any, **kwargs: Any) -> Any:
+        counts['metadata_decodes'] += 1
+        return original_metadata(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_module, '_read_llamafactory_zip_documents', counting_read)
+    monkeypatch.setattr(datasets_module, '_parse_llamafactory_metadata_json', counting_metadata)
+    sample = _dpo_sample() if format_name == 'llamafactory_dpo' else _sample()
+    project_llamafactory_trainer_zip(exporter.to_zip_bytes([sample]), format_name=format_name)
+    assert counts == {'zip_reads': 1, 'metadata_decodes': 1}
+
+
+def test_llamafactory_trainer_read_is_bounded_on_one_handle(monkeypatch, tmp_path: Path) -> None:
+    script = _load_projection_script()
+    source = tmp_path / 'source.zip'
+    source.write_bytes(b'12345')
+    monkeypatch.setattr(script, 'LLAMAFACTORY_MAX_INPUT_BYTES', 4)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+    class _UnderreportedStatus:
+        st_mode = stat.S_IFREG | 0o600
+        st_size = 0
+
+    monkeypatch.setattr(script.os, 'fstat', lambda descriptor: _UnderreportedStatus())
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        script._read_bounded(source)
+
+
+def test_llamafactory_trainer_publish_never_replaces_existing_destination(
+    tmp_path: Path,
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+    destination.write_bytes(b'authoritative')
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(destination, b'projected')
+    assert destination.read_bytes() == b'authoritative'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    target = tmp_path / 'target.zip'
+    target.write_bytes(b'target')
+    symlink = tmp_path / 'symlink.zip'
+    symlink.symlink_to(target)
+    dangling = tmp_path / 'dangling.zip'
+    dangling.symlink_to(tmp_path / 'missing.zip')
+    for linked in (symlink, dangling):
+        with pytest.raises(FileExistsError):
+            script._publish_exclusive(linked, b'projected')
+    assert symlink.is_symlink() and target.read_bytes() == b'target'
+    assert dangling.is_symlink() and not dangling.exists()
+
+    source = tmp_path / 'canonical.zip'
+    source.write_bytes(b'canonical')
+    hardlink = tmp_path / 'hardlink.zip'
+    os.link(source, hardlink)
+    with pytest.raises(FileExistsError):
+        script._publish_exclusive(hardlink, b'projected')
+    assert source.read_bytes() == b'canonical'
+    assert not list(tmp_path.glob('.*.tmp'))
+
+
+def test_llamafactory_trainer_publish_cleans_staging_after_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    script = _load_projection_script()
+    destination = tmp_path / 'trainer-only.zip'
+
+    def failing_fsync(descriptor: int) -> None:
+        raise OSError('injected staging failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'fsync', failing_fsync)
+        with pytest.raises(OSError, match='injected staging failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
+
+    def failing_link(source: object, target: object) -> None:
+        raise OSError('injected publication failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(script.os, 'link', failing_link)
+        with pytest.raises(OSError, match='injected publication failure'):
+            script._publish_exclusive(destination, b'projected')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.*.tmp'))
+
+
+def _llamafactory_budget_fixture(kind: str, legacy: bool) -> tuple:
+    if kind == 'sft':
+        sample = _sample()
+        expected = SftAlpacaExporter.to_records([sample])
+        reader = read_llamafactory_sft_zip
+        format_name = 'LLaMA-Factory SFT'
+        data_name = 'data.json' if legacy else 'data.jsonl'
+        zip_bytes = (
+            _llamafactory_v1_zip(expected, dpo=False)
+            if legacy
+            else LlamaFactorySftExporter.to_zip_bytes([sample])
+        )
+    else:
+        sample = _dpo_sample()
+        expected = DpoExporter.to_records([sample])
+        reader = read_llamafactory_dpo_zip
+        format_name = 'LLaMA-Factory DPO'
+        data_name = 'data.json' if legacy else 'data.jsonl'
+        zip_bytes = (
+            _llamafactory_v1_zip(expected, dpo=True)
+            if legacy
+            else LlamaFactoryDpoExporter.to_zip_bytes([sample])
+        )
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        sizes = {entry.filename: entry.file_size for entry in archive.infolist()}
+    return (
+        reader,
+        format_name,
+        data_name,
+        zip_bytes,
+        expected,
+        sizes[data_name],
+        sizes['dataset_info.json'],
+    )
+
+
+def _set_llamafactory_budgets(
+    monkeypatch,
+    *,
+    input_bytes: int,
+    data_bytes: int,
+    info_bytes: int,
+    total_bytes: int,
+) -> None:
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', input_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', data_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATASET_INFO_BYTES', info_bytes)
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES', total_bytes)
+
+
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_accept_stored_members(kind: str, legacy: bool) -> None:
+    reader, _, data_name, zip_bytes, expected, _, _ = _llamafactory_budget_fixture(kind, legacy)
+    names = (data_name, 'dataset_info.json')
+    stored_zip = _llamafactory_zip(
+        _llamafactory_payloads(zip_bytes, names=names), compression=ZIP_STORED
+    )
+    with ZipFile(BytesIO(stored_zip)) as archive:
+        assert {entry.compress_type for entry in archive.infolist()} == {ZIP_STORED}
+    assert reader(stored_zip) == expected
+
+
+@pytest.mark.parametrize('compression', [ZIP_BZIP2, ZIP_LZMA])
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_reject_unsupported_compression_before_opening_member(
+    monkeypatch, kind: str, legacy: bool, compression: int
+) -> None:
+    reader, format_name, data_name, zip_bytes, _, _, _ = _llamafactory_budget_fixture(kind, legacy)
+    names = (data_name, 'dataset_info.json')
+    payloads = _llamafactory_payloads(zip_bytes, names=names)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError('ZIP member content was opened before compression checks')
+
+    for unsupported_name in names:
+        alternate_zip = _llamafactory_zip(
+            payloads,
+            member_compression={unsupported_name: compression},
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(ZipFile, 'open', fail_open)
+            with pytest.raises(DatasetValidationError) as error:
+                reader(alternate_zip)
+        assert str(error.value) == (
+            f'{format_name} ZIP package member {unsupported_name} uses an unsupported '
+            'compression method'
+        )
+
+
+@pytest.mark.parametrize(
+    ('kind', 'legacy'),
+    [('sft', False), ('sft', True), ('dpo', False), ('dpo', True)],
+)
+def test_llamafactory_zip_readers_enforce_input_member_and_total_budget_edges(
+    monkeypatch, kind: str, legacy: bool
+) -> None:
+    reader, format_name, data_name, zip_bytes, expected, data_size, info_size = (
+        _llamafactory_budget_fixture(kind, legacy)
+    )
+    total_size = data_size + info_size
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes) - 1,
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package exceeds the allowed input size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size - 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package member dataset_info\.json exceeds the allowed size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size - 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size + 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package member {data_name} exceeds the allowed size$',
+    ):
+        reader(zip_bytes)
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size,
+    )
+    assert reader(zip_bytes) == expected
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + 1,
+        info_bytes=info_size + 1,
+        total_bytes=total_size - 1,
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match=rf'^{format_name} ZIP package expands beyond the allowed size$',
+    ):
+        reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_reject_oversize_before_reading_member_content(
+    monkeypatch,
+) -> None:
+    (
+        reader,
+        format_name,
+        data_name,
+        zip_bytes,
+        _,
+        data_size,
+        info_size,
+    ) = _llamafactory_budget_fixture('sft', False)
+    total_size = data_size + info_size
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError('ZIP member content was opened before size checks')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'ZipFile', fail_open)
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', len(zip_bytes) - 1)
+        with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+            reader(zip_bytes)
+
+    patch = monkeypatch
+    patch.setattr(ZipFile, 'open', fail_open)
+    for info_bytes, data_bytes, total_bytes, message in (
+        (
+            info_size - 1,
+            data_size + 1,
+            total_size + 1,
+            f'{format_name} ZIP package member dataset_info.json exceeds the allowed size',
+        ),
+        (
+            info_size + 1,
+            data_size - 1,
+            total_size + 1,
+            f'{format_name} ZIP package member {data_name} exceeds the allowed size',
+        ),
+        (
+            info_size + 1,
+            data_size + 1,
+            total_size - 1,
+            f'{format_name} ZIP package expands beyond the allowed size',
+        ),
+    ):
+        _set_llamafactory_budgets(
+            patch,
+            input_bytes=len(zip_bytes),
+            data_bytes=data_bytes,
+            info_bytes=info_bytes,
+            total_bytes=total_bytes,
+        )
+        with pytest.raises(DatasetValidationError, match=f'^{message}$'):
+            reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_stream_members_in_bounded_chunks(monkeypatch) -> None:
+    reader, _, _, zip_bytes, expected, data_size, _ = _llamafactory_budget_fixture('dpo', False)
+    chunk_size = 7
+    monkeypatch.setattr(datasets_module, 'LLAMAFACTORY_READ_CHUNK_BYTES', chunk_size)
+    read_sizes: list[int] = []
+    original_read = zipfile.ZipExtFile.read
+
+    def recording_read(self, n: int = -1) -> bytes:
+        read_sizes.append(n)
+        return original_read(self, n)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, 'read', recording_read)
+    assert reader(zip_bytes) == expected
+    assert read_sizes
+    assert all(0 < size <= chunk_size for size in read_sizes)
+    assert len(read_sizes) > data_size // chunk_size
+
+
+@pytest.mark.parametrize(
+    ('extra_budget', 'error_message'),
+    [
+        (10, 'member data.jsonl expands beyond the allowed size'),
+        (100, 'member data.jsonl exceeds its declared size'),
+    ],
+)
+def test_llamafactory_zip_readers_enforce_actual_member_read_limits(
+    monkeypatch, extra_budget: int, error_message: str
+) -> None:
+    reader, _, _, zip_bytes, _, data_size, info_size = _llamafactory_budget_fixture('sft', False)
+    original_open = ZipFile.open
+
+    class ExcessStream:
+        def __init__(self, stream: Any) -> None:
+            self.stream = stream
+            self.extra = b'x' * 11
+
+        def __enter__(self) -> 'ExcessStream':
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            self.stream.close()
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            data = self.stream.read(size)
+            if data or not self.extra:
+                return data
+            extra, self.extra = self.extra, b''
+            return extra
+
+    def open_for_budget_test(self: Any, name: Any, *args: Any, **kwargs: Any) -> Any:
+        stream = original_open(self, name, *args, **kwargs)
+        if getattr(name, 'filename', name) == 'data.jsonl':
+            return ExcessStream(stream)
+        return stream
+
+    _set_llamafactory_budgets(
+        monkeypatch,
+        input_bytes=len(zip_bytes),
+        data_bytes=data_size + extra_budget,
+        info_bytes=info_size + 1,
+        total_bytes=data_size + info_size + extra_budget,
+    )
+    monkeypatch.setattr(ZipFile, 'open', open_for_budget_test)
+    with pytest.raises(DatasetValidationError, match=error_message):
+        reader(zip_bytes)
+
+
+def test_llamafactory_zip_readers_preserve_crc_checks_and_safe_errors() -> None:
+    reader, _, _, zip_bytes, _, _, _ = _llamafactory_budget_fixture('sft', False)
+    corrupted = bytearray(zip_bytes)
+    end_record_offset = corrupted.rfind(b'PK\x05\x06')
+    assert end_record_offset >= 0
+    central_directory_offset = int.from_bytes(
+        corrupted[end_record_offset + 16 : end_record_offset + 20], 'little'
+    )
+    assert corrupted[central_directory_offset : central_directory_offset + 4] == b'PK\x01\x02'
+    corrupted[central_directory_offset + 16] ^= 0x01
+    with pytest.raises(
+        DatasetValidationError, match='^LLaMA-Factory SFT export is not a readable ZIP package$'
+    ):
+        reader(bytes(corrupted))
+
+    local_header_offset = corrupted.find(b'PK\x03\x04')
+    assert local_header_offset >= 0
+    name_length = int.from_bytes(
+        corrupted[local_header_offset + 26 : local_header_offset + 28], 'little'
+    )
+    extra_length = int.from_bytes(
+        corrupted[local_header_offset + 28 : local_header_offset + 30], 'little'
+    )
+    compressed_offset = local_header_offset + 30 + name_length + extra_length
+    corrupted_stream = bytearray(zip_bytes)
+    corrupted_stream[compressed_offset + 2] ^= 0x55
+    with pytest.raises(
+        DatasetValidationError, match='^LLaMA-Factory SFT export is not a readable ZIP package$'
+    ):
+        reader(bytes(corrupted_stream))
+
+
+def test_llamafactory_zip_writer_and_reader_accept_highly_repetitive_content() -> None:
+    sample = _sample(sample_id='sft-repetitive-content', answer='A' * 1_000_001)
+    expected = SftAlpacaExporter.to_records([sample])
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes([sample])
+    with ZipFile(BytesIO(zip_bytes)) as archive:
+        entry = archive.getinfo('data.jsonl')
+    assert entry.file_size > 1_000_000
+    assert entry.file_size > entry.compress_size * 200
+    assert read_llamafactory_sft_zip(zip_bytes) == expected
+    validate_export_content('llamafactory_sft', zip_bytes)
+
+
+def test_llamafactory_exporters_enforce_matching_archive_bounds(monkeypatch) -> None:
+    sample = _sample()
+    dpo_sample = _dpo_sample()
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATA_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory SFT ZIP package member data\\.jsonl exceeds the allowed size$',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_DATASET_INFO_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory DPO ZIP package member dataset_info\\.json exceeds the allowed size$',
+        ):
+            LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory SFT ZIP package expands beyond the allowed size$',
+        ):
+            LlamaFactorySftExporter.to_zip_bytes([sample])
+    with monkeypatch.context() as patch:
+        patch.setattr(datasets_module, 'LLAMAFACTORY_MAX_INPUT_BYTES', 1)
+        with pytest.raises(
+            DatasetValidationError,
+            match='^LLaMA-Factory DPO ZIP package exceeds the allowed input size$',
+        ):
+            LlamaFactoryDpoExporter.to_zip_bytes([dpo_sample])
+
+
+def test_export_sample_limits_keep_legacy_dtos_readable() -> None:
+    sample = _sample()
+    grpo_sample = _grpo_sample()
+    assert DatasetSample.model_validate_json(sample.model_dump_json()) == sample
+    validate_export_sample_limits(sample)
+    validate_export_sample_limits(grpo_sample)
+
+    oversized_cases = [
+        ('question', _sample(question='q' * (datasets_module.MAX_SAMPLE_TEXT_CHARS + 1))),
+        (
+            'completions',
+            _grpo_sample(
+                completions=[
+                    _grpo_sample().completions[0]
+                    for _ in range(datasets_module.MAX_SAMPLE_COMPLETION_COUNT + 1)
+                ]
+            ),
+        ),
+        (
+            'completion text',
+            _grpo_sample(
+                completions=[
+                    _grpo_sample()
+                    .completions[0]
+                    .model_copy(
+                        update={
+                            'answer': 'a' * (datasets_module.MAX_SAMPLE_COMPLETION_TEXT_CHARS + 1)
+                        }
+                    )
+                ]
+            ),
+        ),
+        ('evidence', _sample(evidence=[_sample().evidence[0]] * 257)),
+        (
+            'evidence reference',
+            _sample(
+                evidence=[
+                    _sample()
+                    .evidence[0]
+                    .model_copy(
+                        update={
+                            'source_locators': tuple(
+                                [SourceLocator(kind='paragraph', block_start=0, block_end=1)]
+                                * 2_000
+                            )
+                        }
+                    )
+                ]
+            ),
+        ),
+        ('coverage unit', _sample(coverage_units=['u' * 501])),
+        (
+            'metadata',
+            _sample(metadata={'blob': 'm' * (datasets_module.MAX_SAMPLE_METADATA_BYTES + 1)}),
+        ),
+        (
+            'provenance',
+            _with_provenance_parameters(
+                _sample(), {'blob': 'p' * (datasets_module.MAX_SAMPLE_PROVENANCE_BYTES + 1)}
+            ),
+        ),
+        (
+            'rubric',
+            _grpo_sample(
+                rubric=_grpo_sample().rubric.model_copy(
+                    update={
+                        'dimensions': {
+                            'quality': 'x' * (datasets_module.MAX_SAMPLE_RUBRIC_BYTES + 1)
+                        }
+                    }
+                )
+            ),
+        ),
+    ]
+    for expected_error, oversized in oversized_cases:
+        # The stored DTO remains lenient so rows persisted before the export
+        # bounds existed stay readable outside an export.
+        assert DatasetSample.model_validate_json(oversized.model_dump_json()).sample_id
+        with pytest.raises(DatasetValidationError, match=expected_error):
+            validate_export_sample_limits(oversized)
+
+
+def test_grpo_writer_bounds_rendered_rows_and_output_bytes(monkeypatch) -> None:
+    pytest.importorskip('pyarrow')
+    sample = _grpo_sample()
+    row_bytes = len(
+        json.dumps(GrpoExporter.to_rows([sample])[0], ensure_ascii=False).encode('utf-8')
+    )
+
+    assert len(GrpoExporter.to_rows([sample], max_rendered_bytes=row_bytes)) == 1
+    with pytest.raises(DatasetBudgetExceeded, match='rendered content'):
+        GrpoExporter.to_rows([sample], max_rendered_bytes=row_bytes - 1)
+    with pytest.raises(DatasetBudgetExceeded, match='artifact size'):
+        GrpoExporter.to_parquet_bytes([sample], max_bytes=1)
+    with pytest.raises(ValueError, match='max_rendered_bytes must be positive'):
+        GrpoExporter.to_rows([sample], max_rendered_bytes=0)
+    with pytest.raises(ValueError, match='max_bytes must be positive'):
+        GrpoExporter.to_parquet_bytes([sample], max_bytes=0)
+
+    monkeypatch.setattr(datasets_module, 'GRPO_MAX_RENDERED_BYTES', 1)
+    with pytest.raises(DatasetBudgetExceeded, match='rendered content'):
+        GrpoExporter.to_rows([sample])
+
+
+def test_grpo_bounded_writer_preserves_established_bytes_and_is_deterministic() -> None:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    sample = _grpo_sample()
+
+    established_sink = pa.BufferOutputStream()
+    parquet.write_table(
+        pa.Table.from_pylist(GrpoExporter.to_rows([sample]), schema=GrpoExporter.arrow_schema(pa)),
+        established_sink,
+    )
+    established = established_sink.getvalue().to_pybytes()
+
+    first = GrpoExporter.to_parquet_bytes([sample])
+    second = GrpoExporter.to_parquet_bytes([sample])
+    assert first == established
+    assert second == first

@@ -2,20 +2,39 @@
 
 import asyncio
 import logging
+import random
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
-from graph_service.business.auth_router import router as auth_router
+from graph_service.business.auth_router import (
+    INVALID_PASSWORD_CHANGE_DETAIL,
+    PASSWORD_CHANGE_PATH,
+)
+from graph_service.business.auth_router import (
+    router as auth_router,
+)
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
+from graph_service.business.health import (
+    CHECK_UNAVAILABLE,
+    ReadinessReport,
+    check_readiness,
+)
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
+from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_policy import ensure_source_policy_schema
@@ -24,6 +43,12 @@ from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti
 
 EXPORT_CLEANUP_INTERVAL_SECONDS = 60 * 60
+BUSINESS_AUDIT_DEGRADED_HEADER = 'X-Business-Audit'
+BUSINESS_AUDIT_DEGRADED_VALUE = 'degraded'
+_SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
+# Exact allowlist of authenticated, successful, non-sensitive metadata reads
+# that an operator may opt into sampling. Nothing else is ever sampled.
+_SAMPLEABLE_READ_AUDIT_PATHS = frozenset({'/api/v1/documents/formats'})
 logger = logging.getLogger(__name__)
 
 
@@ -86,12 +111,97 @@ app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 
+# The body limit is registered before the audit middleware so the audit (and
+# the framework's body parsing inside it) wraps it: an oversized body then
+# raises a normal HTTPException that the framework renders as the fixed 413
+# instead of wrapping it in a generic 400. The header middleware is added last
+# so it stays outermost and decorates the 413 as well.
+app.add_middleware(BusinessRequestBodyLimitMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def bounded_business_validation_error(
+    request: Request, exc: RequestValidationError
+) -> Response:
+    """Omit raw values from the bounded request-limit rejections.
+
+    Pydantic attaches the rejected field or whole request body to each
+    validation error as ``input`` (and the message as ``ctx``). For the
+    request-size limits that would echo the payload back and can make the 422
+    itself unserializable, so those entries keep only their bounded metadata.
+    Every other validation error keeps FastAPI's default shape.
+
+    The password-change route is the exception: its body is a credential, so
+    every rejected shape (missing or extra fields, wrong types, invalid
+    Unicode, undecodable JSON) gets one fixed message. Pydantic's ``loc``,
+    ``input`` and ``ctx`` are never read for it - a lone surrogate in ``input``
+    would otherwise crash the default response encoder.
+    """
+
+    if request.method == 'POST' and request.url.path == PASSWORD_CHANGE_PATH:
+        return JSONResponse(
+            status_code=422,
+            content={'detail': INVALID_PASSWORD_CHANGE_DETAIL},
+        )
+    errors = exc.errors()
+    if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):
+        return await request_validation_exception_handler(request, exc)
+    bounded = [
+        {'type': error['type'], 'loc': error['loc'], 'msg': error['msg']}
+        if error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+        else error
+        for error in errors
+    ]
+    return JSONResponse(status_code=422, content={'detail': jsonable_encoder(bounded)})
+
+
+def _skip_sampled_read_audit(request: Request, response: Response) -> bool:
+    """Decide whether an opt-in sampled metadata read skips the request audit.
+
+    Sampling is off by default (rate 1.0 keeps full audit). It is restricted to
+    an exact allowlist of successful safe-method reads whose response carries no
+    user, credential or document material; every write, failure, login and
+    transactional audit keeps its unconditional record. A settings failure
+    falls back to full audit.
+    """
+
+    if request.method not in _SAFE_HTTP_METHODS:
+        return False
+    if response.status_code >= 400:
+        return False
+    if request.url.path not in _SAMPLEABLE_READ_AUDIT_PATHS:
+        return False
+    try:
+        rate = float(get_settings().business_audit_read_sample_rate)
+    except Exception:
+        return False
+    if rate >= 1.0:
+        return False
+    if rate <= 0.0:
+        return True
+    return random.random() >= rate
+
 
 @app.middleware('http')
 async def audit_business_request(request: Request, call_next):
+    """Audit authenticated business requests after their handler has responded.
+
+    This request-level audit is not the transactional audit that protects a
+    domain write: handlers such as login, user/role management, exports and
+    graph corrections write their own audit inside the same transaction and
+    fail closed there. Once a handler has produced a response, replacing it
+    with a generic 503 would invite clients to retry an operation that may
+    already have committed, so non-safe methods keep the real response and
+    expose the audit degradation through a fixed header instead.
+
+    High-frequency read-only metadata may be sampled only when an operator
+    opts in; writes, failures and every non-allowlisted read stay fully audited.
+    """
     response = await call_next(request)
     principal = getattr(request.state, 'business_principal', None)
     if principal is not None and request.url.path.startswith('/api/v1/'):
+        if _skip_sampled_read_audit(request, response):
+            return response
         try:
             get_business_repository().record_audit(
                 actor=principal.subject,
@@ -101,15 +211,108 @@ async def audit_business_request(request: Request, call_next):
                 status_code=response.status_code,
             )
         except Exception:
-            return JSONResponse(
-                content={'detail': 'business audit record could not be persisted'},
-                status_code=503,
+            logger.warning(
+                'business request audit could not be persisted (method=%s, status=%s)',
+                request.method,
+                response.status_code,
             )
+            if request.method in _SAFE_HTTP_METHODS:
+                return JSONResponse(
+                    content={'detail': 'business audit record could not be persisted'},
+                    status_code=503,
+                )
+            response.headers[BUSINESS_AUDIT_DEGRADED_HEADER] = BUSINESS_AUDIT_DEGRADED_VALUE
     return response
+
+
+def _is_business_api_path(path: str) -> bool:
+    return path == '/api/v1' or path.startswith('/api/v1/')
+
+
+def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
+    cache_control_indexes = [
+        index for index, (name, _) in enumerate(headers) if name.lower() == b'cache-control'
+    ]
+    if not cache_control_indexes:
+        headers.append((b'cache-control', b'no-store'))
+        return
+    has_no_store = any(
+        directive.strip().lower() == b'no-store'
+        for index in cache_control_indexes
+        for directive in headers[index][1].split(b',')
+    )
+    if has_no_store:
+        return
+    index = cache_control_indexes[0]
+    name, value = headers[index]
+    stripped = value.strip()
+    if stripped:
+        headers[index] = (name, stripped + b', no-store')
+    else:
+        headers[index] = (name, b'no-store')
+
+
+def _ensure_x_content_type_options(headers: list[tuple[bytes, bytes]]) -> None:
+    x_content_type_options_indexes = [
+        index
+        for index, (name, _) in enumerate(headers)
+        if name.lower() == b'x-content-type-options'
+    ]
+    if not x_content_type_options_indexes:
+        headers.append((b'x-content-type-options', b'nosniff'))
+        return
+    first_index = x_content_type_options_indexes[0]
+    headers[first_index] = (headers[first_index][0], b'nosniff')
+    for index in reversed(x_content_type_options_indexes[1:]):
+        del headers[index]
+
+
+def _apply_business_api_headers(message: Message) -> None:
+    raw_headers = message.get('headers') or []
+    headers = [(bytes(name), bytes(value)) for name, value in raw_headers]
+    _ensure_cache_control(headers)
+    _ensure_x_content_type_options(headers)
+    message['headers'] = headers
+
+
+class BusinessAPIResponseHeadersMiddleware:
+    """Apply uniform cache and content-sniffing headers to business API responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get('type') != 'http' or not _is_business_api_path(str(scope.get('path', ''))):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_business_headers(message: Message) -> None:
+            if message.get('type') == 'http.response.start':
+                _apply_business_api_headers(message)
+            await send(message)
+
+        await self.app(scope, receive, send_with_business_headers)
+
+
+# Added after the audit middleware so it wraps audit-generated failures as well.
+app.add_middleware(BusinessAPIResponseHeadersMiddleware)
 
 
 @app.get('/healthcheck')
 async def healthcheck() -> JSONResponse:
-    get_business_repository()
-    get_document_store()
     return JSONResponse(content={'status': 'healthy'}, status_code=200)
+
+
+@app.get('/readyz')
+async def readiness() -> JSONResponse:
+    try:
+        settings = get_settings()
+        report = await check_readiness(settings)
+    except Exception:
+        report = ReadinessReport(
+            checks={
+                'sqlite': CHECK_UNAVAILABLE,
+                'neo4j': CHECK_UNAVAILABLE,
+            }
+        )
+    return JSONResponse(content=report.as_dict(), status_code=report.status_code)

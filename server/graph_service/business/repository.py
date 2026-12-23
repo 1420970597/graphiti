@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.jobs import (
+    GENERATION_JOB_TYPE,
+    GENERATION_TASK_JOB_FILTER,
+    generation_resource_key,
+)
 from graph_service.business.models import (
     DatasetTask,
     ScenarioInstance,
@@ -38,6 +43,14 @@ SCENARIO_INSTANTIATION_COLUMNS = (
     'overrides',
     'instantiation_diff',
 )
+GENERATION_OWNED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.QUESTION_GENERATION,
+        TaskStatus.THINK_GENERATION,
+        TaskStatus.ANSWER_GENERATION,
+    }
+)
 
 
 def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
@@ -48,6 +61,10 @@ class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is reused for different task input."""
 
 
+class TemplateConflictError(ValueError):
+    """Raised when a scenario template identifier already exists."""
+
+
 class TemplateVersionConflictError(ValueError):
     """Raised when a scenario template changed since an edit was opened."""
 
@@ -56,14 +73,43 @@ class TemplateTransitionError(ValueError):
     """Raised when a scenario template lifecycle transition is not allowed."""
 
 
+class TemplateReviewSeparationError(TemplateTransitionError):
+    """Raised when review separation blocks a scenario template review decision."""
+
+
+class TemplateSubmitterUnknownError(TemplateTransitionError):
+    """Raised when a review needs a recorded submitter but the submission has none."""
+
+
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
-    def __init__(self, database_path: str = 'business.db') -> None:
+    def __init__(
+        self,
+        database_path: str = 'business.db',
+        *,
+        scenario_review_separation: bool = False,
+        read_only: bool = False,
+    ) -> None:
         self.database_path = database_path
+        self.scenario_review_separation = scenario_review_separation
+        self.read_only = read_only
+        self._lock = threading.RLock()
+        if read_only:
+            if database_path == ':memory:':
+                raise ValueError('read_only requires a file database')
+            resolved = Path(database_path).expanduser().resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f'business database not found: {database_path}')
+            # No parent creation and no migrations: a read-only command must
+            # never create or upgrade the database it inspects.
+            self._connection = sqlite3.connect(
+                f'{resolved.as_uri()}?mode=ro', uri=True, check_same_thread=False
+            )
+            self._connection.row_factory = sqlite3.Row
+            return
         if database_path != ':memory:':
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
         self._connection = sqlite3.connect(database_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute('PRAGMA foreign_keys = ON')
@@ -137,6 +183,10 @@ class BusinessRepository:
                     """
                     CREATE INDEX IF NOT EXISTS dataset_samples_task_status
                         ON dataset_samples(task_id, status)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_samples_created
+                        ON dataset_samples(created_at, sample_id)
                     """,
                     """
                     CREATE TABLE IF NOT EXISTS dataset_exports (
@@ -219,6 +269,46 @@ class BusinessRepository:
                         ON dataset_exports(created_at DESC)
                     """,
                     """
+                    CREATE TABLE IF NOT EXISTS business_model_call_admissions (
+                        admission_id TEXT PRIMARY KEY,
+                        idempotency_key TEXT UNIQUE,
+                        actor_subject TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        request_hash TEXT NOT NULL,
+                        resource_ref TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        outcome TEXT,
+                        lease_token TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_running
+                        ON business_model_call_admissions(status, expires_at)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_actor
+                        ON business_model_call_admissions(actor_subject, status)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated
+                        ON business_model_call_admissions(updated_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_model_call_attempts (
+                        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        admission_id TEXT NOT NULL,
+                        actor_subject TEXT NOT NULL,
+                        started_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_model_call_attempts_actor_window
+                        ON business_model_call_attempts(actor_subject, started_at)
+                    """,
+                    """
                     CREATE TABLE IF NOT EXISTS audit_events (
                         event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         actor TEXT NOT NULL,
@@ -244,6 +334,52 @@ class BusinessRepository:
                         SELECT RAISE(ABORT, 'audit events are append-only');
                     END
                     """,
+                    """
+                    CREATE INDEX IF NOT EXISTS audit_events_created_at
+                        ON audit_events(created_at, event_id)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS audit_events_action_object
+                        ON audit_events(action, object_ref, event_id DESC)
+                    """,
+                    # Operator maintenance in retention.py. Archive metadata and
+                    # export replay tombstones survive after archived export
+                    # manifests leave dataset_exports; the archive files keep
+                    # the full manifests for restore.
+                    """
+                    CREATE TABLE IF NOT EXISTS business_retention_archives (
+                        archive_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        cutoff TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        row_count INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        restored_at TEXT
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS business_retention_archives_kind
+                        ON business_retention_archives(kind, created_at)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_export_manifest_tombstones (
+                        export_id TEXT PRIMARY KEY,
+                        request_sha256 TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        archived_at TEXT NOT NULL,
+                        revoked_at TEXT,
+                        revoked_by TEXT,
+                        revocation_reason TEXT,
+                        archive_id TEXT NOT NULL
+                            REFERENCES business_retention_archives(archive_id)
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_export_manifest_tombstones_request
+                        ON dataset_export_manifest_tombstones(request_sha256, revoked_at)
+                    """,
                 ):
                     self._connection.execute(statement)
                 export_columns = {
@@ -254,6 +390,13 @@ class BusinessRepository:
                     self._connection.execute(
                         'ALTER TABLE dataset_exports ADD COLUMN archived_at TEXT'
                     )
+                # After the column migration so a legacy database without
+                # archived_at can start; retention only scans archived rows.
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS dataset_exports_archived_at '
+                    'ON dataset_exports(archived_at, export_id) '
+                    'WHERE archived_at IS NOT NULL'
+                )
                 audit_columns = {
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(audit_events)')
@@ -266,7 +409,13 @@ class BusinessRepository:
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(scenario_templates)')
                 }
-                for column in ('submitted_at', 'reviewed_at', 'reviewed_by', 'review_note'):
+                for column in (
+                    'submitted_at',
+                    'submitted_by_user_id',
+                    'reviewed_at',
+                    'reviewed_by',
+                    'review_note',
+                ):
                     if column not in template_columns:
                         self._connection.execute(
                             f'ALTER TABLE scenario_templates ADD COLUMN {column} TEXT'
@@ -365,6 +514,14 @@ class BusinessRepository:
 
     def close(self) -> None:
         self._connection.close()
+
+    def check_readiness(self) -> bool:
+        try:
+            with self._lock:
+                self._connection.execute('SELECT 1 FROM schema_migrations LIMIT 1').fetchone()
+            return True
+        except sqlite3.Error:
+            return False
 
     def record_audit(
         self,
@@ -645,46 +802,115 @@ class BusinessRepository:
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()
-        now = utc_now()
-        payload = request.model_dump(exclude={'template_id'})
-        self._connection.execute(
-            'INSERT INTO scenario_templates '
-            '(template_id, version, status, payload, created_at, updated_at, published_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(template_id),
-                1,
-                TemplateStatus.DRAFT.value,
-                json.dumps(payload),
-                now.isoformat(),
-                now.isoformat(),
-                None,
-            ),
-        )
-        self._connection.commit()
-        return self._template_from_row(
-            self._connection.execute(
-                'SELECT * FROM scenario_templates WHERE template_id = ? AND version = 1',
-                (str(template_id),),
-            ).fetchone()
-        )
+        template: ScenarioTemplate | None = None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT 1 FROM scenario_templates WHERE template_id = ? LIMIT 1',
+                    (str(template_id),),
+                ).fetchone()
+                if existing is not None:
+                    raise TemplateConflictError('scenario template already exists')
+                now = utc_now()
+                payload = request.model_dump(exclude={'template_id'})
+                self._connection.execute(
+                    'INSERT INTO scenario_templates '
+                    '(template_id, version, status, payload, created_at, updated_at, published_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(template_id),
+                        1,
+                        TemplateStatus.DRAFT.value,
+                        json.dumps(payload),
+                        now.isoformat(),
+                        now.isoformat(),
+                        None,
+                    ),
+                )
+                row = self._connection.execute(
+                    'SELECT * FROM scenario_templates WHERE template_id = ? AND version = 1',
+                    (str(template_id),),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError('created scenario template could not be read')
+                template = self._template_from_row(row)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        if template is None:
+            raise RuntimeError('created scenario template could not be read')
+        return template
 
-    def list_templates(
-        self, status: TemplateStatus | None = None, search: str | None = None
-    ) -> list[ScenarioTemplate]:
+    @staticmethod
+    def _template_filter_sql(
+        status: TemplateStatus | None,
+        search: str | None,
+        allowed_statuses: set[TemplateStatus] | None,
+    ) -> tuple[str, list[str]] | None:
         clauses: list[str] = []
         values: list[str] = []
+        if allowed_statuses is not None:
+            if not allowed_statuses:
+                return None
+            placeholders = ', '.join('?' for _ in allowed_statuses)
+            clauses.append(f'status IN ({placeholders})')
+            values.extend(template_status.value for template_status in sorted(allowed_statuses))
         if status:
             clauses.append('status = ?')
             values.append(status.value)
         if search:
-            clauses.append("json_extract(payload, '$.name') LIKE ?")
-            values.append(f'%{search}%')
+            clauses.append(
+                "instr(lower(COALESCE(json_extract(payload, '$.name'), '')), lower(?)) > 0"
+            )
+            values.append(search)
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        rows = self._connection.execute(
-            f'SELECT * FROM scenario_templates{where} ORDER BY updated_at DESC', values
-        ).fetchall()
-        return [self._template_from_row(row) for row in rows]
+        return where, values
+
+    def list_templates(
+        self, status: TemplateStatus | None = None, search: str | None = None
+    ) -> list[ScenarioTemplate]:
+        items, _ = self.list_templates_page(status, search)
+        return items
+
+    def list_templates_page(
+        self,
+        status: TemplateStatus | None = None,
+        search: str | None = None,
+        *,
+        allowed_statuses: set[TemplateStatus] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[ScenarioTemplate], int]:
+        """Filter, count, order, and page templates in SQL before hydrating rows."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        filter_sql = self._template_filter_sql(status, search, allowed_statuses)
+        if filter_sql is None:
+            return [], 0
+        where, values = filter_sql
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS template_count FROM scenario_templates{where}', values
+            ).fetchone()['template_count']
+        )
+        query = (
+            'SELECT * FROM scenario_templates'
+            f'{where} ORDER BY updated_at DESC, template_id DESC, version DESC'
+        )
+        page_values: list[object] = list(values)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_values.append(offset)
+        rows = self._connection.execute(query, page_values).fetchall()
+        return [self._template_from_row(row) for row in rows], total
 
     def get_template(
         self, template_id: UUID, version: int | None = None
@@ -834,10 +1060,19 @@ class BusinessRepository:
             return self.get_template(template_id, version)  # type: ignore[return-value]
 
     def submit_template_for_review(
-        self, template_id: UUID, version: int, *, actor: str
+        self,
+        template_id: UUID,
+        version: int,
+        *,
+        actor: str,
+        actor_id: str | None = None,
     ) -> ScenarioTemplate:
         return self._transition_template(
-            template_id, version, TemplateStatus.IN_REVIEW, actor=actor
+            template_id,
+            version,
+            TemplateStatus.IN_REVIEW,
+            actor=actor,
+            actor_id=actor_id,
         )
 
     def review_template(
@@ -847,13 +1082,19 @@ class BusinessRepository:
         *,
         approved: bool,
         actor: str,
+        actor_id: str | None = None,
         note: str = '',
     ) -> ScenarioTemplate:
         if not approved and not note.strip():
             raise ValueError('a review note is required when rejecting a scenario template')
         target = TemplateStatus.APPROVED if approved else TemplateStatus.REJECTED
         return self._transition_template(
-            template_id, version, target, actor=actor, review_note=note.strip()
+            template_id,
+            version,
+            target,
+            actor=actor,
+            actor_id=actor_id,
+            review_note=note.strip(),
         )
 
     def set_template_status(
@@ -875,6 +1116,7 @@ class BusinessRepository:
         target: TemplateStatus,
         *,
         actor: str,
+        actor_id: str | None = None,
         review_note: str = '',
     ) -> ScenarioTemplate:
         with self._lock:
@@ -883,6 +1125,14 @@ class BusinessRepository:
                 template = self.get_template(template_id, version)
                 if template is None:
                     raise KeyError('scenario template version not found')
+                submitter_row = self._connection.execute(
+                    'SELECT submitted_by_user_id FROM scenario_templates '
+                    'WHERE template_id = ? AND version = ?',
+                    (str(template_id), version),
+                ).fetchone()
+                recorded_submitter = (
+                    submitter_row['submitted_by_user_id'] if submitter_row else None
+                )
                 allowed_sources = {
                     TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
                     TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
@@ -890,17 +1140,56 @@ class BusinessRepository:
                     TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
                     TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
                 }
-                if template.status not in allowed_sources.get(target, set()):
+                allowed = set(allowed_sources.get(target, set()))
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and template.status is TemplateStatus.IN_REVIEW
+                    and self.scenario_review_separation
+                    and recorded_submitter is None
+                ):
+                    # A submission recorded before trusted submitter tracking can be
+                    # resubmitted once so the current submitter is recorded explicitly.
+                    allowed.add(TemplateStatus.IN_REVIEW)
+                if template.status not in allowed:
                     raise TemplateTransitionError(
                         f'cannot transition scenario template from {template.status.value} '
                         f'to {target.value}'
                     )
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and self.scenario_review_separation
+                    and actor_id is None
+                ):
+                    raise TemplateReviewSeparationError(
+                        'scenario template submission requires a stable authenticated user id'
+                    )
+                if (
+                    target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED)
+                    and self.scenario_review_separation
+                ):
+                    if recorded_submitter is None:
+                        raise TemplateSubmitterUnknownError(
+                            'scenario template submission has no trusted submitter record; '
+                            'a data administrator must resubmit this version for review'
+                        )
+                    if actor_id is None:
+                        raise TemplateReviewSeparationError(
+                            'scenario template review requires a stable authenticated user id'
+                        )
+                    if recorded_submitter == actor_id:
+                        raise TemplateReviewSeparationError(
+                            'scenario template review separation is enabled: the submitter '
+                            'cannot review this submission; ask another reviewer'
+                        )
 
                 now = utc_now().isoformat()
                 submitted_at = (
                     now
                     if target is TemplateStatus.IN_REVIEW
                     else (template.submitted_at.isoformat() if template.submitted_at else None)
+                )
+                submitted_by_user_id = (
+                    actor_id if target is TemplateStatus.IN_REVIEW else recorded_submitter
                 )
                 reviewed_at = template.reviewed_at.isoformat() if template.reviewed_at else None
                 reviewed_by = template.reviewed_by
@@ -919,19 +1208,23 @@ class BusinessRepository:
 
                 cursor = self._connection.execute(
                     'UPDATE scenario_templates SET status = ?, updated_at = ?, published_at = ?, '
-                    'submitted_at = ?, reviewed_at = ?, reviewed_by = ?, review_note = ? '
-                    'WHERE template_id = ? AND version = ? AND status = ?',
+                    'submitted_at = ?, submitted_by_user_id = ?, reviewed_at = ?, reviewed_by = ?, '
+                    'review_note = ? '
+                    'WHERE template_id = ? AND version = ? AND status = ? '
+                    'AND submitted_by_user_id IS ?',
                     (
                         target.value,
                         now,
                         published_at,
                         submitted_at,
+                        submitted_by_user_id,
                         reviewed_at,
                         reviewed_by,
                         stored_review_note,
                         str(template_id),
                         version,
                         template.status.value,
+                        recorded_submitter,
                     ),
                 )
                 if cursor.rowcount != 1:
@@ -1081,52 +1374,77 @@ class BusinessRepository:
         )
 
     def create_task(self, request: TaskCreate) -> DatasetTask:
-        snapshot = self.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
-        if snapshot is None:
-            raise ValueError('scenario snapshot not found')
-        if snapshot.graph_scope is None:
-            raise ValueError('scenario snapshot has no graph scope; create a new scoped instance')
-        if snapshot.graph_scope != request.graph_scope:
-            raise ValueError('task graph scope does not match scenario snapshot graph scope')
-        if request.idempotency_key:
-            existing = self._connection.execute(
-                'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
-                (request.idempotency_key,),
-            ).fetchone()
-            if existing:
-                task = self.get_task(UUID(existing['task_id']))
-                if task is None:
-                    raise RuntimeError('idempotency record references a missing task')
-                if (
-                    task.task_type != request.task_type
-                    or task.scenario_id != request.scenario_id
-                    or task.scenario_snapshot_version != request.scenario_snapshot_version
-                    or task.graph_scope != request.graph_scope
-                ):
-                    raise IdempotencyConflictError(
-                        'idempotency key has already been used with different task input'
+        idempotency_key = request.idempotency_key
+        if idempotency_key is not None and (
+            not idempotency_key.strip() or len(idempotency_key) > 200
+        ):
+            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        created: DatasetTask | None = None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                snapshot = self.get_snapshot(request.scenario_id, request.scenario_snapshot_version)
+                if snapshot is None:
+                    raise ValueError('scenario snapshot not found')
+                if snapshot.graph_scope is None:
+                    raise ValueError(
+                        'scenario snapshot has no graph scope; create a new scoped instance'
                     )
-                return task
-        task_id = uuid4()
-        now = utc_now()
-        self._connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(task_id),
-                request.task_type,
-                str(request.scenario_id),
-                request.scenario_snapshot_version,
-                request.graph_scope,
-                TaskStatus.QUEUED.value,
-                0,
-                None,
-                request.idempotency_key,
-                now.isoformat(),
-                now.isoformat(),
-            ),
-        )
-        self._connection.commit()
-        return self.get_task(task_id)  # type: ignore[return-value]
+                if snapshot.graph_scope != request.graph_scope:
+                    raise ValueError(
+                        'task graph scope does not match scenario snapshot graph scope'
+                    )
+                if idempotency_key is not None:
+                    existing = self._connection.execute(
+                        'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        task = self.get_task(UUID(existing['task_id']))
+                        if task is None:
+                            raise RuntimeError('idempotency record references a missing task')
+                        if (
+                            task.task_type != request.task_type
+                            or task.scenario_id != request.scenario_id
+                            or task.scenario_snapshot_version != request.scenario_snapshot_version
+                            or task.graph_scope != request.graph_scope
+                        ):
+                            raise IdempotencyConflictError(
+                                'idempotency key has already been used with different task input'
+                            )
+                        self._connection.commit()
+                        return task
+                task_id = uuid4()
+                now = utc_now()
+                self._connection.execute(
+                    'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(task_id),
+                        request.task_type,
+                        str(request.scenario_id),
+                        request.scenario_snapshot_version,
+                        request.graph_scope,
+                        TaskStatus.QUEUED.value,
+                        0,
+                        None,
+                        idempotency_key,
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError('created dataset task could not be read')
+                created = self._task_from_row(row)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        if created is None:
+            raise RuntimeError('created dataset task could not be read')
+        return created
 
     def get_task(self, task_id: UUID) -> DatasetTask | None:
         row = self._connection.execute(
@@ -1170,6 +1488,94 @@ class BusinessRepository:
         )
         self._connection.commit()
         return self.get_task(task_id)  # type: ignore[return-value]
+
+    def reconcile_generation_task(
+        self,
+        task_id: UUID,
+        *,
+        job_id: UUID,
+        task_status: TaskStatus,
+        progress: int | None = None,
+        error: str | None = None,
+        required_job_status: str | None = None,
+        required_job_attempt: int | None = None,
+    ) -> DatasetTask | None:
+        """Apply one generation job outcome to its task atomically.
+
+        Re-reads the task and the generation job history for ``task_id`` on this
+        repository's SQLite connection inside one ``BEGIN IMMEDIATE`` write
+        transaction. ``job_id`` must still be the newest job for the task, so a
+        stale terminal job cannot overwrite newer job progress or committed
+        ``review``/``completed`` output. ``required_job_status`` and
+        ``required_job_attempt`` fence retry-wait synchronization: when a newer
+        attempt of the same job has already been claimed, the stored status or
+        attempt no longer matches and the task is left untouched.
+
+        The queue connection and its mutex are never used here, so ownership is
+        checked without inverting the queue/repository lock order. State that
+        has left generation ownership is preserved and returned unchanged.
+        Unexpected database errors propagate so the caller can keep the job
+        unreconciled and retry.
+        """
+        if progress is not None and not 0 <= progress <= 100:
+            raise ValueError('progress must be between 0 and 100')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                if row is None:
+                    self._connection.commit()
+                    return None
+                task = self._task_from_row(row)
+                if task.status not in GENERATION_OWNED_TASK_STATUSES:
+                    self._connection.commit()
+                    return task
+                owning_job = self._connection.execute(
+                    'SELECT job_id, status, attempt FROM business_jobs '
+                    f'WHERE {GENERATION_TASK_JOB_FILTER} '
+                    'ORDER BY created_at DESC, job_id DESC LIMIT 1',
+                    (
+                        GENERATION_JOB_TYPE,
+                        generation_resource_key(str(task_id)),
+                        str(task_id),
+                    ),
+                ).fetchone()
+                if owning_job is None or owning_job['job_id'] != str(job_id):
+                    self._connection.commit()
+                    return task
+                if (
+                    required_job_status is not None and owning_job['status'] != required_job_status
+                ) or (
+                    required_job_attempt is not None
+                    and owning_job['attempt'] != required_job_attempt
+                ):
+                    self._connection.commit()
+                    return task
+                updated = self._connection.execute(
+                    'UPDATE dataset_tasks SET status = ?, progress = ?, error = ?, '
+                    'updated_at = ? WHERE task_id = ? AND status = ?',
+                    (
+                        task_status.value,
+                        task.progress if progress is None else progress,
+                        error,
+                        utc_now().isoformat(),
+                        str(task_id),
+                        task.status.value,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    self._connection.commit()
+                    return task
+                row = self._connection.execute(
+                    'SELECT * FROM dataset_tasks WHERE task_id = ?', (str(task_id),)
+                ).fetchone()
+                self._connection.commit()
+                return self._task_from_row(row) if row is not None else None
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     @staticmethod
     def _template_from_row(row: sqlite3.Row) -> ScenarioTemplate:

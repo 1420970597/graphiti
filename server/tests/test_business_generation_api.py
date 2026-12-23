@@ -31,9 +31,16 @@ from pydantic import ValidationError
 from graph_service.business import generation_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store
+from graph_service.business.documents_router import (
+    get_document_store,
+    get_model_call_admission,
+)
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
+    SCENARIO_FIELD_EXCERPT_LIMIT,
+    SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
+    SCENARIO_FIELD_MAX_DEPTH,
+    SCENARIO_ROOT_FIELD_PATH,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
@@ -42,10 +49,15 @@ from graph_service.business.generation import (
     ScoringCandidateInput,
     _parse_questions,
     _parse_score,
+    _QuestionDeduplicator,
     _unique_questions,
+    iter_legacy_scenario_field_values,
     scenario_field_evidence,
+    scenario_field_excerpt_matches,
+    scenario_field_source_id,
 )
 from graph_service.business.generation_router import (
+    _scenario_field_errors,
     get_dataset_sample_repository,
     router,
 )
@@ -61,6 +73,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
+from graph_service.business.model_admission import ModelCallAdmission
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -270,12 +283,17 @@ def publish_template_for_test(repository: BusinessRepository, template) -> None:
 
 
 def create_snapshot_and_task(
-    repository: BusinessRepository, *, graph_scope: str = 'books-graph'
+    repository: BusinessRepository,
+    *,
+    graph_scope: str = 'books-graph',
+    initial_situation: dict[str, Any] | None = None,
 ) -> tuple[ScenarioSnapshot, Any]:
     template = repository.create_template(
         ScenarioTemplateCreate(
             name='Scenario sample',
-            initial_situation={'area': 'training-area'},
+            initial_situation=(
+                {'area': 'training-area'} if initial_situation is None else initial_situation
+            ),
             forces=[{'unit': 'training-unit'}],
         )
     )
@@ -296,6 +314,170 @@ def create_snapshot_and_task(
         )
     )
     return snapshot, task
+
+
+def scenario_snapshot(data: dict[str, Any]) -> ScenarioSnapshot:
+    return ScenarioSnapshot(
+        scenario_id=uuid4(),
+        template_id=uuid4(),
+        template_version=1,
+        snapshot_version=1,
+        graph_scope='books-graph',
+        data=data,
+        has_instantiation=False,
+        created_at=datetime.now(UTC),
+    )
+
+
+def test_scenario_field_evidence_preserves_ordinary_excerpts_order_and_paths() -> None:
+    data = {
+        'zeta': [{'b': 2, 'a': 1}],
+        'alpha': {'k/x': 'slash', 'k~y': 'tilde'},
+        'empty': {},
+        'blank': '',
+    }
+    snapshot = scenario_snapshot(data)
+
+    references = scenario_field_evidence(snapshot)
+
+    assert [reference.field_path for reference in references] == [
+        '/alpha/k~1x',
+        '/alpha/k~0y',
+        '/blank',
+        '/empty',
+        '/zeta/0/a',
+        '/zeta/0/b',
+    ]
+    assert [reference.excerpt for reference in references] == [
+        '"slash"',
+        '"tilde"',
+        '""',
+        '{}',
+        '1',
+        '2',
+    ]
+    assert references[0].source_id == (
+        f'scenario-field:{snapshot.scenario_id}:{snapshot.snapshot_version}:'
+        f'{hashlib.sha256(b"/alpha/k~1x").hexdigest()}'
+    )
+    assert all(reference.kind == 'scenario_field' for reference in references)
+    assert references == scenario_field_evidence(snapshot)
+
+
+def test_scenario_field_evidence_bounds_large_leaf_excerpt() -> None:
+    huge = '态势' * 20_000
+    snapshot = scenario_snapshot({'situation': huge})
+
+    references = scenario_field_evidence(snapshot)
+
+    assert len(references) == 1
+    excerpt = references[0].excerpt
+    assert len(excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+    assert excerpt.startswith('"态势态势')
+
+
+def test_scenario_field_evidence_never_serializes_a_whole_large_leaf() -> None:
+    class GuardedText(str):
+        def __getitem__(self, key: Any) -> str:
+            if isinstance(key, slice) and key.stop is None:
+                raise AssertionError('the whole leaf was consumed')
+            return super().__getitem__(key)
+
+    snapshot = scenario_snapshot({'situation': GuardedText('x' * 50_000)})
+    assert isinstance(snapshot.data['situation'], GuardedText)
+    reference = scenario_field_evidence(snapshot)[0]
+
+    assert len(reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert reference.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_stops_descending_at_the_depth_limit() -> None:
+    value: Any = 'deep-leaf'
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH + 5):
+        value = {'nested': value}
+
+    references = scenario_field_evidence(scenario_snapshot({'root': value}))
+
+    assert len(references) == 1
+    assert references[0].field_path == '/root' + '/nested' * (SCENARIO_FIELD_MAX_DEPTH - 1)
+    assert 'deep-leaf' in references[0].excerpt
+
+    deeper: Any = 'deeper-leaf'
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH * 4):
+        deeper = {'nested': deeper}
+    deeper_reference = scenario_field_evidence(scenario_snapshot({'root': deeper}))[0]
+    assert deeper_reference.field_path == references[0].field_path
+    assert len(deeper_reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert deeper_reference.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_bounds_depth_limited_subtree_excerpt() -> None:
+    value: Any = {'situation': 'x' * 50_000}
+    for _ in range(SCENARIO_FIELD_MAX_DEPTH):
+        value = {'nested': value}
+
+    references = scenario_field_evidence(scenario_snapshot({'root': value}))
+
+    assert len(references) == 1
+    assert len(references[0].excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT
+    assert references[0].excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+
+
+def test_scenario_field_evidence_keeps_exact_path_when_a_child_path_is_too_long() -> None:
+    long_key = 'k' * 600
+
+    references = scenario_field_evidence(scenario_snapshot({'root': {long_key: 'value'}}))
+
+    assert len(references) == 1
+    assert references[0].field_path == '/root'
+    assert long_key in references[0].excerpt
+
+
+def test_scenario_field_evidence_root_and_empty_key_paths_are_distinct() -> None:
+    empty_key_snapshot = scenario_snapshot({'': 'empty-key-child'})
+    empty_key = scenario_field_evidence(empty_key_snapshot)[0]
+
+    assert empty_key.field_path == '/'
+    assert empty_key.source_id == scenario_field_source_id(empty_key_snapshot, '/')
+    assert empty_key.source_id != scenario_field_source_id(
+        empty_key_snapshot, SCENARIO_ROOT_FIELD_PATH
+    )
+
+    root_snapshot = scenario_snapshot({})
+    root = scenario_field_evidence(root_snapshot)[0]
+
+    assert SCENARIO_ROOT_FIELD_PATH == '#'
+    assert root.field_path == '#'
+    assert root.excerpt == '{}'
+    assert root.source_id == scenario_field_source_id(root_snapshot, '#')
+
+
+def test_legacy_scenario_field_values_keep_v1_paths_and_exact_excerpts() -> None:
+    huge = '态' * 2_500
+    snapshot = scenario_snapshot({'situation': huge, '': 'empty-key-child'})
+    expected = dict(iter_legacy_scenario_field_values(snapshot.data))
+
+    assert set(expected) == {'/', '/situation'}
+    exact = json.dumps(huge, ensure_ascii=False, sort_keys=True)
+    assert len(exact) == 2_502
+    assert scenario_field_excerpt_matches(expected['/situation'], exact)
+    truncated = (
+        exact[: SCENARIO_FIELD_EXCERPT_LIMIT - len(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)]
+        + SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK
+    )
+    assert not scenario_field_excerpt_matches(expected['/situation'], truncated)
+
+
+def test_scenario_field_binding_uses_the_root_identifier_for_v2_only() -> None:
+    snapshot = scenario_snapshot({})
+    current = approved_sample('task-1', snapshot=snapshot)
+    historical = historical_scenario_sample('task-1', snapshot=snapshot)
+
+    assert _scenario_field_errors(current, snapshot) == []
+    assert _scenario_field_errors(historical, snapshot) == []
+    assert [ref.field_path for ref in current.evidence if ref.kind == 'scenario_field'] == ['#']
+    assert [ref.field_path for ref in historical.evidence if ref.kind == 'scenario_field'] == ['/']
 
 
 def test_dataset_export_repository_physically_purges_expired_and_revoked_payloads(
@@ -671,6 +853,102 @@ def test_question_deduplication_normalizes_punctuation_and_compares_across_goals
     assert duplicate_count == 2
 
 
+def test_question_deduplication_applies_nfkc_before_comparison():
+    unique, duplicate_count = _unique_questions(
+        ['１＋１等于几？', '1+1等于几', '1+2等于几', '甲是谁', '甲是谁。']
+    )
+
+    assert unique == ['１＋１等于几？', '1+2等于几', '甲是谁']
+    assert duplicate_count == 2
+
+
+def test_question_deduplication_does_not_merge_similar_stems_with_different_entities():
+    unique, duplicate_count = _unique_questions(
+        ['甲公司与乙公司的合作关系是什么？', '甲公司与丙公司的合作关系是什么？']
+    )
+
+    assert unique == ['甲公司与乙公司的合作关系是什么？', '甲公司与丙公司的合作关系是什么？']
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_does_not_merge_questions_with_different_numbers():
+    unique, duplicate_count = _unique_questions(
+        ['第1章讲了什么？', '第2章讲了什么？', '1+1', '1+2']
+    )
+
+    assert unique == ['第1章讲了什么？', '第2章讲了什么？', '1+1', '1+2']
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_threshold_merges_filler_variants_only():
+    unique, duplicate_count = _unique_questions(
+        [
+            '甲乙之间有什么关系',
+            '甲乙之间有什么关系呢',
+            '甲与乙的关系是什么',
+            '甲与乙的关系有哪些',
+        ]
+    )
+
+    assert unique == ['甲乙之间有什么关系', '甲与乙的关系是什么', '甲与乙的关系有哪些']
+    assert duplicate_count == 1
+
+
+@pytest.mark.parametrize(
+    ('left', 'right'),
+    [
+        ('1+12等于几？', '11+2等于几？'),
+        ('12.5是什么意思？', '125是什么意思？'),
+        ('1+2等于几？', '1-2等于几？'),
+        ('第12章讲了什么？', '第1章和第2章讲什么？'),
+        ('比较 1 12 两个值', '比较 11 2 两个值'),
+        ('2*(3+4) 等于几？', '2*3+4 等于几？'),
+        ('3−1 等于几？', '31 等于几？'),
+        ('值应 ≤ 2 吗？', '值应 ≥ 2 吗？'),
+    ],
+)
+def test_question_deduplication_keeps_numeric_boundaries_and_operators(left, right):
+    unique, duplicate_count = _unique_questions([left, right])
+
+    assert unique == [left, right]
+    assert duplicate_count == 0
+
+
+def test_question_deduplication_still_merges_fullwidth_and_punctuation_variants():
+    unique, duplicate_count = _unique_questions(
+        [
+            '１＋１等于几？',
+            '1+1等于几。',
+            '12.5是多少？',
+            '12.5是多少',
+            '２＊（３＋４）等于几？',
+            '2 * (3 + 4) 等于几',
+            '3−1 等于几？',
+            '3 - 1 等于几',
+        ]
+    )
+
+    assert unique == ['１＋１等于几？', '12.5是多少？', '２＊（３＋４）等于几？', '3−1 等于几？']
+    assert duplicate_count == 4
+
+
+def test_question_deduplicator_carries_history_across_coverage_goals():
+    deduplicator = _QuestionDeduplicator(['甲乙之间有什么关系'])
+
+    first, first_duplicates = deduplicator.deduplicate(
+        ['甲乙之间有什么关系？', '甲丙之间有什么关系？']
+    )
+    deduplicator.remember(first)
+    second, second_duplicates = deduplicator.deduplicate(
+        ['甲丙之间有什么关系', '甲丁之间有什么关系？']
+    )
+
+    assert first == ['甲丙之间有什么关系？']
+    assert first_duplicates == 1
+    assert second == ['甲丁之间有什么关系？']
+    assert second_duplicates == 1
+
+
 def test_question_parser_requires_structured_json():
     with pytest.raises(ValueError, match='invalid JSON'):
         _parse_questions('问题一？\n问题二？')
@@ -770,7 +1048,7 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
     assert 'excerpt' not in serialized_stage_sources
     assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
     assert any(ref.document_id == 'book-1' and ref.page_start == 8 for ref in sample.evidence)
-    assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v1'
+    assert sample.metadata['scenario_evidence_version'] == 'snapshot-fields.v2'
     assert {ref.field_path for ref in sample.evidence if ref.kind == 'scenario_field'} == {
         ref.field_path for ref in scenario_field_evidence(snapshot)
     }
@@ -778,6 +1056,187 @@ async def test_generation_uses_task_graph_scope_and_persists_provenance(app_stat
         ref.source_title == 'Public book' for ref in sample.evidence if ref.kind != 'scenario_field'
     )
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+
+@pytest.mark.asyncio
+async def test_generation_bounds_large_scenario_field_evidence(app_state):
+    repository, samples, _, _ = app_state
+    huge = '态势' * 20_000
+    template = repository.create_template(
+        ScenarioTemplateCreate(
+            name='Large scenario sample',
+            initial_situation={'situation': huge},
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
+    assert scenario_references == scenario_field_evidence(snapshot)
+    assert all(len(ref.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT for ref in scenario_references)
+    assert any(
+        ref.excerpt.endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK) for ref in scenario_references
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_compares_existing_questions_in_the_authorized_scope(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    samples.create_many([approved_sample('earlier-task', snapshot=snapshot)])
+    outputs = iter(['["模拟问题？", "新的问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 1
+    assert result.question_count == 1
+    stored = samples.get(result.sample_ids[0])
+    assert stored is not None
+    assert stored.question == '新的问题？'
+
+
+@pytest.mark.asyncio
+async def test_generation_ignores_existing_questions_from_other_corpora(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+
+    class OtherCorpusDocumentStore(FakeDocumentStore):
+        def get(self, document_id):
+            if document_id == 'book-2':
+                return SimpleNamespace(
+                    document_id='book-2', group_id='books-graph', corpus_id='other'
+                )
+            return super().get(document_id)
+
+    other_corpus_store = OtherCorpusDocumentStore()
+    save_relation_review_for_test(repository, graphiti, other_corpus_store)
+    existing = approved_sample('earlier-task', snapshot=snapshot)
+    samples.create_many(
+        [
+            existing.model_copy(
+                update={
+                    'evidence': [
+                        reference.model_copy(update={'document_id': 'book-2'})
+                        if reference.document_id == 'book-1'
+                        else reference
+                        for reference in existing.evidence
+                    ],
+                }
+            )
+        ]
+    )
+    outputs = iter(['["模拟问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, other_corpus_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 0
+    assert result.question_count == 1
+    stored = samples.get(result.sample_ids[0])
+    assert stored is not None
+    assert stored.question == '模拟问题？'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'metadata_update',
+    [
+        pytest.param({'graph_scope': 'other-graph'}, id='other-graph-scope'),
+        pytest.param({}, id='legacy-without-graph-scope'),
+    ],
+)
+async def test_generation_ignores_unverifiable_existing_sample_scopes(app_state, metadata_update):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    existing = approved_sample('earlier-task', snapshot=snapshot)
+    metadata = {**existing.metadata, **metadata_update}
+    if not metadata_update:
+        metadata.pop('graph_scope', None)
+    samples.create_many([existing.model_copy(update={'metadata': metadata})])
+    outputs = iter(['["模拟问题？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+
+    result = await service.generate(str(task.task_id), generation_request(snapshot))
+
+    assert result.duplicate_question_count == 0
+    assert result.question_count == 1
 
 
 @pytest.mark.asyncio
@@ -2744,7 +3203,9 @@ async def _unexpected_llm_call(_: str) -> str:
 @pytest.fixture
 def api_app(app_state, monkeypatch, tmp_path):
     repository, samples, _, _ = app_state
-    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    # The queue and repository share one database in production; the cancel
+    # route reconciles the task and the job record in one repository transaction.
+    queue = SQLiteJobQueue(repository.database_path)
     api = FastAPI()
     api.state.job_queue = queue
     api.include_router(router)
@@ -2786,6 +3247,10 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert response.json()['job_id']
     assert samples.list(task_id=str(task.task_id)) == []
     queued = api_app.state.job_queue.get(response.json()['job_id'])
+    assert (
+        datetime.fromisoformat(response.json()['updated_at'].replace('Z', '+00:00'))
+        == queued.updated_at
+    )
     assert queued.payload['generation_parameters'] == {'temperature': 0.2}
 
     job_id = response.json()['job_id']
@@ -2800,6 +3265,70 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
+    assert api_app.state.job_queue.get(job_id).domain_reconciled is True
+
+
+def enqueue_generation_for_task(queue: SQLiteJobQueue, task: Any) -> Any:
+    return queue.enqueue(
+        'dataset_generation',
+        {
+            'task_id': str(task.task_id),
+            'graph_scope': 'books-graph',
+            'corpus_ids': ['books'],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_api_preserves_committed_output_and_newer_job_state(
+    client, app_state, api_app
+):
+    repository, _, _, task = app_state
+    queue = api_app.state.job_queue
+
+    committed = enqueue_generation_for_task(queue, task)
+    repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
+    response = await client.post(f'/api/v1/jobs/{committed.job_id}/cancel')
+    assert response.status_code == 200, response.text
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is TaskStatus.REVIEW
+    assert stored.progress == 90
+    assert queue.get(committed.job_id).domain_reconciled is True
+
+    _, newer_task = create_snapshot_and_task(repository)
+    obsolete = enqueue_generation_for_task(queue, newer_task)
+    assert queue.request_cancel(obsolete.job_id).status is JobStatus.CANCELLED
+    enqueue_generation_for_task(queue, newer_task)
+    repository.update_task(newer_task.task_id, TaskStatus.ANSWER_GENERATION, 55)
+    response = await client.post(f'/api/v1/jobs/{obsolete.job_id}/cancel')
+    assert response.status_code == 200, response.text
+    current = repository.get_task(newer_task.task_id)
+    assert current is not None
+    assert current.status is TaskStatus.ANSWER_GENERATION
+    assert current.progress == 55
+    assert queue.get(obsolete.job_id).domain_reconciled is True
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_settles_task_left_pending_by_earlier_failure(
+    client, app_state, api_app
+):
+    repository, _, _, task = app_state
+    queue = api_app.state.job_queue
+    job = enqueue_generation_for_task(queue, task)
+    assert queue.request_cancel(job.job_id).status is JobStatus.CANCELLED
+    assert queue.get(job.job_id).domain_reconciled is False
+    assert repository.get_task(task.task_id).status is TaskStatus.QUEUED
+
+    response = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')
+
+    assert response.status_code == 200, response.text
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert stored.status is TaskStatus.CANCELLED
+    assert stored.error == 'Cancelled by user'
+    assert queue.get(job.job_id).domain_reconciled is True
 
 
 @pytest.mark.asyncio
@@ -2839,7 +3368,10 @@ async def test_no_evidence_generation_job_exposes_failed_diagnostic_without_samp
     assert response.status_code == 202, response.text
 
     graphiti = FakeGraphiti(with_evidence=False)
-    monkeypatch.setattr('graph_service.business.worker._create_graphiti_client', lambda _: graphiti)
+    monkeypatch.setattr(
+        'graph_service.business.worker._create_graphiti_client',
+        lambda _settings, **_kwargs: graphiti,
+    )
     worker = BusinessJobWorker(
         queue=api_app.state.job_queue,
         business_repository=repository,
@@ -2890,7 +3422,12 @@ async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
     response = await client.get('/api/v1/jobs?status=queued&job_type=page_enrichment')
 
     assert response.status_code == 200, response.text
-    assert response.json() == [
+    body = response.json()
+    assert (
+        datetime.fromisoformat(body[0].pop('updated_at').replace('Z', '+00:00'))
+        == visible.updated_at
+    )
+    assert body == [
         {
             'job_id': str(visible.job_id),
             'job_type': 'page_enrichment',
@@ -3080,6 +3617,152 @@ async def test_sample_access_rejects_forged_scenario_field_reference(client, app
 
     assert response.status_code == 403
     assert response.json()['detail'] == 'sample scenario field provenance is invalid'
+
+
+def _deep_scenario_data(depth: int) -> dict[str, Any]:
+    value: Any = 'deep-leaf'
+    for _ in range(depth):
+        value = {'n': value}
+    return {'root': value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'scenario_data',
+    [
+        {'situation': '态' * 2_500},
+        _deep_scenario_data(SCENARIO_FIELD_MAX_DEPTH + 6),
+    ],
+    ids=['historical-long-excerpt', 'historical-deep-leaf'],
+)
+async def test_sample_read_accepts_historical_v1_scenario_evidence(
+    client, app_state, scenario_data
+):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(repository, initial_situation=scenario_data)
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sample_read_accepts_v2_bounded_scenario_evidence(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'situation': '态' * 20_000}
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+    scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
+    assert scenario_references == scenario_field_evidence(snapshot)
+    assert all(
+        len(reference.excerpt) <= SCENARIO_FIELD_EXCERPT_LIMIT for reference in scenario_references
+    )
+
+
+@pytest.mark.asyncio
+async def test_sample_read_keeps_unmarked_legacy_scenario_subset(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'area': 'training-area', 'extra': 1}
+    )
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot, marker=None)
+    scenario_index = next(
+        index
+        for index, reference in enumerate(sample.evidence)
+        if reference.kind == 'scenario_field'
+    )
+    evidence = [
+        reference for index, reference in enumerate(sample.evidence) if index != scenario_index
+    ]
+    samples.create_many([sample.model_copy(update={'evidence': evidence})])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 200
+
+
+def _tampered_historical_sample(sample: DatasetSample, tamper: str) -> DatasetSample:
+    scenario_index = next(
+        index
+        for index, reference in enumerate(sample.evidence)
+        if reference.kind == 'scenario_field'
+    )
+    evidence = list(sample.evidence)
+    metadata = dict(sample.metadata)
+    if tamper == 'tampered-excerpt':
+        evidence[scenario_index] = evidence[scenario_index].model_copy(
+            update={'excerpt': '"forged"'}
+        )
+    elif tamper == 'missing-reference':
+        del evidence[scenario_index]
+    elif tamper == 'duplicate-reference':
+        evidence.append(evidence[scenario_index])
+    elif tamper == 'unknown-version':
+        metadata['scenario_evidence_version'] = 'snapshot-fields.v99'
+    else:  # pragma: no cover - the parametrization is exhaustive
+        raise AssertionError(tamper)
+    return sample.model_copy(update={'evidence': evidence, 'metadata': metadata})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('tamper', 'detail'),
+    [
+        ('tampered-excerpt', 'sample scenario field provenance is invalid'),
+        ('missing-reference', 'sample scenario field provenance is incomplete'),
+        ('duplicate-reference', 'sample scenario field provenance is incomplete'),
+        ('unknown-version', 'sample scenario evidence version is unknown or unsupported'),
+    ],
+)
+async def test_sample_read_rejects_tampered_or_unknown_scenario_evidence(
+    client, app_state, tamper, detail
+):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(repository)
+    sample = _tampered_historical_sample(
+        historical_scenario_sample(str(task.task_id), snapshot=snapshot), tamper
+    )
+    samples.create_many([sample])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == detail
+
+
+@pytest.mark.asyncio
+async def test_sample_read_reports_unverifiable_legacy_scenario_path(client, app_state):
+    repository, samples, _, _ = app_state
+    snapshot, task = create_snapshot_and_task(
+        repository, initial_situation={'root': {'k' * 600: 'value'}}
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    metadata = dict(sample.metadata)
+    metadata['scenario_evidence_version'] = 'snapshot-fields.v1'
+    evidence = [
+        reference for reference in sample.evidence if reference.kind != 'scenario_field'
+    ] + [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id=scenario_field_source_id(snapshot, '/root'),
+            field_path='/root',
+            excerpt='{}',
+        )
+    ]
+    samples.create_many([sample.model_copy(update={'evidence': evidence, 'metadata': metadata})])
+
+    response = await client.get(f'/api/v1/samples/{sample.sample_id}')
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == 'sample scenario field provenance could not be verified'
 
 
 @pytest.mark.asyncio
@@ -3464,7 +4147,7 @@ def approved_sample(
     )
     metadata: dict[str, Any] = {
         'graph_scope': snapshot.graph_scope,
-        'scenario_evidence_version': 'snapshot-fields.v1',
+        'scenario_evidence_version': 'snapshot-fields.v2',
     }
     if with_grpo or with_dpo:
         metadata['teacher_scoring'] = {
@@ -3530,6 +4213,40 @@ def approved_sample(
             generation_stages=generation_stages,
         ),
         metadata=metadata,
+    )
+
+
+def historical_scenario_sample(
+    task_id: str,
+    *,
+    snapshot: ScenarioSnapshot,
+    marker: str | None = 'snapshot-fields.v1',
+) -> DatasetSample:
+    """Build a sample whose scenario evidence follows the original v1 contract."""
+
+    sample = approved_sample(task_id, snapshot=snapshot)
+    legacy_references = [
+        EvidenceRef(
+            kind='scenario_field',
+            source_id=scenario_field_source_id(snapshot, field_path),
+            field_path=field_path,
+            excerpt=json.dumps(value, ensure_ascii=False, sort_keys=True),
+        )
+        for field_path, value in iter_legacy_scenario_field_values(snapshot.data)
+    ]
+    metadata = dict(sample.metadata)
+    if marker is None:
+        metadata.pop('scenario_evidence_version', None)
+    else:
+        metadata['scenario_evidence_version'] = marker
+    return sample.model_copy(
+        update={
+            'evidence': [
+                reference for reference in sample.evidence if reference.kind != 'scenario_field'
+            ]
+            + legacy_references,
+            'metadata': metadata,
+        }
     )
 
 
@@ -4204,7 +4921,12 @@ async def test_export_preview_reports_missing_parquet_dependency_as_service_unav
 @pytest.mark.asyncio
 async def test_export_preview_reports_think_omission_and_bounds_issue_details(client, app_state):
     repository, samples, snapshot, task = app_state
-    visible_samples = [approved_sample(str(task.task_id), snapshot=snapshot) for _ in range(101)]
+    visible_samples = [
+        approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+            update={'answer': f'模拟训练答案 {index}。'}
+        )
+        for index in range(101)
+    ]
     for sample in visible_samples:
         save_supported_reviews_for_sample(repository, sample)
     samples.create_many(visible_samples)
@@ -4712,3 +5434,301 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
         assert downloaded.content == response.content
         assert downloaded.headers['content-type'] == 'application/zip'
         assert downloaded.headers['content-disposition'] == 'attachment; filename="dataset.zip"'
+
+
+def _admission_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name='test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://llm.example/v1',
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=100,
+        business_model_call_actor_window_seconds=60,
+    )
+
+
+def _scoring_request(version: str = 'rubric-v2') -> dict[str, Any]:
+    return {
+        'rubric': {
+            'version': version,
+            'dimensions': {'evidence': 'evidence fidelity', 'format': 'format compliance'},
+            'weights': {'evidence': 0.75, 'format': 0.25},
+        },
+        'candidates': [
+            {'completion_id': 'candidate-a', 'answer': '候选答案甲'},
+            {'completion_id': 'candidate-b', 'answer': '候选答案乙'},
+        ],
+    }
+
+
+def _scorable_sample(app_state) -> DatasetSample:
+    business_repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    save_supported_reviews_for_sample(business_repository, sample)
+    samples.create_many([sample])
+    return sample
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_bounds_actor_concurrency(client, app_state, api_app, monkeypatch):
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            started.set()
+            await release.wait()
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: BlockingGenerator()
+    )
+    first = asyncio.create_task(
+        client.post(f'/api/v1/samples/{sample.sample_id}/score', json=_scoring_request())
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/samples/{sample.sample_id}/score', json=_scoring_request()),
+            timeout=2,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=5)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    assert int(second.headers['Retry-After']) >= 1
+    assert 'llm.example' not in second.text
+    assert 'test-key' not in second.text
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_idempotency_replays_recorded_score(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, _, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-1'}
+
+    first = await client.post(url, json=_scoring_request(), headers=headers)
+    second = await client.post(url, json=_scoring_request(), headers=headers)
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json() == second.json()
+    assert calls == 2
+    assert first.json()['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_idempotency_conflicts_and_stale_replays(
+    client, app_state, api_app, monkeypatch
+):
+    samples = app_state[1]
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-stale'}
+    first = await client.post(url, json=_scoring_request(), headers=headers)
+    assert first.status_code == 200, first.text
+
+    conflict = await client.post(url, json=_scoring_request(version='rubric-v3'), headers=headers)
+    assert conflict.status_code == 409
+    assert conflict.json()['detail'] == ('idempotency key is already bound to a different request')
+
+    samples.update_review(
+        sample.model_copy(update={'metadata': {**sample.metadata, 'review_note': 'changed'}})
+    )
+    stale = await client.post(url, json=_scoring_request(), headers=headers)
+    assert stale.status_code == 409
+    assert stale.json()['detail'] == (
+        'the resource changed after the original request; use a new idempotency key'
+    )
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_partial_audit_failure_leaves_no_replay(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, samples, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    calls = 0
+
+    class CountingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            nonlocal calls
+            calls += 1
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    original_record_audit = business_repository.record_audit
+    fail_once = {'value': True}
+
+    def fail_audit_once(**kwargs):
+        original_record_audit(**kwargs)
+        if fail_once['value']:
+            fail_once['value'] = False
+            raise RuntimeError('audit store unavailable')
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: CountingGenerator()
+    )
+    monkeypatch.setattr(business_repository, 'record_audit', fail_audit_once)
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-partial'}
+
+    failed = await client.post(url, json=_scoring_request(), headers=headers)
+    assert failed.status_code == 502
+    assert calls == 2
+    restored = samples.get(sample.sample_id)
+    assert restored is not None
+    assert restored.rubric is None
+
+    retried = await client.post(url, json=_scoring_request(), headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert calls == 4
+    assert retried.json()['rubric']['version'] == 'rubric-v2'
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_renews_lease_while_model_runs(
+    client, app_state, api_app, monkeypatch
+):
+    business_repository, _, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingGenerator:
+        async def __call__(self, _prompt: str) -> str:
+            started.set()
+            await release.wait()
+            return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setitem(
+        api_app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            business_repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: BlockingGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    first = asyncio.create_task(client.post(url, json=_scoring_request()))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        # The lease is one second; the running score must renew it.
+        await asyncio.sleep(1.6)
+        second = await asyncio.wait_for(client.post(url, json=_scoring_request()), timeout=5)
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+
+
+@pytest.mark.asyncio
+async def test_teacher_scoring_stale_completion_rolls_back(client, app_state, api_app, monkeypatch):
+    business_repository, samples, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    instances = {'count': 0}
+
+    class ControlledGenerator:
+        def __init__(self) -> None:
+            instances['count'] += 1
+            self.index = instances['count']
+
+        async def __call__(self, _prompt: str) -> str:
+            if self.index == 1:
+                started.set()
+                await release.wait()
+                return '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"aligned"}'
+            raise RuntimeError('upstream model failed')
+
+    monkeypatch.setitem(api_app.dependency_overrides, get_settings, _admission_settings)
+    monkeypatch.setitem(
+        api_app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            business_repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(
+        generation_router, 'OpenAICompatibleGenerator', lambda **_: ControlledGenerator()
+    )
+    url = f'/api/v1/samples/{sample.sample_id}/score'
+    headers = {'Idempotency-Key': 'score-stale'}
+    first = asyncio.create_task(client.post(url, json=_scoring_request(), headers=headers))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    # Simulate the lease being declared lost while the score is still running.
+    business_repository._connection.execute(
+        "UPDATE business_model_call_admissions SET status = 'expired'"
+    )
+    business_repository._connection.commit()
+    # The retry reclaims the lease and then fails without persisting a sample.
+    second = await client.post(url, json=_scoring_request(), headers=headers)
+    assert second.status_code == 502, second.text
+
+    release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    # The stale score must not commit a sample or a replay receipt.
+    assert first_response.status_code == 409, first_response.text
+    stored = samples.get(sample.sample_id)
+    assert stored is not None
+    assert stored.rubric is None

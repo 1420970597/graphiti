@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import lzma
+import warnings
+import zlib
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import pytest
 
@@ -50,6 +53,89 @@ def _docx_document() -> bytes:
     return buffer.getvalue()
 
 
+def _docx_with_body(body_xml: str) -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{body_xml}<w:sectPr/></w:body>'
+        '</w:document>'
+    ).encode()
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', b'<Types/>')
+        archive.writestr('word/document.xml', document_xml)
+    return buffer.getvalue()
+
+
+def _docx_package_with_parts(
+    body_xml: str,
+    parts: list[tuple[str, bytes]],
+    *,
+    document_attributes: str = '',
+) -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        f'{document_attributes}>'
+        f'<w:body>{body_xml}<w:sectPr/></w:body>'
+        '</w:document>'
+    ).encode()
+    return _zip_package(
+        [
+            ('[Content_Types].xml', b'<Types/>'),
+            ('word/document.xml', document_xml),
+            *parts,
+        ]
+    )
+
+
+def _docx_part_xml(root_tag: str, inner_xml: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:{root_tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'{inner_xml}</w:{root_tag}>'
+    ).encode()
+
+
+def _docx_paragraph(
+    text: str,
+    *,
+    style: str | None = None,
+    outline_level: int | None = None,
+) -> str:
+    properties = ''
+    if style is not None:
+        properties += f'<w:pStyle w:val="{style}"/>'
+    if outline_level is not None:
+        properties += f'<w:outlineLvl w:val="{outline_level}"/>'
+    paragraph_properties = f'<w:pPr>{properties}</w:pPr>' if properties else ''
+    return f'<w:p>{paragraph_properties}<w:r><w:t>{text}</w:t></w:r></w:p>'
+
+
+def _docx_table_row(values: tuple[str, ...]) -> str:
+    return ''.join(f'<w:tc><w:p><w:r><w:t>{value}</w:t></w:r></w:p></w:tc>' for value in values)
+
+
+def _docx_table(headers: tuple[str, str], row: tuple[str, str]) -> str:
+    return (
+        f'<w:tbl><w:tr>{_docx_table_row(headers)}</w:tr><w:tr>{_docx_table_row(row)}</w:tr></w:tbl>'
+    )
+
+
+def _zip_package(
+    entries: list[tuple[str, bytes]],
+    *,
+    compression: int = ZIP_DEFLATED,
+) -> bytes:
+    buffer = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with ZipFile(buffer, 'w', compression) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+    return buffer.getvalue()
+
+
 def test_plain_text_preserves_paragraphs_encoding_and_offsets() -> None:
     parsed = parse_text_document(
         'source.txt',
@@ -85,6 +171,382 @@ def test_text_parser_rejects_undecodable_or_binary_content() -> None:
         parse_text_document('source.txt', b'\x81\x30\x81', document_id='book')
     with pytest.raises(DocumentParseError, match='NUL'):
         parse_text_document('source.md', b'word\x00word', document_id='book')
+    with pytest.raises(DocumentParseError, match='Windows-1252'):
+        parse_text_document('source.html', b'<p>caf\x81</p>', document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'encoding'),
+    [
+        ('source.txt', 'utf-16-le'),
+        ('source.md', 'utf-16-be'),
+        ('source.html', 'utf-32-le'),
+        ('source.html', 'utf-32-be'),
+    ],
+)
+def test_text_decoding_supports_bom_encodings_and_utf32_before_utf16(
+    file_name: str,
+    encoding: str,
+) -> None:
+    text = 'Alpha notes.\n\nBeta notes.\n'
+    if file_name.endswith('.md'):
+        text = '## Alpha notes\n\nBeta supports Gamma.\n'
+    elif file_name.endswith('.html'):
+        text = '<h1>Alpha notes</h1><p>Beta supports Gamma.</p>'
+    bom = {
+        'utf-32-le': b'\xff\xfe\x00\x00',
+        'utf-32-be': b'\x00\x00\xfe\xff',
+        'utf-16-le': b'\xff\xfe',
+        'utf-16-be': b'\xfe\xff',
+    }[encoding]
+    parsed = parse_text_document(
+        file_name,
+        bom + text.encode(encoding),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == encoding
+    expected_blocks = (
+        ['Alpha notes', 'Beta supports Gamma.']
+        if file_name.endswith(('.md', '.html'))
+        else ['Alpha notes.', 'Beta notes.']
+    )
+    assert [block.text for block in parsed.source_blocks] == expected_blocks
+    first, second = parsed.source_blocks
+    if file_name.endswith('.txt'):
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len('Alpha notes.')
+        assert second.locator.char_start == len('Alpha notes.\n\n')
+    else:
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len(first.text)
+        assert second.locator.char_start == 0
+        assert second.locator.char_end == len(second.text)
+
+
+def test_text_parser_preserves_strict_bom_decoding_without_fallback() -> None:
+    with pytest.raises(DocumentParseError, match='utf-32-le'):
+        parse_text_document('source.txt', b'\xff\xfe\x00\x00bad', document_id='book')
+    with pytest.raises(DocumentParseError, match='utf-16-be'):
+        parse_text_document('source.md', b'\xfe\xffbad', document_id='book')
+
+
+@pytest.mark.parametrize('encoding', ['utf-16-le', 'utf-16-be'])
+@pytest.mark.parametrize(
+    ('file_name', 'text', 'expected_blocks'),
+    [
+        ('source.txt', 'Alpha notes.\n\nBeta notes.\n', ['Alpha notes.', 'Beta notes.']),
+        (
+            'source.md',
+            '## Alpha notes\n\nBeta supports Gamma.\n',
+            ['Alpha notes', 'Beta supports Gamma.'],
+        ),
+        (
+            'source.html',
+            '<h1>Alpha notes</h1><p>Beta supports Gamma.</p>',
+            ['Alpha notes', 'Beta supports Gamma.'],
+        ),
+    ],
+)
+def test_text_decoding_detects_high_confidence_bomless_utf16(
+    encoding: str,
+    file_name: str,
+    text: str,
+    expected_blocks: list[str],
+) -> None:
+    content = text.encode(encoding)
+    assert not content.startswith((b'\xff\xfe', b'\xfe\xff'))
+
+    parsed = parse_text_document(file_name, content, document_id='book')
+
+    assert parsed.text_encoding == encoding
+    assert [block.text for block in parsed.source_blocks] == expected_blocks
+    if file_name.endswith('.txt'):
+        first, second = parsed.source_blocks
+        assert first.locator.char_start == 0
+        assert first.locator.char_end == len('Alpha notes.')
+        assert second.locator.char_start == len('Alpha notes.\n\n')
+        assert second.locator.char_end == second.locator.char_start + len('Beta notes.')
+    else:
+        assert all(
+            block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+            for block in parsed.source_blocks
+        )
+
+
+def test_bomless_utf16_detection_is_conservative_for_ambiguous_input() -> None:
+    for payload in (
+        b'A\x00B',
+        b'A\x00B\x00\x00C',
+        b'\x00A\x00',
+        '公开'.encode('utf-16-le'),
+    ):
+        with pytest.raises(DocumentParseError, match='NUL'):
+            parse_text_document('source.txt', payload, document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'text', 'expected_block'),
+    [
+        ('source.txt', 'café — “quoted”.\n', 'café — “quoted”.'),
+        ('source.md', '## Résumé — “quoted”.\n', 'Résumé — “quoted”.'),
+        ('source.html', '<p>café — “quoted”.</p>', 'café — “quoted”.'),
+    ],
+)
+def test_text_fallback_decodes_strict_cp1252_after_utf8_and_gb18030(
+    file_name: str,
+    text: str,
+    expected_block: str,
+) -> None:
+    content = text.encode('cp1252')
+    with pytest.raises(UnicodeDecodeError):
+        content.decode('utf-8')
+    with pytest.raises(UnicodeDecodeError):
+        content.decode('gb18030')
+
+    parsed = parse_text_document(file_name, content, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == expected_block
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len(expected_block)
+
+
+def test_html_meta_charset_declaration_takes_precedence_over_fallback_order() -> None:
+    payload = b'<meta charset="windows-1252"><p>caf\xe9A</p>'
+
+    assert b'caf\xe9A'.decode('gb18030') == 'caf锳'
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'caféA'
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len('caféA')
+
+    undeclared = parse_text_document('source.html', b'<p>caf\xe9A</p>', document_id='book')
+    assert undeclared.text_encoding == 'gb18030'
+
+    declared_utf8_bytes = parse_text_document(
+        'source.html',
+        b'<meta charset="windows-1252"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+    assert declared_utf8_bytes.text_encoding == 'cp1252'
+    assert declared_utf8_bytes.source_blocks[0].text == 'cafÃ©'
+
+
+@pytest.mark.parametrize(
+    'meta',
+    [
+        b'<meta charset="iso-8859-1">',
+        b'<meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">',
+        b"<META CONTENT='text/html; charset=windows-1252' HTTP-EQUIV='Content-Type'>",
+    ],
+)
+def test_html_charset_aliases_use_allowlisted_windows_1252_codec(meta: bytes) -> None:
+    payload = meta + b'<p>\x80 \x93quoted\x94</p>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == '€ “quoted”'
+
+
+def test_html_charset_declaration_is_bounded_and_strict() -> None:
+    gb18030_text = '公开资料段落。'.encode('gb18030')
+    with pytest.raises(DocumentParseError, match='declared HTML charset utf-8'):
+        parse_text_document(
+            'source.html',
+            b'<meta charset="utf-8"><p>' + gb18030_text + b'</p>',
+            document_id='book',
+        )
+
+    padded = (
+        b'<html><head>'
+        + b' ' * 5000
+        + b'<meta charset="utf-8"></head><body><p>'
+        + gb18030_text
+        + b'</p></body></html>'
+    )
+    parsed = parse_text_document('source.html', padded, document_id='book')
+    assert parsed.text_encoding == 'gb18030'
+    assert parsed.source_blocks[0].text == '公开资料段落。'
+
+    meta = b'<meta charset="utf-8">'
+    at_bound = b' ' * (4096 - len(meta)) + meta + b'<p>' + gb18030_text + b'</p>'
+    with pytest.raises(DocumentParseError, match='declared HTML charset utf-8'):
+        parse_text_document('source.html', at_bound, document_id='book')
+    past_bound = b' ' * (4097 - len(meta)) + meta + b'<p>' + gb18030_text + b'</p>'
+    parsed_past = parse_text_document('source.html', past_bound, document_id='book')
+    assert parsed_past.text_encoding == 'gb18030'
+    assert parsed_past.source_blocks[0].text == '公开资料段落。'
+
+
+def test_html_charset_sniffing_ignores_meta_text_in_quoted_attribute() -> None:
+    payload = b'<div title="<meta charset=\'windows-1252\'>"><p>caf\xc3\xa9</p></div>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'utf-8'
+    assert parsed.source_blocks[0].text == 'café'
+
+
+@pytest.mark.parametrize(
+    'markup',
+    [
+        b'<title><meta charset="windows-1252"></title>',
+        b'<textarea><meta charset="windows-1252"></textarea>',
+        b'<script>const sample = "<meta charset=\\"windows-1252\\">";</script>',
+        b'<style>/* <meta charset="windows-1252"> */</style>',
+        b'<iframe><meta charset="windows-1252"></iframe>',
+        b'<noscript><meta charset="windows-1252"></noscript>',
+        b'<template><meta charset="windows-1252"></template>',
+    ],
+)
+def test_html_charset_sniffing_ignores_meta_text_in_raw_and_inert_contexts(
+    markup: bytes,
+) -> None:
+    payload = markup + b'<p>caf\xc3\xa9</p>'
+
+    parsed = parse_text_document('source.html', payload, document_id='book')
+
+    assert parsed.text_encoding == 'utf-8'
+    assert any(block.text == 'café' for block in parsed.source_blocks)
+
+
+@pytest.mark.parametrize(
+    'meta',
+    [
+        b'<meta data-note="a > b" charset="windows-1252">',
+        (
+            b"<meta data-note='a > b' http-equiv='Content-Type' "
+            b"content='text/html; charset=windows-1252'>"
+        ),
+    ],
+)
+def test_html_charset_sniffing_handles_quoted_tag_delimiters(meta: bytes) -> None:
+    parsed = parse_text_document(
+        'source.html',
+        meta + b'<p>caf\xe9A</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'caféA'
+
+
+def test_html_charset_sniffing_uses_first_duplicate_attribute() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b'<meta charset="windows-1252" charset="utf-8"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == 'cafÃ©'
+
+
+def test_html_charset_sniffing_ignores_disallowed_labels_comments_and_scripts() -> None:
+    disallowed = parse_text_document(
+        'source.html',
+        b'<meta charset="utf-7"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+    assert disallowed.text_encoding == 'utf-8'
+    assert disallowed.source_blocks[0].text == 'café'
+
+    commented = parse_text_document(
+        'source.html',
+        b'<!-- <meta charset="utf-8"> --><meta charset="windows-1252"><p>caf\xe9A</p>',
+        document_id='book',
+    )
+    assert commented.text_encoding == 'cp1252'
+    assert commented.source_blocks[0].text == 'caféA'
+
+    scripted = parse_text_document(
+        'source.html',
+        b'<script>var sample = "<meta charset=\\"utf-8\\">";</script>'
+        b'<meta charset="windows-1252"><p>caf\xe9A</p>',
+        document_id='book',
+    )
+    assert scripted.text_encoding == 'cp1252'
+    assert scripted.source_blocks[0].text == 'caféA'
+
+
+def test_html_charset_declarations_do_not_affect_txt_or_markdown() -> None:
+    declared = b'<meta charset="utf-8">\n\n' + '公开资料段落。'.encode('gb18030')
+    for file_name in ('source.txt', 'source.md'):
+        parsed = parse_text_document(file_name, declared, document_id='book')
+        assert parsed.text_encoding == 'gb18030'
+
+
+def test_bom_precedes_html_charset_declaration() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b'\xef\xbb\xbf<meta charset="windows-1252"><p>caf\xc3\xa9</p>',
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'utf-8-sig'
+    assert parsed.source_blocks[0].text == 'café'
+
+
+@pytest.mark.parametrize(
+    ('payload', 'message'),
+    [
+        (b'%PDF-1.7\n% synthetic benign fixture\n', 'PDF'),
+        (b'PK\x03\x04synthetic-zip-payload', 'ZIP'),
+        (b'PK\x05\x06' + b'\x00' * 18, 'ZIP'),
+        (bytes.fromhex('D0CF11E0A1B11AE1') + b'synthetic-ole', 'binary'),
+        (b'\x89PNG\r\n\x1a\nsynthetic-image', 'binary'),
+        (b'\xff\xd8\xffsynthetic-jpeg', 'binary'),
+        (
+            b'GIF87a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff;',
+            'binary',
+        ),
+        (
+            b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff;',
+            'binary',
+        ),
+        (b'\x1f\x8bsynthetic-gzip', 'binary'),
+        (b'\x7fELFsynthetic-binary', 'binary'),
+    ],
+)
+def test_text_parser_rejects_recognized_binary_content_mislabeled_as_text(
+    payload: bytes,
+    message: str,
+) -> None:
+    for file_name in ('source.txt', 'source.md', 'source.html'):
+        with pytest.raises(DocumentParseError, match=message):
+            parse_text_document(file_name, payload, document_id='book')
+
+
+@pytest.mark.parametrize('file_name', ['source.txt', 'source.md', 'source.html'])
+@pytest.mark.parametrize('signature', ['GIF87a', 'GIF89a'])
+def test_plain_text_prose_starting_with_gif_signature_remains_readable(
+    file_name: str,
+    signature: str,
+) -> None:
+    text = f'{signature} is a synthetic benign format description.'
+    parsed = parse_text_document(
+        file_name,
+        text.encode('utf-8'),
+        document_id='book',
+    )
+
+    assert parsed.text_encoding == 'utf-8'
+    assert parsed.source_blocks[0].text == text
+
+
+def test_text_parser_rejects_nul_rich_inputs_including_bom_encoded_text() -> None:
+    for file_name, payload in (
+        ('source.html', b'<p>Alpha\x00Beta</p>'),
+        ('source.txt', b'A\x00B\x00\x00C'),
+        ('source.txt', b'\xff\xfe' + 'A\x00B'.encode('utf-16-le')),
+        ('source.md', b'\x00\x00\xfe\xff' + 'A\x00B'.encode('utf-32-be')),
+    ):
+        with pytest.raises(DocumentParseError, match='NUL'):
+            parse_text_document(file_name, payload, document_id='book')
 
 
 def test_markdown_preserves_headings_lists_tables_and_code_blocks() -> None:
@@ -124,7 +586,7 @@ node_a -> node_b
     assert parsed.source_blocks[2].section_path == ('Chapter One', 'Relations')
     assert parsed.source_blocks[6].text == 'Entity: Alpha | Relation: supports Beta'
     assert parsed.source_blocks[6].locator.table_index == 0
-    assert parsed.source_blocks[6].locator.row_index == 2
+    assert parsed.source_blocks[6].locator.row_index == 1
     assert parsed.source_blocks[-1].text == 'node_a -> node_b'
     assert all(block.locator.char_end >= block.locator.char_start for block in parsed.source_blocks)
     assert all(
@@ -192,6 +654,212 @@ def test_html_preserves_image_alt_text_in_paragraph_and_table_cells() -> None:
     table_row = parsed.source_blocks[2]
     assert table_row.locator.table_index == 0
     assert table_row.locator.row_index == 0
+
+
+def test_html_code_blocks_preserve_indentation_and_line_breaks() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<h2>Probe</h2>'
+            b'<pre>def probe():\n'
+            b'    if ready:\n'
+            b'        return "value"\n'
+            b'\n'
+            b'    return "idle"</pre>'
+            b'<pre>first line<br>  indented line</pre>'
+            b'<p>After code.</p>'
+        ),
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Probe'),
+        (
+            'code_block',
+            'def probe():\n    if ready:\n        return "value"\n\n    return "idle"',
+        ),
+        ('code_block', 'first line\n  indented line'),
+        ('paragraph', 'After code.'),
+    ]
+    assert parsed.source_blocks[1].section_path == ('Probe',)
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_code_blocks_preserve_first_line_indentation_and_skip_blank_blocks() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<pre>    def probe():\r\n'
+            b'        return "ready"</pre>'
+            b'<pre>   \r\n\t </pre>'
+            b'<p>After code.</p>'
+        ),
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('code_block', '    def probe():\n        return "ready"'),
+        ('paragraph', 'After code.'),
+    ]
+    code_block = parsed.source_blocks[0]
+    assert code_block.locator.char_start == 0
+    assert code_block.locator.char_end == len(code_block.text)
+    assert (
+        code_block.text[code_block.locator.char_start : code_block.locator.char_end]
+        == code_block.text
+    )
+
+
+def test_html_code_block_chunks_preserve_leading_indentation_at_splits() -> None:
+    lines = [f'    step_{index:02d} = run_probe({index})' for index in range(16)]
+    code = '\n'.join(lines)
+    source = f'<pre>{code}</pre>'
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'code_block'
+    assert block.text == code
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(block.text)
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+    assert [chunk.sequence for chunk in chunks] == list(range(len(chunks)))
+    for previous, current in zip(chunks, chunks[1:], strict=False):
+        assert current.overlap_characters == 32
+        assert (
+            current.text[: current.overlap_characters]
+            == previous.text[-current.overlap_characters :]
+        )
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        for line in chunk.text.splitlines()[1:]:
+            assert line.startswith('    step_')
+        for locator in chunk.source_locators:
+            assert locator.block_start == block.sequence
+            assert locator.kind == 'code_block'
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[
+                locator.char_start - block.locator.char_start : locator.char_end
+                - block.locator.char_start
+            ]
+            assert recovered
+            assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+    assert any(fragment.startswith('    step_08') for fragment in recovered_fragments)
+
+
+def test_html_inline_image_alt_text_is_separated_from_adjacent_text() -> None:
+    source = (
+        '<p>before<img src="a.png" alt="ALT">after</p>'
+        '<p>before <img src="b.png" alt="  spaced   alt  "> after</p>'
+        '<table><tr><td>left<img src="c.png" alt="middle">right</td></tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'before ALT after',
+        'before spaced alt after',
+        'left middle right',
+    ]
+
+
+def test_html_table_cells_separate_block_boundaries_without_inline_padding() -> None:
+    source = (
+        '<h2>Fleet</h2><table><tr>'
+        '<td><p>first</p><p>second</p></td>'
+        '<td><div>block<strong>inline</strong>tail</div></td>'
+        '<td><p>one <em>two</em> three</p><ul><li>four</li><li>five</li></ul></td>'
+        '</tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Fleet'),
+        ('table_row', 'first second | blockinlinetail | one two three four five'),
+    ]
+    table_row = parsed.source_blocks[1]
+    assert table_row.section_path == ('Fleet',)
+    assert table_row.locator.table_index == 0
+    assert table_row.locator.row_index == 0
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_preserved_code_and_cell_text_locators_recover_chunk_fragments() -> None:
+    code_lines = '\n'.join(
+        ['def verify():', *(f'    step_{index:02d} = run_probe({index})' for index in range(12))]
+    )
+    source = (
+        '<h1>Verification</h1>'
+        '<p>before<img src="probe.png" alt="ALT marker">after</p>'
+        f'<pre>{code_lines}</pre>'
+        '<table><tr><td><p>first cell paragraph</p><p>second cell paragraph</p></td>'
+        '<td>left<img alt="cell alt">right</td></tr></table>'
+    )
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+
+    assert [block.block_type for block in blocks] == [
+        'heading',
+        'paragraph',
+        'code_block',
+        'table_row',
+    ]
+    assert blocks[1].text == 'before ALT marker after'
+    assert blocks[2].text == code_lines
+    assert blocks[3].text == ('first cell paragraph second cell paragraph | left cell alt right')
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    recovered_fragments: list[str] = []
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[
+                locator.char_start - block.locator.char_start : locator.char_end
+                - block.locator.char_start
+            ]
+            assert recovered
+            if locator.kind != 'heading':
+                assert recovered in chunk.text
+            recovered_fragments.append(recovered)
+
+    assert any('before ALT marker after' in fragment for fragment in recovered_fragments)
+    assert any('step_05' in fragment for fragment in recovered_fragments)
+    assert any('first cell paragraph' in fragment for fragment in recovered_fragments)
+    assert any('left cell alt right' in fragment for fragment in recovered_fragments)
 
 
 def test_html_table_rows_keep_column_names_and_empty_cell_positions() -> None:
@@ -504,9 +1172,228 @@ Alpha | supports Beta
 
     assert [block.block_type for block in parsed.source_blocks] == ['table_row', 'table_row']
     assert parsed.source_blocks[1].text == 'Entity: Alpha | Relation: supports Beta'
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1]
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
         for block in parsed.source_blocks
+    )
+
+
+def test_markdown_table_row_indexes_align_with_html_and_docx() -> None:
+    markdown = parse_text_document(
+        'source.md',
+        b"""| Unit | Role |
+| --- | --- |
+| Alpha | Screening |
+| Beta | Escort |
+""",
+        document_id='book',
+    )
+    html = parse_text_document(
+        'source.html',
+        (
+            b'<table><thead><tr><th>Unit</th><th>Role</th></tr></thead>'
+            b'<tbody><tr><td>Alpha</td><td>Screening</td></tr>'
+            b'<tr><td>Beta</td><td>Escort</td></tr></tbody></table>'
+        ),
+        document_id='book',
+    )
+    docx = parse_text_document(
+        'source.docx',
+        _docx_with_body(
+            '<w:tbl>'
+            f'<w:tr>{_docx_table_row(("Unit", "Role"))}</w:tr>'
+            f'<w:tr>{_docx_table_row(("Alpha", "Screening"))}</w:tr>'
+            f'<w:tr>{_docx_table_row(("Beta", "Escort"))}</w:tr>'
+            '</w:tbl>'
+        ),
+        document_id='book',
+    )
+
+    for parsed in (markdown, html, docx):
+        assert [block.block_type for block in parsed.source_blocks] == [
+            'table_row',
+            'table_row',
+            'table_row',
+        ]
+        assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0]
+        assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2]
+        assert all(
+            block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+            for block in parsed.source_blocks
+        )
+
+
+def test_markdown_recognizes_single_column_and_short_delimiter_tables() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit |
+|--|
+| Alpha |
+| Beta |
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit',
+        'Unit: Alpha',
+        'Unit: Beta',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_escaped_pipes_stay_inside_table_cells() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit | Role |
+| --- | --- |
+| Alpha | left \\| right |
+| Beta \\| Two | C \\| D |
+| Gamma | tail \\|
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role',
+        'Unit: Alpha | Role: left | right',
+        'Unit: Beta | Two | Role: C | D',
+        'Unit: Gamma | Role: tail |',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_non_table_pipes_and_code_fences_stay_isolated() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Fleet
+
+Prose with A | B remains prose.
+
+| Unit | Role |
+| --- | --- |
+| Alpha | left \\| right |
+
+## After table
+
+Following paragraph with C | D.
+
+```text
+| Fake | Table |
+| --- | --- |
+| Not | Parsed |
+```
+
+Tail prose | with pipe.
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('heading', 'Fleet'),
+        ('paragraph', 'Prose with A | B remains prose.'),
+        ('table_row', 'Unit | Role'),
+        ('table_row', 'Unit: Alpha | Role: left | right'),
+        ('heading', 'After table'),
+        ('paragraph', 'Following paragraph with C | D.'),
+        ('code_block', '| Fake | Table |\n| --- | --- |\n| Not | Parsed |'),
+        ('paragraph', 'Tail prose | with pipe.'),
+    ]
+    table_rows = [block for block in parsed.source_blocks if block.block_type == 'table_row']
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+    assert parsed.source_blocks[4].section_path == ('Fleet', 'After table')
+    assert parsed.source_blocks[5].section_path == ('Fleet', 'After table')
+    assert parsed.source_blocks[6].section_path == ('Fleet', 'After table')
+    assert parsed.source_blocks[7].section_path == ('Fleet', 'After table')
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_table_chunks_preserve_row_provenance_and_source_fidelity() -> None:
+    source = (
+        '# Fleet Doctrine\n\n'
+        '| Unit | Role |\n'
+        '|--|--|\n'
+        '| Alpha \\| One | screening \\| ready |\n\n'
+        '## Operations\n\n'
+        '| Asset |\n'
+        '| --- |\n'
+        '| Gamma |\n\n' + ('Verification paragraph sentence. ' * 20)
+    )
+    parsed = parse_text_document('book.md', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+
+    table_rows = [block for block in blocks if block.block_type == 'table_row']
+    assert [block.locator.table_index for block in table_rows] == [0, 0, 1, 1]
+    assert [block.locator.row_index for block in table_rows] == [0, 1, 0, 1]
+    assert table_rows[1].text == 'Unit: Alpha | One | Role: screening | ready'
+    assert table_rows[3].text == 'Asset: Gamma'
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    recovered_table_locators: set[tuple[int | None, int | None, str]] = set()
+    for chunk in chunks:
+        assert chunk.parser_version == parsed.parser_version
+        table_chunk_indexes = {
+            locator.table_index for locator in chunk.source_locators if locator.kind == 'table_row'
+        }
+        assert len(table_chunk_indexes) <= 1
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            relative_start = locator.char_start - block.locator.char_start
+            relative_end = locator.char_end - block.locator.char_start
+            assert 0 <= relative_start <= relative_end <= len(block.text)
+            recovered = block.text[relative_start:relative_end]
+            assert recovered
+            if locator.kind == 'heading':
+                assert recovered == block.text
+            else:
+                assert recovered in chunk.text
+            if locator.kind == 'table_row':
+                recovered_table_locators.add((locator.table_index, locator.row_index, recovered))
+
+    assert all(
+        (block.locator.table_index, block.locator.row_index, block.text) in recovered_table_locators
+        for block in table_rows
     )
 
 
@@ -610,6 +1497,1255 @@ def test_docx_keeps_paragraph_and_table_order_with_heading_provenance() -> None:
     assert [block.sequence for block in parsed.source_blocks] == list(range(5))
 
 
+def test_markdown_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""### Deep
+Deep paragraph.
+
+## Mid
+- Mid item
+
+| Entity | Relation |
+| --- | --- |
+| Alpha | Beta |
+
+#### Mid grandchild
+Grandchild paragraph.
+
+### Mid child
+Child paragraph.
+
+## Mid sibling
+Sibling paragraph.
+
+#### Skipped deep
+Skipped paragraph.
+
+### Late child
+Late paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', '- Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+
+
+def test_markdown_setext_headings_update_sections_and_block_local_offsets() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Fleet Overview
+==============
+
+Opening paragraph.
+
+[Operations](https://example.test)
+----------------------------------
+
+- Alpha acts.
+
+### Detail
+Detail paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet Overview', ('Fleet Overview',)),
+        ('paragraph', 'Opening paragraph.', ('Fleet Overview',)),
+        ('heading', 'Operations', ('Fleet Overview', 'Operations')),
+        ('list_item', '- Alpha acts.', ('Fleet Overview', 'Operations')),
+        ('heading', 'Detail', ('Fleet Overview', 'Operations', 'Detail')),
+        ('paragraph', 'Detail paragraph.', ('Fleet Overview', 'Operations', 'Detail')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_block_quotes_normalize_markers_and_keep_code_and_html_literal() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""> Quoted [Alpha](https://example.test)
+> continues here.
+>
+> Second quoted paragraph.
+
+```text
+> literal quote
+[not a link](https://example.test)
+Title
+=====
+# Not heading
+```
+
+<div data-link="[raw](https://example.test)">Raw <span>HTML</span></div>
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Quoted Alpha\ncontinues here.'),
+        ('paragraph', 'Second quoted paragraph.'),
+        (
+            'code_block',
+            '> literal quote\n[not a link](https://example.test)\nTitle\n=====\n# Not heading',
+        ),
+        ('paragraph', '<div data-link="[raw](https://example.test)">Raw <span>HTML</span></div>'),
+    ]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_links_and_images_use_display_text_and_alt_text() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# [Fleet](https://example.test) C#
+
+Read [the [nested] guide](https://example.test/a_(b) "Title") and ![diagram alt](chart.png).
+Escaped \\[not a link](https://example.test) and `[code](https://example.test)`.
+[![badge alt](badge.png)](https://example.test)
+
+| Asset | Note |
+| --- | --- |
+| [Alpha](https://example.test) | ![alt text](image.png) |
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet C#', ('Fleet C#',)),
+        (
+            'paragraph',
+            (
+                'Read the [nested] guide and diagram alt.\n'
+                'Escaped \\[not a link](https://example.test) '
+                'and `[code](https://example.test)`.\n'
+                'badge alt'
+            ),
+            ('Fleet C#',),
+        ),
+        ('table_row', 'Asset | Note', ('Fleet C#',)),
+        ('table_row', 'Asset: Alpha | Note: alt text', ('Fleet C#',)),
+    ]
+    assert parsed.source_blocks[2].locator.table_index == 0
+    assert parsed.source_blocks[2].locator.row_index == 0
+    assert parsed.source_blocks[3].locator.table_index == 0
+    assert parsed.source_blocks[3].locator.row_index == 1
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_list_continuation_paragraphs_stay_with_list_items() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Operations
+
+- Alpha acts
+  and reports readiness.
+- Beta follows.
+
+  Second paragraph for Beta.
+
+1. Gamma escorts
+Delta observes.
+
+Closing paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Operations', ('Operations',)),
+        ('list_item', '- Alpha acts\n  and reports readiness.', ('Operations',)),
+        ('list_item', '- Beta follows.\n  Second paragraph for Beta.', ('Operations',)),
+        ('list_item', '1. Gamma escorts\nDelta observes.', ('Operations',)),
+        ('paragraph', 'Closing paragraph.', ('Operations',)),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_headings_preserve_literal_trailing_hashes() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# C#
+## F# ##
+### Language C#
+####### Not a heading
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'C#', ('C#',)),
+        ('heading', 'F#', ('C#', 'F#')),
+        ('heading', 'Language C#', ('C#', 'F#', 'Language C#')),
+        ('paragraph', '####### Not a heading', ('C#', 'F#', 'Language C#')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
+    source = (
+        'Fleet Overview\n'
+        '==============\n\n'
+        '> Quoted [Alpha](https://example.test).\n\n'
+        '- Alpha acts\n'
+        '  and reports readiness.\n\n'
+        '## C# Notes\n'
+        '[Guide](https://example.test) and ![diagram](chart.png).\n\n'
+        '| Asset | Note |\n'
+        '| --- | --- |\n'
+        '| Alpha | ready |\n\n'
+        '```text\n'
+        '# literal [link](https://example.test)\n'
+        '```\n\n' + ('Verification paragraph sentence. ' * 20)
+    ).encode()
+    original = bytes(source)
+    parsed = parse_text_document('book.md', source, document_id='book')
+
+    assert source == original
+    assert parsed.parser_version == 'markdown-structure-v2'
+    blocks = list(parsed.source_blocks)
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in blocks
+    )
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) > 1
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    recovered_by_type: dict[str, list[str]] = {}
+    for chunk in chunks:
+        assert chunk.parser_version == parsed.parser_version
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.char_start is not None and locator.char_end is not None
+            relative_start = locator.char_start - block.locator.char_start
+            relative_end = locator.char_end - block.locator.char_start
+            assert 0 <= relative_start <= relative_end <= len(block.text)
+            recovered = block.text[relative_start:relative_end]
+            assert recovered
+            if locator.kind == 'heading':
+                assert block.block_type == 'heading'
+                assert recovered == block.text
+            else:
+                assert recovered in chunk.text
+            recovered_by_type.setdefault(locator.kind, []).append(recovered)
+
+    assert any('Quoted Alpha.' in fragment for fragment in recovered_by_type['paragraph'])
+    assert any('and reports readiness.' in fragment for fragment in recovered_by_type['list_item'])
+    assert any('Guide and diagram.' in fragment for fragment in recovered_by_type['paragraph'])
+    assert any(
+        'Asset: Alpha | Note: ready' in fragment for fragment in recovered_by_type['table_row']
+    )
+    assert any('C# Notes' in fragment for fragment in recovered_by_type['heading'])
+    assert any(
+        locator.section_path == ('Fleet Overview', 'C# Notes')
+        for chunk in chunks
+        for locator in chunk.source_locators
+    )
+
+
+def test_markdown_unclosed_blockquote_fence_ends_at_quote_boundary() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+> ```text
+> # quoted heading literal
+> quoted code line
+## After Quote
+After quote prose.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('code_block', '# quoted heading literal\nquoted code line', ('Outer Section',)),
+        ('heading', 'After Quote', ('Outer Section', 'After Quote')),
+        ('paragraph', 'After quote prose.', ('Outer Section', 'After Quote')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_blockquote_fence_closers_match_marker_type_length_and_whitespace() -> None:
+    source = (
+        b'> ~~~text\n'
+        b'> # literal heading\n'
+        b'> ``` not a closer\n'
+        b'> ~~~ extra\n'
+        b'> ~~\n'
+        b'> ~~~~   \n'
+        b'> Quoted paragraph after fence.\n'
+        b'\n'
+        b'Unquoted paragraph.\n'
+    )
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        (
+            'code_block',
+            '# literal heading\n``` not a closer\n~~~ extra\n~~',
+            (),
+        ),
+        ('paragraph', 'Quoted paragraph after fence.', ()),
+        ('paragraph', 'Unquoted paragraph.', ()),
+    ]
+
+
+def test_markdown_blockquote_headings_restore_outer_outline_on_exit() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""# Outer Section
+
+Paragraph before quote.
+
+> ## Quoted ATX
+> Quoted ATX body.
+>
+> Quoted Setext
+> -------------
+> Quoted Setext body.
+
+Paragraph after quote.
+
+## Next Outer
+Next outer body.
+
+> # Quoted Top
+> Quoted top body.
+
+Final paragraph.
+""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outer Section', ('Outer Section',)),
+        ('paragraph', 'Paragraph before quote.', ('Outer Section',)),
+        ('heading', 'Quoted ATX', ('Outer Section', 'Quoted ATX')),
+        ('paragraph', 'Quoted ATX body.', ('Outer Section', 'Quoted ATX')),
+        ('heading', 'Quoted Setext', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Quoted Setext body.', ('Outer Section', 'Quoted Setext')),
+        ('paragraph', 'Paragraph after quote.', ('Outer Section',)),
+        ('heading', 'Next Outer', ('Outer Section', 'Next Outer')),
+        ('paragraph', 'Next outer body.', ('Outer Section', 'Next Outer')),
+        ('heading', 'Quoted Top', ('Quoted Top',)),
+        ('paragraph', 'Quoted top body.', ('Quoted Top',)),
+        ('paragraph', 'Final paragraph.', ('Outer Section', 'Next Outer')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_code_spans_match_exact_backtick_runs() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Inline `alpha ``` [kept](https://example.test) beta` stays literal.
+
+[Code `alpha ``` [inner](https://example.test) beta` label](https://example.test/outer) normalizes the outer label.
+
+Unmatched [ bracket and [linked](https://example.test) text.
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
+        'Code `alpha ``` [inner](https://example.test) beta` label normalizes the outer label.',
+        'Unmatched [ bracket and linked text.',
+    ]
+
+
+def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> None:
+    source = (
+        b'# Inline fidelity\n\n'
+        b'Unfinished [draft](https://example.test and later [Guide](https://guide.test).\n\n'
+        b'Unfinished <span title="still open and later [Notes](https://notes.test).\n\n'
+        b'Kept `[code](https://example.test)` and '
+        b'<span data-note="[literal](https://example.test)">text</span>.\n'
+    )
+    original = bytes(source)
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    assert source == original
+    assert parsed.parser_version == 'markdown-structure-v2'
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'heading',
+        'paragraph',
+        'paragraph',
+        'paragraph',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline fidelity',
+        'Unfinished [draft](https://example.test and later Guide.',
+        'Unfinished <span title="still open and later Notes.',
+        (
+            'Kept `[code](https://example.test)` and '
+            '<span data-note="[literal](https://example.test)">text</span>.'
+        ),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> None:
+    def fail(*_args, **_kwargs):
+        raise AssertionError('benign prose should not scan inline syntax')
+
+    monkeypatch.setattr(document_formats, '_markdown_code_span_closers', fail)
+    monkeypatch.setattr(document_formats, '_markdown_html_tag_end', fail)
+    monkeypatch.setattr(document_formats, '_markdown_link_destination_end', fail)
+
+    text = (
+        'Ordinary prose includes parentheses (), square brackets [note], '
+        'an angle bracket < comparison, and unicode café — done.'
+    )
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(text)
+
+
+def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() -> None:
+    prose = 'Plain prose sentence with punctuation, numbers 123, and unicode café. '
+    source = f'{prose}See [Guide](https://example.test) for details.\n'.encode()
+    parsed = parse_text_document('source.md', source, document_id='book')
+
+    expected = f'{prose}See Guide for details.'
+    assert [block.text for block in parsed.source_blocks] == [expected]
+    assert parsed.parser_version == 'markdown-structure-v2'
+    block = parsed.source_blocks[0]
+    assert block.locator.char_start == 0
+    assert block.locator.char_end == len(expected)
+    assert block.locator.section_path == ()
+
+
+def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch) -> None:
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_SCAN_FACTOR', 0)
+    monkeypatch.setattr(document_formats, '_MARKDOWN_INLINE_MIN_SCAN_BUDGET', 1)
+    text = 'Before <unfinished and [link](https://example.test)'
+
+    parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [text]
+    assert parsed.parser_version == 'markdown-structure-v2'
+
+
+def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    parsed = parse_text_document(
+        'source.html',
+        b"""<h3>Deep</h3><p>Deep paragraph.</p>
+        <h2>Mid</h2><ul><li>Mid item</li></ul>
+        <table><tr><th>Entity</th><th>Relation</th></tr>
+        <tr><td>Alpha</td><td>Beta</td></tr></table>
+        <h4>Mid grandchild</h4><p>Grandchild paragraph.</p>
+        <h3>Mid child</h3><p>Child paragraph.</p>
+        <h2>Mid sibling</h2><p>Sibling paragraph.</p>
+        <h4>Skipped deep</h4><p>Skipped paragraph.</p>
+        <h3>Late child</h3><p>Late paragraph.</p>""",
+        document_id='book',
+    )
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', 'Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+
+
+def test_docx_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Deep', style='Heading3'),
+            _docx_paragraph('Deep paragraph.'),
+            _docx_paragraph('Mid', style='Heading2'),
+            _docx_paragraph('Mid item', style='ListParagraph'),
+            _docx_table(('Entity', 'Relation'), ('Alpha', 'Beta')),
+            _docx_paragraph('Mid grandchild', style='Heading4'),
+            _docx_paragraph('Grandchild paragraph.'),
+            _docx_paragraph('Mid child', style='Heading3'),
+            _docx_paragraph('Child paragraph.'),
+            _docx_paragraph('Mid sibling', style='Heading2'),
+            _docx_paragraph('Sibling paragraph.'),
+            _docx_paragraph('Skipped deep', outline_level=3),
+            _docx_paragraph('Skipped paragraph.'),
+            _docx_paragraph('Late child', style='Heading3'),
+            _docx_paragraph('Late paragraph.'),
+        ]
+    )
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Deep', ('Deep',)),
+        ('paragraph', 'Deep paragraph.', ('Deep',)),
+        ('heading', 'Mid', ('Mid',)),
+        ('list_item', 'Mid item', ('Mid',)),
+        ('table_row', 'Entity | Relation', ('Mid',)),
+        ('table_row', 'Entity: Alpha | Relation: Beta', ('Mid',)),
+        ('heading', 'Mid grandchild', ('Mid', 'Mid grandchild')),
+        ('paragraph', 'Grandchild paragraph.', ('Mid', 'Mid grandchild')),
+        ('heading', 'Mid child', ('Mid', 'Mid child')),
+        ('paragraph', 'Child paragraph.', ('Mid', 'Mid child')),
+        ('heading', 'Mid sibling', ('Mid sibling',)),
+        ('paragraph', 'Sibling paragraph.', ('Mid sibling',)),
+        ('heading', 'Skipped deep', ('Mid sibling', 'Skipped deep')),
+        ('paragraph', 'Skipped paragraph.', ('Mid sibling', 'Skipped deep')),
+        ('heading', 'Late child', ('Mid sibling', 'Late child')),
+        ('paragraph', 'Late paragraph.', ('Mid sibling', 'Late child')),
+    ]
+    assert all(
+        block.locator.section_path == block.section_path
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    table_rows = parsed.source_blocks[4:6]
+    assert [block.locator.table_index for block in table_rows] == [0, 0]
+    assert [block.locator.row_index for block in table_rows] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'content'),
+    [
+        (
+            'source.md',
+            b"""### Deep
+Deep section body.
+
+## Mid
+Mid section body.
+
+### Mid child
+Child body.
+""",
+        ),
+        (
+            'source.html',
+            b'<h3>Deep</h3><p>Deep section body.</p>'
+            b'<h2>Mid</h2><p>Mid section body.</p>'
+            b'<h3>Mid child</h3><p>Child body.</p>',
+        ),
+        (
+            'source.docx',
+            _docx_with_body(
+                ''.join(
+                    [
+                        _docx_paragraph('Deep', style='Heading3'),
+                        _docx_paragraph('Deep section body.'),
+                        _docx_paragraph('Mid', style='Heading2'),
+                        _docx_paragraph('Mid section body.'),
+                        _docx_paragraph('Mid child', style='Heading3'),
+                        _docx_paragraph('Child body.'),
+                    ]
+                )
+            ),
+        ),
+    ],
+    ids=['markdown', 'html', 'docx'],
+)
+def test_heading_jump_chunks_retain_actual_section_and_source_paths(
+    file_name: str, content: bytes
+) -> None:
+    parsed = parse_text_document(file_name, content, document_id='book')
+    blocks = list(parsed.source_blocks)
+    assert [(block.text, block.section_path) for block in blocks] == [
+        ('Deep', ('Deep',)),
+        ('Deep section body.', ('Deep',)),
+        ('Mid', ('Mid',)),
+        ('Mid section body.', ('Mid',)),
+        ('Mid child', ('Mid', 'Mid child')),
+        ('Child body.', ('Mid', 'Mid child')),
+    ]
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert [chunk.section_path for chunk in chunks] == [('Deep',), ('Mid',)]
+    assert chunks[0].text.startswith('Deep\n')
+    assert chunks[1].text.startswith('Mid\n')
+    assert 'Deep / Mid' not in chunks[1].text
+    blocks_by_sequence = {block.sequence: block for block in blocks}
+    assert {
+        locator.section_path for locator in chunks[0].source_locators if locator.section_path
+    } == {('Deep',)}
+    assert {
+        locator.section_path for locator in chunks[1].source_locators if locator.section_path
+    } == {('Mid',), ('Mid', 'Mid child')}
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks_by_sequence[locator.block_start]
+            assert locator.section_path == block.section_path
+            assert locator.char_start is not None and locator.char_end is not None
+            assert 0 <= locator.char_start <= locator.char_end <= len(block.text)
+
+
+def test_docx_heading_styles_require_supported_paragraph_style_names() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Chapter', style='Heading1'),
+            _docx_paragraph('Character style body.', style='Heading1Char'),
+            _docx_paragraph('Suffix body.', style='Heading1Extra'),
+            _docx_paragraph('Prefixed body.', style='NotHeading1'),
+            _docx_paragraph('Out of range body.', style='Heading10'),
+            _docx_paragraph('Zero body.', style='Heading0'),
+            _docx_paragraph('Subheading', style='Heading 2'),
+            _docx_paragraph('Section body.', style='Heading1Char'),
+        ]
+    )
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Chapter', ('Chapter',)),
+        ('paragraph', 'Character style body.', ('Chapter',)),
+        ('paragraph', 'Suffix body.', ('Chapter',)),
+        ('paragraph', 'Prefixed body.', ('Chapter',)),
+        ('paragraph', 'Out of range body.', ('Chapter',)),
+        ('paragraph', 'Zero body.', ('Chapter',)),
+        ('heading', 'Subheading', ('Chapter', 'Subheading')),
+        ('paragraph', 'Section body.', ('Chapter', 'Subheading')),
+    ]
+
+
+@pytest.mark.parametrize('level', range(1, 10))
+def test_docx_heading_styles_accept_levels_one_through_nine(level: int) -> None:
+    parsed = parse_text_document(
+        'source.docx',
+        _docx_with_body(_docx_paragraph(f'Title {level}', style=f'Heading{level}')),
+        document_id='book',
+    )
+
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'heading'
+    assert block.section_path == (f'Title {level}',)
+
+
+def test_docx_outline_levels_map_zero_to_eight_and_ignore_body_or_invalid_values() -> None:
+    bad_outline = (
+        '<w:p><w:pPr><w:outlineLvl w:val="bad"/></w:pPr>'
+        '<w:r><w:t>Outline bad text.</w:t></w:r></w:p>'
+    )
+    missing_outline = (
+        '<w:p><w:pPr><w:outlineLvl/></w:pPr><w:r><w:t>Missing outline value.</w:t></w:r></w:p>'
+    )
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Outline one', outline_level=0),
+            _docx_paragraph('Outline one body.'),
+            _docx_paragraph('Outline two', outline_level=1),
+            _docx_paragraph('Outline nine', outline_level=8),
+            _docx_paragraph('Outline body nine', outline_level=9),
+            _docx_paragraph('Outline negative', outline_level=-1),
+            _docx_paragraph('Outline too deep', outline_level=10),
+            bad_outline,
+            missing_outline,
+            _docx_paragraph('Next heading', outline_level=0),
+            _docx_paragraph('Next body.'),
+        ]
+    )
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Outline one', ('Outline one',)),
+        ('paragraph', 'Outline one body.', ('Outline one',)),
+        ('heading', 'Outline two', ('Outline one', 'Outline two')),
+        (
+            'heading',
+            'Outline nine',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline body nine',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline negative',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline too deep',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Outline bad text.',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        (
+            'paragraph',
+            'Missing outline value.',
+            ('Outline one', 'Outline two', 'Outline nine'),
+        ),
+        ('heading', 'Next heading', ('Next heading',)),
+        ('paragraph', 'Next body.', ('Next heading',)),
+    ]
+
+
+def test_docx_auxiliary_part_filter_matches_supported_part_path_length() -> None:
+    prefix = 'word/header'
+    suffix = '.xml'
+    max_digits = 200 - len(prefix) - len(suffix)
+    accepted_name = f'{prefix}{"1" * max_digits}{suffix}'
+    rejected_name = f'{prefix}{"2" * (max_digits + 1)}{suffix}'
+    huge_name = f'{prefix}{"9" * 5000}{suffix}'
+    assert len(accepted_name) == 200
+    assert len(rejected_name) == 201
+    content = _docx_package_with_parts(
+        _docx_paragraph('Body text.'),
+        [
+            (accepted_name, _docx_part_xml('hdr', _docx_paragraph('Accepted header.'))),
+            (rejected_name, _docx_part_xml('hdr', _docx_paragraph('Rejected header.'))),
+            (huge_name, _docx_part_xml('hdr', _docx_paragraph('Huge header.'))),
+        ],
+    )
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed.source_blocks
+    ] == [
+        ('Body text.', None, None),
+        ('Accepted header.', accepted_name, 'header'),
+    ]
+
+
+def test_docx_preserves_body_order_and_marks_canonical_auxiliary_parts() -> None:
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Fleet', style='Heading1'),
+            _docx_paragraph('Body paragraph.'),
+            _docx_paragraph('Body item.', style='ListParagraph'),
+            _docx_table(('Unit', 'Role'), ('Alpha', 'Screening')),
+        ]
+    )
+    header_one = _docx_part_xml(
+        'hdr',
+        ''.join(
+            [
+                _docx_paragraph('Running title', style='Heading1'),
+                _docx_paragraph('Header body.'),
+                _docx_table(('Code', 'Meaning'), ('H1', 'Header')),
+            ]
+        ),
+    )
+    header_two = _docx_part_xml('hdr', _docx_paragraph('Header two.'))
+    header_ten = _docx_part_xml('hdr', _docx_paragraph('Header ten.'))
+    footer_one = _docx_part_xml('ftr', _docx_paragraph('Footer note.'))
+    footnotes = _docx_part_xml(
+        'footnotes',
+        ''.join(
+            [
+                '<w:footnote w:id="-1" w:type="separator"><w:separator/></w:footnote>',
+                f'<w:footnote w:id="1">{_docx_paragraph("First footnote.")}</w:footnote>',
+                f'<w:footnote w:id="2">{_docx_paragraph("Second footnote.")}</w:footnote>',
+            ]
+        ),
+    )
+    endnotes = _docx_part_xml(
+        'endnotes',
+        f'<w:endnote w:id="1">{_docx_paragraph("Endnote text.")}</w:endnote>',
+    )
+    content = _docx_package_with_parts(
+        body_xml,
+        [
+            ('word/footer1.xml', footer_one),
+            ('word/header10.xml', header_ten),
+            ('word/footnotes.xml', footnotes),
+            ('word/header2.xml', header_two),
+            ('word/endnotes.xml', endnotes),
+            ('word/header1.xml', header_one),
+        ],
+    )
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [
+        (block.block_type, block.text, block.section_path) for block in parsed.source_blocks
+    ] == [
+        ('heading', 'Fleet', ('Fleet',)),
+        ('paragraph', 'Body paragraph.', ('Fleet',)),
+        ('list_item', 'Body item.', ('Fleet',)),
+        ('table_row', 'Unit | Role', ('Fleet',)),
+        ('table_row', 'Unit: Alpha | Role: Screening', ('Fleet',)),
+        ('heading', 'Running title', ('Running title',)),
+        ('paragraph', 'Header body.', ('Running title',)),
+        ('table_row', 'Code | Meaning', ('Running title',)),
+        ('table_row', 'Code: H1 | Meaning: Header', ('Running title',)),
+        ('paragraph', 'Header two.', ()),
+        ('paragraph', 'Header ten.', ()),
+        ('paragraph', 'Footer note.', ()),
+        ('paragraph', 'First footnote.', ()),
+        ('paragraph', 'Second footnote.', ()),
+        ('paragraph', 'Endnote text.', ()),
+    ]
+    expected_parts: list[tuple[str | None, str | None]] = [
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header1.xml', 'header'),
+        ('word/header2.xml', 'header'),
+        ('word/header10.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/endnotes.xml', 'endnote'),
+    ]
+    assert [
+        (block.locator.part_path, block.locator.part_role) for block in parsed.source_blocks
+    ] == expected_parts
+    assert [block.locator.table_index for block in parsed.source_blocks[:5]] == [
+        None,
+        None,
+        None,
+        0,
+        0,
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks[5:9]] == [
+        None,
+        None,
+        1,
+        1,
+    ]
+    for index, block in enumerate(parsed.source_blocks):
+        assert block.sequence == index
+        assert block.locator.block_start == block.locator.block_end == index
+        assert block.locator.char_start == 0
+        assert block.locator.char_end == len(block.text)
+        assert block.locator.page_start is None and block.locator.page_end is None
+        assert block.locator.section_path == block.section_path
+        dumped = block.locator.model_dump(mode='json')
+        if block.locator.part_path is None:
+            assert 'part_path' not in dumped and 'part_role' not in dumped
+        else:
+            assert dumped['part_path'] == block.locator.part_path
+            assert dumped['part_role'] == block.locator.part_role
+
+
+def test_docx_auxiliary_parts_are_extracted_once_regardless_of_relationship_duplicates() -> None:
+    body_xml = (
+        '<w:p><w:pPr><w:sectPr>'
+        '<w:headerReference w:type="default" r:id="rId1"/>'
+        '<w:headerReference w:type="first" r:id="rId1"/>'
+        '<w:footerReference w:type="default" r:id="rId2"/>'
+        '<w:footerReference w:type="even" r:id="rId2"/>'
+        '</w:sectPr></w:pPr>'
+        '<w:r><w:t>Body with repeated references.</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>Second body.</w:t></w:r>'
+        '<w:r><w:footnoteReference w:id="1"/></w:r>'
+        '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+    )
+    rels = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="header1.xml"/>'
+        b'<Relationship Id="rId1" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="header1.xml"/>'
+        b'<Relationship Id="rId2" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" '
+        b'Target="footer1.xml"/>'
+        b'<Relationship Id="rId3" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+        b'Target="https://example.invalid/header.xml" TargetMode="External"/>'
+        b'<Relationship Id="rId4" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" '
+        b'Target="../outside.xml"/>'
+        b'</Relationships>'
+    )
+    parts = [
+        (
+            'word/header1.xml',
+            _docx_part_xml('hdr', _docx_paragraph('Header content.')),
+        ),
+        (
+            'word/footer1.xml',
+            _docx_part_xml('ftr', _docx_paragraph('Footer content.')),
+        ),
+        (
+            'word/footnotes.xml',
+            _docx_part_xml(
+                'footnotes',
+                f'<w:footnote w:id="1">{_docx_paragraph("Footnote content.")}</w:footnote>',
+            ),
+        ),
+    ]
+    attributes = ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    content_with_rels = _docx_package_with_parts(
+        body_xml,
+        [*parts, ('word/_rels/document.xml.rels', rels)],
+        document_attributes=attributes,
+    )
+    content_without_rels = _docx_package_with_parts(
+        body_xml,
+        parts,
+        document_attributes=attributes,
+    )
+
+    parsed_with_rels = parse_text_document('source.docx', content_with_rels, document_id='book')
+    parsed_without_rels = parse_text_document(
+        'source.docx', content_without_rels, document_id='book'
+    )
+
+    assert parsed_with_rels == parsed_without_rels
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed_with_rels.source_blocks
+    ] == [
+        ('Body with repeated references.', None, None),
+        ('Second body.', None, None),
+        ('Header content.', 'word/header1.xml', 'header'),
+        ('Footer content.', 'word/footer1.xml', 'footer'),
+        ('Footnote content.', 'word/footnotes.xml', 'footnote'),
+    ]
+
+
+def test_docx_header_only_package_chunks_with_part_provenance_without_pages() -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header only content.')),
+            )
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert len(parsed.source_blocks) == 1
+    block = parsed.source_blocks[0]
+    assert block.block_type == 'paragraph'
+    assert block.text == 'Header only content.'
+    assert block.locator.part_path == 'word/header1.xml'
+    assert block.locator.part_role == 'header'
+    assert block.locator.page_start is None and block.locator.page_end is None
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'Header only content.'
+    assert chunks[0].page_start is None and chunks[0].page_end is None
+    locator = chunks[0].source_locators[0]
+    assert locator.part_path == 'word/header1.xml'
+    assert locator.part_role == 'header'
+    assert locator.block_start == locator.block_end == 0
+    assert locator.char_start == 0 and locator.char_end == len('Header only content.')
+
+
+def test_docx_part_chunks_do_not_merge_or_overlap_across_part_boundaries() -> None:
+    content = _docx_package_with_parts(
+        _docx_paragraph('Body text.'),
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header text.')),
+            ),
+            (
+                'word/footer1.xml',
+                _docx_part_xml('ftr', _docx_paragraph('Footer text.')),
+            ),
+            (
+                'word/footnotes.xml',
+                _docx_part_xml(
+                    'footnotes',
+                    f'<w:footnote w:id="1">{_docx_paragraph("Footnote text.")}</w:footnote>',
+                ),
+            ),
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert [chunk.text for chunk in chunks] == [
+        'Body text.',
+        'Header text.',
+        'Footer text.',
+        'Footnote text.',
+    ]
+    expected_parts = [
+        (None, None),
+        ('word/header1.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+    ]
+    for chunk, (part_path, part_role) in zip(chunks, expected_parts, strict=True):
+        assert chunk.page_start is None and chunk.page_end is None
+        assert all(
+            locator.part_path == part_path and locator.part_role == part_role
+            for locator in chunk.source_locators
+        )
+        assert all(
+            locator.page_start is None and locator.page_end is None
+            for locator in chunk.source_locators
+        )
+
+
+def test_docx_orphan_heading_folding_does_not_cross_part_boundaries() -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Shared title', style='Heading1')),
+            ),
+            (
+                'word/footer1.xml',
+                _docx_part_xml(
+                    'ftr',
+                    ''.join(
+                        [
+                            _docx_paragraph('Shared title', style='Heading1'),
+                            _docx_paragraph('Footer body.'),
+                        ]
+                    ),
+                ),
+            ),
+        ],
+    )
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    chunks = chunk_source_blocks(
+        list(parsed.source_blocks),
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].text == 'Shared title\nFooter body.'
+    assert all(
+        locator.part_path == 'word/footer1.xml'
+        and locator.page_start is None
+        and locator.page_end is None
+        for locator in chunks[0].source_locators
+    )
+
+
+def test_docx_rejects_unsafe_or_invalid_auxiliary_xml(monkeypatch) -> None:
+    unsafe_header = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE w:hdr [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'
+    )
+    with pytest.raises(DocumentParseError, match='XML declarations'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', unsafe_header)]),
+            document_id='book',
+        )
+
+    malformed_header = (
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Unclosed</w:t></w:r></w:p>'
+    )
+    with pytest.raises(DocumentParseError, match='header part XML is invalid'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', malformed_header)]),
+            document_id='book',
+        )
+
+    wrong_root = _docx_part_xml('ftr', _docx_paragraph('Wrong root.'))
+    with pytest.raises(DocumentParseError, match='header part XML root is invalid'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', wrong_root)]),
+            document_id='book',
+        )
+
+    oversized_header = _docx_part_xml('hdr', _docx_paragraph('x' * 600))
+    monkeypatch.setattr(document_formats, '_DOCX_MAX_XML_BYTES', 512)
+    with pytest.raises(DocumentParseError, match='part content is too large'):
+        parse_text_document(
+            'source.docx',
+            _docx_package_with_parts('', [('word/header1.xml', oversized_header)]),
+            document_id='book',
+        )
+
+
+@pytest.mark.parametrize(
+    ('failure', 'detail'),
+    [
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
+        (
+            RuntimeError("File 'word/header1.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+    ],
+)
+def test_docx_wraps_auxiliary_member_read_failures(monkeypatch, failure, detail) -> None:
+    content = _docx_package_with_parts(
+        '',
+        [
+            (
+                'word/header1.xml',
+                _docx_part_xml('hdr', _docx_paragraph('Header content.')),
+            )
+        ],
+    )
+    real_read = ZipFile.read
+
+    def fail_read(self, name, *args, **kwargs):
+        if name == 'word/header1.xml':
+            raise failure
+        return real_read(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(DocumentParseError, match=detail):
+        parse_text_document('source.docx', content, document_id='book')
+
+
 def test_docx_rejects_invalid_package_and_oversized_member_count() -> None:
     with pytest.raises(DocumentParseError, match='ZIP package'):
         parse_text_document('source.docx', b'not a docx', document_id='book')
@@ -621,6 +2757,103 @@ def test_docx_rejects_invalid_package_and_oversized_member_count() -> None:
             archive.writestr(f'word/extra-{index}.xml', b'x')
     with pytest.raises(DocumentParseError, match='too many members'):
         parse_text_document('source.docx', buffer.getvalue(), document_id='book')
+
+
+def test_docx_rejects_corrupt_package_and_member_crc() -> None:
+    with pytest.raises(DocumentParseError, match='DOCX package is invalid'):
+        parse_text_document('source.docx', b'PKnot-a-valid-zip-package', document_id='book')
+
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Synthetic paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    content = _zip_package(
+        [('[Content_Types].xml', b'<Types/>'), ('word/document.xml', document_xml)],
+        compression=ZIP_STORED,
+    )
+    corrupted = content.replace(b'Synthetic paragraph.', b'Synthetic paragraph!', 1)
+
+    assert corrupted != content
+    with pytest.raises(DocumentParseError, match='corrupted'):
+        parse_text_document('source.docx', corrupted, document_id='book')
+
+
+def test_docx_rejects_missing_main_document_member() -> None:
+    content = _zip_package([('[Content_Types].xml', b'<Types/>')])
+
+    with pytest.raises(DocumentParseError, match='no main document content'):
+        parse_text_document('source.docx', content, document_id='book')
+
+
+def test_docx_rejects_duplicate_member_names() -> None:
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>First copy.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+    second_xml = document_xml.replace(b'First copy.', b'Second copy.')
+    header_xml = _docx_part_xml('hdr', _docx_paragraph('Duplicate header.'))
+    packages = (
+        _zip_package([('word/document.xml', document_xml), ('word/document.xml', second_xml)]),
+        _zip_package(
+            [
+                ('word/document.xml', document_xml),
+                ('word/styles.xml', b'<styles/>'),
+                ('word/styles.xml', b'<styles />'),
+            ]
+        ),
+        _zip_package(
+            [
+                ('word/document.xml', document_xml),
+                ('word/header1.xml', header_xml),
+                ('word/header1.xml', header_xml),
+            ]
+        ),
+    )
+
+    for content in packages:
+        with pytest.raises(DocumentParseError, match='duplicate member names'):
+            parse_text_document('source.docx', content, document_id='book')
+
+
+@pytest.mark.parametrize(
+    ('failure', 'detail'),
+    [
+        (BadZipFile('Bad CRC-32 for file'), 'corrupted'),
+        (
+            UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+            'corrupted',
+        ),
+        (zlib.error('Error -3 while decompressing data'), 'corrupted'),
+        (lzma.LZMAError('Corrupt input data'), 'corrupted'),
+        (EOFError(), 'corrupted'),
+        (NotImplementedError('compression type 99'), 'unsupported compression'),
+        (
+            RuntimeError("File 'word/document.xml' is encrypted, password required for extraction"),
+            'encrypted',
+        ),
+        (RuntimeError('synthetic decoder failure'), 'cannot be read'),
+    ],
+)
+def test_docx_wraps_member_read_failures(monkeypatch, failure, detail) -> None:
+    def fail_read(self, name):
+        raise failure
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(DocumentParseError, match=detail):
+        parse_text_document('source.docx', _docx_document(), document_id='book')
+
+
+def test_docx_does_not_mask_infrastructure_errors(monkeypatch) -> None:
+    def fail_read(self, name):
+        raise OSError('staging volume unavailable')
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    with pytest.raises(OSError, match='staging volume unavailable'):
+        parse_text_document('source.docx', _docx_document(), document_id='book')
 
 
 def test_legacy_doc_rejects_non_ole_and_missing_converter(monkeypatch) -> None:

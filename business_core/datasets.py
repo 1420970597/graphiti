@@ -7,33 +7,191 @@ version in every result so a downstream training job can reproduce its input.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping
+import zlib
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
-from typing import Any, Literal, TypeGuard
-from zipfile import ZIP_DEFLATED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
+from typing import Any, Literal, TypeGuard, get_args
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from business_core.documents import EvidenceRef
+from business_core.documents import EvidenceRef, SourceLocator
 
 
 class DatasetValidationError(ValueError):
     """Raised when a sample cannot pass a deterministic export gate."""
 
 
+class DatasetBudgetExceeded(DatasetValidationError):
+    """Raised when rendered export content exceeds an explicit working-set budget."""
+
+
+class _DuplicateJsonKeyError(DatasetValidationError):
+    def __init__(self, key: str) -> None:
+        super().__init__(f'duplicate JSON key {key!r}')
+        self.key = key
+
+
+class _NonFiniteJsonNumberError(DatasetValidationError):
+    def __init__(self, token: str) -> None:
+        super().__init__(f'non-finite JSON number {token!r}')
+        self.token = token
+
+
+def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKeyError(key)
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise _NonFiniteJsonNumberError(token)
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _NonFiniteJsonNumberError(token)
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Decode JSON while rejecting duplicate keys and non-finite numbers."""
+
+    return json.loads(
+        text,
+        object_pairs_hook=_json_object_without_duplicate_keys,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
+def _json_contains_non_string_key(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(
+            not isinstance(key, str) or _json_contains_non_string_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_json_contains_non_string_key(item) for item in value)
+    return False
+
+
+def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
+    has_coerced_keys = _json_contains_non_string_key(value)
+    sort_keys = bool(kwargs.get('sort_keys'))
+    serialization_kwargs = (
+        {**kwargs, 'sort_keys': False} if has_coerced_keys and sort_keys else kwargs
+    )
+    try:
+        raw = json.dumps(value, allow_nan=False, **serialization_kwargs)
+    except ValueError as exc:
+        if 'Out of range float values' in str(exc):
+            raise DatasetValidationError(
+                f'{context} must not contain non-finite JSON numbers (NaN or Infinity): {exc}'
+            ) from exc
+        raise DatasetValidationError(f'{context} cannot be encoded as valid JSON: {exc}') from exc
+    if not has_coerced_keys:
+        return raw
+    try:
+        normalized = _strict_json_loads(raw)
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{context} contains ambiguous JSON object keys that duplicate after coercion: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{context} contains a {exc}') from exc
+    if not sort_keys:
+        return raw
+    return _strict_json_dumps(normalized, context=context, **kwargs)
+
+
+_JSON_VALUE_ADAPTER = TypeAdapter(Any)
+
+
+def _json_payload_size(value: Any) -> int:
+    """Return the compact UTF-8 JSON size of a JSON-compatible value."""
+
+    payload = _JSON_VALUE_ADAPTER.dump_python(value, mode='json')
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(',', ':'),
+    )
+    return len(encoded.encode('utf-8'))
+
+
+def _provenance_raw_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _provenance_raw_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_provenance_raw_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return _JSON_VALUE_ADAPTER.dump_python(value, mode='json')
+
+
+def _provenance_json_value(value: Any, *, context: str) -> Any:
+    """Return JSON-compatible provenance, validating raw nested keys before coercion."""
+
+    return _strict_json_loads(
+        _strict_json_dumps(
+            _provenance_raw_json_value(value),
+            context=context,
+            ensure_ascii=False,
+        )
+    )
+
+
+def _has_non_finite_json_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(
+            _has_non_finite_json_number(key) or _has_non_finite_json_number(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_finite_json_number(item) for item in value)
+    return False
+
+
 def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any]]:
-    text = content.decode('utf-8') if isinstance(content, bytes) else content
-    lines = [line for line in text.split('\n') if line.strip()]
-    if not lines:
-        raise DatasetValidationError(f'{format_name} export must contain at least one record')
-    records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+    if isinstance(content, bytes):
         try:
-            value = json.loads(line)
-        except (TypeError, json.JSONDecodeError) as exc:
+            text = content.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise DatasetValidationError(f'{format_name} export must be UTF-8 JSONL') from exc
+    else:
+        text = content
+    records: list[dict[str, Any]] = []
+    for line_number, line in enumerate(text.split('\n'), start=1):
+        if not line.strip():
+            continue
+        try:
+            value = _strict_json_loads(line)
+        except json.JSONDecodeError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} is not valid JSON'
+            ) from exc
+        except _DuplicateJsonKeyError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} has duplicate JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{format_name} export line {line_number} contains a {exc}'
+            ) from exc
+        except ValueError as exc:
             raise DatasetValidationError(
                 f'{format_name} export line {line_number} is not valid JSON'
             ) from exc
@@ -42,6 +200,8 @@ def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any
                 f'{format_name} export line {line_number} must be a JSON object'
             )
         records.append(value)
+    if not records:
+        raise DatasetValidationError(f'{format_name} export must contain at least one record')
     return records
 
 
@@ -204,6 +364,8 @@ def _validate_completion_reward(
 SOURCE_LOCATOR_KINDS = frozenset(
     {'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'}
 )
+# The reader accepts exactly the evidence kinds declared by EvidenceRef.kind.
+EVIDENCE_REFERENCE_KINDS = frozenset(get_args(EvidenceRef.model_fields['kind'].annotation))
 GENERATION_STAGE_SETS = (
     frozenset({'question', 'answer'}),
     frozenset({'question', 'think', 'answer'}),
@@ -228,9 +390,29 @@ def _valid_nonblank_string_list(value: Any) -> bool:
     return isinstance(value, tuple | list) and all(_is_nonblank(item) for item in value)
 
 
+def _valid_source_locator_part_fields(locator: Any) -> bool:
+    """Validate optional DOCX part descriptors with the SourceLocator contract."""
+
+    part_path = _locator_value(locator, 'part_path')
+    part_role = _locator_value(locator, 'part_role')
+    if part_path is None and part_role is None:
+        return True
+    if isinstance(locator, Mapping):
+        payload: Any = dict(locator)
+    elif isinstance(locator, BaseModel):
+        payload = locator.model_dump()
+    else:
+        return False
+    try:
+        SourceLocator.model_validate(payload)
+    except ValueError:
+        return False
+    return True
+
+
 def _valid_structural_locator(locator: Any) -> bool:
     kind = _locator_value(locator, 'kind')
-    if kind not in SOURCE_LOCATOR_KINDS:
+    if not isinstance(kind, str) or kind not in SOURCE_LOCATOR_KINDS:
         return False
     for start_field, end_field, minimum in (
         ('block_start', 'block_end', 0),
@@ -259,6 +441,8 @@ def _valid_structural_locator(locator: Any) -> bool:
         return False
     enrichment_model_ids = _locator_value(locator, 'enrichment_model_ids')
     if enrichment_model_ids is not None and not _valid_nonblank_string_list(enrichment_model_ids):
+        return False
+    if not _valid_source_locator_part_fields(locator):
         return False
     return (
         _locator_value(locator, 'block_start') is not None
@@ -303,8 +487,13 @@ def _has_evidence_provenance(
 def _validate_evidence_reference_payload(reference: Any, *, context: str) -> None:
     if not isinstance(reference, Mapping):
         raise DatasetValidationError(f'{context}: evidence reference must be an object')
-    if not _is_nonblank(reference.get('kind')) or not _is_nonblank(reference.get('source_id')):
-        raise DatasetValidationError(f'{context}: evidence reference requires kind and source_id')
+    kind = reference.get('kind')
+    if not _is_nonblank(kind) or kind not in EVIDENCE_REFERENCE_KINDS:
+        raise DatasetValidationError(
+            f'{context}: evidence reference kind must be one of {sorted(EVIDENCE_REFERENCE_KINDS)}'
+        )
+    if not _is_nonblank(reference.get('source_id')):
+        raise DatasetValidationError(f'{context}: evidence reference requires source_id')
     locators: Any = reference.get('source_locators')
     if locators is None:
         locators = []
@@ -317,8 +506,20 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
         if not isinstance(locators_json, str):
             raise DatasetValidationError(f'{context}: evidence source_locators_json is required')
         try:
-            json_locators = json.loads(locators_json)
+            json_locators = _strict_json_loads(locators_json)
         except json.JSONDecodeError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json is not valid JSON'
+            ) from exc
+        except _DuplicateJsonKeyError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json has duplicate JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{context} evidence source_locators_json contains a {exc}'
+            ) from exc
+        except ValueError as exc:
             raise DatasetValidationError(
                 f'{context} evidence source_locators_json is not valid JSON'
             ) from exc
@@ -356,7 +557,14 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
         )
 
 
-def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+def _validate_evidence_refs(evidence_refs: Any, *, context: str) -> None:
+    if not isinstance(evidence_refs, list) or not evidence_refs:
+        raise DatasetValidationError(f'{context} requires at least one evidence reference')
+    for reference in evidence_refs:
+        _validate_evidence_reference_payload(reference, context=context)
+
+
+def _validate_provenance_fields(payload: Any, *, context: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: provenance must be an object')
     for field in (
@@ -369,18 +577,13 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
     ):
         if not _is_nonblank(payload.get(field)):
             raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
-    stages_json = payload.get('generation_stages_json')
-    if not isinstance(stages_json, str):
-        raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
-    try:
-        stages = json.loads(stages_json)
-    except json.JSONDecodeError as exc:
+    return payload
+
+
+def _validate_generation_stages(stages: Any, *, context: str) -> None:
+    if not isinstance(stages, Mapping):
         raise DatasetValidationError(
-            f'{context}: provenance generation_stages_json is not valid JSON'
-        ) from exc
-    if not isinstance(stages, dict):
-        raise DatasetValidationError(
-            f'{context}: provenance generation_stages_json must encode an object'
+            f'{context}: provenance generation_stages must encode an object'
         )
     if not _valid_generation_stage_names(stages):
         raise DatasetValidationError(
@@ -395,6 +598,62 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
             raise DatasetValidationError(
                 f'{context}: provenance generation stages require model_id and prompt_version'
             )
+        if 'parameters' in stage and not isinstance(stage.get('parameters'), Mapping):
+            raise DatasetValidationError(
+                f'{context}: provenance generation stage parameters must be an object'
+            )
+
+
+def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    stages_json = provenance.get('generation_stages_json')
+    if not isinstance(stages_json, str):
+        raise DatasetValidationError(f'{context}: provenance generation_stages_json is required')
+    try:
+        stages = _strict_json_loads(stages_json)
+    except json.JSONDecodeError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json is not valid JSON'
+        ) from exc
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json has duplicate JSON keys: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json contains a {exc}'
+        ) from exc
+    except ValueError as exc:
+        raise DatasetValidationError(
+            f'{context}: provenance generation_stages_json is not valid JSON'
+        ) from exc
+    _validate_generation_stages(stages, context=context)
+
+
+def _validate_jsonl_provenance_mapping(payload: Any, *, context: str) -> None:
+    provenance = _validate_provenance_fields(payload, context=context)
+    if 'generation_stages' not in provenance:
+        raise DatasetValidationError(f'{context}: provenance generation_stages is required')
+    _validate_generation_stages(provenance.get('generation_stages'), context=context)
+
+
+def _validate_jsonl_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    context: str,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    _validate_export_status(
+        metadata.get('status'),
+        require_approved=require_approved,
+        context=context,
+    )
+    _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
+    if not isinstance(metadata.get('include_think'), bool):
+        raise DatasetValidationError(f'{context}: metadata.include_think must be a boolean')
+    _validate_evidence_refs(metadata.get('evidence_refs'), context=context)
+    _validate_jsonl_provenance_mapping(metadata.get('provenance'), context=context)
 
 
 def _validate_export_status(value: Any, *, require_approved: bool, context: str) -> DatasetStatus:
@@ -502,20 +761,22 @@ def read_alpaca_jsonl(
     for index, record in enumerate(records, start=1):
         if not required <= record.keys():
             raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'Alpaca record {index} contains unexpected fields')
         if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
+        if not record['instruction'].strip():
+            raise DatasetValidationError(f'Alpaca record {index} instruction must not be empty')
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
         metadata = _require_schema_metadata(
             record, schema_version=SftAlpacaExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'Alpaca record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'Alpaca record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -526,8 +787,13 @@ def read_sharegpt_jsonl(
     """Read and validate ShareGPT single-turn JSONL exported by this package."""
 
     records = _read_jsonl(content, format_name='ShareGPT')
+    required = {'conversations', 'metadata'}
     seen_sample_ids: set[str] = set()
     for index, record in enumerate(records, start=1):
+        if not required <= record.keys():
+            raise DatasetValidationError(f'ShareGPT record {index} is missing required fields')
+        if set(record) - required:
+            raise DatasetValidationError(f'ShareGPT record {index} contains unexpected fields')
         conversations = record.get('conversations')
         if not isinstance(conversations, list) or len(conversations) not in (2, 3):
             raise DatasetValidationError(
@@ -548,13 +814,11 @@ def read_sharegpt_jsonl(
         metadata = _require_schema_metadata(
             record, schema_version=SftShareGptExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'),
-            require_approved=require_approved,
+        _validate_jsonl_metadata(
+            metadata,
             context=f'ShareGPT record {index}',
-        )
-        _validate_record_sample_id(
-            metadata, context=f'ShareGPT record {index}', seen_sample_ids=seen_sample_ids
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
     return records
 
@@ -569,6 +833,8 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         context = f'DPO record {index}'
         if not required <= record.keys():
             raise DatasetValidationError(f'DPO record {index} is missing required fields')
+        if set(record) - required - {'system'}:
+            raise DatasetValidationError(f'DPO record {index} contains unexpected fields')
         text_fields = required - {'metadata'}
         if any(
             not isinstance(record[field], str) or not record[field].strip() for field in text_fields
@@ -576,15 +842,20 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
             raise DatasetValidationError(
                 f'DPO record {index} text fields must be non-empty strings'
             )
+        system = record.get('system')
+        if system is not None and not isinstance(system, str):
+            raise DatasetValidationError(f'{context} system must be a string or null')
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
             record, schema_version=DpoExporter.schema_version, index=index
         )
-        _validate_export_status(
-            metadata.get('status'), require_approved=require_approved, context=context
+        _validate_jsonl_metadata(
+            metadata,
+            context=context,
+            require_approved=require_approved,
+            seen_sample_ids=seen_sample_ids,
         )
-        _validate_record_sample_id(metadata, context=context, seen_sample_ids=seen_sample_ids)
         chosen_id, rejected_id = _validate_dpo_review_metadata(metadata, context=context)
         rubric_payload = metadata.get('rubric')
         if not isinstance(rubric_payload, Mapping):
@@ -675,11 +946,7 @@ def _validate_grpo_row(
             expected_weights=normalized_weights,
             context=f'{context} completion {completion_id}',
         )
-    evidence_refs = row.get('evidence_refs')
-    if not isinstance(evidence_refs, list) or not evidence_refs:
-        raise DatasetValidationError(f'{context} requires at least one evidence reference')
-    for reference in evidence_refs:
-        _validate_evidence_reference_payload(reference, context=context)
+    _validate_evidence_refs(row.get('evidence_refs'), context=context)
     _validate_provenance_mapping(row.get('provenance'), context=context)
 
 
@@ -736,6 +1003,43 @@ def validate_export_content(format_name: str, content: bytes) -> None:
         read_llamafactory_dpo_zip(content)
     else:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+
+
+# Per-sample resource bounds for the dataset export working set.
+#
+# These bounds are enforced at the export boundary by
+# ``validate_export_sample_limits`` (and by the stored payload cap on writes),
+# not by the stored DTOs themselves: samples persisted before the bounds existed
+# remain readable for history and review, while one selected export sample
+# cannot grow without limit even when the caller controls its text, completion,
+# evidence, or provenance payloads. The numbers are chosen from the surrounding
+# contracts:
+#
+# - Text fields: review preference fields and scoring candidate answers are
+#   already capped at 50,000 characters by ``request_limits``; 1 MiB leaves
+#   ample headroom for generated answers while bounding every
+#   ``_require_marker_free`` scan and join.
+# - Completions: teacher scoring accepts at most 20 candidates of 50,000
+#   characters each; 32 completions of 50,000 characters keeps headroom
+#   without allowing an unbounded candidate list.
+# - Evidence: ordinary samples carry a handful of references; 256 references
+#   of at most 64 KiB each bound the list at roughly 16 MiB.
+# - Metadata and provenance: 1 MiB each matches the largest request JSON maps
+#   (256 KiB) with headroom for stored workflow and stage snapshots.
+# - Stored payload: 8 MiB is 128 times the 64 KiB average implied by the
+#   64 MiB artifact cap spread over 1,000 samples, so it only rejects
+#   pathological samples while bounding every hydrated row.
+MAX_SAMPLE_TEXT_CHARS = 1024 * 1024
+MAX_SAMPLE_COMPLETION_COUNT = 32
+MAX_SAMPLE_COMPLETION_TEXT_CHARS = 50_000
+MAX_SAMPLE_EVIDENCE_COUNT = 256
+MAX_SAMPLE_EVIDENCE_REF_BYTES = 64 * 1024
+MAX_SAMPLE_COVERAGE_UNIT_COUNT = 256
+MAX_SAMPLE_COVERAGE_UNIT_CHARS = 500
+MAX_SAMPLE_METADATA_BYTES = 1024 * 1024
+MAX_SAMPLE_PROVENANCE_BYTES = 1024 * 1024
+MAX_SAMPLE_RUBRIC_BYTES = 256 * 1024
+MAX_STORED_SAMPLE_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 
 class DatasetStatus(StrEnum):
@@ -993,8 +1297,109 @@ def validate_sample(
             failures.append('completion_id values must be unique')
             break
         seen_completion_ids.add(completion.completion_id)
+    if _has_non_finite_json_number(sample.metadata):
+        failures.append('metadata must not contain non-finite JSON numbers (NaN or Infinity)')
+    for stage_name, stage in sample.provenance.generation_stages.items():
+        if _has_non_finite_json_number(stage.parameters):
+            failures.append(
+                f'provenance {stage_name} parameters must not contain '
+                'non-finite JSON numbers (NaN or Infinity)'
+            )
+            break
     if failures:
         raise DatasetValidationError('; '.join(failures))
+
+
+def validate_export_sample_limits(sample: DatasetSample) -> None:
+    """Enforce the per-sample working-set bounds for one selected export sample.
+
+    The stored DTOs stay lenient so samples persisted before these bounds remain
+    readable for history and review outside an export. The export boundary uses
+    this check so one selected sample cannot make request memory, the rendered
+    artifact, or a retained export unbounded.
+    """
+
+    failures: list[str] = []
+    for field_name in (
+        'question',
+        'think',
+        'answer',
+        'instruction',
+        'scenario_context',
+        'chosen',
+        'rejected',
+    ):
+        value = getattr(sample, field_name)
+        if value is not None and len(value) > MAX_SAMPLE_TEXT_CHARS:
+            failures.append(f'{field_name} exceeds the export text bound')
+    if len(sample.completions) > MAX_SAMPLE_COMPLETION_COUNT:
+        failures.append('completions exceed the export completion count bound')
+    for completion in sample.completions:
+        if len(completion.completion_id) > 200:
+            failures.append('completion_id exceeds the export identifier bound')
+            break
+        completion_text = [completion.answer]
+        if completion.think is not None:
+            completion_text.append(completion.think)
+        if any(len(value) > MAX_SAMPLE_COMPLETION_TEXT_CHARS for value in completion_text):
+            failures.append('completion text exceeds the export text bound')
+            break
+        if len(completion.reward.rationale) > MAX_SAMPLE_COMPLETION_TEXT_CHARS:
+            failures.append('reward rationale exceeds the export text bound')
+            break
+        if len(completion.reward.reward_model_version) > 500:
+            failures.append('reward_model_version exceeds the export identifier bound')
+            break
+    if len(sample.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
+        failures.append('evidence exceeds the export evidence count bound')
+    else:
+        for reference in sample.evidence:
+            if len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES:
+                failures.append('evidence reference exceeds the export byte bound')
+                break
+    if len(sample.coverage_units) > MAX_SAMPLE_COVERAGE_UNIT_COUNT:
+        failures.append('coverage_units exceed the export count bound')
+    elif any(len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS for unit in sample.coverage_units):
+        failures.append('coverage unit exceeds the export text bound')
+    for label, value, limit in (
+        ('metadata', sample.metadata, MAX_SAMPLE_METADATA_BYTES),
+        (
+            'provenance',
+            sample.provenance.model_dump(mode='json'),
+            MAX_SAMPLE_PROVENANCE_BYTES,
+        ),
+        (
+            'rubric',
+            sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+            MAX_SAMPLE_RUBRIC_BYTES,
+        ),
+    ):
+        if value is None:
+            continue
+        try:
+            size = _json_payload_size(value)
+        except (TypeError, ValueError):
+            failures.append(f'{label} must serialize to finite JSON')
+            continue
+        if size > limit:
+            failures.append(f'{label} exceeds the export byte bound')
+    provenance = sample.provenance
+    provenance_strings = [
+        provenance.graph_version,
+        provenance.scenario_snapshot_id,
+        provenance.model_id,
+        provenance.prompt_version,
+        provenance.generator_version,
+        provenance.schema_version,
+    ]
+    for stage in provenance.generation_stages.values():
+        provenance_strings.extend((stage.model_id, stage.prompt_version))
+    if any(len(value) > 500 for value in provenance_strings):
+        failures.append('provenance identifier exceeds the export text bound')
+    if failures:
+        raise DatasetValidationError(
+            'export sample exceeds resource bounds: ' + '; '.join(failures)
+        )
 
 
 def _resolve_dpo_preference(
@@ -1045,12 +1450,91 @@ def validate_dpo_preference(sample: DatasetSample) -> None:
     _resolve_dpo_preference(sample)
 
 
+MAX_DUPLICATE_CONTENT_GROUPS = 10
+MAX_DUPLICATE_CONTENT_IDS_PER_GROUP = 10
+
+
+def _training_content_sha256(
+    sample: DatasetSample, *, format_name: str, include_think: bool
+) -> str:
+    """Hash the model-visible training projection for one export format.
+
+    Identity, review state, provenance, evidence, generation metadata, and
+    format-specific trace details are excluded from the projection because rows
+    that differ only there still produce the same training example. ``think``
+    text is included only when the request renders it.
+    """
+
+    payload = training_content_projection(
+        sample, format_name=format_name, include_think=include_think
+    )
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def duplicate_training_content_groups(
+    samples: Iterable[DatasetSample],
+    *,
+    format_name: str,
+    include_think: bool,
+) -> list[tuple[str, list[str]]]:
+    """Return ``(content sha256, sample ids)`` groups that train identically.
+
+    Each sample is projected through the same format-specific field rendering
+    the exporters use, so SFT ignores scoring-only fields, DPO ignores unused
+    candidates and trace data, and GRPO keeps its prompt, rubric, rendered text,
+    and reward semantics. Groups keep first-occurrence order and contain at
+    least two sample IDs.
+    """
+
+    sample_ids_by_content: dict[str, list[str]] = {}
+    for sample in samples:
+        digest = _training_content_sha256(
+            sample, format_name=format_name, include_think=include_think
+        )
+        sample_ids_by_content.setdefault(digest, []).append(sample.sample_id)
+    return [
+        (digest, sample_ids)
+        for digest, sample_ids in sample_ids_by_content.items()
+        if len(sample_ids) > 1
+    ]
+
+
+def duplicate_training_content_message(
+    duplicates: list[tuple[str, list[str]]],
+) -> str:
+    reported_groups = []
+    for digest, sample_ids in duplicates[:MAX_DUPLICATE_CONTENT_GROUPS]:
+        reported_ids = ', '.join(
+            repr(sample_id) for sample_id in sample_ids[:MAX_DUPLICATE_CONTENT_IDS_PER_GROUP]
+        )
+        if len(sample_ids) > MAX_DUPLICATE_CONTENT_IDS_PER_GROUP:
+            reported_ids += (
+                f' and {len(sample_ids) - MAX_DUPLICATE_CONTENT_IDS_PER_GROUP} more samples'
+            )
+        reported_groups.append(f'sha256 {digest}: {reported_ids}')
+    reported = '; '.join(reported_groups)
+    if len(duplicates) > MAX_DUPLICATE_CONTENT_GROUPS:
+        reported += f'; and {len(duplicates) - MAX_DUPLICATE_CONTENT_GROUPS} more groups'
+    return (
+        'duplicate training content across exported samples: '
+        f'{reported}. Reject or revise all but one sample in each group.'
+    )
+
+
 def _checked_samples(
     samples: Iterable[DatasetSample],
     *,
     require_approved: bool,
 ) -> list[DatasetSample]:
     checked = list(samples)
+    if not checked:
+        raise DatasetValidationError('export must contain at least one sample')
     seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
@@ -1060,16 +1544,220 @@ def _checked_samples(
     return checked
 
 
+def iter_jsonl_export_records(
+    exporter: Any,
+    samples: Iterable[DatasetSample],
+    *,
+    include_think: bool = True,
+    require_approved: bool = True,
+) -> Iterator[str]:
+    """Yield one strict JSONL record text at a time from an established writer.
+
+    ``exporter`` is a JSONL writer class (``SftAlpacaExporter``,
+    ``SftShareGptExporter`` or ``DpoExporter``). Each record is rendered from a
+    single sample through the exporter's own ``to_records`` logic and encoded
+    exactly as ``to_jsonl`` does, so joined output is byte-identical while a
+    caller can enforce a byte budget before the whole artifact exists.
+    """
+
+    for sample in _checked_samples(samples, require_approved=require_approved):
+        records = exporter.to_records(
+            [sample], include_think=include_think, require_approved=require_approved
+        )
+        for record in records:
+            yield _strict_json_dumps(
+                record, context=f'{exporter.__name__} export', ensure_ascii=False
+            )
+
+
+# Canonical think boundary contract for the dataset writers.
+#
+# The canonical writers are SftAlpacaExporter, SftShareGptExporter, DpoExporter,
+# GrpoExporter, and the LLaMA-Factory ZIP exporters built on the Alpaca and DPO
+# writers. ``think`` is explicit structure: with ``include_think=True`` a writer
+# renders exactly one leading think block from the think property and validates
+# every other text field where it is rendered. With ``include_think=False`` the
+# think property is omitted, explicit think metadata keys are scrubbed, and each
+# fully assembled row is scanned once before serialization. The omission scan is
+# marker-only: it matches the reserved boundary markers in exported values, not
+# ordinary angle brackets, and it never inspects unexported sample fields.
+# Readers keep accepting historical artifacts unchanged; this contract adds no
+# reader or schema validation, and arbitrary metadata governance remains out of
+# scope.
+THINK_OPEN_MARKER = '<think>'
+THINK_CLOSE_MARKER = '</think>'
+RESERVED_THINK_MARKERS = (THINK_OPEN_MARKER, THINK_CLOSE_MARKER)
+
+
+def _reserved_think_markers(text: str) -> list[str]:
+    """Return the reserved think boundary markers present in a text value."""
+
+    return [marker for marker in RESERVED_THINK_MARKERS if marker in text]
+
+
+def _require_marker_free(text: str, *, context: str, field: str) -> str:
+    """Reject reserved think boundaries in a field the format renders as text.
+
+    ``think`` is an explicit structural property: exporters add exactly one
+    ``<think>...</think>`` block around it. A reserved marker anywhere else
+    makes the serialized record ambiguous on readback, so the contract rejects
+    it with a fixed, actionable error instead of guessing which part is
+    reasoning.
+    """
+
+    markers = _reserved_think_markers(text)
+    if markers:
+        rendered = ', '.join(repr(marker) for marker in markers)
+        raise DatasetValidationError(
+            f'{context}: {field} must not contain reserved think boundary markers '
+            f'({rendered}); keep reasoning in the think field and remove the '
+            'markers from ordinary content'
+        )
+    return text
+
+
+def _render_think_block(think: str, answer: str, *, context: str) -> str:
+    """Render one leading think block from the explicit think property."""
+
+    rendered_think = _require_marker_free(think, context=context, field='think')
+    return f'{THINK_OPEN_MARKER}{rendered_think}{THINK_CLOSE_MARKER}\n{answer}'
+
+
 def _render_output(sample: DatasetSample, include_think: bool) -> str:
+    answer = _require_marker_free(sample.answer, context=sample.sample_id, field='answer')
     if include_think and sample.think:
-        return f'<think>{sample.think}</think>\n{sample.answer}'
-    return sample.answer
+        return _render_think_block(sample.think, answer, context=sample.sample_id)
+    return answer
 
 
-def _render_candidate(completion: CandidateCompletion, include_think: bool) -> str:
+def _render_candidate(completion: CandidateCompletion, include_think: bool, *, context: str) -> str:
+    field_context = f'{context} completion {completion.completion_id}'
+    answer = _require_marker_free(completion.answer, context=field_context, field='answer')
     if include_think and completion.think:
-        return f'<think>{completion.think}</think>\n{completion.answer}'
-    return completion.answer
+        return _render_think_block(completion.think, answer, context=field_context)
+    return answer
+
+
+DEFAULT_SFT_INSTRUCTION = '请依据给定证据和场景信息生成规范回答。'
+
+
+def _instruction_text(sample: DatasetSample, *, default: str | None = None) -> str:
+    instruction = sample.instruction if sample.instruction.strip() else (default or '')
+    if not instruction:
+        return ''
+    return _require_marker_free(instruction, context=sample.sample_id, field='instruction')
+
+
+def _alpaca_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str]:
+    """Render the Alpaca SFT fields that trainers actually consume."""
+
+    return {
+        'instruction': _instruction_text(sample, default=DEFAULT_SFT_INSTRUCTION),
+        'input': _join_input(sample),
+        'output': _render_output(sample, include_think),
+    }
+
+
+def _sharegpt_training_fields(
+    sample: DatasetSample, include_think: bool
+) -> dict[str, list[dict[str, str]]]:
+    """Render the ShareGPT conversation that trainers actually consume."""
+
+    conversations: list[dict[str, str]] = []
+    instruction = _instruction_text(sample)
+    if instruction:
+        conversations.append({'from': 'system', 'value': instruction})
+    conversations.append({'from': 'human', 'value': _join_input(sample)})
+    conversations.append({'from': 'gpt', 'value': _render_output(sample, include_think)})
+    return {'conversations': conversations}
+
+
+def _render_dpo_fields(
+    sample: DatasetSample,
+    chosen: CandidateCompletion,
+    rejected: CandidateCompletion,
+    include_think: bool,
+) -> dict[str, str | None]:
+    system = sample.instruction or None
+    if system is not None:
+        _require_marker_free(system, context=sample.sample_id, field='instruction')
+    return {
+        'prompt': _join_input(sample),
+        'chosen': _render_candidate(chosen, include_think, context=sample.sample_id),
+        'rejected': _render_candidate(rejected, include_think, context=sample.sample_id),
+        'system': system,
+    }
+
+
+def _dpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, str | None]:
+    """Render the preference fields that DPO trainers actually consume.
+
+    The exported metadata carries rubric, reward, and identity details, but DPO
+    training only reads the prompt, optional system turn, and the rendered
+    chosen/rejected continuations.
+    """
+
+    chosen, rejected, _ = _resolve_dpo_preference(sample)
+    return _render_dpo_fields(sample, chosen, rejected, include_think)
+
+
+def _grpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[str, Any]:
+    """Render the fields that GRPO training and reward computation consume.
+
+    GRPO reads the prompt, the rubric used to normalize rewards, and each
+    candidate's rendered text with its reward total and dimension scores.
+    Completion identifiers, reward rationale, the reward model version, row
+    identity, provenance, evidence, and review state are trace or bookkeeping
+    details and are intentionally excluded.
+    """
+
+    return {
+        'prompt': _join_input(sample),
+        'rubric': sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
+        'completions': [
+            {
+                'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                'reward': {
+                    'total': completion.reward.total,
+                    'dimensions': dict(completion.reward.dimensions),
+                },
+            }
+            for completion in sample.completions
+        ],
+    }
+
+
+TRAINING_CONTENT_FORMATS = frozenset(
+    {
+        'alpaca',
+        'sharegpt',
+        'grpo',
+        'dpo',
+        'llamafactory_sft',
+        'llamafactory_dpo',
+    }
+)
+
+
+def training_content_projection(
+    sample: DatasetSample, *, format_name: str, include_think: bool
+) -> Any:
+    """Return exactly the model-visible fields one export format trains on.
+
+    The projection mirrors the exporters' field rendering so the duplicate gate
+    compares what a trainer consumes rather than raw format-neutral sample
+    fields. It never builds or decodes an export artifact.
+    """
+
+    if format_name not in TRAINING_CONTENT_FORMATS:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    if format_name in {'alpaca', 'llamafactory_sft'}:
+        return _alpaca_training_fields(sample, include_think)
+    if format_name == 'sharegpt':
+        return _sharegpt_training_fields(sample, include_think)
+    if format_name in {'dpo', 'llamafactory_dpo'}:
+        return _dpo_training_fields(sample, include_think)
+    return _grpo_training_fields(sample, include_think)
 
 
 class SftAlpacaExporter:
@@ -1084,20 +1772,24 @@ class SftAlpacaExporter:
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
-        return [
-            {
-                'instruction': sample.instruction or '请依据给定证据和场景信息生成规范回答。',
-                'input': _join_input(sample),
-                'output': _render_output(sample, include_think),
+        exported: list[dict[str, Any]] = []
+        for sample in records:
+            record = {
+                **_alpaca_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
-            for sample in records
-        ]
+            if not include_think:
+                _reject_exported_think_markers(
+                    record, context=sample.sample_id, format_name='Alpaca SFT'
+                )
+            exported.append(record)
+        return exported
 
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='Alpaca export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
 
 
@@ -1113,25 +1805,69 @@ class SftShareGptExporter:
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
         records = _checked_samples(samples, require_approved=require_approved)
-        return [
-            {
-                'conversations': [
-                    {'from': 'system', 'value': sample.instruction}
-                    for sample in [sample]
-                    if sample.instruction
-                ]
-                + [{'from': 'human', 'value': _join_input(sample)}]
-                + [{'from': 'gpt', 'value': _render_output(sample, include_think)}],
+        exported: list[dict[str, Any]] = []
+        for sample in records:
+            record = {
+                **_sharegpt_training_fields(sample, include_think),
                 'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
             }
-            for sample in records
-        ]
+            if not include_think:
+                _reject_exported_think_markers(
+                    record, context=sample.sample_id, format_name='ShareGPT SFT'
+                )
+            exported.append(record)
+        return exported
 
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='ShareGPT export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
+
+
+# Bounds for GRPO Parquet writing.
+#
+# The established writer materializes Python rows, an Arrow table and the
+# compressed buffer, so it is bounded on both sides of the conversion:
+#
+# - Rendered rows are measured as compact UTF-8 JSON while they are produced
+#   and stopped at ``GRPO_MAX_RENDERED_BYTES``. The budget is twice the 64 MiB
+#   artifact cap because Parquet compresses text (measured on the repository's
+#   GRPO fixtures: about 1.9x for ordinary rows and 4x for highly repetitive
+#   text); beyond it the request fails with the same clean error family as an
+#   oversized artifact instead of building an unbounded Python row list.
+# - The Parquet sink refuses to buffer more than the artifact cap, so the
+#   compressed output can never exceed the limit even before the final check.
+#
+# Peak working memory is therefore bounded by the rendered budget, one Arrow
+# table copy of those rows, and the capped output buffer. The single-row-group
+# writer is unchanged, so accepted exports keep their exact bytes.
+GRPO_MAX_RENDERED_BYTES = 128 * 1024 * 1024
+GRPO_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
+class _BoundedByteSink:
+    """File-like byte sink for pyarrow that enforces a byte budget while writing."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._buffer = bytearray()
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        if len(self._buffer) + len(data) > self._limit:
+            raise DatasetBudgetExceeded(
+                f'GRPO Parquet export exceeds the allowed artifact size of {self._limit} bytes'
+            )
+        self._buffer += data
+        return len(data)
+
+    def close(self) -> None:
+        self.closed = True
+
+    def getvalue(self) -> bytes:
+        return bytes(self._buffer)
 
 
 class GrpoExporter:
@@ -1232,67 +1968,131 @@ class GrpoExporter:
         )
 
     @classmethod
+    def _render_row(cls, sample: DatasetSample, *, include_think: bool) -> dict[str, Any]:
+        if sample.rubric is None:
+            raise DatasetValidationError(f'{sample.sample_id}: rubric is required for GRPO')
+        if not sample.completions:
+            raise DatasetValidationError(
+                f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
+            )
+        normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
+        _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
+        for completion in sample.completions:
+            _validate_completion_reward(
+                sample,
+                completion,
+                normalized_weights=normalized_weights,
+                context=f'{sample.sample_id} completion {completion.completion_id}',
+            )
+        completions = [
+            {
+                'completion_id': completion.completion_id,
+                'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                'reward': completion.reward.model_dump(mode='json'),
+            }
+            for completion in sample.completions
+        ]
+        provenance = _provenance_json_value(
+            sample.provenance.model_dump(mode='python'),
+            context=f'{sample.sample_id}: provenance generation_stages_json',
+        )
+        generation_stages = provenance.pop('generation_stages')
+        provenance['generation_stages_json'] = _strict_json_dumps(
+            generation_stages,
+            context=f'{sample.sample_id}: provenance generation_stages_json',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        row = {
+            'sample_id': sample.sample_id,
+            'prompt': _join_input(sample),
+            'scenario_id': sample.scenario_id,
+            'scenario_version': sample.scenario_version,
+            'rubric': sample.rubric.model_dump(mode='json'),
+            'completions': completions,
+            'evidence_refs': [
+                {
+                    **ref.model_dump(mode='json', exclude={'source_locators'}),
+                    'source_locators': [
+                        locator.model_dump(mode='json') for locator in ref.source_locators
+                    ],
+                }
+                for ref in sample.evidence
+            ],
+            'provenance': provenance,
+            'status': sample.status.value,
+            'review_reason': sample.review_reason,
+        }
+        # generation_stages_json is encoded above, so this scan covers
+        # exactly the strings the Parquet writer receives, including the
+        # nested provenance payload.
+        if not include_think:
+            _reject_exported_think_markers(row, context=sample.sample_id, format_name='GRPO')
+        return row
+
+    @classmethod
+    def iter_rows(
+        cls,
+        samples: Iterable[DatasetSample],
+        *,
+        include_think: bool = True,
+        require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield validated GRPO rows while enforcing a rendered-content budget.
+
+        Each row is measured as compact UTF-8 JSON before it is yielded, so a
+        caller that converts rows into an Arrow table holds at most
+        ``max_rendered_bytes`` of rendered Python data (plus one row).
+        """
+
+        budget = GRPO_MAX_RENDERED_BYTES if max_rendered_bytes is None else max_rendered_bytes
+        if budget < 1:
+            raise ValueError('max_rendered_bytes must be positive')
+        seen_sample_ids: set[str] = set()
+        rendered_bytes = 0
+        exported = False
+        for sample in samples:
+            exported = True
+            validate_sample(sample, require_approved=require_approved)
+            if sample.sample_id in seen_sample_ids:
+                raise DatasetValidationError('sample_id values must be unique within an export')
+            seen_sample_ids.add(sample.sample_id)
+            row = cls._render_row(sample, include_think=include_think)
+            rendered_bytes += len(
+                _strict_json_dumps(
+                    row,
+                    context=f'{sample.sample_id}: GRPO export row',
+                    ensure_ascii=False,
+                ).encode('utf-8')
+            )
+            if rendered_bytes > budget:
+                raise DatasetBudgetExceeded(
+                    'GRPO export rendered content exceeds the allowed working set of '
+                    f'{budget} bytes; narrow the export or choose a smaller format'
+                )
+            yield row
+        if not exported:
+            raise DatasetValidationError('export must contain at least one sample')
+
+    @classmethod
     def to_rows(
         cls,
         samples: Iterable[DatasetSample],
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
     ) -> list[dict[str, Any]]:
-        records = _checked_samples(samples, require_approved=require_approved)
-        rows: list[dict[str, Any]] = []
-        for sample in records:
-            if sample.rubric is None:
-                raise DatasetValidationError(f'{sample.sample_id}: rubric is required for GRPO')
-            if not sample.completions:
-                raise DatasetValidationError(
-                    f'{sample.sample_id}: at least one rewarded completion is required for GRPO'
-                )
-            normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
-            _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
-            for completion in sample.completions:
-                _validate_completion_reward(
-                    sample,
-                    completion,
-                    normalized_weights=normalized_weights,
-                    context=f'{sample.sample_id} completion {completion.completion_id}',
-                )
-            completions = [
-                {
-                    'completion_id': completion.completion_id,
-                    'text': _render_candidate(completion, include_think),
-                    'reward': completion.reward.model_dump(mode='json'),
-                }
-                for completion in sample.completions
-            ]
-            provenance = sample.provenance.model_dump(mode='json')
-            generation_stages = provenance.pop('generation_stages')
-            provenance['generation_stages_json'] = json.dumps(
-                generation_stages, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        return list(
+            cls.iter_rows(
+                samples,
+                include_think=include_think,
+                require_approved=require_approved,
+                max_rendered_bytes=max_rendered_bytes,
             )
-            rows.append(
-                {
-                    'sample_id': sample.sample_id,
-                    'prompt': _join_input(sample),
-                    'scenario_id': sample.scenario_id,
-                    'scenario_version': sample.scenario_version,
-                    'rubric': sample.rubric.model_dump(mode='json'),
-                    'completions': completions,
-                    'evidence_refs': [
-                        {
-                            **ref.model_dump(mode='json', exclude={'source_locators'}),
-                            'source_locators': [
-                                locator.model_dump(mode='json') for locator in ref.source_locators
-                            ],
-                        }
-                        for ref in sample.evidence
-                    ],
-                    'provenance': provenance,
-                    'status': sample.status.value,
-                    'review_reason': sample.review_reason,
-                }
-            )
-        return rows
+        )
 
     @classmethod
     def to_parquet_bytes(
@@ -1301,8 +2101,18 @@ class GrpoExporter:
         *,
         include_think: bool = True,
         require_approved: bool = True,
+        max_rendered_bytes: int | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
-        """Serialize GRPO rows to Parquet with a stable, typed nested schema."""
+        """Serialize GRPO rows to Parquet with a stable, typed nested schema.
+
+        Rows are measured against ``GRPO_MAX_RENDERED_BYTES`` (or
+        ``max_rendered_bytes``) while they are rendered, and the Parquet sink is
+        capped at ``GRPO_MAX_ARTIFACT_BYTES`` (or ``max_bytes``) while writing,
+        so neither the Python rows nor the compressed buffer is unbounded. The
+        established single-row-group writer is kept, so bytes for an accepted
+        export are unchanged.
+        """
 
         try:
             import pyarrow as pa  # pyright: ignore[reportMissingImports]
@@ -1312,12 +2122,24 @@ class GrpoExporter:
                 'GRPO Parquet export requires the optional pyarrow dependency'
             ) from exc
 
-        rows = cls.to_rows(samples, include_think=include_think, require_approved=require_approved)
+        artifact_limit = GRPO_MAX_ARTIFACT_BYTES if max_bytes is None else max_bytes
+        if artifact_limit < 1:
+            raise ValueError('max_bytes must be positive')
+        rows = cls.to_rows(
+            samples,
+            include_think=include_think,
+            require_approved=require_approved,
+            max_rendered_bytes=max_rendered_bytes,
+        )
         schema = cls.arrow_schema(pa)
         table = pa.Table.from_pylist(rows, schema=schema)
-        sink = pa.BufferOutputStream()
-        parquet.write_table(table, sink)
-        return sink.getvalue().to_pybytes()
+        sink = _BoundedByteSink(artifact_limit)
+        output = pa.PythonFile(sink, mode='w')
+        try:
+            parquet.write_table(table, output)
+        finally:
+            output.close()
+        return sink.getvalue()
 
 
 class DpoExporter:
@@ -1347,21 +2169,20 @@ class DpoExporter:
                 }
                 for completion in sample.completions
             ]
-            result.append(
-                {
-                    'prompt': _join_input(sample),
-                    'chosen': _render_candidate(chosen, include_think),
-                    'rejected': _render_candidate(rejected, include_think),
-                    'system': sample.instruction or None,
-                    'metadata': metadata,
-                }
-            )
+            record = {
+                **_render_dpo_fields(sample, chosen, rejected, include_think),
+                'metadata': metadata,
+            }
+            if not include_think:
+                _reject_exported_think_markers(record, context=sample.sample_id, format_name='DPO')
+            result.append(record)
         return result
 
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            json.dumps(record, ensure_ascii=False) for record in cls.to_records(samples, **kwargs)
+            _strict_json_dumps(record, context='DPO export', ensure_ascii=False)
+            for record in cls.to_records(samples, **kwargs)
         )
 
 
@@ -1370,6 +2191,24 @@ LLAMAFACTORY_LEGACY_DATA_FILE = 'data.json'
 LLAMAFACTORY_DATASET_INFO_FILE = 'dataset_info.json'
 LLAMAFACTORY_SFT_DATASET_NAME = 'graphiti_sft'
 LLAMAFACTORY_DPO_DATASET_NAME = 'graphiti_dpo'
+# Resource bounds for both legacy and v2 LLaMA-Factory packages. dataset_info.json is
+# metadata-only and gets a smaller cap than training data. Only STORED and DEFLATED
+# members are accepted because bounded streaming is portable across supported Python
+# versions; project writers emit DEFLATED. Declared sizes and compression methods are
+# checked before member decompression, then size limits are enforced again while
+# streaming chunks through ZipExtFile so CRC-32 validation still runs. These bounds
+# apply to member reads after ZipFile parses the container metadata, which is itself
+# capped by the input bound. The input cap leaves headroom for ZIP overhead so valid
+# writer output within expanded caps stays readable. No compression-ratio cap is
+# applied: valid repetitive content remains readable.
+LLAMAFACTORY_MAX_INPUT_BYTES = 128 * 1024 * 1024
+LLAMAFACTORY_MAX_DATASET_INFO_BYTES = 1 * 1024 * 1024
+LLAMAFACTORY_MAX_DATA_BYTES = 64 * 1024 * 1024
+LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES = (
+    LLAMAFACTORY_MAX_DATA_BYTES + LLAMAFACTORY_MAX_DATASET_INFO_BYTES
+)
+LLAMAFACTORY_READ_CHUNK_BYTES = 64 * 1024
+LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS = frozenset({ZIP_STORED, ZIP_DEFLATED})
 
 
 def _llamafactory_sft_dataset_info(data_file: str) -> dict[str, Any]:
@@ -1402,7 +2241,14 @@ def _llamafactory_dpo_dataset_info(data_file: str) -> dict[str, Any]:
 
 def _llamafactory_jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
     return '\n'.join(
-        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+        _strict_json_dumps(
+            record,
+            context='LLaMA-Factory JSONL export',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        )
+        for record in records
     ).encode('utf-8')
 
 
@@ -1413,19 +2259,70 @@ def _llamafactory_v2_records(records: list[dict[str, Any]], *, dpo: bool) -> lis
         payload = {key: value for key, value in record.items() if key != 'metadata'}
         if dpo and payload.get('system') is None:
             payload['system'] = ''
-        payload['metadata_json'] = json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))
+        payload['metadata_json'] = _canonical_json_text(metadata)
         result.append(payload)
     return result
 
 
-def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
+def _llamafactory_data_bytes(
+    records: Iterable[dict[str, Any]], *, dpo: bool, format_name: str
+) -> bytes:
+    """Render the ``data.jsonl`` member incrementally under its established cap.
+
+    Each record is converted to its v2 payload and serialized on its own, so an
+    oversized package fails at the first record beyond ``LLAMAFACTORY_MAX_DATA_BYTES``
+    instead of after joining the whole member in memory.
+    """
+
+    buffer = bytearray()
+    total = 0
+    for record in records:
+        payload = _llamafactory_v2_records([record], dpo=dpo)[0]
+        encoded = _strict_json_dumps(
+            payload,
+            context=f'{format_name} JSONL export',
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        total += len(encoded) + (1 if buffer else 0)
+        if total > LLAMAFACTORY_MAX_DATA_BYTES:
+            raise DatasetValidationError(
+                f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} '
+                'exceeds the allowed size'
+            )
+        if buffer:
+            buffer += b'\n'
+        buffer += encoded
+    return bytes(buffer)
+
+
+def _llamafactory_zip_bytes(
+    data: bytes, dataset_info: dict[str, Any], *, format_name: str = 'LLaMA-Factory'
+) -> bytes:
     """Build a deterministic LLaMA-Factory ZIP package containing JSON documents."""
 
+    info_bytes = _strict_json_dumps(
+        dataset_info,
+        context=f'{format_name} {LLAMAFACTORY_DATASET_INFO_FILE}',
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+    ).encode('utf-8')
+    if len(data) > LLAMAFACTORY_MAX_DATA_BYTES:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {LLAMAFACTORY_DATA_FILE} exceeds the allowed size'
+        )
+    if len(info_bytes) > LLAMAFACTORY_MAX_DATASET_INFO_BYTES:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {LLAMAFACTORY_DATASET_INFO_FILE} '
+            'exceeds the allowed size'
+        )
+    if len(data) + len(info_bytes) > LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package expands beyond the allowed size')
     files = {
         LLAMAFACTORY_DATA_FILE: data,
-        LLAMAFACTORY_DATASET_INFO_FILE: json.dumps(
-            dataset_info, ensure_ascii=False, indent=2
-        ).encode('utf-8'),
+        LLAMAFACTORY_DATASET_INFO_FILE: info_bytes,
     }
     buffer = BytesIO()
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
@@ -1434,7 +2331,10 @@ def _llamafactory_zip_bytes(data: bytes, dataset_info: dict[str, Any]) -> bytes:
             entry_info.compress_type = ZIP_DEFLATED
             entry_info.external_attr = 0o644 << 16
             archive.writestr(entry_info, files[name])
-    return buffer.getvalue()
+    content = buffer.getvalue()
+    if len(content) > LLAMAFACTORY_MAX_INPUT_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package exceeds the allowed input size')
+    return content
 
 
 class LlamaFactorySftExporter:
@@ -1455,12 +2355,16 @@ class LlamaFactorySftExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = SftAlpacaExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            SftAlpacaExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=False)),
+            _llamafactory_data_bytes(records, dpo=False, format_name='LLaMA-Factory SFT'),
             cls.dataset_info(),
+            format_name='LLaMA-Factory SFT',
         )
 
 
@@ -1482,22 +2386,34 @@ class LlamaFactoryDpoExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> bytes:
-        records = DpoExporter.to_records(
-            samples, include_think=include_think, require_approved=require_approved
+        records = (
+            DpoExporter.to_records(
+                [sample], include_think=include_think, require_approved=require_approved
+            )[0]
+            for sample in _checked_samples(samples, require_approved=require_approved)
         )
         return _llamafactory_zip_bytes(
-            _llamafactory_jsonl_bytes(_llamafactory_v2_records(records, dpo=True)),
+            _llamafactory_data_bytes(records, dpo=True, format_name='LLaMA-Factory DPO'),
             cls.dataset_info(),
+            format_name='LLaMA-Factory DPO',
         )
 
 
-def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise DatasetValidationError(f'duplicate JSON key {key!r}')
-        result[key] = value
-    return result
+def _canonical_json_text(value: Any) -> str:
+    """Serialize JSON with sorted object keys after Python key coercion.
+
+    ``sort_keys=True`` compares raw Python keys before non-string keys are converted to
+    strings, which raises ``TypeError`` for objects mixing supported key types. The shared
+    writer first validates any coerced keys, then re-emits with sorted string keys.
+    """
+
+    return _strict_json_dumps(
+        value,
+        context='LLaMA-Factory metadata_json',
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
 
 
 def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label: str) -> Any:
@@ -1506,8 +2422,16 @@ def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label
     except UnicodeDecodeError as exc:
         raise DatasetValidationError(f'{format_name} {label} must be UTF-8 JSON') from exc
     try:
-        return json.loads(text)
+        return _strict_json_loads(text)
     except json.JSONDecodeError as exc:
+        raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
+    except _DuplicateJsonKeyError as exc:
+        raise DatasetValidationError(
+            f'{format_name} {label} has duplicate JSON keys: {exc}'
+        ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{format_name} {label} contains a {exc}') from exc
+    except ValueError as exc:
         raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
 
 
@@ -1520,29 +2444,38 @@ def _parse_llamafactory_jsonl_document(
         raise DatasetValidationError(
             f'{format_name} {LLAMAFACTORY_DATA_FILE} must be UTF-8 JSONL'
         ) from exc
-    lines = [line for line in text.split('\n') if line.strip()]
-    if not lines:
-        raise DatasetValidationError(
-            f'{format_name} {LLAMAFACTORY_DATA_FILE} must contain at least one JSON record'
-        )
     records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+    for line_number, line in enumerate(text.split('\n'), start=1):
+        if not line.strip():
+            continue
         try:
-            value = json.loads(line, object_pairs_hook=_json_object_without_duplicate_keys)
+            value = _strict_json_loads(line)
         except json.JSONDecodeError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
             ) from exc
-        except DatasetValidationError as exc:
+        except _DuplicateJsonKeyError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} has duplicate '
                 f'JSON keys: {exc}'
+            ) from exc
+        except _NonFiniteJsonNumberError as exc:
+            raise DatasetValidationError(
+                f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} contains a {exc}'
+            ) from exc
+        except ValueError as exc:
+            raise DatasetValidationError(
+                f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
             ) from exc
         if not isinstance(value, dict):
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} must be a JSON object'
             )
         records.append(value)
+    if not records:
+        raise DatasetValidationError(
+            f'{format_name} {LLAMAFACTORY_DATA_FILE} must contain at least one JSON record'
+        )
     return records
 
 
@@ -1550,13 +2483,17 @@ def _parse_llamafactory_metadata_json(value: Any, *, context: str) -> dict[str, 
     if not isinstance(value, str):
         raise DatasetValidationError(f'{context} metadata_json must be a string')
     try:
-        metadata = json.loads(value, object_pairs_hook=_json_object_without_duplicate_keys)
+        metadata = _strict_json_loads(value)
     except json.JSONDecodeError as exc:
         raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
-    except DatasetValidationError as exc:
+    except _DuplicateJsonKeyError as exc:
         raise DatasetValidationError(
             f'{context} metadata_json has duplicate JSON keys: {exc}'
         ) from exc
+    except _NonFiniteJsonNumberError as exc:
+        raise DatasetValidationError(f'{context} metadata_json contains a {exc}') from exc
+    except ValueError as exc:
+        raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
     if not isinstance(metadata, dict):
         raise DatasetValidationError(f'{context} metadata_json must encode a JSON object')
     return metadata
@@ -1595,11 +2532,75 @@ def _reconstruct_llamafactory_v2_records(
     return reconstructed
 
 
+@dataclass(frozen=True, slots=True)
+class _LlamaFactoryRecords:
+    """Raw and canonical records from one bounded LLaMA-Factory ZIP read.
+
+    ``raw`` keeps the exact JSONL/JSON objects stored in the package, while
+    ``canonical`` holds the semantic records after v2 metadata validation. Legacy
+    packages have no metadata column, so both views are the same records.
+    """
+
+    raw: list[dict[str, Any]]
+    canonical: list[dict[str, Any]]
+    legacy: bool
+
+
+def _parse_llamafactory_zip_records(
+    content: bytes, *, format_name: str, dpo: bool
+) -> _LlamaFactoryRecords:
+    """Parse a LLaMA-Factory ZIP once and validate v2 records exactly once."""
+
+    records, legacy = _read_llamafactory_zip_documents(content, format_name=format_name, dpo=dpo)
+    if legacy:
+        return _LlamaFactoryRecords(raw=records, canonical=records, legacy=True)
+    canonical = _reconstruct_llamafactory_v2_records(records, format_name=format_name, dpo=dpo)
+    return _LlamaFactoryRecords(raw=records, canonical=canonical, legacy=False)
+
+
+def _read_llamafactory_zip_member(
+    archive: ZipFile,
+    entry: ZipInfo,
+    *,
+    format_name: str,
+    max_bytes: int,
+) -> bytes:
+    if entry.file_size > max_bytes:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {entry.filename} exceeds the allowed size'
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(entry, 'r') as stream:
+        while True:
+            chunk = stream.read(LLAMAFACTORY_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {entry.filename} '
+                    'expands beyond the allowed size'
+                )
+            if total > entry.file_size:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {entry.filename} exceeds its declared size'
+                )
+            chunks.append(chunk)
+    if total != entry.file_size:
+        raise DatasetValidationError(
+            f'{format_name} ZIP package member {entry.filename} is smaller than its declared size'
+        )
+    return b''.join(chunks)
+
+
 def _read_llamafactory_zip_documents(
     content: bytes, *, format_name: str, dpo: bool
 ) -> tuple[list[dict[str, Any]], bool]:
     if not isinstance(content, bytes) or not content:
         raise DatasetValidationError(f'{format_name} export must contain a ZIP package')
+    if len(content) > LLAMAFACTORY_MAX_INPUT_BYTES:
+        raise DatasetValidationError(f'{format_name} ZIP package exceeds the allowed input size')
     expected_names_message = (
         f'{format_name} ZIP package must contain exactly '
         f'{LLAMAFACTORY_DATA_FILE} and {LLAMAFACTORY_DATASET_INFO_FILE} '
@@ -1607,7 +2608,8 @@ def _read_llamafactory_zip_documents(
     )
     try:
         with ZipFile(BytesIO(content)) as archive:
-            names = archive.namelist()
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
             if len(names) != 2 or LLAMAFACTORY_DATASET_INFO_FILE not in names:
                 raise DatasetValidationError(expected_names_message)
             data_names = [name for name in names if name != LLAMAFACTORY_DATASET_INFO_FILE]
@@ -1616,17 +2618,56 @@ def _read_llamafactory_zip_documents(
                 LLAMAFACTORY_LEGACY_DATA_FILE,
             ):
                 raise DatasetValidationError(expected_names_message)
-            for entry in archive.infolist():
+            for entry in entries:
                 if entry.is_dir() or entry.flag_bits & 0x1:
                     raise DatasetValidationError(
                         f'{format_name} ZIP package contains an unsupported entry'
                     )
+                if entry.compress_type not in LLAMAFACTORY_SUPPORTED_COMPRESSION_METHODS:
+                    raise DatasetValidationError(
+                        f'{format_name} ZIP package member {entry.filename} uses an unsupported '
+                        'compression method'
+                    )
             data_name = data_names[0]
-            info_bytes = archive.read(LLAMAFACTORY_DATASET_INFO_FILE)
-            data_bytes = archive.read(data_name)
+            entries_by_name = {entry.filename: entry for entry in entries}
+            info_entry = entries_by_name[LLAMAFACTORY_DATASET_INFO_FILE]
+            data_entry = entries_by_name[data_name]
+            if info_entry.file_size > LLAMAFACTORY_MAX_DATASET_INFO_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {LLAMAFACTORY_DATASET_INFO_FILE} '
+                    'exceeds the allowed size'
+                )
+            if data_entry.file_size > LLAMAFACTORY_MAX_DATA_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package member {data_name} exceeds the allowed size'
+                )
+            if sum(entry.file_size for entry in entries) > LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES:
+                raise DatasetValidationError(
+                    f'{format_name} ZIP package expands beyond the allowed size'
+                )
+            info_bytes = _read_llamafactory_zip_member(
+                archive,
+                info_entry,
+                format_name=format_name,
+                max_bytes=LLAMAFACTORY_MAX_DATASET_INFO_BYTES,
+            )
+            data_bytes = _read_llamafactory_zip_member(
+                archive,
+                data_entry,
+                format_name=format_name,
+                max_bytes=LLAMAFACTORY_MAX_DATA_BYTES,
+            )
     except DatasetValidationError:
         raise
-    except (BadZipFile, LargeZipFile, NotImplementedError, OSError, RuntimeError) as exc:
+    except (
+        BadZipFile,
+        LargeZipFile,
+        NotImplementedError,
+        OSError,
+        RuntimeError,
+        EOFError,
+        zlib.error,
+    ) as exc:
         raise DatasetValidationError(f'{format_name} export is not a readable ZIP package') from exc
 
     dataset_info = _parse_llamafactory_json_document(
@@ -1667,9 +2708,25 @@ def _validate_llamafactory_records(
     require_approved: bool,
 ) -> list[dict[str, Any]]:
     jsonl = '\n'.join(
-        json.dumps(record, ensure_ascii=False, separators=(',', ':')) for record in records
+        _strict_json_dumps(
+            record,
+            context='LLaMA-Factory record',
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+        for record in records
     )
     return reader(jsonl, require_approved=require_approved)
+
+
+def _validate_llamafactory_dpo_system(records: list[dict[str, Any]]) -> None:
+    for index, record in enumerate(records, start=1):
+        if 'system' not in record or (
+            record['system'] is not None and not isinstance(record['system'], str)
+        ):
+            raise DatasetValidationError(
+                f'LLaMA-Factory DPO record {index} system must be a string or null'
+            )
 
 
 def read_llamafactory_sft_zip(
@@ -1677,15 +2734,9 @@ def read_llamafactory_sft_zip(
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory SFT ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory SFT', dpo=False
-    )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory SFT', dpo=False
-        )
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory SFT', dpo=False)
     return _validate_llamafactory_records(
-        records, reader=read_alpaca_jsonl, require_approved=require_approved
+        records.canonical, reader=read_alpaca_jsonl, require_approved=require_approved
     )
 
 
@@ -1694,33 +2745,116 @@ def read_llamafactory_dpo_zip(
 ) -> list[dict[str, Any]]:
     """Read and validate a LLaMA-Factory DPO ZIP package."""
 
-    records, legacy = _read_llamafactory_zip_documents(
-        content, format_name='LLaMA-Factory DPO', dpo=True
-    )
-    if not legacy:
-        records = _reconstruct_llamafactory_v2_records(
-            records, format_name='LLaMA-Factory DPO', dpo=True
-        )
+    records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory DPO', dpo=True)
     validated = _validate_llamafactory_records(
-        records, reader=read_dpo_jsonl, require_approved=require_approved
+        records.canonical, reader=read_dpo_jsonl, require_approved=require_approved
     )
-    for index, record in enumerate(validated, start=1):
-        if 'system' not in record or (
-            record['system'] is not None and not isinstance(record['system'], str)
-        ):
-            raise DatasetValidationError(
-                f'LLaMA-Factory DPO record {index} system must be a string or null'
-            )
+    _validate_llamafactory_dpo_system(validated)
     return validated
 
 
+LLAMAFACTORY_TRAINER_PROJECTION_FORMATS = frozenset({'llamafactory_sft', 'llamafactory_dpo'})
+
+
+def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> bytes:
+    """Return an opt-in trainer-only copy of a canonical LLaMA-Factory ZIP export.
+
+    The source must first pass the same reader used by ``validate_export_content``.
+    The result keeps ``dataset_info.json`` and every training field value, and removes
+    only the non-training ``metadata_json`` column. It is not a canonical export:
+    ``read_llamafactory_*_zip`` still requires ``metadata_json`` for provenance and
+    approval validation, so this projection is loader-ready only and must never
+    replace the authoritative archive.
+
+    Removing ``metadata_json`` does not redact training text. Content that also
+    appears in the training fields remains, and the metadata column may itself
+    repeat training content.
+
+    The input is parsed exactly once and the projection reuses the canonical
+    reader's validated records and approval/provenance gates; only v2 packages
+    with ``data.jsonl`` can be projected.
+    """
+
+    if format_name == 'llamafactory_sft':
+        dpo = False
+        reader_format = 'LLaMA-Factory SFT'
+        reader = read_alpaca_jsonl
+        dataset_info = _llamafactory_sft_dataset_info(LLAMAFACTORY_DATA_FILE)
+    elif format_name == 'llamafactory_dpo':
+        dpo = True
+        reader_format = 'LLaMA-Factory DPO'
+        reader = read_dpo_jsonl
+        dataset_info = _llamafactory_dpo_dataset_info(LLAMAFACTORY_DATA_FILE)
+    else:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+
+    records = _parse_llamafactory_zip_records(content, format_name=reader_format, dpo=dpo)
+    if records.legacy:
+        raise DatasetValidationError(
+            f'{reader_format} trainer-only projection requires the canonical '
+            f'{LLAMAFACTORY_DATA_FILE} package; legacy {LLAMAFACTORY_LEGACY_DATA_FILE} '
+            'packages are not projected'
+        )
+    validated = _validate_llamafactory_records(
+        records.canonical, reader=reader, require_approved=True
+    )
+    if dpo:
+        _validate_llamafactory_dpo_system(validated)
+    projected = [
+        {key: value for key, value in record.items() if key != 'metadata_json'}
+        for record in records.raw
+    ]
+    return _llamafactory_zip_bytes(
+        _llamafactory_jsonl_bytes(projected),
+        dataset_info,
+        format_name=f'{reader_format} trainer-only projection',
+    )
+
+
 def _join_input(sample: DatasetSample) -> str:
+    question = _require_marker_free(sample.question, context=sample.sample_id, field='question')
     if sample.scenario_context:
-        return f'{sample.scenario_context}\n\n问题：{sample.question}'
-    return sample.question
+        scenario_context = _require_marker_free(
+            sample.scenario_context, context=sample.sample_id, field='scenario_context'
+        )
+        return f'{scenario_context}\n\n问题：{question}'
+    return question
 
 
 THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})
+
+# Explicit export metadata allowlist. Only keys that the generation, review,
+# preview, and reader workflows actually produce or consume leave the system in
+# an export artifact; everything else stays on the stored sample and the
+# ordinary business API. Evidence and provenance travel through their canonical
+# export fields rather than through this mapping.
+EXPORT_METADATA_KEYS = frozenset(
+    {
+        'answer_template_snapshot',
+        'answer_template_version',
+        'chosen_completion_id',
+        'coverage_goals',
+        'correction_document_ids',
+        'generated_at',
+        'graph_scope',
+        'preference_decided_at',
+        'preference_reason',
+        'preference_reviewer',
+        'preference_source',
+        'rejected_completion_id',
+        'scenario_evidence_version',
+        'stage_sources',
+        'stage_sources_version',
+        'teacher_scoring',
+        'think_template_snapshot',
+        'think_template_version',
+    }
+)
+
+# The think template snapshot is free-form template text. It is trace metadata
+# for a stage that an omit-think export does not run, so it is redacted from the
+# export while the stored sample keeps it for audit and the business API.
+OMITTED_THINK_EXPORT_METADATA_KEYS = frozenset({'think_template_snapshot'})
 
 
 def _scrub_think_metadata(value: Any) -> Any:
@@ -1737,12 +2871,78 @@ def _scrub_think_metadata(value: Any) -> Any:
     return value
 
 
+def _contains_reserved_think_marker(value: Any) -> bool:
+    """Return whether an exported value contains a reserved think marker.
+
+    The walk is iterative and stops at the first match so large or deeply
+    nested payloads cost one pass without building path strings. Mapping keys
+    are not scanned: the contract covers exported values, and nested keys are
+    arbitrary user text that must never be reflected in an error.
+    """
+
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any(marker in item for marker in RESERVED_THINK_MARKERS):
+                return True
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return False
+
+
+def _reject_exported_think_markers(
+    record: Mapping[str, Any], *, context: str, format_name: str
+) -> None:
+    """Reject reserved think boundaries in one fully assembled export row.
+
+    Runs only when think content is omitted, after explicit think metadata keys
+    are scrubbed and after every writer-specific field (rubric, rewards,
+    evidence, review state, and encoded provenance) is assembled. Only the
+    writer-defined top-level field name is reported; arbitrary nested keys are
+    never echoed.
+    """
+
+    for field_name, value in record.items():
+        if _contains_reserved_think_marker(value):
+            raise DatasetValidationError(
+                f'{context}: {format_name} export field {field_name!r} contains reserved '
+                'think boundary markers after think omission; remove the marker text or '
+                'export with include_think enabled'
+            )
+
+
+def _export_sample_metadata(sample: DatasetSample, *, include_think: bool) -> dict[str, Any]:
+    """Return the allowlisted subset of stored sample metadata for one export.
+
+    The stored metadata is never modified: this filter only shapes the artifact.
+    Omission exports additionally scrub explicit think keys and redact the
+    free-form think template snapshot, which belongs to a stage they do not run.
+    """
+
+    metadata = {key: value for key, value in sample.metadata.items() if key in EXPORT_METADATA_KEYS}
+    if include_think:
+        return metadata
+    scrubbed = _scrub_think_metadata(metadata)
+    for key in OMITTED_THINK_EXPORT_METADATA_KEYS:
+        scrubbed.pop(key, None)
+    return scrubbed
+
+
 def _metadata(
     sample: DatasetSample, schema_version: str, *, include_think: bool = True
 ) -> dict[str, Any]:
-    base_metadata: dict[str, Any] = (
-        {**sample.metadata} if include_think else _scrub_think_metadata(sample.metadata)
-    )
+    """Assemble canonical sample metadata.
+
+    Only the documented export metadata allowlist is carried over from the
+    stored sample. Omission exports scrub explicit think keys here. The
+    canonical writers scan the fully assembled row afterwards because this
+    function cannot see fields the DPO and GRPO writers add later.
+    """
+
+    base_metadata = _export_sample_metadata(sample, include_think=include_think)
     base_metadata.update(
         {
             'sample_id': sample.sample_id,
@@ -1754,7 +2954,10 @@ def _metadata(
             'review_reason': sample.review_reason,
             'evidence_refs': [ref.model_dump(mode='json') for ref in sample.evidence],
             'coverage_units': sample.coverage_units,
-            'provenance': sample.provenance.model_dump(mode='json'),
+            'provenance': _provenance_json_value(
+                sample.provenance.model_dump(mode='python'),
+                context=f'{sample.sample_id}: provenance',
+            ),
             'schema_version': schema_version,
         }
     )

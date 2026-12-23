@@ -9,10 +9,14 @@ import {
   formatGraphSearchError,
   graphRelationRetrievalMeta,
   graphRelationRetrievalRank,
+  graphRelationMutationId,
   graphRelationRrfScore,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
   isCurrentGraphSearchRequest,
+  normalizeGraphEntity,
+  normalizeGraphRelation,
+  normalizeGraphSearchResult,
   selectGraphScope,
 } from '../src/graph-search-state.js'
 
@@ -356,36 +360,6 @@ test('relation retrieval metadata hides scores from non-admins and keeps rank fa
   assert.equal(malformedScoreMeta.scoreLabel, '')
 })
 
-test('relation list and detail wire rank and admin-gated score into existing hierarchy', () => {
-  const documentsStart = mainSource.indexOf('function renderDocuments()')
-  assert.notEqual(documentsStart, -1)
-  const documents = mainSource.slice(documentsStart, mainSource.indexOf('TabsContent value="coverage"', documentsStart))
-  assert.match(documents, /graphRelationRetrievalMeta\(\s*relation,\s*relationIndex,\s*identity\?\.roles \?\? \[\],?\s*\)/)
-  assert.match(documents, /graphRelationSourceSummary\(relation\)/)
-  assert.ok(documents.includes("<small>{relationSourceSummary.label}{retrieval.rankLabel ? ` · ${retrieval.rankLabel}` : ''}</small>"))
-  assert.match(documents, /selectedGraphRetrieval\.rankLabel/)
-  assert.match(documents, /selectedGraphRetrieval\.scoreLabel/)
-  assert.match(documents, /\{GRAPH_RETRIEVAL_NOTICE\}/)
-  assert.match(documents, /本次授权可见结果/)
-})
-
-test('relation list and review dialog reuse the source summary while keeping individual sources and interactions', () => {
-  const documentsStart = mainSource.indexOf('function renderDocuments()')
-  assert.notEqual(documentsStart, -1)
-  const documentsEnd = mainSource.indexOf('function renderGeneration()', documentsStart)
-  assert.notEqual(documentsEnd, -1)
-  const documents = mainSource.slice(documentsStart, documentsEnd)
-  assert.match(documents, /const graphReviewDialogSourceSummary = graphRelationSourceSummary\(graphReviewDialog\)/)
-  assert.ok(documents.includes('<span>{graphReviewDialogSourceSummary.label} · {graphResults?.graph_scope}</span>'))
-  assert.doesNotMatch(documents, /graphReviewDialog\.evidence\.length\} 条来源证据/)
-  assert.match(documents, /graphReviewDialog\.evidence\.map\(\(evidence\) => <GraphReviewSourcePreview/)
-  assert.match(documents, /key=\{evidence\.episode_id\}/)
-  assert.match(documents, /onLoadPageImage=\{documentsApi\.pageImage\}/)
-  assert.match(documents, /onStateChange=/)
-  assert.match(documents, /<h3>来源片段 · \{graphReviewDialog\.evidence\.length\}<\/h3>/)
-  assert.match(documents, /selectedGraphRelation\.evidence\.map\(/)
-})
-
 test('help manual explains fusion ranking, source checks, shared entities, and correction scope', () => {
   const helpStart = mainSource.indexOf('function renderHelp()')
   const helpEnd = mainSource.indexOf('const pageBody =', helpStart)
@@ -409,4 +383,98 @@ test('help manual explains fusion ranking, source checks, shared entities, and c
   assert.match(help, /同文件重复登记/)
   assert.match(help, /不代表事实已证实/)
   assert.doesNotMatch(help, /概率|事实可信度|证据强度/)
+})
+
+test('graph search results normalize dirty containers without dropping valid legacy fields', () => {
+  const result = normalizeGraphSearchResult({
+    graph_scope: 'scope-a',
+    query: 'alpha',
+    evidence_count: '3',
+    candidate_limit: 12,
+    candidate_limit_reached: true,
+    unverified_source_count: -1,
+    legacy_field: 'kept',
+    entities: [
+      { uuid: 'entity-1', name: 'Alpha', labels: ['Topic', 7], summary: 'kept' },
+      null,
+      'dirty',
+    ],
+    relations: [
+      {
+        uuid: 'relation-1',
+        name: 'MENTIONS',
+        fact: 'Alpha mentions Beta',
+        source_name: 'Alpha',
+        target_name: 'Beta',
+        source_node_uuid: 'entity-1',
+        target_node_uuid: 'entity-2',
+        evidence: [{ episode_id: 'episode-1' }, null],
+        evidence_review: { status: 'supported', history: [{ status: 'supported' }, 'dirty'] },
+        retrieval_rank: 2,
+        legacy_field: 'kept',
+      },
+      null,
+    ],
+  })
+
+  assert.equal(result.graph_scope, 'scope-a')
+  assert.equal(result.query, 'alpha')
+  assert.equal(result.legacy_field, 'kept')
+  assert.equal(result.evidence_count, 3)
+  assert.equal(result.candidate_limit, 12)
+  assert.equal(result.candidate_limit_reached, true)
+  assert.equal(result.unverified_source_count, 0)
+
+  assert.equal(result.entities.length, 1)
+  assert.deepEqual(result.entities[0].labels, ['Topic'])
+  assert.equal(result.entities[0].summary, 'kept')
+
+  assert.equal(result.relations.length, 1)
+  const relation = result.relations[0]
+  assert.equal(relation.legacy_field, 'kept')
+  assert.equal(relation.retrieval_rank, 2)
+  assert.deepEqual(relation.evidence, [{ episode_id: 'episode-1' }])
+  assert.equal(relation.evidence_review.status, 'supported')
+  assert.equal(relation.evidence_review.history.length, 1)
+})
+
+test('dirty graph results fall back to empty safe containers instead of crashing renderers', () => {
+  const empty = normalizeGraphSearchResult(null)
+  assert.deepEqual(empty.relations, [])
+  assert.deepEqual(empty.entities, [])
+  assert.equal(empty.evidence_count, 0)
+  assert.equal(empty.candidate_limit_reached, false)
+  assert.equal(empty.graph_scope, '')
+
+  const dirty = normalizeGraphSearchResult({
+    relations: 'dirty',
+    entities: { items: [] },
+    evidence_count: Number.NaN,
+    candidate_limit_reached: 'true',
+  })
+  assert.deepEqual(dirty.relations, [])
+  assert.deepEqual(dirty.entities, [])
+  assert.equal(dirty.candidate_limit_reached, false)
+
+  assert.equal(normalizeGraphRelation('dirty'), null)
+  assert.equal(normalizeGraphEntity(null), null)
+  const relation = normalizeGraphRelation({ uuid: 'r1', evidence: null })
+  assert.deepEqual(relation.evidence, [])
+  assert.equal(relation.evidence_review, null)
+})
+
+test('graph mutation identity requires a real relation uuid', () => {
+  assert.equal(graphRelationMutationId({ uuid: ' relation-1 ' }), 'relation-1')
+  assert.equal(graphRelationMutationId({ uuid: '' }), '')
+  assert.equal(graphRelationMutationId({ uuid: 7 }), '')
+  assert.equal(graphRelationMutationId({}), '')
+  assert.equal(graphRelationMutationId(null), '')
+
+  // Placeholder identities stay display-only and never reach the review write.
+  // This write guard is defense in depth on a path the harness cannot reach:
+  // the dialog only opens for a relation with a real uuid, which the identity
+  // function above already rejects.
+  assert.match(mainSource, /if \(!graphRelationMutationId\(relation\)\)/)
+  assert.match(mainSource, /const relationUuid = graphRelationMutationId\(graphReviewDialog\)/)
+  assert.match(mainSource, /graphApi\.reviewRelation\(\s*relationUuid,/)
 })

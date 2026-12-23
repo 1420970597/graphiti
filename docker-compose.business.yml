@@ -1,9 +1,19 @@
+# Bounded Docker log retention for every long-running business service; the
+# default json-file driver is otherwise unbounded. Keep values as strings.
+x-bounded-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   business-api:
-    image: graphiti-business-api:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
@@ -26,19 +36,44 @@ services:
       BUSINESS_GRAPH_INGESTION_WINDOW: ${BUSINESS_GRAPH_INGESTION_WINDOW:-4}
       BUSINESS_STORAGE_PATH: /data/documents
       BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-}
+      BUSINESS_SCENARIO_REVIEW_SEPARATION: ${BUSINESS_SCENARIO_REVIEW_SEPARATION:-false}
       BUSINESS_TRUST_PROXY_HEADERS: "true"
+      # 1.0 keeps full request audit; lower values may sample only successful,
+      # non-sensitive metadata reads from the exact allowlist in business_app.py.
+      BUSINESS_AUDIT_READ_SAMPLE_RATE: ${BUSINESS_AUDIT_READ_SAMPLE_RATE:-1.0}
+      BUSINESS_JOB_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTIVE_LIMIT:-200}
+      BUSINESS_JOB_ACTOR_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTOR_ACTIVE_LIMIT:-50}
+      BUSINESS_MODEL_CALL_CONCURRENCY: ${BUSINESS_MODEL_CALL_CONCURRENCY:-4}
+      BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY: ${BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY:-1}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT:-30}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS:-900}
+      # Operator retention CLI (`python -m graph_service.business.retention`).
+      # Archive files stay on the persistent business_data volume for restore.
+      BUSINESS_RETENTION_ARCHIVE_PATH: ${BUSINESS_RETENTION_ARCHIVE_PATH:-/data/business-retention-archive}
+      BUSINESS_SESSION_RETENTION_DAYS: ${BUSINESS_SESSION_RETENTION_DAYS:-30}
+      BUSINESS_JOB_EVENT_RETENTION_DAYS: ${BUSINESS_JOB_EVENT_RETENTION_DAYS:-90}
+      BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS: ${BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS:-365}
+      BUSINESS_RETENTION_BATCH_SIZE: ${BUSINESS_RETENTION_BATCH_SIZE:-200}
+      BUSINESS_RETENTION_MAX_BATCHES: ${BUSINESS_RETENTION_MAX_BATCHES:-5}
     volumes:
       - business_data:/data
     depends_on:
       neo4j:
         condition: service_healthy
     restart: unless-stopped
+    logging: *bounded-logging
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
       - application
       - graph
+    healthcheck:
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8000/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -48,12 +83,17 @@ services:
         limits:
           cpus: "2.0"
           memory: 2G
+          # Headroom over one uvicorn process, its request thread pool, and the
+          # bounded PDF parsing threads; the pids cgroup counts threads too.
+          pids: 512
 
   business-worker:
-    image: graphiti-business-worker:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
@@ -85,6 +125,7 @@ services:
         condition: service_healthy
     command: ["python", "-m", "graph_service.business.worker"]
     restart: unless-stopped
+    logging: *bounded-logging
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -96,15 +137,20 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
     deploy:
       resources:
         limits:
           cpus: "2.0"
           memory: 2G
+          # BUSINESS_WORKER_CONCURRENCY can reach 16 jobs, each with
+          # page-enrichment threads and ONNX embedding threads, so the worker
+          # gets more pids than the API.
+          pids: 1024
 
   web:
     image: graphiti-business-ui:local
@@ -117,7 +163,12 @@ services:
       business-api:
         condition: service_healthy
     restart: unless-stopped
+    logging: *bounded-logging
     read_only: true
+    volumes:
+      # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
+      # deployment-owned snippet to trust an outer TLS proxy.
+      - ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}:/etc/nginx/snippets/trusted-proxies.conf:ro
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
@@ -131,9 +182,10 @@ services:
         limits:
           cpus: "1.0"
           memory: 768M
+          pids: 256
 
   neo4j:
-    image: neo4j:5.26-community
+    image: neo4j:5.26-community@sha256:1d8d184679210c332c1ce719bc6b4d17dbed03ee80c419d0c10296fe6ecf3fd5
     environment:
       NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
       NEO4J_server_default__listen__address: 0.0.0.0
@@ -141,6 +193,11 @@ services:
     volumes:
       - neo4j_data:/data
     restart: unless-stopped
+    # The pinned image starts as root, prepares /data and /logs, then drops to
+    # uid 7474 via su-exec, so cap_drop/read_only are not applied without an
+    # isolated startup smoke. The JVM used 66 threads when observed; 2048 leaves
+    # wide headroom for query and network pools.
+    logging: *bounded-logging
     healthcheck:
       test:
         - CMD-SHELL
@@ -172,6 +229,7 @@ services:
         limits:
           cpus: "2.0"
           memory: 4G
+          pids: 2048
 
 networks:
   application:

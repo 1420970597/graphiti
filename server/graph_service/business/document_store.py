@@ -5,7 +5,7 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TypedDict, cast, get_args
+from typing import Any, Literal, TypedDict, cast, get_args
 
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
@@ -37,6 +37,7 @@ from graph_service.business.graph_extraction_profiles import (
     GraphExtractionProfile,
     profile_sha256,
 )
+from graph_service.business.ingestion_diagnostics import IngestionDiagnostic
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 
 SUPPORTED_CHUNKING_STRATEGY_VERSIONS: tuple[str, ...] = get_args(ChunkingStrategyVersion)
@@ -75,6 +76,7 @@ class DocumentResponse(DocumentManifest):
     integrity_report: DocumentIntegrityReport | None = None
     ingest_status: Literal['not_started', 'processing', 'completed', 'failed'] = 'not_started'
     ingest_error: str | None = None
+    ingest_diagnostic: IngestionDiagnostic | None = None
     ingest_job_id: str | None = None
 
     @classmethod
@@ -103,6 +105,10 @@ class DocumentIdentityMismatchError(ValueError):
     """Raised when stored document data belongs to a different document."""
 
 
+class DocumentScopeConflictError(ValueError):
+    """Raised when a stored document's persisted scope identity conflicts with a request."""
+
+
 def require_matching_document_identity(
     document: StoredDocument,
     document_id: str,
@@ -119,6 +125,26 @@ def require_matching_document_identity(
         raise DocumentIdentityMismatchError(
             'stored document source blocks do not match the requested document'
         )
+
+
+def _document_payload_text_sql(field: str) -> str:
+    return (
+        'CASE WHEN json_valid(payload) THEN '
+        "CASE WHEN json_type(payload) = 'object' "
+        f"AND json_type(payload, '$.{field}') = 'text' "
+        f"THEN json_extract(payload, '$.{field}') END END"
+    )
+
+
+_VALID_DOCUMENT_PAYLOAD_SQL = (
+    'CASE WHEN json_valid(payload) THEN CASE WHEN '
+    "json_type(payload) = 'object' "
+    "AND json_type(payload, '$.document_id') = 'text' "
+    "AND json_type(payload, '$.corpus_id') = 'text' "
+    "AND json_type(payload, '$.group_id') = 'text' "
+    "AND json_type(payload, '$.file_sha256') = 'text' "
+    'THEN 1 ELSE 0 END ELSE 0 END = 1'
+)
 
 
 class GraphExtractionProfileSnapshot(TypedDict):
@@ -164,7 +190,7 @@ class DocumentStore:
                     file_sha256 TEXT NOT NULL,
                     payload TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    UNIQUE(corpus_id, file_sha256)
+                    UNIQUE(corpus_id, group_id, file_sha256)
                 )"""
             )
             self._connection.execute(
@@ -186,6 +212,7 @@ class DocumentStore:
                     PRIMARY KEY(group_id, version)
                 )"""
             )
+            self._migrate_document_scope_uniqueness()
             if needs_profile_hash_migration:
                 self._migrate_graph_extraction_profile_hash_uniqueness()
             self._connection.execute(
@@ -243,30 +270,121 @@ class DocumentStore:
                 (migrated.model_dump_json(), row['document_id']),
             )
 
+    _DOCUMENT_SCOPE_UNIQUE_COLUMNS = ('corpus_id', 'group_id', 'file_sha256')
+    _LEGACY_DOCUMENT_SCOPE_UNIQUE_COLUMNS = ('corpus_id', 'file_sha256')
+
+    def _document_scope_uniqueness_needs_migration(self) -> bool:
+        unique_column_sets = {
+            tuple(
+                row['name']
+                for row in self._connection.execute(
+                    'SELECT name FROM pragma_index_info(?) ORDER BY seqno',
+                    (index['name'],),
+                ).fetchall()
+            )
+            for index in self._connection.execute(
+                'SELECT name, "unique" FROM pragma_index_list(\'business_documents\')'
+            ).fetchall()
+            if index['unique']
+        }
+        return (
+            self._DOCUMENT_SCOPE_UNIQUE_COLUMNS not in unique_column_sets
+            or self._LEGACY_DOCUMENT_SCOPE_UNIQUE_COLUMNS in unique_column_sets
+        )
+
+    def _migrate_document_scope_uniqueness(self) -> None:
+        # Check while holding the schema write transaction, so a concurrent
+        # constructor that already migrated the table is a no-op.
+        if not self._document_scope_uniqueness_needs_migration():
+            return
+        self._connection.execute(
+            'ALTER TABLE business_documents RENAME TO business_documents_legacy'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_documents (
+                document_id TEXT PRIMARY KEY,
+                corpus_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(corpus_id, group_id, file_sha256)
+            )"""
+        )
+        self._connection.execute(
+            'INSERT INTO business_documents '
+            '(document_id, corpus_id, group_id, file_sha256, payload, created_at) '
+            'SELECT document_id, corpus_id, group_id, file_sha256, payload, created_at '
+            'FROM business_documents_legacy'
+        )
+        self._connection.execute('DROP TABLE business_documents_legacy')
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
+    def _find_scoped_duplicate(
+        self, *, corpus_id: str, group_id: str, file_sha256: str
+    ) -> StoredDocument | None:
+        row = self._connection.execute(
+            'SELECT document_id, payload FROM business_documents '
+            'WHERE corpus_id = ? AND group_id = ? AND file_sha256 = ?',
+            (corpus_id, group_id, file_sha256),
+        ).fetchone()
+        if row is None:
+            return None
+        document = StoredDocument.model_validate_json(row['payload'])
+        if (
+            document.document_id,
+            document.corpus_id,
+            document.group_id,
+            document.file_sha256,
+        ) != (
+            row['document_id'],
+            corpus_id,
+            group_id,
+            file_sha256,
+        ):
+            raise DocumentScopeConflictError(
+                'stored document metadata does not match the requested scope'
+            )
+        return document
+
     def save(self, document: StoredDocument) -> tuple[StoredDocument, bool]:
         with self._lock:
-            existing = self._connection.execute(
-                'SELECT payload FROM business_documents WHERE corpus_id = ? AND file_sha256 = ?',
-                (document.corpus_id, document.file_sha256),
-            ).fetchone()
-            if existing:
-                return StoredDocument.model_validate_json(existing['payload']), False
-            document = self._with_integrity_report(document)
-            self._connection.execute(
-                'INSERT INTO business_documents VALUES (?, ?, ?, ?, ?, ?) ',
-                (
-                    document.document_id,
-                    document.corpus_id,
-                    document.group_id,
-                    document.file_sha256,
-                    document.model_dump_json(),
-                    datetime.now().astimezone().isoformat(),
-                ),
+            existing = self._find_scoped_duplicate(
+                corpus_id=document.corpus_id,
+                group_id=document.group_id,
+                file_sha256=document.file_sha256,
             )
+            if existing is not None:
+                return existing, False
+            document = self._with_integrity_report(document)
+            try:
+                self._connection.execute(
+                    'INSERT INTO business_documents VALUES (?, ?, ?, ?, ?, ?) ',
+                    (
+                        document.document_id,
+                        document.corpus_id,
+                        document.group_id,
+                        document.file_sha256,
+                        document.model_dump_json(),
+                        datetime.now().astimezone().isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # A concurrent writer may have registered the same source in this
+                # exact scope after our lookup. Resolve only that scope; any other
+                # integrity failure is a real error.
+                self._connection.rollback()
+                existing = self._find_scoped_duplicate(
+                    corpus_id=document.corpus_id,
+                    group_id=document.group_id,
+                    file_sha256=document.file_sha256,
+                )
+                if existing is None:
+                    raise
+                return existing, False
             self._connection.commit()
             return document, True
 
@@ -280,14 +398,26 @@ class DocumentStore:
     def update(self, document: StoredDocument) -> StoredDocument:
         document = self._with_integrity_report(document)
         with self._lock:
-            cursor = self._connection.execute(
-                'UPDATE business_documents SET payload = ? WHERE document_id = ?',
-                (document.model_dump_json(), document.document_id),
-            )
-            if cursor.rowcount != 1:
-                raise KeyError(f'document not found: {document.document_id}')
-            self._connection.commit()
-            return document
+            try:
+                cursor = self._connection.execute(
+                    'UPDATE business_documents '
+                    'SET corpus_id = ?, group_id = ?, file_sha256 = ?, payload = ? '
+                    'WHERE document_id = ?',
+                    (
+                        document.corpus_id,
+                        document.group_id,
+                        document.file_sha256,
+                        document.model_dump_json(),
+                        document.document_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise KeyError(f'document not found: {document.document_id}')
+                self._connection.commit()
+                return document
+            except BaseException:
+                self._connection.rollback()
+                raise
 
     def adopt_chunk_profile(
         self,
@@ -407,8 +537,15 @@ class DocumentStore:
         page: PageContent,
         job_id: str | None = None,
         lease_token: str | None = None,
+        commit: bool = True,
     ) -> tuple[StoredDocument, bool]:
-        """Persist a page update, optionally requiring an active worker lease."""
+        """Persist a page update, optionally requiring an active worker lease.
+
+        ``commit=False`` leaves the write transaction open on this store's
+        connection so a caller that shares the same SQLite database can settle
+        its own fenced bookkeeping (for example a model-call receipt) in the
+        same transaction. The caller then owns commit or rollback.
+        """
 
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
@@ -440,7 +577,8 @@ class DocumentStore:
                 current_page = document.pages[page_index]
                 if current_page != expected_page:
                     if not page_needs_enrichment(current_page):
-                        self._connection.commit()
+                        if commit:
+                            self._connection.commit()
                         return document, False
                     raise RuntimeError('page changed while enrichment was running; retry available')
 
@@ -452,7 +590,8 @@ class DocumentStore:
                     'UPDATE business_documents SET payload = ? WHERE document_id = ?',
                     (updated.model_dump_json(), document_id),
                 )
-                self._connection.commit()
+                if commit:
+                    self._connection.commit()
                 return updated, True
             except BaseException:
                 self._connection.rollback()
@@ -774,64 +913,99 @@ class DocumentStore:
                 raise
 
     def claim_graph_extraction_profile(
-        self, *, group_id: str, version: int | None, profile_hash: str
+        self,
+        *,
+        group_id: str,
+        version: int | None,
+        profile_hash: str,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
-        """Pin the selected immutable profile before an ingestion job is accepted."""
+        """Pin the selected immutable profile before an ingestion job is accepted.
 
-        if version is None:
-            if profile_hash != DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH:
-                raise ValueError('default graph extraction profile snapshot is invalid')
-        else:
-            with self._lock:
-                stored = self._connection.execute(
-                    'SELECT profile_hash FROM business_graph_extraction_profiles '
-                    'WHERE group_id = ? AND version = ?',
-                    (group_id, version),
-                ).fetchone()
-            if stored is None or stored['profile_hash'] != profile_hash:
-                raise ValueError('graph extraction profile changed after this job was queued')
+        When ``connection`` is supplied the caller owns the surrounding write
+        transaction and connection synchronization. This lets a queue enqueue
+        insert the pin and the accepted job in one SQLite transaction.
+        """
+
+        if connection is not None:
+            self._claim_graph_extraction_profile_in_transaction(
+                connection,
+                group_id=group_id,
+                version=version,
+                profile_hash=profile_hash,
+            )
+            return
 
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
-                existing = self._connection.execute(
-                    'SELECT version, profile_hash '
-                    'FROM business_graph_extraction_profile_pins WHERE group_id = ?',
-                    (group_id,),
-                ).fetchone()
-                if existing:
-                    if existing['version'] != version or existing['profile_hash'] != profile_hash:
-                        raise ValueError(
-                            'graph scope is pinned to a different extraction profile; '
-                            'use a new graph scope or rebuild the existing graph'
-                        )
-                    self._connection.commit()
-                    return
-                latest = self._connection.execute(
-                    'SELECT MAX(version) AS latest_version '
-                    'FROM business_graph_extraction_profiles WHERE group_id = ?',
-                    (group_id,),
-                ).fetchone()
-                if latest['latest_version'] != version:
-                    raise ValueError('graph extraction profile changed after this job was queued')
-                if self._scope_has_ingestion(group_id) and version is not None:
-                    raise ValueError(
-                        'graph scope contains data without a recorded extraction profile; '
-                        'only the default extraction profile can continue this graph scope; '
-                        'use a new graph scope to apply a custom profile'
-                    )
-                self._connection.execute(
-                    'INSERT INTO business_graph_extraction_profile_pins '
-                    '(group_id, version, profile_hash, created_at) VALUES (?, ?, ?, ?)',
-                    (group_id, version, profile_hash, datetime.now(UTC).isoformat()),
+                self._claim_graph_extraction_profile_in_transaction(
+                    self._connection,
+                    group_id=group_id,
+                    version=version,
+                    profile_hash=profile_hash,
                 )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
                 raise
 
-    def _scope_has_ingestion(self, group_id: str) -> bool:
-        rows = self._connection.execute(
+    def _claim_graph_extraction_profile_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        group_id: str,
+        version: int | None,
+        profile_hash: str,
+    ) -> None:
+        if version is None:
+            if profile_hash != DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH:
+                raise ValueError('default graph extraction profile snapshot is invalid')
+        else:
+            stored = connection.execute(
+                'SELECT profile_hash FROM business_graph_extraction_profiles '
+                'WHERE group_id = ? AND version = ?',
+                (group_id, version),
+            ).fetchone()
+            if stored is None or stored['profile_hash'] != profile_hash:
+                raise ValueError('graph extraction profile changed after this job was queued')
+
+        existing = connection.execute(
+            'SELECT version, profile_hash '
+            'FROM business_graph_extraction_profile_pins WHERE group_id = ?',
+            (group_id,),
+        ).fetchone()
+        if existing:
+            if existing['version'] != version or existing['profile_hash'] != profile_hash:
+                raise ValueError(
+                    'graph scope is pinned to a different extraction profile; '
+                    'use a new graph scope or rebuild the existing graph'
+                )
+            return
+        latest = connection.execute(
+            'SELECT MAX(version) AS latest_version '
+            'FROM business_graph_extraction_profiles WHERE group_id = ?',
+            (group_id,),
+        ).fetchone()
+        if latest['latest_version'] != version:
+            raise ValueError('graph extraction profile changed after this job was queued')
+        if self._scope_has_ingestion(group_id, connection=connection) and version is not None:
+            raise ValueError(
+                'graph scope contains data without a recorded extraction profile; '
+                'only the default extraction profile can continue this graph scope; '
+                'use a new graph scope to apply a custom profile'
+            )
+        connection.execute(
+            'INSERT INTO business_graph_extraction_profile_pins '
+            '(group_id, version, profile_hash, created_at) VALUES (?, ?, ?, ?)',
+            (group_id, version, profile_hash, datetime.now(UTC).isoformat()),
+        )
+
+    def _scope_has_ingestion(
+        self, group_id: str, *, connection: sqlite3.Connection | None = None
+    ) -> bool:
+        target = connection if connection is not None else self._connection
+        rows = target.execute(
             'SELECT payload FROM business_documents WHERE group_id = ?', (group_id,)
         ).fetchall()
         return any(
@@ -899,19 +1073,268 @@ class DocumentStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def list(self, corpus_id: str | None = None) -> list[StoredDocument]:
+    _DOCUMENT_SUMMARY_SQL = f"""
+        SELECT
+            {_document_payload_text_sql('document_id')} AS document_id,
+            {_document_payload_text_sql('corpus_id')} AS corpus_id,
+            {_document_payload_text_sql('group_id')} AS group_id,
+            {_document_payload_text_sql('file_sha256')} AS file_sha256,
+            json_extract(payload, '$.file_name') AS file_name,
+            COALESCE(json_extract(payload, '$.source_format'), 'pdf') AS source_format,
+            COALESCE(json_extract(payload, '$.content_type'), 'application/pdf')
+                AS content_type,
+            json_extract(payload, '$.text_encoding') AS text_encoding,
+            COALESCE(json_extract(payload, '$.title'), '') AS title,
+            COALESCE(json_extract(payload, '$.author'), '') AS author,
+            COALESCE(json_extract(payload, '$.source_url'), '') AS source_url,
+            COALESCE(json_extract(payload, '$.authorization_note'), '')
+                AS authorization_note,
+            COALESCE(json_extract(payload, '$.usage_note'), '') AS usage_note,
+            json_extract(payload, '$.page_count') AS page_count,
+            COALESCE(json_array_length(payload, '$.chunks'), 0) AS chunk_count,
+            COALESCE(json_extract(payload, '$.chunk_min_characters'), 0)
+                AS chunk_min_characters,
+            COALESCE(json_extract(payload, '$.chunk_max_characters'), 4000)
+                AS chunk_max_characters,
+            COALESCE(json_extract(payload, '$.chunk_overlap_characters'), 400)
+                AS chunk_overlap_characters,
+            COALESCE(
+                json_extract(payload, '$.chunking_strategy_version'),
+                'unversioned-legacy'
+            ) AS chunking_strategy_version,
+            COALESCE(json_array_length(payload, '$.source_blocks'), 0)
+                AS source_block_count,
+            COALESCE(json_extract(payload, '$.status'), 'registered') AS parse_status,
+            COALESCE(json_extract(payload, '$.ingest_status'), 'not_started')
+                AS ingest_status,
+            json_extract(payload, '$.ingest_error') AS ingest_error,
+            CASE
+                WHEN json_type(payload, '$.ingest_diagnostic') = 'object'
+                THEN json_extract(payload, '$.ingest_diagnostic')
+                ELSE NULL
+            END AS ingest_diagnostic,
+            COALESCE((
+                SELECT json_group_array(page_number)
+                FROM (
+                    SELECT CASE WHEN page.type = 'object'
+                                THEN json_extract(page.value, '$.page_number')
+                           END AS page_number
+                    FROM json_each(payload, '$.pages') AS page
+                    WHERE (
+                        CASE WHEN page.type = 'object'
+                             THEN json_extract(page.value, '$.ocr_status')
+                        END
+                    ) IN ('pending', 'failed')
+                       OR (
+                        CASE WHEN page.type = 'object'
+                             THEN json_extract(page.value, '$.image_status')
+                        END
+                    ) IN ('unresolved', 'failed')
+                    ORDER BY CAST(page.key AS INTEGER)
+                )
+                WHERE page_number IS NOT NULL
+            ), '[]') AS unresolved_pages,
+            CASE
+                WHEN json_type(payload, '$.integrity_report') = 'object'
+                THEN json_extract(payload, '$.integrity_report')
+                ELSE NULL
+            END AS integrity_report,
+            CASE
+                WHEN json_type(payload, '$.integrity_report') = 'object'
+                THEN NULL
+                ELSE json_extract(payload, '$.pages')
+            END AS fallback_pages
+        FROM business_documents
+    """
+
+    @staticmethod
+    def _document_scope_filter(
+        corpus_id: str | None,
+        *,
+        corpus_ids: set[str] | None,
+        group_ids: set[str] | None,
+        search: str | None = None,
+    ) -> tuple[str, list[object]] | None:
+        clauses: list[str] = [_VALID_DOCUMENT_PAYLOAD_SQL]
+        parameters: list[object] = []
+        corpus_payload = _document_payload_text_sql('corpus_id')
+        group_payload = _document_payload_text_sql('group_id')
+        if corpus_id:
+            clauses.append(f'{corpus_payload} = ?')
+            parameters.append(corpus_id)
+        if corpus_ids is not None:
+            if not corpus_ids:
+                return None
+            clauses.append(f'{corpus_payload} IN (SELECT value FROM json_each(?))')
+            parameters.append(json.dumps(sorted(corpus_ids)))
+        if group_ids is not None:
+            if not group_ids:
+                return None
+            clauses.append(f'{group_payload} IN (SELECT value FROM json_each(?))')
+            parameters.append(json.dumps(sorted(group_ids)))
+        if search:
+            # Match the same fields the workspace search used to filter on the
+            # loaded page, but over the full authorized row set.
+            searchable = [
+                _document_payload_text_sql(field)
+                for field in ('title', 'file_name', 'corpus_id', 'group_id')
+            ]
+            clauses.append(
+                '('
+                + ' OR '.join(
+                    f"instr(lower(COALESCE({expression}, '')), lower(?)) > 0"
+                    for expression in searchable
+                )
+                + ')'
+            )
+            parameters.extend([search] * len(searchable))
+        where = f' WHERE {" AND ".join(clauses)}'
+        return where, parameters
+
+    def list(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> list[StoredDocument]:
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
         with self._lock:
-            if corpus_id:
+            rows = self._connection.execute(
+                f'SELECT payload FROM business_documents{where} '
+                'ORDER BY created_at DESC, document_id DESC',
+                parameters,
+            ).fetchall()
+            return [StoredDocument.model_validate_json(row['payload']) for row in rows]
+
+    def count_summaries(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+        search: str | None = None,
+    ) -> int:
+        """Count rows with the same predicates as :meth:`list_summaries`."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids, search=search
+        )
+        if filter_sql is None:
+            return 0
+        where, parameters = filter_sql
+        with self._lock:
+            row = self._connection.execute(
+                f'SELECT COUNT(*) AS document_count FROM business_documents{where}',
+                parameters,
+            ).fetchone()
+        return int(row['document_count']) if row is not None else 0
+
+    def list_summaries(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+        search: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Project list summaries in SQL without hydrating full document payloads."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids, search=search
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
+        with self._lock:
+            if limit is None and not offset:
                 rows = self._connection.execute(
-                    'SELECT payload FROM business_documents '
-                    'WHERE corpus_id = ? ORDER BY created_at DESC',
-                    (corpus_id,),
+                    f'{self._DOCUMENT_SUMMARY_SQL}{where} '
+                    'ORDER BY created_at DESC, document_id DESC',
+                    parameters,
                 ).fetchall()
             else:
+                # Select the page's row ids first so SQLite never projects the
+                # summary expressions for rows outside the requested page.
                 rows = self._connection.execute(
-                    'SELECT payload FROM business_documents ORDER BY created_at DESC'
+                    f'{self._DOCUMENT_SUMMARY_SQL} '
+                    'WHERE rowid IN ('
+                    f'SELECT rowid FROM business_documents{where} '
+                    'ORDER BY created_at DESC, document_id DESC LIMIT ? OFFSET ?'
+                    ') ORDER BY created_at DESC, document_id DESC',
+                    [*parameters, limit if limit is not None else -1, offset],
                 ).fetchall()
-            return [StoredDocument.model_validate_json(row['payload']) for row in rows]
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            report_payload = row['integrity_report']
+            if report_payload is None:
+                fallback_pages = row['fallback_pages']
+                if fallback_pages is None:
+                    raise ValueError('stored document pages are missing')
+                pages_payload = json.loads(fallback_pages)
+                if not isinstance(pages_payload, list):
+                    raise ValueError('stored document pages are invalid')
+                pages = [PageContent.model_validate(page) for page in pages_payload]
+                report = build_document_integrity_report(
+                    row['page_count'],
+                    pages,
+                    declared_page_count_verified=False,
+                ).model_dump(mode='json')
+            else:
+                report = json.loads(report_payload)
+            unresolved_payload = row['unresolved_pages']
+            unresolved_pages = json.loads(unresolved_payload) if unresolved_payload else []
+            diagnostic_payload = row['ingest_diagnostic']
+            try:
+                diagnostic = json.loads(diagnostic_payload) if diagnostic_payload else None
+                if diagnostic is not None:
+                    diagnostic = IngestionDiagnostic.model_validate(diagnostic).model_dump(
+                        mode='json'
+                    )
+            except ValueError:
+                diagnostic = None
+            summaries.append(
+                {
+                    'document_id': row['document_id'],
+                    'corpus_id': row['corpus_id'],
+                    'group_id': row['group_id'],
+                    'file_name': row['file_name'],
+                    'source_format': row['source_format'],
+                    'content_type': row['content_type'],
+                    'text_encoding': row['text_encoding'],
+                    'file_sha256': row['file_sha256'],
+                    'title': row['title'],
+                    'author': row['author'],
+                    'source_url': row['source_url'],
+                    'authorization_note': row['authorization_note'],
+                    'usage_note': row['usage_note'],
+                    'page_count': row['page_count'],
+                    'chunk_count': row['chunk_count'],
+                    'chunk_min_characters': row['chunk_min_characters'],
+                    'chunk_max_characters': row['chunk_max_characters'],
+                    'chunk_overlap_characters': row['chunk_overlap_characters'],
+                    'chunking_strategy_version': row['chunking_strategy_version'],
+                    'source_block_count': row['source_block_count'],
+                    'parse_status': row['parse_status'],
+                    'ingest_status': row['ingest_status'],
+                    'ingest_error': row['ingest_error'],
+                    'ingest_diagnostic': diagnostic,
+                    'unresolved_pages': unresolved_pages,
+                    'integrity_report': report,
+                }
+            )
+        return summaries
 
     def set_ingest_status(
         self,
@@ -919,6 +1342,7 @@ class DocumentStore:
         status: Literal['not_started', 'processing', 'completed', 'failed'],
         error: str | None = None,
         *,
+        diagnostic: IngestionDiagnostic | None = None,
         expected_job_id: str | None = None,
         expected_lease_token: str | None = None,
         only_if_unclaimed: bool = False,
@@ -975,6 +1399,7 @@ class DocumentStore:
                     update={
                         'ingest_status': status,
                         'ingest_error': error,
+                        'ingest_diagnostic': diagnostic if status == 'failed' else None,
                         'ingest_job_id': document.ingest_job_id if status == 'processing' else None,
                         'ingest_lease_token': (
                             document.ingest_lease_token if status == 'processing' else None
@@ -1079,6 +1504,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'processing',
                         'ingest_error': None,
+                        'ingest_diagnostic': None,
                         'ingest_job_id': job_id,
                         'ingest_lease_token': lease_token,
                     }
@@ -1224,6 +1650,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'failed',
                         'ingest_error': error,
+                        'ingest_diagnostic': None,
                         'ingest_job_id': None,
                         'ingest_lease_token': None,
                     }
@@ -1250,6 +1677,7 @@ class DocumentStore:
                     update={
                         'ingest_status': 'failed',
                         'ingest_error': 'Ingestion interrupted by service restart; retry available',
+                        'ingest_diagnostic': None,
                         'ingest_job_id': None,
                         'ingest_lease_token': None,
                     }

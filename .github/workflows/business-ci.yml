@@ -1,0 +1,116 @@
+name: Business CI
+
+# Business-only checks for the dedicated business branch. This workflow is
+# intentionally read-only and self-contained: it uses synthetic config for
+# Compose validation, runs project tooling in containers built from the
+# checked-out repository, and never deploys services or calls external models.
+on:
+  push:
+    branches: [codex/business-container-guidance]
+  pull_request:
+    branches: [codex/business-container-guidance]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: business-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRAPHITI_TELEMETRY_ENABLED: "false"
+
+jobs:
+  backend-tests:
+    name: Business backend tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build development test image
+        run: >-
+          docker build
+          --file Dockerfile.dev
+          --tag "graphiti-business-backend-ci:${GITHUB_SHA}"
+          .
+      - name: Run business backend tests
+        run: |
+          # LLM_API_KEY is a synthetic placeholder for Settings(); tests mock model calls.
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            --env LLM_API_KEY=ci-placeholder \
+            "graphiti-business-backend-ci:${GITHUB_SHA}" sh -ec '
+              cd /workspace/server
+              DISABLE_FALKORDB=1 DISABLE_NEO4J=1 DISABLE_NEPTUNE=1 \
+                PYTHONPATH=/workspace:/workspace/server \
+                /opt/server-venv/bin/python -m pytest tests -m "not integration"
+              cd /workspace
+              DISABLE_FALKORDB=1 DISABLE_NEO4J=1 DISABLE_NEPTUNE=1 \
+                /opt/venv/bin/python -m pytest tests/business_core \
+                  -m "not integration" --ignore=tests/business_core/test_datasets.py
+              DISABLE_FALKORDB=1 DISABLE_NEO4J=1 DISABLE_NEPTUNE=1 \
+                PYTHONPATH=/workspace:/workspace/server \
+                /opt/server-venv/bin/python -m pytest tests/business_core/test_datasets.py \
+                  -m "not integration"
+            '
+      - name: Check business requirements traceability
+        run: |
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            "graphiti-business-backend-ci:${GITHUB_SHA}" sh -ec '
+              cd /workspace
+              /opt/venv/bin/python scripts/check_business_traceability.py
+              report="$(mktemp)"
+              /opt/venv/bin/python scripts/check_business_traceability.py --write "$report"
+              diff -u spec/business_requirements_traceability.md "$report"
+            '
+
+  frontend-tests:
+    name: Business frontend tests and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build frontend test stage
+        run: >-
+          docker build
+          --file frontend/Dockerfile
+          --target build
+          --tag "graphiti-business-frontend-ci:${GITHUB_SHA}"
+          frontend
+      - name: Run frontend tests and build
+        run: |
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            "graphiti-business-frontend-ci:${GITHUB_SHA}" \
+            sh -ec 'npm test && npm run build'
+
+  compose-config:
+    name: Business Compose config validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Validate Compose configs with synthetic values
+        run: bash scripts/check_business_compose_config.sh
+
+  container-smoke:
+    name: Business container pins and Neo4j probe smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Smoke digest pins, healthcheck tools and Neo4j probe
+        run: bash scripts/check_business_container_smoke.sh
+      - name: Smoke document upload proxy limits
+        run: bash scripts/check_business_upload_proxy_smoke.sh
+      - name: Smoke nginx security headers
+        run: bash scripts/check_business_nginx_security_headers.sh

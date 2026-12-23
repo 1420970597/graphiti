@@ -1,3 +1,18 @@
+export const SCENARIO_NAME_MAX_LENGTH = 200
+export const SCENARIO_NAME_REQUIRED_ERROR = '场景名称不能为空。'
+export const SCENARIO_NAME_TOO_LONG_ERROR = `场景名称不能超过 ${SCENARIO_NAME_MAX_LENGTH} 个字符。`
+
+export function validateScenarioName(raw) {
+  const name = String(raw ?? '').trim()
+  if (!name) {
+    return { valid: false, value: '', error: SCENARIO_NAME_REQUIRED_ERROR }
+  }
+  if (name.length > SCENARIO_NAME_MAX_LENGTH) {
+    return { valid: false, value: '', error: SCENARIO_NAME_TOO_LONG_ERROR }
+  }
+  return { valid: true, value: name, error: '' }
+}
+
 export function isJsonObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
