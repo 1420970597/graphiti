@@ -1238,11 +1238,13 @@ def _normalize_markdown_inline(
                 if literal_start < index:
                     parts.append(text[literal_start:index])
                 tag_name = _markdown_html_tag_name(text, index)
-                tag_text = text[index : tag_end + 1]
                 if tag_name == 'br':
                     parts.append(' ')
                 index = tag_end + 1
-                if tag_name in _MARKDOWN_HTML_IGNORED_TAGS and not tag_text.rstrip().endswith('/>'):
+                if tag_name in _MARKDOWN_HTML_IGNORED_TAGS:
+                    # HTML ignores a self-closing slash on non-void elements, so
+                    # <script/>, <style/>, <noscript/> and <template/> still open
+                    # an element whose body runs to the closing tag.
                     index = _markdown_html_ignored_end(text, tag_name, index)
                 literal_start = index
                 continue

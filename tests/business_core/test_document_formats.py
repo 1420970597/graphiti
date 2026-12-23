@@ -2156,6 +2156,28 @@ Visit <https://example.test> and <user@example.test>.
     ]
 
 
+def test_markdown_self_closing_script_and_style_tags_still_drop_their_bodies() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""<script/>secret()</script>Visible text.
+
+<style/>.hidden { display: none }</style>Styled text.
+
+Alpha<br/>Beta
+
+Keep `<script/>literal()</script>` and <https://example.test>.
+""",
+        document_id='book',
+    )
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Visible text.'),
+        ('paragraph', 'Styled text.'),
+        ('paragraph', 'Alpha Beta'),
+        ('paragraph', 'Keep `<script/>literal()</script>` and <https://example.test>.'),
+    ]
+
+
 def test_markdown_block_quotes_normalize_markers_and_keep_code_literal() -> None:
     parsed = parse_text_document(
         'source.md',
