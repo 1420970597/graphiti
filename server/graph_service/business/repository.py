@@ -189,6 +189,74 @@ class BusinessRepository:
                         ON dataset_samples(created_at, sample_id)
                     """,
                     """
+                    CREATE TABLE IF NOT EXISTS dataset_sample_returns (
+                        return_id TEXT PRIMARY KEY,
+                        request_key TEXT UNIQUE,
+                        request_sha256 TEXT NOT NULL,
+                        parent_sample_id TEXT NOT NULL UNIQUE,
+                        root_sample_id TEXT NOT NULL,
+                        original_task_id TEXT NOT NULL,
+                        previous_return_id TEXT,
+                        generation_job_id TEXT NOT NULL,
+                        generation_request_hash TEXT NOT NULL,
+                        generation_result_sha256 TEXT NOT NULL,
+                        pre_revision TEXT NOT NULL,
+                        post_revision TEXT NOT NULL,
+                        input_manifest_json TEXT NOT NULL,
+                        input_manifest_sha256 TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        actor TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (previous_return_id)
+                            REFERENCES dataset_sample_returns (return_id)
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_sample_returns_root
+                        ON dataset_sample_returns(root_sample_id, created_at)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_sample_returns_task
+                        ON dataset_sample_returns(original_task_id, created_at)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS dataset_sample_returns_actor
+                        ON dataset_sample_returns(actor, created_at)
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_dataset_sample_returns_update
+                    BEFORE UPDATE ON dataset_sample_returns BEGIN
+                        SELECT RAISE(ABORT, 'dataset sample returns are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_dataset_sample_returns_delete
+                    BEFORE DELETE ON dataset_sample_returns BEGIN
+                        SELECT RAISE(ABORT, 'dataset sample returns are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS dataset_sample_return_children (
+                        child_sample_id TEXT PRIMARY KEY,
+                        return_id TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (return_id)
+                            REFERENCES dataset_sample_returns (return_id)
+                    )
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_dataset_sample_return_children_update
+                    BEFORE UPDATE ON dataset_sample_return_children BEGIN
+                        SELECT RAISE(ABORT, 'dataset sample return children are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_dataset_sample_return_children_delete
+                    BEFORE DELETE ON dataset_sample_return_children BEGIN
+                        SELECT RAISE(ABORT, 'dataset sample return children are append-only');
+                    END
+                    """,
+                    """
                     CREATE TABLE IF NOT EXISTS dataset_exports (
                         export_id TEXT PRIMARY KEY,
                         created_at TEXT NOT NULL,

@@ -81,6 +81,8 @@ from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
 )
+from graph_service.business.sample_returns import SAMPLE_RETURN_ALREADY_RETURNED_DETAIL
+from graph_service.business.sample_revision import dataset_sample_revision
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -937,6 +939,19 @@ class DatasetSampleRepository:
             return None
         return DatasetSample.model_validate_json(row['payload']), row['updated_at']
 
+    def get_with_revision(self, sample_id: str) -> tuple[DatasetSample, str, str] | None:
+        """Return the sample with the strong revision of the exact stored row."""
+        row = self.connection.execute(
+            'SELECT payload, updated_at FROM dataset_samples WHERE sample_id = ?', (sample_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            DatasetSample.model_validate_json(row['payload']),
+            row['updated_at'],
+            dataset_sample_revision(row['payload'], row['updated_at']),
+        )
+
     def list_sample_ids(self, *, task_id: str) -> list[str]:
         if not isinstance(task_id, str) or not task_id:
             return []
@@ -1630,6 +1645,18 @@ class DatasetSampleRepository:
         expected_updated_at: str | None = None,
         commit: bool = True,
     ) -> DatasetSample:
+        # A returned parent is a frozen lineage anchor. Every writer that can
+        # change a sample goes through this CAS, so the policy is enforced on
+        # the same connection and transaction as the write, and it survives
+        # concurrent writers on other SQLite connections.
+        if (
+            self.connection.execute(
+                'SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ? LIMIT 1',
+                (sample.sample_id,),
+            ).fetchone()
+            is not None
+        ):
+            raise DatasetSampleConflictError(SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
         conditions = ['sample_id = ?']
         payload = sample.model_dump_json()
         payload_bytes = len(payload.encode('utf-8'))
