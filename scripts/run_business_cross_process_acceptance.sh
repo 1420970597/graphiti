@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run the synthetic cross-process business acceptance test (TODO 9.1/9.4) in
-# an isolated, disposable Docker Compose environment.
+# Run the synthetic cross-process business acceptance test (TODO 9.1/9.4) and
+# its bounded metrics-artifact contract (TODO 9.5) in an isolated, disposable
+# Docker Compose environment.
 #
 # What it owns and cleans up:
 #   * one uniquely named Compose project (containers, Neo4j volume, test volume)
@@ -189,4 +190,4 @@ compose run --rm -T \
   -e NEO4J_PASSWORD="$neo4j_password" \
   -v "${artifacts}:/artifacts" \
   app-dev \
-  bash -c 'cd /workspace/server && PYTHONPATH=/workspace:/workspace/server /opt/server-venv/bin/python -m pytest tests/test_business_cross_process_acceptance.py -q -p no:cacheprovider'
+  bash -c 'cd /workspace/server && PYTHONPATH=/workspace:/workspace/server /opt/server-venv/bin/python -m pytest tests/test_acceptance_metrics_contract.py tests/test_business_cross_process_acceptance.py -q -p no:cacheprovider'
