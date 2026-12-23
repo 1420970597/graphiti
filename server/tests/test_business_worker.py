@@ -380,6 +380,72 @@ async def test_worker_starts_only_configured_number_of_concurrent_slots(tmp_path
         repository.close()
 
 
+@pytest.mark.asyncio
+async def test_worker_stop_request_finishes_in_flight_job_without_claiming_more(
+    tmp_path, monkeypatch
+):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=1)
+    claimed = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def initialize(_settings):
+        return None
+
+    async def run_once(*, worker_id=None):
+        claimed.append(worker_id)
+        started.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, 'run_once', run_once)
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        worker.request_stop()
+        release.set()
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+        queue.close()
+        repository.close()
+
+    assert claimed == ['worker-test-1']
+
+
+@pytest.mark.asyncio
+async def test_worker_stop_request_wakes_poll_sleep(tmp_path, monkeypatch):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=1)
+    polled = asyncio.Event()
+
+    async def initialize(_settings):
+        return None
+
+    async def run_once(*, worker_id=None):
+        polled.set()
+        return False
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, 'run_once', run_once)
+    monkeypatch.setattr(worker_module, 'POLL_SECONDS', 30)
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=2)
+        worker.request_stop()
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+        queue.close()
+        repository.close()
+
+
 @pytest.mark.parametrize('failure_point', ['reconcile', 'claim'])
 @pytest.mark.asyncio
 async def test_worker_pool_recovers_from_transient_sqlite_errors(
