@@ -38,6 +38,10 @@ from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_T
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_deletion import ensure_source_deletion_schema
+from graph_service.business.source_deletion_router import (
+    INVALID_DELETION_REQUEST_DETAIL,
+    is_document_deletion_request_path,
+)
 from graph_service.business.source_deletion_router import router as source_deletion_router
 from graph_service.business.source_policy import ensure_source_policy_schema
 from graph_service.business.source_policy import router as source_policy_router
@@ -140,12 +144,20 @@ async def bounded_business_validation_error(
     Unicode, undecodable JSON) gets one fixed message. Pydantic's ``loc``,
     ``input`` and ``ctx`` are never read for it - a lone surrogate in ``input``
     would otherwise crash the default response encoder.
+
+    The document deletion intake POST is bounded the same way: its rejected
+    reason or body is never echoed, so one fixed detail is returned.
     """
 
     if request.method == 'POST' and request.url.path == PASSWORD_CHANGE_PATH:
         return JSONResponse(
             status_code=422,
             content={'detail': INVALID_PASSWORD_CHANGE_DETAIL},
+        )
+    if request.method == 'POST' and is_document_deletion_request_path(request.url.path):
+        return JSONResponse(
+            status_code=422,
+            content={'detail': INVALID_DELETION_REQUEST_DETAIL},
         )
     errors = exc.errors()
     if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):

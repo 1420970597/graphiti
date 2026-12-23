@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Button } from '@openuidev/react-ui/Button'
 import { Callout } from '@openuidev/react-ui/Callout'
 import { FormControl } from '@openuidev/react-ui/FormControl'
@@ -12,6 +12,8 @@ export const DELETION_REQUEST_ADMIN_ROLES = ['data_admin', 'system_admin']
 export const DELETION_REQUEST_MAX_REASON_LENGTH = 2_000
 export const DELETION_REQUEST_SEMANTICS =
   '本请求只登记待审核的删除意向：不会删除原文件、页面、抽取文本、图谱、样本或导出，也不会启动后台任务或改变来源导出策略。下游影响尚未评估。'
+export const DELETION_REQUEST_AMBIGUOUS_ERROR =
+  '提交结果未知：请求可能已在服务器登记。页面已重新读取当前状态，请以显示结果为准，不要直接重复提交。'
 
 export function canRequestDocumentDeletion(roles = []) {
   const safeRoles = Array.isArray(roles) ? roles : []
@@ -21,6 +23,9 @@ export function canRequestDocumentDeletion(roles = []) {
 export function normalizeDeletionRequestReason(reason) {
   const normalized = String(reason ?? '').trim()
   if (!normalized) throw new Error('登记删除请求必须填写原因。')
+  if (normalized.includes('\u0000')) {
+    throw new Error('删除请求原因不能包含 NUL 字符。')
+  }
   if (normalized.length > DELETION_REQUEST_MAX_REASON_LENGTH) {
     throw new Error(`删除请求原因不能超过 ${DELETION_REQUEST_MAX_REASON_LENGTH} 个字符。`)
   }
@@ -48,8 +53,87 @@ export function describeDeletionRequestMatch(request) {
   return request.source_matches_current ? 'pending' : 'mismatched'
 }
 
+function textFingerprint(value) {
+  const text = String(value ?? '')
+  let hash = 2166136261
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 16777619)
+  }
+  return `${text.length}:${(hash >>> 0).toString(16)}`
+}
+
+function listLength(value) {
+  return Array.isArray(value) ? value.length : 0
+}
+
+// Stable, cheap identity of everything the deletion panel displays or
+// submits: status, OCR/enrichment state, source blocks and adopted chunks.
+// A new object with identical content keeps the same signature, so an
+// ordinary parent re-render does not invalidate the loaded view.
+export function documentSourceSignature(document) {
+  if (!document) return ''
+  const parts = [
+    document.document_id,
+    document.status,
+    document.ingest_status,
+    document.page_count,
+    document.parser_version,
+    document.chunking_strategy_version,
+    document.chunk_min_characters,
+    document.chunk_max_characters,
+    document.chunk_overlap_characters,
+    document.integrity_report ? JSON.stringify(document.integrity_report) : '',
+  ]
+  for (const page of Array.isArray(document.pages) ? document.pages : []) {
+    parts.push(
+      page?.page_number,
+      page?.ocr_status,
+      page?.image_status,
+      page?.ocr_confidence ?? '',
+      textFingerprint(page?.text),
+      textFingerprint(page?.image_description),
+      listLength(page?.text_blocks),
+      listLength(page?.layout_items),
+    )
+  }
+  for (const block of Array.isArray(document.source_blocks) ? document.source_blocks : []) {
+    parts.push(
+      block?.block_id,
+      block?.sequence,
+      block?.block_type,
+      textFingerprint(block?.text),
+      Array.isArray(block?.section_path) ? block.section_path.join('\u241f') : '',
+      block?.locator?.kind,
+      block?.locator?.page_start ?? '',
+      block?.locator?.page_end ?? '',
+      block?.locator?.block_start ?? '',
+      block?.locator?.block_end ?? '',
+      block?.locator?.char_start ?? '',
+      block?.locator?.char_end ?? '',
+      block?.locator?.part_path ?? '',
+      block?.locator?.part_role ?? '',
+    )
+  }
+  for (const chunk of Array.isArray(document.chunks) ? document.chunks : []) {
+    parts.push(
+      chunk?.chunk_id,
+      chunk?.sequence,
+      chunk?.text_sha256,
+      chunk?.page_start ?? '',
+      chunk?.page_end ?? '',
+      listLength(chunk?.source_locators),
+    )
+  }
+  return parts.join('\u241f')
+}
+
 function formatRequestTimestamp(value) {
   return formatDisplayDateTime(value)
+}
+
+function emptySubmitState() {
+  return { submitting: false, error: '', receipt: null, ambiguous: false }
 }
 
 export function DocumentDeletionRequest({
@@ -62,20 +146,28 @@ export function DocumentDeletionRequest({
   onRequestCreated,
 }) {
   const targetDocumentId = documentId ?? document?.document_id ?? ''
-  const providedMatches = Boolean(initialView && initialView.document_id === targetDocumentId)
+  const detailSignature = useMemo(() => documentSourceSignature(document), [document])
+  const initialDetailSignatureRef = useRef(detailSignature)
+  const providedMatches = Boolean(
+    initialView
+    && initialView.document_id === targetDocumentId
+    && detailSignature === initialDetailSignatureRef.current,
+  )
   const canEdit = canManage ?? canRequestDocumentDeletion(roles)
   const reasonId = useId()
   const requestRef = useRef(0)
   const submitRef = useRef(0)
   const submittingRef = useRef(false)
   const mountedRef = useRef(true)
+  const detailSignatureRef = useRef(detailSignature)
+  const documentIdRef = useRef(targetDocumentId)
   const [view, setView] = useState(providedMatches ? initialView : null)
   const [reason, setReason] = useState('')
   const [loadState, setLoadState] = useState({
     loading: Boolean(targetDocumentId) && !providedMatches,
     error: '',
   })
-  const [submitState, setSubmitState] = useState({ submitting: false, error: '', receipt: null })
+  const [submitState, setSubmitState] = useState(emptySubmitState)
   const [reloadToken, setReloadToken] = useState(0)
 
   useEffect(() => {
@@ -95,9 +187,11 @@ export function DocumentDeletionRequest({
       return undefined
     }
     const matchingProvided =
-      reloadToken === 0 && initialView?.document_id === targetDocumentId ? initialView : null
+      reloadToken === 0
+      && detailSignature === initialDetailSignatureRef.current
+      && initialView?.document_id === targetDocumentId
     if (matchingProvided) {
-      setView(matchingProvided)
+      setView(initialView)
       setLoadState({ loading: false, error: '' })
       return undefined
     }
@@ -124,17 +218,29 @@ export function DocumentDeletionRequest({
       active = false
       requestRef.current += 1
     }
-  }, [targetDocumentId, reloadToken])
+  }, [targetDocumentId, detailSignature, reloadToken])
 
   useEffect(() => {
+    if (detailSignatureRef.current === detailSignature) return
+    detailSignatureRef.current = detailSignature
+    // The detail on screen changed under an unsettled submission: ignore its
+    // eventual receipt and let the reload above publish the new state. The
+    // draft reason is deliberately preserved for the same document.
     submitRef.current += 1
     submittingRef.current = false
-    // Keep the same state values when the document changes before any draft or
-    // receipt exists so a document switch does not cause an extra render.
+    setSubmitState((current) => (current.submitting ? emptySubmitState() : current))
+  }, [detailSignature])
+
+  useEffect(() => {
+    if (documentIdRef.current === targetDocumentId) return
+    documentIdRef.current = targetDocumentId
+    submitRef.current += 1
+    submittingRef.current = false
+    // A different document is a different draft: clear it.
     setReason((current) => (current ? '' : current))
     setSubmitState((current) => (
-      current.submitting || current.error || current.receipt
-        ? { submitting: false, error: '', receipt: null }
+      current.submitting || current.error || current.receipt || current.ambiguous
+        ? emptySubmitState()
         : current
     ))
   }, [targetDocumentId])
@@ -150,49 +256,93 @@ export function DocumentDeletionRequest({
         reason,
       })
     } catch (error) {
-      setSubmitState({ submitting: false, error: error.message, receipt: null })
+      setSubmitState({ ...emptySubmitState(), error: error.message })
       return
     }
     const requestId = ++submitRef.current
+    const submittedSnapshot = view.current_source_snapshot_sha256
     submittingRef.current = true
-    setSubmitState({ submitting: true, error: '', receipt: null })
+    setSubmitState({ ...emptySubmitState(), submitting: true })
     try {
       const saver = api?.createDeletionRequest ?? documentsApi.createDeletionRequest
       const result = await saver(targetDocumentId, payload)
       if (!mountedRef.current || submitRef.current !== requestId) return
       submittingRef.current = false
       setReason('')
-      setView((current) => ({
-        ...(current ?? { document_id: targetDocumentId }),
-        request: {
-          request_id: result.request_id,
-          status: result.status,
-          requested_at: result.requested_at,
-          source_matches_current: true,
-          downstream_impact: result.downstream_impact,
-        },
-      }))
-      setSubmitState({ submitting: false, error: '', receipt: result })
+      setSubmitState({ ...emptySubmitState(), receipt: result })
       onRequestCreated?.(result)
-    } catch (error) {
-      if (!mountedRef.current || submitRef.current !== requestId) return
-      submittingRef.current = false
-      setSubmitState({
-        submitting: false,
-        error: error?.message || '登记删除请求失败。',
-        receipt: null,
-      })
-      if (error?.status === 409) {
-        // The preview no longer matches the persisted source or request: clear
-        // it instead of inviting a retry with stale values.
+      if (result?.source_snapshot_sha256 === submittedSnapshot) {
+        setView((current) => {
+          if (!current || current.current_source_snapshot_sha256 !== submittedSnapshot) {
+            return current
+          }
+          return {
+            ...current,
+            request: {
+              request_id: result.request_id,
+              status: result.status,
+              requested_at: result.requested_at,
+              source_matches_current: true,
+              downstream_impact: result.downstream_impact,
+            },
+          }
+        })
+      } else {
+        // Never claim a late receipt matches what is on screen.
         setView(null)
         setReloadToken((value) => value + 1)
       }
+    } catch (error) {
+      if (!mountedRef.current || submitRef.current !== requestId) return
+      submittingRef.current = false
+      if (error?.status === 409) {
+        // The preview no longer matches the persisted source or request:
+        // clear it and reload the authorized view. Keep the failure visible
+        // even when the reload finds another pending request.
+        setView(null)
+        setReloadToken((value) => value + 1)
+        setSubmitState({
+          ...emptySubmitState(),
+          error: error?.message || '登记删除请求失败。',
+        })
+        return
+      }
+      if (error?.status === undefined || error?.status === null) {
+        // Transport failure: the mutation may already have been recorded, so
+        // do not report a definite failure or invite a blind retry.
+        setView(null)
+        setReloadToken((value) => value + 1)
+        setSubmitState({
+          ...emptySubmitState(),
+          error: DELETION_REQUEST_AMBIGUOUS_ERROR,
+          ambiguous: true,
+        })
+        return
+      }
+      setSubmitState({
+        ...emptySubmitState(),
+        error: error?.message || '登记删除请求失败。',
+      })
     }
   }
 
   const request = view?.request ?? null
   const matchState = describeDeletionRequestMatch(request)
+  const requestTagState = loadState.loading
+    ? 'loading'
+    : loadState.error || !view
+      ? 'unknown'
+      : request
+        ? matchState
+        : 'none'
+  const requestTags = {
+    loading: { variant: 'neutral', text: '正在读取' },
+    unknown: { variant: 'neutral', text: '状态未知' },
+    none: { variant: 'neutral', text: '尚无请求' },
+    pending: { variant: 'warning', text: '待审核意向' },
+    mismatched: { variant: 'danger', text: '来源不一致' },
+  }
+  const requestTag = requestTags[requestTagState]
   const canSubmit = Boolean(
     canEdit
     && view?.current_source_snapshot_sha256
@@ -209,13 +359,7 @@ export function DocumentDeletionRequest({
     <div className="document-deletion-request-heading">
       <div className="document-deletion-request-title">
         <h3>处理副本删除请求</h3>
-        {request
-          ? <Tag
-            size="sm"
-            variant={matchState === 'pending' ? 'warning' : 'danger'}
-            text={matchState === 'pending' ? '待审核意向' : '来源不一致'}
-          />
-          : <Tag size="sm" variant="neutral" text="尚无请求" />}
+        <Tag size="sm" variant={requestTag.variant} text={requestTag.text} />
         <Tag size="sm" variant="neutral" text="仅登记" />
       </div>
       {view && <span className="document-deletion-request-meta">
@@ -248,25 +392,28 @@ export function DocumentDeletionRequest({
       title="请求来源与当前文档不一致"
       description="该待审核请求记录的是较早的来源版本。历史请求会保留，本页不会覆盖它；请由数据管理员人工复核后再处理。"
     />}
+    {submitState.error && <Callout
+      variant="danger"
+      title={submitState.ambiguous ? '提交结果未知' : '删除请求未登记'}
+      description={submitState.error}
+    />}
     {canEdit && view && matchState !== 'mismatched' && !request && <form className="document-deletion-request-form" onSubmit={submitRequest}>
       <FormControl className="field-control document-deletion-request-reason">
         <Label htmlFor={reasonId}>登记原因（必填）</Label>
         <Input
           id={reasonId}
           value={reason}
-          maxLength={DELETION_REQUEST_MAX_REASON_LENGTH}
           required
           disabled={submitState.submitting}
           placeholder="记录权利人或数据管理员提出的删除原因"
           onChange={(event) => {
             setReason(event.target.value)
             if (submitState.error) {
-              setSubmitState((current) => ({ ...current, error: '' }))
+              setSubmitState((current) => ({ ...current, error: '', ambiguous: false }))
             }
           }}
         />
       </FormControl>
-      {submitState.error && <Callout variant="danger" title="删除请求未登记" description={submitState.error} />}
       <div className="document-deletion-request-actions">
         <span className="document-deletion-request-meta">仅数据与系统管理员可登记；提交时核对当前来源版本。</span>
         <Button

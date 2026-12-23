@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 from business_core.documents import DocumentChunk, PageContent, SourceLocator
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
 import graph_service.business_app as business_app_module
 from graph_service.business.auth import get_business_user_store
@@ -23,17 +24,24 @@ from graph_service.business.models import ScenarioTemplateCreate, utc_now
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.source_deletion import (
+    DELETION_DOCUMENT_CONFLICT_ERROR,
     DELETION_REQUEST_CONFLICT_ERROR,
     DELETION_REQUEST_MAX_REASON_LENGTH,
     DOCUMENT_DELETION_REQUEST_TABLE,
     STALE_DOCUMENT_SOURCE_ERROR,
     DocumentDeletionConflictError,
+    DocumentDeletionError,
     DocumentDeletionSourceStaleError,
     create_document_deletion_request,
     current_source_snapshot,
     ensure_source_deletion_schema,
     read_document_deletion_request,
+    read_document_deletion_view,
     source_intake_summary,
+)
+from graph_service.business.source_deletion_router import (
+    INVALID_DELETION_REQUEST_DETAIL,
+    DocumentDeletionRequestCreate,
 )
 from graph_service.business.source_policy import (
     ensure_source_policy_schema,
@@ -895,3 +903,169 @@ async def test_mismatched_pending_request_is_reported_and_cannot_be_overwritten(
 
 def test_request_reason_length_is_bounded_at_the_contract():
     assert DELETION_REQUEST_MAX_REASON_LENGTH == 2_000
+
+
+def test_contract_trims_before_the_reason_limit_and_rejects_nul():
+    snapshot = 'a' * 64
+    accepted = DocumentDeletionRequestCreate(
+        source_snapshot_sha256=snapshot,
+        reason=f'  {"x" * DELETION_REQUEST_MAX_REASON_LENGTH}  ',
+    )
+    assert accepted.reason == 'x' * DELETION_REQUEST_MAX_REASON_LENGTH
+    for reason in (
+        f'  {"x" * (DELETION_REQUEST_MAX_REASON_LENGTH + 1)}  ',
+        'Rights\u0000holder',
+        'Rights\ud800holder',
+        '   ',
+    ):
+        with pytest.raises(ValidationError):
+            DocumentDeletionRequestCreate(source_snapshot_sha256=snapshot, reason=reason)
+
+
+def test_store_boundary_rejects_invalid_reason_without_writing(tmp_path):
+    database_path = str(tmp_path / 'nul-reason.db')
+    repository = BusinessRepository(database_path)
+    documents = DocumentStore(database_path, str(tmp_path / 'documents'))
+    try:
+        ensure_source_deletion_schema(repository)
+        document = _save_document(documents)
+        snapshot = current_source_snapshot(document, document_id=document.document_id)
+        for reason, message in (('Rights\u0000holder', 'NUL'), ('Rights\ud800holder', 'Unicode')):
+            with pytest.raises(DocumentDeletionError, match=message):
+                create_document_deletion_request(
+                    repository,
+                    document_id=document.document_id,
+                    expected_source_snapshot_sha256=snapshot,
+                    reason=reason,
+                    requested_by='deletion-admin',
+                    requested_by_user_id='user-admin-1',
+                )
+        assert _request_rows(repository) == []
+        assert _audit_rows(repository) == []
+    finally:
+        documents.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_padded_reason_is_trimmed_before_storage_and_audit(deletion_harness):
+    harness = deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    view = await harness.client.get(url, headers=harness.admin_headers)
+    snapshot = view.json()['current_source_snapshot_sha256']
+    expected_reason = 'x' * DELETION_REQUEST_MAX_REASON_LENGTH
+
+    created = await harness.client.post(
+        url,
+        json={
+            'source_snapshot_sha256': snapshot,
+            'reason': f'  {expected_reason}  ',
+        },
+        headers=harness.admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    rows = _request_rows(harness.repository)
+    assert len(rows) == 1
+    assert rows[0]['reason'] == expected_reason
+    audits = _audit_rows(harness.repository, 'document_deletion_requested')
+    assert len(audits) == 1
+    details = json.loads(audits[0]['details_json'])
+    assert details['reason_length'] == DELETION_REQUEST_MAX_REASON_LENGTH
+    assert details['reason_sha256'] == hashlib.sha256(expected_reason.encode()).hexdigest()
+    # One domain audit; the routine request audit is a separate middleware row.
+    assert details['request_id'] == rows[0]['request_id']
+    assert expected_reason not in audits[0]['details_json']
+
+
+@pytest.mark.asyncio
+async def test_invalid_reason_returns_one_bounded_422_without_echo(deletion_harness):
+    harness = deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    view = await harness.client.get(url, headers=harness.admin_headers)
+    snapshot = view.json()['current_source_snapshot_sha256']
+    long_reason = 'sensitive-reason-' + 'x' * DELETION_REQUEST_MAX_REASON_LENGTH
+
+    for payload in (
+        {'source_snapshot_sha256': snapshot, 'reason': '   '},
+        {'source_snapshot_sha256': snapshot, 'reason': long_reason},
+        {'source_snapshot_sha256': snapshot, 'reason': 'sensitive-reason\u0000tail'},
+        {'source_snapshot_sha256': 'not-a-snapshot', 'reason': 'sensitive-reason'},
+        {'source_snapshot_sha256': snapshot, 'reason': 'ok', 'extra': 'sensitive-reason'},
+    ):
+        response = await harness.client.post(url, json=payload, headers=harness.admin_headers)
+        assert response.status_code == 422, response.text
+        assert response.json() == {'detail': INVALID_DELETION_REQUEST_DETAIL}
+        assert 'sensitive-reason' not in response.text
+
+    # Other validation keeps FastAPI's default shape: the fixed body is scoped
+    # to the deletion POST only.
+    overlong = await harness.client.get(_deletion_url('a' * 201), headers=harness.admin_headers)
+    assert overlong.status_code == 422
+    assert isinstance(overlong.json()['detail'], list)
+
+
+@pytest.mark.asyncio
+async def test_get_projects_the_persisted_snapshot_not_a_separate_store_read(deletion_harness):
+    harness = deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    view = await harness.client.get(url, headers=harness.admin_headers)
+    snapshot = view.json()['current_source_snapshot_sha256']
+    created = await harness.client.post(
+        url,
+        json={'source_snapshot_sha256': snapshot, 'reason': 'Original intake.'},
+        headers=harness.admin_headers,
+    )
+    assert created.status_code == 201, created.text
+
+    original = harness.document
+    page = original.pages[0]
+    harness.documents.update_page(
+        document_id=original.document_id,
+        expected_page=page,
+        page=page.model_copy(
+            update={'text': 'Source changed after intake.', 'ocr_status': 'completed'}
+        ),
+    )
+    updated = harness.documents.get(original.document_id)
+    assert updated is not None
+    expected_snapshot = current_source_snapshot(updated, document_id=updated.document_id)
+    # A separate store read still returns the pre-change document. The API
+    # must project the shared persisted snapshot instead of mixing the two.
+    harness.documents.get = lambda _document_id: original
+
+    mismatched = await harness.client.get(url, headers=harness.reviewer_headers)
+    assert mismatched.status_code == 200, mismatched.text
+    assert mismatched.json()['request']['source_matches_current'] is False
+
+    current = await harness.client.get(url, headers=harness.admin_headers)
+    assert current.status_code == 200, current.text
+    assert current.json()['current_source_snapshot_sha256'] == expected_snapshot
+
+
+@pytest.mark.asyncio
+async def test_get_rejects_tampered_persisted_identity_like_post(deletion_harness):
+    harness = deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    harness.repository._connection.execute(
+        'UPDATE business_documents SET corpus_id = ? WHERE document_id = ?',
+        ('corpus-tampered', harness.document.document_id),
+    )
+    harness.repository._connection.commit()
+
+    response = await harness.client.get(url, headers=harness.admin_headers)
+    assert response.status_code == 409, response.text
+    assert response.json()['detail'] == DELETION_DOCUMENT_CONFLICT_ERROR
+    assert 'corpus-tampered' not in response.text
+
+
+def test_split_document_store_has_no_deletion_intake_view(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'shared.db'))
+    documents = DocumentStore(str(tmp_path / 'separate.db'), str(tmp_path / 'documents'))
+    try:
+        document = _save_document(documents)
+        # GET and POST both require the persisted document row in the shared
+        # business database; a separate document store is explicitly unsupported.
+        assert read_document_deletion_view(repository, document.document_id) is None
+    finally:
+        documents.close()
+        repository.close()

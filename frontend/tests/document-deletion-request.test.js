@@ -330,3 +330,276 @@ test('a 409 clears the stale preview and reloads the authorized view', async () 
   assert.match(textOf(harness.tree), /正在读取删除请求/)
   harness.unmount()
 })
+
+test('the reason is trimmed before the 2000-character bound and NUL text is rejected', () => {
+  assert.equal(
+    buildDocumentDeletionRequestPayload({
+      sourceSnapshotSha256: SNAPSHOT,
+      reason: `  ${'x'.repeat(2_000)}  `,
+    }).reason.length,
+    2_000,
+  )
+  assert.throws(
+    () => buildDocumentDeletionRequestPayload({
+      sourceSnapshotSha256: SNAPSHOT,
+      reason: 'Rights\u0000holder',
+    }),
+    /NUL/,
+  )
+})
+
+test('a same-document detail refresh reloads and ignores the delayed old read', async () => {
+  const loads = []
+  const api = {
+    getDeletionRequest(documentId) {
+      let resolve
+      const promise = new Promise((resolvePromise) => { resolve = resolvePromise })
+      loads.push({ documentId, resolve })
+      return promise
+    },
+    createDeletionRequest: async () => {
+      throw new Error('not used')
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  assert.equal(loads.length, 1)
+
+  const changedDetail = {
+    ...DOCUMENT,
+    pages: [
+      { ...DOCUMENT.pages[0], text: 'OCR text changed', ocr_status: 'completed' },
+      DOCUMENT.pages[1],
+    ],
+  }
+  harness.update({
+    documentId: 'doc-1',
+    document: changedDetail,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  assert.equal(loads.length, 2)
+  assert.equal(loads[1].documentId, 'doc-1')
+  // The stale view is dropped while the same-document reload is pending.
+  assert.match(textOf(harness.tree), /正在读取删除请求/)
+
+  loads[0].resolve(view({ documentStatus: 'late-old-detail' }))
+  await flushPromises()
+  assert.doesNotMatch(textOf(harness.tree), /late-old-detail/)
+  assert.match(textOf(harness.tree), /正在读取删除请求/)
+
+  loads[1].resolve(view({ documentStatus: 'fresh-detail' }))
+  await flushPromises()
+  assert.match(textOf(harness.tree), /fresh-detail/)
+
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Draft survives the refresh' } })
+  harness.update({
+    documentId: 'doc-1',
+    document: {
+      ...changedDetail,
+      chunks: [{ sequence: 0, text_sha256: 'c'.repeat(64) }],
+    },
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  loads[2].resolve(view({ documentStatus: 'latest-detail' }))
+  await flushPromises()
+  const draft = findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  )
+  // The same document keeps the draft while the stale view is invalidated.
+  assert.equal(draft?.props.value, 'Draft survives the refresh')
+  harness.unmount()
+})
+
+test('a submission settled after the detail changed cannot publish a stale receipt', async () => {
+  let resolveCreate
+  const api = {
+    getDeletionRequest: async () => view(),
+    createDeletionRequest: () => new Promise((resolve) => { resolveCreate = resolve }),
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Rights holder request' } })
+  findElement(harness.tree, (element) => element.type === 'form')
+    .props.onSubmit({ preventDefault() {} })
+
+  harness.update({
+    documentId: 'doc-1',
+    document: {
+      ...DOCUMENT,
+      chunks: [{ sequence: 0, text_sha256: 'b'.repeat(64) }],
+    },
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+
+  resolveCreate({
+    request_id: 'request-late',
+    document_id: 'doc-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    requested_by_user_id: 'user-1',
+    source_snapshot_sha256: SNAPSHOT,
+    page_count: 2,
+    source_block_count: 1,
+    chunk_count: 3,
+    downstream_impact: 'unassessed',
+  })
+  await flushPromises()
+  assert.doesNotMatch(textOf(harness.tree), /已登记待审核请求/)
+  assert.doesNotMatch(textOf(harness.tree), /request-late/)
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '尚无请求'))
+  harness.unmount()
+})
+
+test('a 409 keeps its failed feedback when the reload finds another pending request', async () => {
+  const loadCalls = []
+  const api = {
+    getDeletionRequest(documentId) {
+      loadCalls.push(documentId)
+      if (loadCalls.length === 1) return Promise.resolve(view())
+      return Promise.resolve(view({ request: pendingRequest({ request_id: 'other-request' }) }))
+    },
+    createDeletionRequest: async () => {
+      const error = new Error('a different deletion request is already pending for this document')
+      error.status = 409
+      throw error
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Rights holder request' } })
+  findElement(harness.tree, (element) => element.type === 'form')
+    .props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.equal(loadCalls.length, 2)
+  const failure = findElement(
+    harness.tree,
+    (element) => element.props?.title === '删除请求未登记',
+  )
+  assert.ok(failure)
+  assert.match(failure.props.description, /already pending/)
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '待审核意向'))
+  assert.match(textOf(harness.tree), /other-request/)
+  // The form is gone because a request now exists, but the failure stays visible.
+  assert.equal(findElement(harness.tree, (element) => element.type === 'form'), null)
+  harness.unmount()
+})
+
+test('an ambiguous transport failure is reported as unknown and re-reads the view', async () => {
+  const loadCalls = []
+  const api = {
+    getDeletionRequest(documentId) {
+      loadCalls.push(documentId)
+      return Promise.resolve(view())
+    },
+    createDeletionRequest: async () => {
+      throw new Error('Failed to fetch')
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Rights holder request' } })
+  findElement(harness.tree, (element) => element.type === 'form')
+    .props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.equal(loadCalls.length, 2)
+  const unknown = findElement(
+    harness.tree,
+    (element) => element.props?.title === '提交结果未知',
+  )
+  assert.ok(unknown)
+  assert.match(unknown.props.description, /可能已在服务器登记/)
+  assert.equal(
+    findElement(harness.tree, (element) => element.props?.title === '删除请求未登记'),
+    null,
+  )
+  harness.unmount()
+})
+
+test('only a successful empty read reports that no request exists', async () => {
+  let resolveLoad
+  let rejectLoad
+  const api = {
+    getDeletionRequest: () => new Promise((resolve, reject) => {
+      resolveLoad = resolve
+      rejectLoad = reject
+    }),
+    createDeletionRequest: async () => {
+      throw new Error('not used')
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  // A pending read is an unknown state, not an empty one.
+  assert.equal(findElement(harness.tree, (element) => element.props?.text === '尚无请求'), null)
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '正在读取'))
+
+  resolveLoad(view())
+  await flushPromises()
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '尚无请求'))
+
+  harness.update({
+    documentId: 'doc-1',
+    document: { ...DOCUMENT, pages: [{ page_number: 1, text: 'changed' }] },
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  rejectLoad(new Error('read failed'))
+  await flushPromises()
+  // A failed read is unknown too; it must not be presented as "no request".
+  assert.equal(findElement(harness.tree, (element) => element.props?.text === '尚无请求'), null)
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '状态未知'))
+  const failure = findElement(
+    harness.tree,
+    (element) => element.props?.title === '删除请求不可用',
+  )
+  assert.ok(failure)
+  assert.match(failure.props.description, /read failed/)
+  harness.unmount()
+})

@@ -9,6 +9,7 @@ change the source export policy.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
@@ -22,10 +23,6 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.document_integrity import (
-    DocumentIntegrityError,
-    validate_document_source,
-)
 from graph_service.business.document_store import StoredDocument
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.router import BusinessRepositoryDep
@@ -38,11 +35,18 @@ from graph_service.business.source_deletion import (
     DocumentDeletionRequestView,
     DocumentDeletionSourceStaleError,
     create_document_deletion_request,
-    read_document_deletion_request,
+    read_document_deletion_view,
 )
 
 DELETION_REQUEST_ROLES = ('data_admin', 'system_admin')
-DOCUMENT_IDENTITY_ERROR = 'stored document identity does not match the requested document'
+DELETION_REQUEST_PATH_PATTERN = re.compile(r'^/api/v1/documents/[^/]+/deletion-request$')
+INVALID_DELETION_REQUEST_DETAIL = 'invalid deletion request'
+
+
+def is_document_deletion_request_path(path: str) -> bool:
+    """Whether an HTTP path is the document deletion intake endpoint."""
+
+    return bool(DELETION_REQUEST_PATH_PATTERN.fullmatch(path or ''))
 
 
 class DocumentDeletionRequestCreate(BaseModel):
@@ -53,12 +57,22 @@ class DocumentDeletionRequestCreate(BaseModel):
     source_snapshot_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     reason: str = Field(min_length=1, max_length=DELETION_REQUEST_MAX_REASON_LENGTH)
 
-    @field_validator('reason')
+    @field_validator('reason', mode='before')
     @classmethod
-    def require_nonempty_reason(cls, value: str) -> str:
+    def normalize_reason(cls, value: object) -> str:
+        # Trim first so the 2000-character bound applies to the stored text,
+        # then reject empty or NUL-bearing reasons at the same boundary.
+        if not isinstance(value, str):
+            raise ValueError('reason must be a string')
         normalized = value.strip()
         if not normalized:
             raise ValueError('reason must be non-empty')
+        if '\x00' in normalized:
+            raise ValueError('reason must not contain NUL characters')
+        try:
+            normalized.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise ValueError('reason must be valid Unicode text') from error
         return normalized
 
 
@@ -88,42 +102,40 @@ def _stable_principal_id(principal: BusinessPrincipal) -> str:
     return principal.user_id
 
 
-def _validated_source_snapshot(document: StoredDocument, document_id: str) -> str:
-    try:
-        snapshot = validate_document_source(document, requested_document_id=document_id)
-    except DocumentIntegrityError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    if snapshot is None:  # pragma: no cover - compute_snapshot defaults to True
-        raise HTTPException(status_code=409, detail=DOCUMENT_IDENTITY_ERROR)
-    return snapshot
-
-
 @router.get(
     '/documents/{document_id}/deletion-request',
     response_model=DocumentDeletionRequestView,
 )
 async def get_document_deletion_request(
     document_id: Annotated[str, Path(min_length=1, max_length=200)],
-    document_store: DocumentStoreDep,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> DocumentDeletionRequestView:
-    """Return authorized document status and whether a pending request matches it."""
+    """Return authorized document status and whether a pending request matches it.
 
-    document = _require_document_scope(document_id, document_store, principal)
-    current_snapshot = _validated_source_snapshot(document, document_id)
-    request = read_document_deletion_request(
-        repository,
-        document,
-        current_source_snapshot_sha256=current_snapshot,
-    )
+    The document row and the pending request are read from the shared business
+    database in one snapshot, then scope-authorized and validated exactly like
+    the POST path before anything is projected.
+    """
+
+    try:
+        persisted = read_document_deletion_view(repository, document_id)
+    except DocumentDeletionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if persisted is None:
+        raise HTTPException(status_code=404, detail='document not found')
+    document = persisted.document
+    require_corpus_scope(principal, document.corpus_id)
+    require_graph_scope(principal, document.group_id)
     can_manage = bool(principal.roles.intersection(DELETION_REQUEST_ROLES))
     return DocumentDeletionRequestView(
         document_id=document.document_id,
         document_status=document.status,
         ingest_status=document.ingest_status,
-        current_source_snapshot_sha256=current_snapshot if can_manage else None,
-        request=request,
+        current_source_snapshot_sha256=(
+            persisted.current_source_snapshot_sha256 if can_manage else None
+        ),
+        request=persisted.request,
     )
 
 
@@ -161,7 +173,7 @@ async def create_document_deletion_request_route(
     except DocumentDeletionConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except DocumentDeletionError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+        raise HTTPException(status_code=422, detail=INVALID_DELETION_REQUEST_DETAIL) from error
     if not created:
         response.status_code = status.HTTP_200_OK
     return receipt

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -138,10 +138,20 @@ class DocumentDeletionRequestView(BaseModel):
     request: DocumentDeletionRequestStatus | None = None
 
 
-def _table_exists(connection: sqlite3.Connection) -> bool:
+class DocumentDeletionSnapshot(NamedTuple):
+    """One consistent read of a persisted document and its pending request."""
+
+    document: StoredDocument
+    current_source_snapshot_sha256: str
+    request: DocumentDeletionRequestStatus | None
+
+
+def _table_exists(
+    connection: sqlite3.Connection, name: str = DOCUMENT_DELETION_REQUEST_TABLE
+) -> bool:
     row = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (DOCUMENT_DELETION_REQUEST_TABLE,),
+        (name,),
     ).fetchone()
     return row is not None
 
@@ -194,6 +204,12 @@ def _normalize_reason(reason: str) -> str:
     normalized = reason.strip()
     if not normalized:
         raise DocumentDeletionError('reason must be non-empty')
+    if '\x00' in normalized:
+        raise DocumentDeletionError('reason must not contain NUL characters')
+    try:
+        normalized.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise DocumentDeletionError('reason must be valid Unicode text') from error
     if len(normalized) > DELETION_REQUEST_MAX_REASON_LENGTH:
         raise DocumentDeletionError(
             f'reason must be at most {DELETION_REQUEST_MAX_REASON_LENGTH} characters'
@@ -216,6 +232,27 @@ def _receipt_from_row(row: sqlite3.Row) -> DocumentDeletionRequestReceipt:
         page_count=row['page_count'],
         source_block_count=row['source_block_count'],
         chunk_count=row['chunk_count'],
+        downstream_impact=DELETION_DOWNSTREAM_IMPACT,
+    )
+
+
+def _request_status_from_row(
+    row: sqlite3.Row,
+    document: StoredDocument,
+    *,
+    current_source_snapshot_sha256: str,
+) -> DocumentDeletionRequestStatus:
+    source_matches_current = (
+        row['document_id'] == document.document_id
+        and row['corpus_id'] == document.corpus_id
+        and row['group_id'] == document.group_id
+        and row['source_snapshot_sha256'] == current_source_snapshot_sha256
+    )
+    return DocumentDeletionRequestStatus(
+        request_id=row['request_id'],
+        status=row['status'],
+        requested_at=row['created_at'],
+        source_matches_current=source_matches_current,
         downstream_impact=DELETION_DOWNSTREAM_IMPACT,
     )
 
@@ -246,18 +283,99 @@ def read_document_deletion_request(
         ).fetchone()
     if row is None:
         return None
-    source_matches_current = (
-        row['document_id'] == document.document_id
-        and row['corpus_id'] == document.corpus_id
-        and row['group_id'] == document.group_id
-        and row['source_snapshot_sha256'] == current_source_snapshot_sha256
+    return _request_status_from_row(
+        row,
+        document,
+        current_source_snapshot_sha256=current_source_snapshot_sha256,
     )
-    return DocumentDeletionRequestStatus(
-        request_id=row['request_id'],
-        status=row['status'],
-        requested_at=row['created_at'],
-        source_matches_current=source_matches_current,
-        downstream_impact=DELETION_DOWNSTREAM_IMPACT,
+
+
+_DOCUMENT_COLUMNS_SQL = (
+    'd.document_id AS stored_document_id, d.corpus_id AS stored_corpus_id, '
+    'd.group_id AS stored_group_id, d.file_sha256 AS stored_file_sha256, '
+    'd.payload AS stored_payload'
+)
+_REQUEST_COLUMNS_SQL = (
+    'r.request_id, r.document_id, r.corpus_id, r.group_id, r.status, '
+    'r.source_snapshot_sha256, r.created_at'
+)
+
+
+def read_document_deletion_view(
+    repository: BusinessRepository, document_id: str
+) -> DocumentDeletionSnapshot | None:
+    """Read the persisted document and its pending request in one snapshot.
+
+    The document row, its identity columns and the pending request are read
+    with a single query (or two sequential reads inside one read transaction
+    for a legacy database without the intake table) so a concurrent OCR, chunk
+    adoption or request insert on the shared production SQLite database can
+    never produce a mixed projection.  Persisted identity consistency and
+    source validation match the POST path; callers apply scope authorization
+    to the returned document.
+    """
+
+    if not isinstance(document_id, str) or not document_id:
+        raise DocumentDeletionError('document_id must be non-empty')
+    connection = repository._connection
+    with repository._lock:
+        started_transaction = not connection.in_transaction
+        if started_transaction:
+            connection.execute('BEGIN')
+        try:
+            if not _table_exists(connection, 'business_documents'):
+                row = None
+            elif _table_exists(connection):
+                row = connection.execute(
+                    f'SELECT {_DOCUMENT_COLUMNS_SQL}, {_REQUEST_COLUMNS_SQL} '
+                    'FROM business_documents d '
+                    f'LEFT JOIN {DOCUMENT_DELETION_REQUEST_TABLE} r '
+                    "ON r.document_id = d.document_id AND r.status = 'pending' "
+                    'WHERE d.document_id = ?',
+                    (document_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    f'SELECT {_DOCUMENT_COLUMNS_SQL}, NULL AS request_id '
+                    'FROM business_documents d WHERE d.document_id = ?',
+                    (document_id,),
+                ).fetchone()
+            if started_transaction:
+                connection.commit()
+        except BaseException:
+            if started_transaction and connection.in_transaction:
+                connection.rollback()
+            raise
+    if row is None:
+        return None
+    try:
+        document = StoredDocument.model_validate_json(row['stored_payload'])
+    except ValueError as error:
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
+    if (
+        document.document_id != row['stored_document_id']
+        or document.corpus_id != row['stored_corpus_id']
+        or document.group_id != row['stored_group_id']
+        or document.file_sha256 != row['stored_file_sha256']
+    ):
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR)
+    try:
+        snapshot = current_source_snapshot(document, document_id=document_id)
+    except DocumentIntegrityError as error:
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
+    request = (
+        None
+        if row['request_id'] is None
+        else _request_status_from_row(
+            row,
+            document,
+            current_source_snapshot_sha256=snapshot,
+        )
+    )
+    return DocumentDeletionSnapshot(
+        document=document,
+        current_source_snapshot_sha256=snapshot,
+        request=request,
     )
 
 
