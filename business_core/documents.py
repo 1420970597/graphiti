@@ -35,10 +35,17 @@ MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
 LEGACY_CHUNKING_STRATEGY_VERSION = 'unversioned-legacy'
 ChunkingStrategyVersion = Literal[
     'recursive-boundaries-v2',
+    'recursive-boundaries-v3',
     'recursive-sentence-first-v1',
+    'recursive-sentence-first-v2',
 ]
-CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
-SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
+CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v3'
+SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v2'
+# Versions that render the deepest fitting section-path suffix in chunk prefixes.
+# Earlier identifiers keep their historical top-level-only prefix for replay.
+_NESTED_SECTION_PREFIX_STRATEGY_VERSIONS: frozenset[str] = frozenset(
+    {'recursive-boundaries-v3', 'recursive-sentence-first-v2'}
+)
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
 SOURCE_PART_PATH_MAX_LENGTH = 200
 _SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -557,6 +564,24 @@ def _section_prefix(section_path: tuple[str, ...], max_characters: int | None = 
     return ''
 
 
+def rendered_section_prefix(
+    section_path: tuple[str, ...],
+    max_characters: int,
+    chunking_strategy_version: str,
+) -> str:
+    """Return the exact section prefix a chunk renders under a strategy version.
+
+    ``recursive-boundaries-v3`` and ``recursive-sentence-first-v2`` keep the
+    deepest section-path suffix that fits the prefix budget. Earlier versions
+    render only the top-level section so their historical output stays replayable.
+    """
+
+    if chunking_strategy_version in _NESTED_SECTION_PREFIX_STRATEGY_VERSIONS:
+        return _section_prefix(section_path, max_characters)
+    prefix = _section_prefix(section_path[:1])
+    return prefix if prefix and len(prefix) + 1 < max_characters else ''
+
+
 def _common_section_path(locators: list[SourceLocator]) -> tuple[str, ...]:
     if not locators:
         return ()
@@ -1004,27 +1029,33 @@ class _SentenceBoundarySeparator:
 
 _SENTENCE_SPLIT_SEPARATOR = _SentenceBoundarySeparator()
 _BoundarySeparator = re.Pattern[str] | _SentenceBoundarySeparator
+_BOUNDARIES_FIRST_PROFILE: tuple[tuple[_BoundarySeparator, ...], int] = (
+    (
+        _PARAGRAPH_SPLIT_SEPARATOR,
+        _SOFT_LINE_BREAK_SEPARATOR,
+        _SENTENCE_SPLIT_SEPARATOR,
+        _CLAUSE_SPLIT_SEPARATOR,
+        _WHITESPACE_SPLIT_SEPARATOR,
+    ),
+    3,
+)
+_SENTENCE_FIRST_PROFILE: tuple[tuple[_BoundarySeparator, ...], int] = (
+    (
+        _PARAGRAPH_SPLIT_SEPARATOR,
+        _SENTENCE_SPLIT_SEPARATOR,
+        _SOFT_LINE_BREAK_SEPARATOR,
+        _CLAUSE_SPLIT_SEPARATOR,
+        _WHITESPACE_SPLIT_SEPARATOR,
+    ),
+    2,
+)
+# Versions differ only in boundary priority or prefix rendering, so a new
+# identifier can reuse its predecessor's boundary profile.
 _CHUNK_BOUNDARY_PROFILES: dict[str, tuple[tuple[_BoundarySeparator, ...], int]] = {
-    CHUNKING_STRATEGY_VERSION: (
-        (
-            _PARAGRAPH_SPLIT_SEPARATOR,
-            _SOFT_LINE_BREAK_SEPARATOR,
-            _SENTENCE_SPLIT_SEPARATOR,
-            _CLAUSE_SPLIT_SEPARATOR,
-            _WHITESPACE_SPLIT_SEPARATOR,
-        ),
-        3,
-    ),
-    SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: (
-        (
-            _PARAGRAPH_SPLIT_SEPARATOR,
-            _SENTENCE_SPLIT_SEPARATOR,
-            _SOFT_LINE_BREAK_SEPARATOR,
-            _CLAUSE_SPLIT_SEPARATOR,
-            _WHITESPACE_SPLIT_SEPARATOR,
-        ),
-        2,
-    ),
+    'recursive-boundaries-v2': _BOUNDARIES_FIRST_PROFILE,
+    CHUNKING_STRATEGY_VERSION: _BOUNDARIES_FIRST_PROFILE,
+    'recursive-sentence-first-v1': _SENTENCE_FIRST_PROFILE,
+    SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: _SENTENCE_FIRST_PROFILE,
 }
 _RECURSIVE_SPLIT_SEPARATORS = _CHUNK_BOUNDARY_PROFILES[CHUNKING_STRATEGY_VERSION][0]
 
@@ -1712,7 +1743,7 @@ def chunk_source_blocks(
         pending_budget = max_characters
 
         def section_prefix(section: tuple[str, ...]) -> str:
-            return _section_prefix(section, max_characters)
+            return rendered_section_prefix(section, max_characters, chunking_strategy_version)
 
         def leading_heading_omitted(
             parts: list[tuple[str, SourceLocator]],

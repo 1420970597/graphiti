@@ -32,6 +32,7 @@ from business_core.documents import (
     build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_source_blocks,
+    rendered_section_prefix,
     sha256_bytes,
     source_blocks_from_pages,
 )
@@ -144,9 +145,11 @@ def chunk_difference_summary(
 
 
 def _core_body_length(chunk: DocumentChunk, max_characters: int) -> int:
-    prefix = ' / '.join(chunk.section_path)
+    prefix = rendered_section_prefix(
+        chunk.section_path, max_characters, chunk.chunking_strategy_version
+    )
     content = chunk.text
-    if prefix and len(prefix) + 1 < max_characters and chunk.text.startswith(f'{prefix}\n'):
+    if prefix and chunk.text.startswith(f'{prefix}\n'):
         content = chunk.text[len(prefix) + 1 :]
     return len(content) - chunk.overlap_characters - 1
 

@@ -24,6 +24,7 @@ from business_core.documents import (
     chunk_profile_preview_sha256,
     chunk_source_blocks,
     effective_chunk_overlap,
+    rendered_section_prefix,
     sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
@@ -1454,6 +1455,20 @@ def test_section_prefix_uses_the_deepest_suffix_that_fits() -> None:
     assert _section_prefix(('Fleet doctrine',), 256) == 'Fleet doctrine'
     # A leaf that cannot fit is omitted so content keeps the remaining budget.
     assert _section_prefix(('L' * 300,), 256) == ''
+
+
+def test_rendered_section_prefix_keeps_historical_versions_replayable() -> None:
+    section_path = ('Fleet doctrine', 'Operations')
+
+    assert (
+        rendered_section_prefix(section_path, 256, CHUNKING_STRATEGY_VERSION)
+        == 'Fleet doctrine / Operations'
+    )
+    assert rendered_section_prefix(section_path, 256, 'recursive-boundaries-v2') == 'Fleet doctrine'
+    # An overlong ancestor no longer displaces the leaf under the newer versions.
+    overlong = ('A' * 260, 'B' * 40)
+    assert rendered_section_prefix(overlong, 256, CHUNKING_STRATEGY_VERSION) == 'B' * 40
+    assert rendered_section_prefix(overlong, 256, 'recursive-boundaries-v2') == ''
 
 
 def test_chunk_source_blocks_prefers_full_nested_section_prefix() -> None:
