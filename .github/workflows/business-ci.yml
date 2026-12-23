@@ -164,3 +164,27 @@ jobs:
         run: bash scripts/check_business_upload_proxy_smoke.sh
       - name: Smoke nginx security headers
         run: bash scripts/check_business_nginx_security_headers.sh
+      - name: Smoke real-IP trust at the web proxy
+        run: bash scripts/check_business_real_ip_smoke.sh
+
+  production-images:
+    name: Business production image builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build production backend image
+        run: >-
+          docker build
+          --file server/Dockerfile.business
+          --build-arg "VCS_REF=${GITHUB_SHA}"
+          --tag "graphiti-business-backend-ci:${GITHUB_SHA}"
+          .
+      - name: Build production web runtime image
+        run: >-
+          docker build
+          --file frontend/Dockerfile
+          --tag "graphiti-business-web-ci:${GITHUB_SHA}"
+          frontend
