@@ -1,3 +1,5 @@
+import { coverageGoalsLimitError } from './input-limits.js'
+
 export const GENERATION_UNAVAILABLE_TEXT = '不可用'
 export const GENERATION_LEGACY_INSTANTIATION_TEXT = '历史快照未记录实例差异'
 
@@ -246,6 +248,8 @@ export function buildGenerationTaskRequest({
   includeThink = true,
   coverageIteration = null,
 }) {
+  const goalsLimitError = coverageGoalsLimitError(coverageGoals)
+  if (goalsLimitError) throw new Error(goalsLimitError)
   const request = {
     question_count: questionCount,
     coverage_goals: [...coverageGoals],

@@ -126,6 +126,39 @@ test('scenario editor inline error inputs keep label association through shared 
   assert.equal(labelTarget(numberMarkup, '字段值'), numberInputId)
 })
 
+test('Field associates an explicit hint and combines it with the error description', () => {
+  const hinted = markupFor(
+    React.createElement(
+      Field,
+      { label: '有提示字段', hint: '最多 100 个，每个最多 200 字符。' },
+      React.createElement(Input, { name: 'hinted_value' }),
+    ),
+  )
+  const hintedInput = inputTag(hinted, 'hinted_value')
+  const hintedInputId = hintedInput.match(/\bid="([^"]+)"/)?.[1] ?? ''
+  const hintId = `${hintedInputId}-hint`
+
+  assert.ok(hintedInputId)
+  assert.equal(hintedInput.match(/\baria-describedby="([^"]+)"/)?.[1], hintId)
+  assert.match(hinted, new RegExp(`<span id="${hintId}" class="secondary-text field-hint">最多 100 个，每个最多 200 字符。</span>`))
+  assert.doesNotMatch(hintedInput, /\baria-invalid=/)
+
+  const errored = markupFor(
+    React.createElement(
+      Field,
+      { label: '有提示字段', hint: '提示文本', error: '字段值无效。' },
+      React.createElement(Input, { name: 'hinted_value' }),
+    ),
+  )
+  const erroredInput = inputTag(errored, 'hinted_value')
+  const erroredInputId = erroredInput.match(/\bid="([^"]+)"/)?.[1] ?? ''
+  assert.deepEqual(
+    erroredInput.match(/\baria-describedby="([^"]+)"/)?.[1].split(/\s+/).sort(),
+    [`${erroredInputId}-error`, `${erroredInputId}-hint`].sort(),
+  )
+  assert.equal(erroredInput.includes('aria-invalid="true"'), true)
+})
+
 test('Field leaves leading hint nodes untouched and supports compound controls', () => {
   function CompoundInput({ name, ...props }) {
     return React.createElement('input', { ...props, name, 'data-compound': 'true' })

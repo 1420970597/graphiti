@@ -1,4 +1,5 @@
 import json
+import re
 from typing import cast, get_args
 
 import pytest
@@ -175,6 +176,50 @@ def test_chunk_profile_preview_digest_binds_proposed_strategy_without_changing_v
         sentence_first_digest == '8f44ff288f123c1325a16e76c3c12a90ec88acc3b7ad0cb48b9900ca73893ec3'
     )
     assert sentence_first_digest != default_digest
+
+
+@pytest.mark.parametrize(
+    'version',
+    [CHUNKING_STRATEGY_VERSION, SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION],
+)
+def test_abbreviations_and_decimals_keep_chunk_source_and_excerpt_consistent(
+    version: ChunkingStrategyVersion,
+) -> None:
+    text = (
+        'Dr. Smith measured 3.14159 units. '
+        'Ms. Jones paid $2.50 for Fig. 3. '
+        'Prof. Lee reported 2.0 at noon. '
+        'Then everyone went home. '
+    ) * 5
+    block = _paragraph_block(text, char_start=120)
+
+    chunks = chunk_source_blocks(
+        [block],
+        scope=SCOPE,
+        parser_version='text-v1',
+        max_characters=256,
+        overlap_characters=0,
+        chunking_strategy_version=version,
+    )
+
+    assert len(chunks) > 1
+    assert ' '.join('\n'.join(chunk.text for chunk in chunks).split()) == ' '.join(text.split())
+    assert any('Dr. Smith' in chunk.text for chunk in chunks)
+    assert any('3.14159' in chunk.text for chunk in chunks)
+    for chunk in chunks:
+        assert chunk.chunking_strategy_version == version
+        assert chunk.text_sha256 == sha256_bytes(chunk.text.encode())
+        # The evidence excerpt persisted for a chunk is its text prefix.
+        assert chunk.text[:10_000] == chunk.text
+        assert 'Dr.\nSmith' not in chunk.text
+        assert 'Ms.\nJones' not in chunk.text
+        assert 'Prof.\nLee' not in chunk.text
+        assert 'Fig.\n3' not in chunk.text
+        assert not re.search(r'\d\.\n\d', chunk.text)
+        for locator in chunk.source_locators:
+            recovered = _recover_locator_text(block, locator)
+            assert recovered
+            assert recovered in chunk.text
 
 
 @pytest.mark.parametrize(
