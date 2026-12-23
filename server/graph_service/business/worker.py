@@ -137,7 +137,7 @@ JOB_TIMEOUT_ERRORS = {
 _COMPLETED_UNITS_BY_STAGE = {
     'ingesting': 'completed_chunks',
     'page_enrichment': 'page_index',
-    'generating_questions': 'completed_goals',
+    'generating_questions': 'question_generation_calls',
     'generating_answers': 'completed_samples',
 }
 

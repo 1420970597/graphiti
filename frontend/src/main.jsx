@@ -224,12 +224,16 @@ import {
   splitProbedPage,
 } from './pagination.js'
 import {
+  buildCoverageIterationRequest,
   buildGenerationTaskRequest,
+  describeGenerationAttemptCount,
   describeGenerationCandidateQuestionCount,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
   describeGenerationFailureReason,
+  describeGenerationGoalUnitCoverage,
   describeGenerationInstantiation,
+  describeGenerationIterationPolicy,
   describeGenerationMetric,
   describeGenerationStopReason,
   describeGenerationStoredSampleCount,
@@ -1278,6 +1282,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationSnapshotState, setGenerationSnapshotState] = useState({ loading: false, error: '' })
   const [generationInstantiationState, setGenerationInstantiationState] = useState({ loading: false, error: '' })
   const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
+  const [generationCoverageIteration, setGenerationCoverageIteration] = useState(false)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
@@ -3470,6 +3475,19 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     let generationRequest
+    let coverageIteration = null
+    if (generationCoverageIteration) {
+      try {
+        coverageIteration = buildCoverageIterationRequest({
+          maxRoundsPerGoal: form.get('coverage_max_rounds'),
+          coverageThresholdPercent: form.get('coverage_threshold_percent'),
+          maxCandidateAttempts: String(form.get('coverage_max_attempts') ?? '').trim(),
+        })
+      } catch (error) {
+        setGenerationError(error.message)
+        return
+      }
+    }
     try {
       generationRequest = buildGenerationTaskRequest({
         questionCount,
@@ -3480,6 +3498,7 @@ export function AppContent({ sessionEpoch }) {
         answerTemplateVersion,
         instruction: String(form.get('instruction') ?? '').trim(),
         includeThink: includeThinkValue,
+        coverageIteration,
       })
     } catch (error) {
       setGenerationError(error.message)
@@ -4995,6 +5014,15 @@ export function AppContent({ sessionEpoch }) {
               </div></details>
               <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
               {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
+              <label className="checkbox-row"><input name="coverage_iteration_enabled" type="checkbox" checked={generationCoverageIteration} onChange={(event) => setGenerationCoverageIteration(event.target.checked)} />启用有界覆盖缺口迭代（默认关闭，保持单轮生成）</label>
+              {generationCoverageIteration && <div className="form-grid">
+                <div className="form-two-col">
+                  <Field label="每目标最多生成轮次（1–4）"><Input name="coverage_max_rounds" type="number" min="1" max="4" step="1" defaultValue="2" required /></Field>
+                  <Field label="覆盖阈值（%，0–100）"><Input name="coverage_threshold_percent" type="number" min="0" max="100" step="0.01" defaultValue="100" required /></Field>
+                </div>
+                <Field label="候选尝试上限（可选，1–200）"><Input name="coverage_max_attempts" type="number" min="1" max="200" step="1" placeholder="留空则使用问题数量 × 轮次得到的显式上限" /></Field>
+                <p className="secondary-text">阈值按配置目标的已验证候选关系单元中被已入库样本答案证据覆盖的比例计算，按万分位精度比较。覆盖仍只限配置目标检索结果，不代表全图覆盖，也不等于人工审核验收。</p>
+              </div>}
               {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
               <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
             </form>}
@@ -5003,7 +5031,7 @@ export function AppContent({ sessionEpoch }) {
         <TabsContent value="results" forceMount>
         {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>问题生成调用</span><strong>{describeGenerationMetric(generationResult.question_generation_call_count)}</strong><small>有界轮次内的模型调用</small></div><div className="metric"><span>候选尝试</span><strong>{describeGenerationAttemptCount(generationResult)}</strong><small>实际 / 显式上限</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标与轮次</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
         {snapshotPanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景快照读取失败" description={generationSnapshotState.error || '服务端未返回场景快照'} /><Button variant="secondary" size="small" onClick={() => loadGenerationSnapshot(generationResult)}>重试读取快照</Button></div>}
         {snapshotPanelState === 'idle' && <p className="secondary-text">任务未返回场景快照，无法展示固定的模板版本。</p>}
         {snapshotPanelState === 'ready' && <details className="generation-coverage-details">
@@ -5018,9 +5046,10 @@ export function AppContent({ sessionEpoch }) {
           <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
           <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
-          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
+          <div className="provenance-line">覆盖迭代策略：{describeGenerationIterationPolicy(generationResult)} · 问题生成调用 {describeGenerationMetric(generationResult.question_generation_call_count)} 次 · 候选尝试 {describeGenerationAttemptCount(generationResult)}</div>
+          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系；单元覆盖只来自已入库样本的答案证据，不代表人工已接受。</div>
           {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
-          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
+          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '单元覆盖', '轮次', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
               <TableCell>{item.matched ? '是' : '否'}</TableCell>
@@ -5029,9 +5058,11 @@ export function AppContent({ sessionEpoch }) {
               <TableCell>{describeGenerationMetric(item.duplicate_question_count)}</TableCell>
               <TableCell>{describeGenerationMetric(item.unsupported_question_count)}</TableCell>
               <TableCell>{describeGenerationMetric(item.supported_sample_count)}</TableCell>
+              <TableCell>{describeGenerationGoalUnitCoverage(item)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.generation_rounds)}</TableCell>
               <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
             </TableRow>)}
-            {!generationResult.coverage?.length && <EmptyRow colSpan={8}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
+            {!generationResult.coverage?.length && <EmptyRow colSpan={10}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
           </DataTable>
           {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
         </details>

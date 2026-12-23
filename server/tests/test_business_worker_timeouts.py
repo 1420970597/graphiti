@@ -742,7 +742,7 @@ def test_update_progress_records_real_progress_on_watch(worker_env):
     [
         ('ingesting', 'completed_chunks'),
         ('page_enrichment', 'page_index'),
-        ('generating_questions', 'completed_goals'),
+        ('generating_questions', 'question_generation_calls'),
         ('generating_answers', 'completed_samples'),
     ],
 )
