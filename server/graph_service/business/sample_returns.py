@@ -22,9 +22,10 @@ from business_core.datasets import DatasetSample
 from pydantic import BaseModel, ConfigDict
 
 from graph_service.business.models import utc_now
+from graph_service.business.provider_config import ProviderConfigBinding
 
 SAMPLE_RETURN_VERSION: Final = 'dataset-sample-return.v1'
-SAMPLE_RETURN_MANIFEST_VERSION: Final = 'dataset-sample-return-input.v1'
+SAMPLE_RETURN_MANIFEST_VERSION: Final = 'dataset-sample-return-input.v2'
 SAMPLE_RETURN_REASON_MAX_LENGTH: Final = 500
 SAMPLE_RETURN_MANIFEST_MAX_BYTES: Final = 256 * 1024
 SAMPLE_RETURN_LINEAGE_METADATA_KEY: Final = 'sample_return_lineage'
@@ -144,6 +145,7 @@ class GenerationOwnership:
     job_id: str
     request_hash: str
     result_sha256: str
+    provider: ProviderConfigBinding
 
 
 class SampleReturnReceipt(BaseModel):
@@ -289,6 +291,10 @@ def build_return_input_manifest(
             'request_hash': ownership.request_hash,
             'result_sha256': ownership.result_sha256,
         },
+        # The non-secret destination that actually produced the parent. A later
+        # regeneration must not reuse current credentials against another
+        # endpoint, even when the model ID is unchanged.
+        'provider': ownership.provider.payload_fields(),
     }
 
 

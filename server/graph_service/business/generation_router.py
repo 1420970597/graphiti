@@ -138,6 +138,7 @@ from graph_service.business.sample_regeneration import (
     SampleRegenerationError,
     create_regeneration_task,
     plan_regeneration,
+    require_regeneration_provider_binding,
     verified_generation_ownership,
     verify_return_for_regeneration,
 )
@@ -2407,7 +2408,7 @@ async def regenerate_returned_sample(
     )
     try:
         plan_regeneration(sample, expected_model_id=provider_config.model_id)
-        verify_return_for_regeneration(
+        verified = verify_return_for_regeneration(
             business_repository=business_repository,
             queue=queue,
             document_store=document_store,
@@ -2415,6 +2416,7 @@ async def regenerate_returned_sample(
             return_id=record.return_id,
             parent_sample_id=sample_id,
         )
+        require_regeneration_provider_binding(verified.manifest, provider_config)
     except SampleRegenerationError as error:
         raise HTTPException(status_code=409, detail=error.detail) from error
     request_fields = {
@@ -2452,6 +2454,7 @@ async def regenerate_returned_sample(
             return_id=record.return_id,
             parent_sample_id=sample_id,
         )
+        require_regeneration_provider_binding(verified.manifest, provider_config)
         current = repository.get(sample_id)
         if current is None or current.status is not DatasetStatus.REJECTED:
             raise HTTPException(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -48,17 +49,21 @@ from graph_service.business.models import (
     utc_now,
 )
 from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.provider_config import bind_provider_config
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.sample_regeneration import (
     build_regenerated_child,
     plan_regeneration,
     regeneration_result,
+    require_regeneration_provider_binding,
 )
 from graph_service.business.sample_returns import (
     SAMPLE_RETURN_LINEAGE_METADATA_KEY,
+    SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL,
     SAMPLE_RETURN_REGENERATION_JOB_CONFLICT_DETAIL,
     SAMPLE_RETURN_REGENERATION_NOT_RETURNED_DETAIL,
+    SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
     SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL,
     SAMPLE_RETURN_REGENERATION_TASK_TYPE,
     SampleReturnStore,
@@ -374,6 +379,7 @@ def business_env(tmp_path):
         task=task,
         queue=queue,
         user_store=user_store,
+        settings=FakeSettings(),
     )
     queue.close()
     user_store.close()
@@ -391,7 +397,7 @@ def api_app(business_env):
     api.dependency_overrides[get_dataset_sample_repository] = lambda: business_env.samples
     api.dependency_overrides[get_document_store] = FakeDocumentStore
     api.dependency_overrides[get_job_queue] = lambda: business_env.queue
-    api.dependency_overrides[get_settings] = lambda: FakeSettings()
+    api.dependency_overrides[get_settings] = lambda: business_env.settings
     api.dependency_overrides[get_graphiti] = lambda: FakeGraphiti()
     return api
 
@@ -537,7 +543,7 @@ def make_worker(business_env: SimpleNamespace) -> worker_module.BusinessJobWorke
         queue=business_env.queue,
         business_repository=business_env.repository,
         document_store=FakeDocumentStore(),  # type: ignore[arg-type]
-        settings=FakeSettings(),
+        settings=business_env.settings,
         worker_id='regeneration-worker',
         user_store=business_env.user_store,
     )
@@ -545,6 +551,24 @@ def make_worker(business_env: SimpleNamespace) -> worker_module.BusinessJobWorke
 
 def regeneration_task_uuid(return_id: str) -> UUID:
     return UUID(regeneration_task_id(return_id))
+
+
+def rewrite_job_provider_binding(queue: SQLiteJobQueue, job_id: str, binding) -> None:
+    """Simulate a queued job admitted under another provider destination."""
+
+    row = queue._connection.execute(
+        'SELECT payload FROM business_jobs WHERE job_id = ?', (str(job_id),)
+    ).fetchone()
+    payload = json.loads(row['payload'])
+    payload.update(binding.payload_fields())
+    queue._connection.execute(
+        'UPDATE business_jobs SET payload = ? WHERE job_id = ?',
+        (
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+            str(job_id),
+        ),
+    )
+    queue._connection.commit()
 
 
 @pytest.mark.asyncio
@@ -942,6 +966,124 @@ async def test_regenerate_worker_revalidates_before_provider(client, business_en
         ).fetchone()
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_regenerate_rejects_provider_endpoint_change_before_admission(
+    client, business_env, monkeypatch
+):
+    sample = await seed_generated_sample(business_env)
+    reviewer_headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    receipt = await return_sample(client, sample, reviewer_headers)
+    headers = await sign_in(client, 'preparer-one', PREPARER_PASSWORD)
+    forbid_graph_client(monkeypatch)
+
+    def unexpected_model(*_args, **_kwargs):
+        raise AssertionError('provider must not be constructed after the endpoint changed')
+
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_model)
+    # Same model ID, different effective base URL: the frozen return binding is A
+    # while the current regeneration binding is B.
+    business_env.settings.openai_base_url = 'https://other-llm.example/v1'
+
+    denied = await client.post(f'/api/v1/samples/{sample.sample_id}/regenerate', headers=headers)
+
+    assert denied.status_code == 409
+    assert denied.json()['detail'] == SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL
+    assert business_env.repository.get_task(regeneration_task_uuid(receipt['return_id'])) is None
+    assert business_env.queue.list_generation_jobs(regeneration_task_id(receipt['return_id'])) == []
+
+
+@pytest.mark.asyncio
+async def test_regenerate_worker_rejects_changed_provider_binding_before_provider(
+    client, business_env, monkeypatch
+):
+    sample = await seed_generated_sample(business_env)
+    reviewer_headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    receipt = await return_sample(client, sample, reviewer_headers)
+    headers = await sign_in(client, 'preparer-one', PREPARER_PASSWORD)
+    accepted = await client.post(f'/api/v1/samples/{sample.sample_id}/regenerate', headers=headers)
+    job_id = accepted.json()['job_id']
+    business_env.settings.openai_base_url = 'https://other-llm.example/v1'
+    rewrite_job_provider_binding(
+        business_env.queue, job_id, bind_provider_config(business_env.settings)
+    )
+    forbid_graph_client(monkeypatch)
+
+    def unexpected_model(*_args, **_kwargs):
+        raise AssertionError('provider must not be constructed when the frozen binding changed')
+
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_model)
+    worker = make_worker(business_env)
+
+    assert await worker.run_once() is True
+
+    failed = business_env.queue.get(job_id)
+    assert failed.status is JobStatus.FAILED
+    assert failed.error == SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL
+    assert business_env.samples.list(task_id=accepted.json()['task_id']) == []
+    assert (
+        business_env.repository._connection.execute(
+            'SELECT 1 FROM dataset_sample_return_children WHERE return_id = ?',
+            (receipt['return_id'],),
+        ).fetchone()
+        is None
+    )
+
+
+@pytest.mark.parametrize('mutation', ['missing', 'malformed', 'changed'])
+def test_provider_binding_validation_fails_closed_on_tampered_manifest(mutation):
+    original = bind_provider_config(
+        SimpleNamespace(openai_base_url='https://llm.example/v1', model_name='test-model')
+    )
+    manifest: dict[str, Any] = {'provider': original.payload_fields()}
+    current = original
+    if mutation == 'missing':
+        del manifest['provider']
+    elif mutation == 'malformed':
+        manifest['provider']['provider_config_fingerprint'] = '0' * 64
+    else:
+        current = bind_provider_config(
+            SimpleNamespace(openai_base_url='https://other-llm.example/v1', model_name='test-model')
+        )
+
+    with pytest.raises(ValueError, match='generation configuration cannot be reproduced'):
+        require_regeneration_provider_binding(manifest, current)
+
+    require_regeneration_provider_binding({'provider': original.payload_fields()}, original)
+
+
+@pytest.mark.asyncio
+async def test_regenerate_rejects_a_generation_owner_without_a_provider_binding(
+    client, business_env
+):
+    sample = await seed_generated_sample(business_env)
+    reviewer_headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    receipt = await return_sample(client, sample, reviewer_headers)
+    headers = await sign_in(client, 'preparer-one', PREPARER_PASSWORD)
+    connection = business_env.repository._connection
+    record = SampleReturnStore(connection).find_by_parent(sample.sample_id)
+    assert record is not None
+    job_row = connection.execute(
+        'SELECT payload FROM business_jobs WHERE job_id = ?', (record.generation_job_id,)
+    ).fetchone()
+    payload = json.loads(job_row['payload'])
+    del payload['base_url']
+    connection.execute(
+        'UPDATE business_jobs SET payload = ? WHERE job_id = ?',
+        (
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+            record.generation_job_id,
+        ),
+    )
+    connection.commit()
+
+    denied = await client.post(f'/api/v1/samples/{sample.sample_id}/regenerate', headers=headers)
+
+    assert denied.status_code == 409
+    assert denied.json()['detail'] == SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL
+    assert business_env.repository.get_task(regeneration_task_uuid(receipt['return_id'])) is None
+    assert business_env.queue.list_generation_jobs(regeneration_task_id(receipt['return_id'])) == []
 
 
 @pytest.mark.asyncio

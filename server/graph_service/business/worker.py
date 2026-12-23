@@ -96,6 +96,7 @@ from graph_service.business.sample_regeneration import (
     build_regenerated_child,
     plan_regeneration,
     regeneration_result,
+    require_regeneration_provider_binding,
     require_regeneration_task,
     verify_return_for_regeneration,
 )
@@ -939,6 +940,7 @@ class BusinessJobWorker:
         )
         if verified.task.graph_scope != authorization.graph_scope:
             raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+        require_regeneration_provider_binding(verified.manifest, provider_config)
         plan = plan_regeneration(verified.parent, expected_model_id=provider_config.model_id)
 
         def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
@@ -993,6 +995,7 @@ class BusinessJobWorker:
                 or current.record.post_revision != verified.record.post_revision
             ):
                 raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+            require_regeneration_provider_binding(current.manifest, provider_config)
             plan_regeneration(current.parent, expected_model_id=provider_config.model_id)
             bound = SampleReturnStore(self.business_repository._connection).find_child(return_id)
             if bound is not None and bound != child.sample_id:

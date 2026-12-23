@@ -13,7 +13,9 @@ again inside the final SQLite write transaction.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -44,6 +46,11 @@ from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.model_admission import content_digest
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import verified_stored_episode_reference
+from graph_service.business.provider_config import (
+    ProviderConfigBinding,
+    ProviderConfigError,
+    recorded_provider_config,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.sample_returns import (
     SAMPLE_RETURN_LINEAGE_METADATA_KEY,
@@ -301,6 +308,14 @@ def verified_generation_ownership(
     request_hashes = {job.request_hash for job in anchored}
     if len(request_hashes) != 1:
         return None
+    bindings: list[ProviderConfigBinding] = []
+    for job in anchored:
+        try:
+            bindings.append(recorded_provider_config(job.payload))
+        except ProviderConfigError:
+            return None
+    if len(set(bindings)) != 1:
+        return None
     owner = anchored[0]
     if owner.result is None:
         return None
@@ -308,6 +323,7 @@ def verified_generation_ownership(
         job_id=str(owner.job_id),
         request_hash=owner.request_hash,
         result_sha256=content_digest(owner.result),
+        provider=bindings[0],
     )
 
 
@@ -388,6 +404,15 @@ def verify_return_for_regeneration(
         manifest_json, manifest_sha256 = freeze_return_manifest(manifest)
     except ValueError as error:
         raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL) from error
+    try:
+        stored_manifest = json.loads(record.input_manifest_json)
+    except (TypeError, ValueError) as error:
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL) from error
+    if not isinstance(stored_manifest, dict):
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+    frozen_provider = _frozen_provider_binding(stored_manifest)
+    if frozen_provider != _frozen_provider_binding(manifest):
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL)
     if (
         manifest_json != record.input_manifest_json
         or manifest_sha256 != record.input_manifest_sha256
@@ -408,6 +433,36 @@ def verify_return_for_regeneration(
         ownership=ownership,
         manifest=manifest,
     )
+
+
+def _frozen_provider_binding(manifest: Mapping[str, Any]) -> ProviderConfigBinding:
+    """Read and validate the non-secret provider binding frozen by a return."""
+
+    try:
+        return recorded_provider_config(manifest.get('provider'))
+    except ProviderConfigError as error:
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL) from error
+
+
+def require_regeneration_provider_binding(
+    manifest: Mapping[str, Any], current: ProviderConfigBinding
+) -> None:
+    """Require the current provider destination to equal the frozen original.
+
+    The return manifest records the endpoint, model and fingerprint of the
+    generation owner that produced the parent. Regeneration must not send
+    current credentials to a different endpoint even when the model ID is
+    unchanged, so a missing, malformed or different binding fails closed before
+    admission and again before any provider call.
+    """
+
+    frozen = _frozen_provider_binding(manifest)
+    if (
+        current.base_url != frozen.base_url
+        or current.model_id != frozen.model_id
+        or current.fingerprint != frozen.fingerprint
+    ):
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL)
 
 
 def _verify_source_identity(
@@ -643,6 +698,7 @@ __all__ = [
     'create_regeneration_task',
     'plan_regeneration',
     'regeneration_result',
+    'require_regeneration_provider_binding',
     'require_regeneration_task',
     'verified_generation_ownership',
     'verify_return_for_regeneration',
