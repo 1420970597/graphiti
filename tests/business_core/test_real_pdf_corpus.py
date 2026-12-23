@@ -10,6 +10,7 @@ from business_core.documents import (
     CorpusScope,
     build_document_integrity_report,
     chunk_pages,
+    rendered_section_prefix,
     sha256_bytes,
     source_blocks_from_pages,
 )
@@ -93,7 +94,9 @@ def test_user_pdf_corpus_chunks_retain_cross_document_scope() -> None:
     for chunk in chunks:
         if not chunk.overlap_characters:
             continue
-        section_prefix = ' / '.join(chunk.section_path[:1])
+        section_prefix = rendered_section_prefix(
+            chunk.section_path, 4_000, chunk.chunking_strategy_version
+        )
         prefix_length = len(section_prefix) + 1 if section_prefix else 0
         separator_length = 1
         core_length = len(chunk.text) - prefix_length - chunk.overlap_characters - separator_length

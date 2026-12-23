@@ -2649,16 +2649,14 @@ def test_whitespace_only_think_renders_no_block(blank: str) -> None:
     sample = _sample(think=blank)
     assert SftAlpacaExporter.to_records([sample])[0]['output'] == sample.answer
     assert (
-        SftShareGptExporter.to_records([sample])[0]['conversations'][-1]['value']
-        == sample.answer
+        SftShareGptExporter.to_records([sample])[0]['conversations'][-1]['value'] == sample.answer
     )
 
     grpo = _grpo_sample()
     grpo = grpo.model_copy(
         update={
             'completions': [
-                completion.model_copy(update={'think': blank})
-                for completion in grpo.completions
+                completion.model_copy(update={'think': blank}) for completion in grpo.completions
             ]
         }
     )
@@ -2748,9 +2746,7 @@ def test_llamafactory_reader_rejects_think_block_when_include_think_is_false() -
     records = _llamafactory_jsonl_records(payloads['data.jsonl'])
     metadata = json.loads(records[0]['metadata_json'])
     metadata['include_think'] = False
-    records[0]['metadata_json'] = json.dumps(
-        metadata, ensure_ascii=False, separators=(',', ':')
-    )
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))
     tampered = _llamafactory_v2_zip(records, dataset_info)
 
     with pytest.raises(DatasetValidationError, match='metadata.include_think is false'):

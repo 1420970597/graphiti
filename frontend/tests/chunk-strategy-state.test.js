@@ -60,10 +60,12 @@ function validChunk(index, overrides = {}) {
 
 test('chunk strategy choices distinguish boundary priorities without legacy input', () => {
   assert.deepEqual(CHUNK_STRATEGY_VERSIONS, [
+    'recursive-boundaries-v3',
+    'recursive-sentence-first-v2',
     'recursive-boundaries-v2',
     'recursive-sentence-first-v1',
   ])
-  assert.equal(DEFAULT_CHUNK_STRATEGY_VERSION, 'recursive-boundaries-v2')
+  assert.equal(DEFAULT_CHUNK_STRATEGY_VERSION, 'recursive-boundaries-v3')
   assert.equal(LEGACY_CHUNK_STRATEGY_VERSION, 'unversioned-legacy')
   assert.deepEqual(CHUNK_STRATEGY_OPTIONS.map((option) => option.value), CHUNK_STRATEGY_VERSIONS)
   const labels = CHUNK_STRATEGY_OPTIONS.map((option) => option.label).join('\n')
