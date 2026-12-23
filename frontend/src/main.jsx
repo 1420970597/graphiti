@@ -84,6 +84,8 @@ import { newUserDialogRoles, userRoleValidationError } from './user-role-state.j
 import { AccountIdentityScopes, UserAccountIdentity } from './UserScopeDisplay.jsx'
 import { describeScopeAssignment } from './user-scope-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
+import { GenerationFailureDiagnostics } from './GenerationFailureDiagnostics.jsx'
+import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
 import {
   beginDialogOperation,
   createDialogOperationState,
@@ -1018,6 +1020,9 @@ function JobProgress({ job, document = null, onCancel, canCancel = true }) {
   const ingestionDiagnostic = job.job_type === 'document_ingest' && job.error
     ? resolveIngestionDiagnostic({ document, job })
     : null
+  const generationDiagnostic = job.job_type === 'dataset_generation' && job.error
+    ? resolveGenerationDiagnostic({ job })
+    : null
   return <div className="job-progress">
     <div className="job-progress-heading">
       <div><StatusTag status={job.status} /><span>{describeJobStage(job)}</span></div>
@@ -1030,7 +1035,13 @@ function JobProgress({ job, document = null, onCancel, canCancel = true }) {
       jobId={job.job_id}
       compact
     />}
-    {!ingestionDiagnostic && (job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
+    {generationDiagnostic && <GenerationFailureDiagnostics
+      diagnostic={generationDiagnostic}
+      taskId={job.task_id}
+      jobId={job.job_id}
+      compact
+    />}
+    {!ingestionDiagnostic && !generationDiagnostic && (job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
     {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
     {isActiveJob(job) && canCancel && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
   </div>
@@ -1371,6 +1382,7 @@ export function AppContent({ sessionEpoch }) {
   const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
+  const [generationFailure, setGenerationFailure] = useState(null)
   const [generationResult, setGenerationResult] = useState(null)
   const [generationSnapshotState, setGenerationSnapshotState] = useState({ loading: false, error: '' })
   const [generationInstantiationState, setGenerationInstantiationState] = useState({ loading: false, error: '' })
@@ -2344,6 +2356,7 @@ export function AppContent({ sessionEpoch }) {
     })
     setGenerationTab('results')
     setGenerationError('')
+    setGenerationFailure(null)
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
     setGenerationSnapshotState({ loading: false, error: '' })
@@ -2358,6 +2371,7 @@ export function AppContent({ sessionEpoch }) {
     if (!['succeeded', 'failed', 'cancelled'].includes(job.status)) return
 
     if (job.job_type === 'dataset_generation') {
+      setGenerationFailure(null)
       if (job.status === 'succeeded') {
         const result = job.result?.result ?? job.result
         if (restoreGenerationResult(job)) {
@@ -2369,7 +2383,8 @@ export function AppContent({ sessionEpoch }) {
           notify('success', '生成任务已完成，样本已写入服务端')
         }
       } else if (job.status === 'failed') {
-        setGenerationError(`任务 ${job.task_id} 失败：${job.error || '服务端未提供错误详情'}`)
+        setGenerationError('')
+        setGenerationFailure(resolveGenerationDiagnostic({ job }))
       } else {
         notify('info', `生成任务 ${job.task_id} 已取消`)
       }
@@ -3726,6 +3741,7 @@ export function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     setGenerationSaving(true)
     setGenerationError('')
+    setGenerationFailure(null)
     setGenerationResult(null)
     generationSnapshotRequest.current += 1
     setGenerationSnapshotState({ loading: false, error: '' })
@@ -4531,6 +4547,7 @@ export function AppContent({ sessionEpoch }) {
     closeGenerationTaskDetails()
     setGenerationSaving(false)
     setGenerationError('')
+    setGenerationFailure(null)
     setGenerationResult(null)
     setGenerationSnapshotState({ loading: false, error: '' })
     setGenerationInstantiationState({ loading: false, error: '' })
@@ -5310,6 +5327,7 @@ export function AppContent({ sessionEpoch }) {
                 <Field label="候选尝试上限（可选，1–200）"><Input name="coverage_max_attempts" type="number" min="1" max="200" step="1" placeholder="留空则使用问题数量 × 轮次得到的显式上限" /></Field>
                 <p className="secondary-text">阈值按配置目标的已验证候选关系单元中被已入库样本答案证据覆盖的比例计算，按万分位精度比较。覆盖仍只限配置目标检索结果，不代表全图覆盖，也不等于人工审核验收。</p>
               </div>}
+              {generationFailure && <GenerationFailureDiagnostics diagnostic={generationFailure} />}
               {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
               <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
             </form>}
@@ -5329,6 +5347,7 @@ export function AppContent({ sessionEpoch }) {
           {generationResult.snapshot?.has_instantiation !== true && <p className="secondary-text">历史快照未记录实例差异。</p>}
         </details>}
         {generationFailureReason && <p className="provenance-line">未生成样本原因：{generationFailureReason}</p>}
+        {generationResult?.status === 'failed' && <GenerationFailureDiagnostics diagnostic={resolveGenerationDiagnostic({ result: generationResult })} taskId={generationResult.task_id} />}
         <details className="generation-coverage-details">
           <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
@@ -5362,7 +5381,7 @@ export function AppContent({ sessionEpoch }) {
             {generationTaskState.error && <Callout variant="danger" title="任务状态读取失败" description={generationTaskState.error} />}
             <DataTable headers={['任务 ID', '类型', '图谱范围', '场景快照', '样本数', '进度', '状态', '详情']}>
               {generationTaskState.loading && <EmptyRow colSpan={8}>正在读取任务状态…</EmptyRow>}
-              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <div className="error-note">{task.error}</div>}</TableCell><TableCell><IconButton icon={<Eye size={15} />} aria-label={`查看任务 ${task.task_id} 详情`} title="查看任务详情" variant="tertiary" onClick={() => openGenerationTaskDetails(task.task_id)} /></TableCell></TableRow>)}
+              {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <GenerationFailureDiagnostics compact diagnostic={resolveGenerationDiagnostic({ task })} taskId={task.task_id} />}</TableCell><TableCell><IconButton icon={<Eye size={15} />} aria-label={`查看任务 ${task.task_id} 详情`} title="查看任务详情" variant="tertiary" onClick={() => openGenerationTaskDetails(task.task_id)} /></TableCell></TableRow>)}
               {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={8}>当前授权范围内没有生成任务。</EmptyRow>}
             </DataTable>
           </section>
@@ -5380,7 +5399,7 @@ export function AppContent({ sessionEpoch }) {
             <div><span>进度</span><strong>{generationTaskDetail.task.progress}%</strong></div>
             <div><span>样本数</span><strong>{generationTaskDetail.total ?? generationTaskDetail.samples.length}</strong></div>
           </div>
-          {generationTaskDetail.task.error && <Callout variant="danger" title="任务错误" description={generationTaskDetail.task.error} />}
+          {generationTaskDetail.task.error && <GenerationFailureDiagnostics diagnostic={resolveGenerationDiagnostic({ task: generationTaskDetail.task })} taskId={generationTaskDetail.task.task_id} />}
           <DataTable headers={['样本 ID', '问题', '状态']}>
             {generationTaskDetail.samples.map((sample) => <TableRow key={sample.sample_id}><TableCell>{sample.sample_id}</TableCell><TableCell><span className="task-sample-question">{sample.question}</span></TableCell><TableCell><StatusTag status={sample.status} /></TableCell></TableRow>)}
             {!generationTaskDetail.samples.length && <EmptyRow colSpan={3}>该任务尚未生成样本。</EmptyRow>}

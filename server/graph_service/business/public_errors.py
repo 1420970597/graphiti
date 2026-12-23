@@ -29,6 +29,11 @@ from graph_service.business.generation import (
     GENERATION_TASK_NOT_READY_ERROR,
     StoredGenerationResultError,
 )
+from graph_service.business.generation_diagnostics import (
+    GENERATION_PUBLIC_FALLBACK,
+    GenerationDiagnostic,
+    public_generation_message,
+)
 from graph_service.business.ingestion_diagnostics import (
     PUBLIC_DIAGNOSTIC_FALLBACK,
     IngestionDiagnostic,
@@ -90,6 +95,7 @@ _KNOWN_PUBLIC_JOB_MESSAGES = (
             JOB_PUBLIC_AUTH_ERROR,
             JOB_PUBLIC_REJECTED_ERROR,
             PUBLIC_DIAGNOSTIC_FALLBACK,
+            GENERATION_PUBLIC_FALLBACK,
             GENERATION_REQUEST_MISMATCH_ERROR,
             GENERATION_REQUEST_UNVERIFIABLE_ERROR,
             GENERATION_TASK_NOT_READY_ERROR,
@@ -202,6 +208,9 @@ def public_job_error_message(error: Exception) -> str:
     diagnostic = getattr(error, 'ingestion_diagnostic', None)
     if isinstance(diagnostic, IngestionDiagnostic):
         return diagnostic.public_message()
+    generation_diagnostic = getattr(error, 'generation_diagnostic', None)
+    if isinstance(generation_diagnostic, GenerationDiagnostic):
+        return generation_diagnostic.public_message()
     if isinstance(error, StoredGenerationResultError):
         message = str(error)
         return (
@@ -239,6 +248,9 @@ def public_job_error(stored_error: str | None) -> str | None:
     diagnostic = public_diagnostic_message(message)
     if diagnostic is not None:
         return diagnostic
+    generation = public_generation_message(message)
+    if generation is not None:
+        return generation
     if _PROVIDER_STATUS_ERROR.fullmatch(message):
         return message
     return JOB_PUBLIC_UNVERIFIED_ERROR

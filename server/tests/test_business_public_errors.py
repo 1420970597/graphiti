@@ -17,6 +17,11 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.generation import StoredGenerationResultError
+from graph_service.business.generation_diagnostics import (
+    GEN_ANSWER_GENERATION_FAILED,
+    STAGE_ANSWER_GENERATION,
+    make_generation_diagnostic,
+)
 from graph_service.business.ingestion_diagnostics import (
     INGEST_MODEL_REFUSED,
     PUBLIC_DIAGNOSTIC_FALLBACK,
@@ -219,6 +224,43 @@ def test_ingestion_diagnostic_ignores_injected_instance_fields():
     assert unknown.public_message() == PUBLIC_DIAGNOSTIC_FALLBACK
     assert public_job_error(unknown.public_message()) == PUBLIC_DIAGNOSTIC_FALLBACK
     assert unknown.event_detail() is None
+
+
+def test_public_job_error_rebuilds_generation_diagnostics_from_catalog():
+    diagnostic = make_generation_diagnostic(
+        GEN_ANSWER_GENERATION_FAILED,
+        stage=STAGE_ANSWER_GENERATION,
+        task_id='00000000-0000-4000-8000-000000000001',
+    )
+    canonical = diagnostic.public_message()
+
+    assert public_job_error(canonical) == canonical
+    tampered = canonical.replace(diagnostic.summary, 'RAW_PROVIDER_MARKER').replace(
+        diagnostic.guidance, 'SECRET_MARKER'
+    )
+    assert public_job_error(tampered) == canonical
+    unknown_code = (
+        'Graphiti generation failed [GEN_SYNTHETIC] '
+        '(stage=answer_generation; retryable=no): synthetic Guidance: synthetic'
+    )
+    assert public_job_error(unknown_code) == JOB_PUBLIC_UNVERIFIED_ERROR
+    wrong_stage = canonical.replace('stage=answer_generation', 'stage=preflight')
+    assert public_job_error(wrong_stage) == JOB_PUBLIC_UNVERIFIED_ERROR
+
+
+def test_public_error_publishes_attached_generation_diagnostic():
+    diagnostic = make_generation_diagnostic(
+        GEN_ANSWER_GENERATION_FAILED,
+        stage=STAGE_ANSWER_GENERATION,
+    )
+    error = RuntimeError('RAW_PROVIDER_MARKER at /private/synthetic/model.bin')
+    error.generation_diagnostic = diagnostic  # type: ignore[attr-defined]
+
+    message = _public_error(error)
+
+    assert message == diagnostic.public_message()
+    assert 'RAW_PROVIDER_MARKER' not in message
+    assert '/private/synthetic' not in message
 
 
 def test_http_status_classification_stays_fixed():

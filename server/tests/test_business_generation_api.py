@@ -64,6 +64,15 @@ from graph_service.business.generation import (
     scenario_field_excerpt_matches,
     scenario_field_source_id,
 )
+from graph_service.business.generation_diagnostics import (
+    GEN_NO_COVERAGE_EVIDENCE,
+    GEN_NO_SUPPORTED_SAMPLES,
+    GEN_NO_USABLE_QUESTIONS,
+    STAGE_ANSWER_GENERATION,
+    STAGE_GRAPH_RETRIEVAL,
+    STAGE_QUESTION_GENERATION,
+    make_generation_diagnostic,
+)
 from graph_service.business.generation_router import (
     DATASET_SAMPLE_STALE_REVIEW_DETAIL,
     _scenario_field_errors,
@@ -2587,7 +2596,14 @@ async def test_generation_reports_every_goal_when_no_verified_evidence_exists(ap
     assert 'no samples were stored' in result.coverage_note.lower()
     failed_task = repository.get_task(task.task_id)
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == 'No verified graph evidence was retrieved for any coverage goal.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_COVERAGE_EVIDENCE,
+            stage=STAGE_GRAPH_RETRIEVAL,
+            task_id=str(task.task_id),
+        ).public_message()
+    )
     assert samples.list(task_id=str(task.task_id)) == []
 
 
@@ -2753,7 +2769,14 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
     }
     failed_task = repository.get_task(task.task_id)
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == 'No usable questions were generated for any matched coverage goal.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_USABLE_QUESTIONS,
+            stage=STAGE_QUESTION_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
+    )
     assert failed_task.progress >= 10
     assert samples.list(task_id=str(task.task_id)) == []
     assert [status for status, _, _ in task_updates] == [
@@ -2866,8 +2889,13 @@ async def test_generation_reports_no_supported_samples_without_leaking_rejected_
     assert samples.list(task_id=str(task.task_id)) == []
     failed_task = repository.get_task(task.task_id)
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == (
-        'No generated question had retrievable evidence for answer generation.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_SUPPORTED_SAMPLES,
+            stage=STAGE_ANSWER_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
     )
     assert failed_task.progress == 35
     assert '敏感问题不应出现在诊断' not in (failed_task.error or '')
@@ -6762,8 +6790,13 @@ async def test_generation_policy_reports_no_answer_evidence_within_rounds(app_st
     assert samples.list(task_id=str(task.task_id)) == []
     failed_task = repository.get_task(task.task_id)
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == (
-        'No generated question had retrievable evidence for answer generation.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_SUPPORTED_SAMPLES,
+            stage=STAGE_ANSWER_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
     )
 
 
