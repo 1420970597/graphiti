@@ -648,9 +648,60 @@ export function buildDatasetExportRequest({
   return request
 }
 
+export const CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
+
+// Mirrors the server's pinned correction dependency parser: the field being
+// absent means no pins, while a present field must be a unique list of
+// nonblank, whitespace-free document ids.
+function pinnedCorrectionDocumentIds(sample) {
+  const metadata = sample?.metadata
+  if (metadata == null || typeof metadata !== 'object') return null
+  if (!(CORRECTION_DOCUMENT_IDS_METADATA_KEY in metadata)) return null
+  const value = metadata[CORRECTION_DOCUMENT_IDS_METADATA_KEY]
+  if (!Array.isArray(value)) throw new Error('sample correction dependencies are invalid')
+  const documentIds = value.map((item) => {
+    if (typeof item !== 'string' || !item || item !== item.trim() || /\s/.test(item)) {
+      throw new Error('sample correction dependencies are invalid')
+    }
+    return item
+  })
+  if (new Set(documentIds).size !== documentIds.length) {
+    throw new Error('sample correction dependencies are invalid')
+  }
+  return documentIds
+}
+
+// Approximates the server corpus scope for the local estimate. The server
+// resolves current relation corrections itself; the loaded sample metadata
+// only carries the pinned dependencies, so this filter can only fail closed
+// on what the client can see.
+function sampleMatchesSelectedCorpora(sample, selectedCorpusIds, corpusByDocumentId) {
+  const sourceDocumentIds = new Set()
+  for (const reference of sample.evidence ?? []) {
+    if (reference?.kind === 'scenario_field') continue
+    const documentId = reference?.document_id
+    if (documentId == null || !corpusByDocumentId.has(documentId)) return false
+    sourceDocumentIds.add(documentId)
+  }
+  let pinned
+  try {
+    pinned = pinnedCorrectionDocumentIds(sample)
+  } catch {
+    return false
+  }
+  for (const documentId of pinned ?? []) {
+    if (!corpusByDocumentId.has(documentId)) return false
+    sourceDocumentIds.add(documentId)
+  }
+  if (!sourceDocumentIds.size) return false
+  return [...sourceDocumentIds].every((documentId) => (
+    selectedCorpusIds.has(corpusByDocumentId.get(documentId))
+  ))
+}
+
 export function filterApprovedExportSamples(samples, request, documents) {
   const corpusByDocumentId = new Map(documents.map((document) => [document.document_id, document.corpus_id]))
-  const selectedCorpusIds = new Set(request.corpus_ids)
+  const selectedCorpusIds = new Set(request.corpus_ids ?? [])
   return samples.filter((sample) => {
     if (sample.status !== 'approved') return false
     if (request.task_id && sample.task_id !== request.task_id) return false
@@ -668,12 +719,9 @@ export function filterApprovedExportSamples(samples, request, documents) {
       request.graph_scopes?.length
       && !request.graph_scopes.includes(sample.metadata?.graph_scope ?? sample.graph_scope)
     ) return false
-    if (
-      selectedCorpusIds.size
-      && !(sample.evidence ?? []).some((reference) => (
-        reference.document_id != null && selectedCorpusIds.has(corpusByDocumentId.get(reference.document_id))
-      ))
-    ) return false
+    if (selectedCorpusIds.size && !sampleMatchesSelectedCorpora(sample, selectedCorpusIds, corpusByDocumentId)) {
+      return false
+    }
     return true
   })
 }
@@ -5325,6 +5373,10 @@ export function AppContent({ sessionEpoch }) {
     const approvedSamples = filterApprovedExportSamples(samples, request, documents)
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
+    const currentMatchingCount = Number.isInteger(currentExportPreview?.matching_approved_sample_count)
+      ? currentExportPreview.matching_approved_sample_count
+      : null
+    const displayedMatchingCount = currentMatchingCount ?? approvedCount
     const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
     const exportPreviewWarnings = formatExportPreviewWarnings(
       currentExportPreview?.warnings,
@@ -5337,7 +5389,7 @@ export function AppContent({ sessionEpoch }) {
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
-        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
+        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div>{!currentExportPreview && <Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准（估算）`} />}</div>
         {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
         {documentState.error && <Callout variant="danger" title="语料或图谱选项读取失败" description={documentState.error} />}
         {!canExport && <Callout variant="info" title="只读导出历史" description="当前账号仅可查看导出记录，不能运行预检或下载数据集。" />}
@@ -5364,7 +5416,7 @@ export function AppContent({ sessionEpoch }) {
           {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
           {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
           {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
-          <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
+          <div className="export-summary"><strong>{displayedMatchingCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（估算；图谱范围按样本元数据，语料按样本证据与修订依赖文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
           {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
           {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
