@@ -12,6 +12,11 @@ from uuid import uuid4
 import pytest
 
 from graph_service.business import worker as worker_module
+from graph_service.business.generation_diagnostics import (
+    GEN_INTERNAL_FAILED,
+    STAGE_UNKNOWN,
+    make_generation_diagnostic,
+)
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.job_authorization import (
     JOB_AUTHORIZATION_REVOKED_ERROR,
@@ -25,7 +30,6 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
-from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -606,7 +610,14 @@ def test_terminal_reconciliation_fails_task_with_redacted_error(tmp_path):
     assert failed is not None
     assert failed.status is TaskStatus.FAILED
     assert failed.progress == 35
-    assert failed.error == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert (
+        failed.error
+        == make_generation_diagnostic(
+            GEN_INTERNAL_FAILED,
+            stage=STAGE_UNKNOWN,
+            task_id=str(task.task_id),
+        ).public_message()
+    )
     assert 'ci-placeholder' not in failed.error
     queue.close()
     repository.close()

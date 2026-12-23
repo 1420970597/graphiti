@@ -23,6 +23,11 @@ from graph_service.business.documents_router import (
 )
 from graph_service.business.exports import new_export_manifest
 from graph_service.business.generation import GenerationRequest
+from graph_service.business.generation_diagnostics import (
+    GEN_INTERNAL_FAILED,
+    STAGE_UNKNOWN,
+    make_generation_diagnostic,
+)
 from graph_service.business.generation_router import generate_task_samples
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.models import (
@@ -401,7 +406,8 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
         )
 
     monkeypatch.setattr(worker, '_dispatch', fail_with_provider_detail)
-    job = queue.enqueue('dataset_generation', {'task_id': str(uuid4())})
+    task_id = uuid4()
+    job = queue.enqueue('dataset_generation', {'task_id': str(task_id)})
     try:
         with caplog.at_level('WARNING'):
             assert await worker.run_once() is True
@@ -409,7 +415,15 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
         _assert_no_credentials(caplog.text)
         persisted = queue.get(job.job_id)
         _assert_no_credentials(persisted.error or '')
-        assert persisted.error == 'Task failed while calling the configured graph or model service'
+        assert (
+            persisted.error
+            == make_generation_diagnostic(
+                GEN_INTERNAL_FAILED,
+                stage=STAGE_UNKNOWN,
+                task_id=str(task_id),
+            ).public_message()
+        )
+        assert 'provider echoed' not in (persisted.error or '')
     finally:
         queue.close()
 
@@ -482,6 +496,7 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         read_pdf=lambda _document_id: b'pdf',
         update_page=lambda **_kwargs: None,
     )
+
     @asynccontextmanager
     async def hold_lease(_ticket):
         yield

@@ -24,6 +24,17 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationRequestConflictError,
 )
+from graph_service.business.generation_diagnostics import (
+    GEN_INTERNAL_FAILED,
+    GEN_JOB_TIMEOUT,
+    GEN_NO_SUPPORTED_SAMPLES,
+    GEN_NO_USABLE_QUESTIONS,
+    STAGE_ANSWER_GENERATION,
+    STAGE_QUESTION_GENERATION,
+    STAGE_UNKNOWN,
+    make_generation_diagnostic,
+    public_generation_message,
+)
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.jobs import JobStatus, LeaseLostError, SQLiteJobQueue
 from graph_service.business.jobs_router import job_response
@@ -38,7 +49,6 @@ from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
 )
-from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -649,7 +659,14 @@ async def test_worker_completes_no_usable_questions_diagnostic_and_fails_generat
     failed_task = repository.get_task(task.task_id)
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == 'No usable questions were generated for any matched coverage goal.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_USABLE_QUESTIONS,
+            stage=STAGE_QUESTION_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
+    )
     assert failed_task.progress >= 10
     assert samples.list(task_id=str(task.task_id)) == []
     progress_events = [
@@ -738,8 +755,13 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
     failed_task = repository.get_task(task.task_id)
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == (
-        'No generated question had retrievable evidence for answer generation.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_SUPPORTED_SAMPLES,
+            stage=STAGE_ANSWER_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
     )
     assert failed_task.progress == 35
     assert samples.list(task_id=str(task.task_id)) == []
@@ -749,6 +771,77 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
     assert all(event.stage != 'review' for event in progress_events)
     queue.close()
     repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_persists_structured_generation_diagnostic_for_model_failure(
+    tmp_path, monkeypatch
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, max_attempts=1)
+    prompts: list[str] = []
+    marker = 'RAW_PROVIDER_MARKER at /private/synthetic/model.bin'
+
+    class FailingGenerator:
+        async def __call__(self, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return '["What relationship is documented?"]'
+            raise RuntimeError(marker)
+
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FailingGenerator())
+
+    assert await worker.run_once() is True
+
+    stored = queue.get(job.job_id)
+    assert stored.status is JobStatus.FAILED
+    assert stored.error is not None
+    assert stored.error.startswith('Graphiti generation failed [')
+    assert 'stage=' in stored.error
+    assert f'task={task.task_id}' in stored.error
+    assert marker not in stored.error
+    assert public_generation_message(stored.error) == stored.error
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task is not None
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == stored.error
+    assert samples.list(task_id=str(task.task_id)) == []
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_projects_legacy_generation_job_error_to_catalog(tmp_path):
+    queue, repository, _samples, task, job, worker, _graph = setup_job(tmp_path)
+    try:
+        claimed = queue.claim_next('legacy-worker')
+        assert claimed is not None and claimed.lease_token is not None
+        queue.update_progress(
+            claimed.job_id,
+            claimed.lease_token,
+            stage='generating_answers',
+            progress=68,
+            detail=None,
+        )
+        queue.fail(
+            claimed.job_id,
+            claimed.lease_token,
+            'Task failed while calling the configured graph or model service',
+            retryable=False,
+        )
+        worker._sync_failed_job(queue.get(job.job_id))
+
+        failed_task = repository.get_task(task.task_id)
+        assert failed_task is not None
+        assert failed_task.error is not None
+        assert failed_task.error.startswith('Graphiti generation failed [GEN_INTERNAL_FAILED] (')
+        assert 'stage=answer_generation' in failed_task.error
+        assert public_generation_message(failed_task.error) == failed_task.error
+    finally:
+        repository.close()
+        queue.close()
 
 
 @pytest.mark.asyncio
@@ -1112,16 +1205,10 @@ async def test_worker_maps_untrusted_job_errors_to_fixed_public_messages(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('stored_error', 'expected_error'),
+    ('stored_error', 'expected_code'),
     [
-        (
-            'synthetic-marker at /private/synthetic/model.bin',
-            JOB_PUBLIC_UNVERIFIED_ERROR,
-        ),
-        (
-            'job timed out after exceeding its total time limit',
-            'job timed out after exceeding its total time limit',
-        ),
+        ('synthetic-marker at /private/synthetic/model.bin', GEN_INTERNAL_FAILED),
+        ('job timed out after exceeding its total time limit', GEN_JOB_TIMEOUT),
         (
             'Job authorization is no longer valid; submit a new request',
             'Job authorization is no longer valid; submit a new request',
@@ -1129,7 +1216,7 @@ async def test_worker_maps_untrusted_job_errors_to_fixed_public_messages(
     ],
 )
 async def test_task_failure_reconciliation_projects_stored_error(
-    tmp_path, monkeypatch, stored_error, expected_error
+    tmp_path, monkeypatch, stored_error, expected_code
 ):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
     try:
@@ -1146,6 +1233,15 @@ async def test_task_failure_reconciliation_projects_stored_error(
         monkeypatch.setattr(repository, 'reconcile_generation_task', capture)
         worker._sync_failed_job(queue.get(job.job_id))
 
+        expected_error = (
+            expected_code
+            if expected_code == stored_error
+            else make_generation_diagnostic(
+                expected_code,
+                stage=STAGE_UNKNOWN,
+                task_id=str(task.task_id),
+            ).public_message()
+        )
         assert captured['error'] == expected_error
         assert 'synthetic-marker' not in str(captured['error'])
     finally:

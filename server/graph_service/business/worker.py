@@ -53,6 +53,22 @@ from graph_service.business.generation import (
     validate_generation_result_owner,
     validate_stored_generation_result,
 )
+from graph_service.business.generation_diagnostics import (
+    GEN_INTERNAL_FAILED,
+    GEN_JOB_TIMEOUT,
+    GEN_MODEL_AUTH_FAILED,
+    GEN_MODEL_EMPTY_RESPONSE,
+    GEN_MODEL_RATE_LIMITED,
+    GEN_MODEL_REQUEST_REJECTED,
+    GEN_NO_COVERAGE_EVIDENCE,
+    GEN_NO_SUPPORTED_SAMPLES,
+    GEN_NO_USABLE_QUESTIONS,
+    GenerationDiagnostic,
+    classify_generation_failure,
+    generation_stage_for_failure,
+    make_generation_diagnostic,
+    public_generation_message,
+)
 from graph_service.business.health import (
     WORKER_HEARTBEAT_INTERVAL_SECONDS,
     ReadinessReport,
@@ -85,6 +101,11 @@ from graph_service.business.models import TaskStatus
 from graph_service.business.page_enrichment_work import enrich_document_pages_work
 from graph_service.business.provider_config import validate_queued_provider_config
 from graph_service.business.public_errors import (
+    JOB_PUBLIC_AUTH_ERROR,
+    JOB_PUBLIC_FALLBACK_ERROR,
+    JOB_PUBLIC_RATE_LIMITED_ERROR,
+    JOB_PUBLIC_REJECTED_ERROR,
+    JOB_PUBLIC_UNVERIFIED_ERROR,
     public_cancellation_error,
     public_job_error,
     public_job_error_message,
@@ -156,6 +177,39 @@ _COMPLETED_UNITS_BY_STAGE = {
     'generating_questions': 'question_generation_calls',
     'generating_answers': 'completed_samples',
 }
+# Historical generation errors that predate the public generation catalog.
+# Projection is exact-match only: the stored text is never copied to a client.
+_LEGACY_GENERATION_ERRORS: tuple[tuple[str, str, str | None], ...] = (
+    (JOB_PUBLIC_FALLBACK_ERROR, GEN_INTERNAL_FAILED, None),
+    (JOB_PUBLIC_RATE_LIMITED_ERROR, GEN_MODEL_RATE_LIMITED, None),
+    (JOB_PUBLIC_AUTH_ERROR, GEN_MODEL_AUTH_FAILED, None),
+    (JOB_PUBLIC_REJECTED_ERROR, GEN_MODEL_REQUEST_REJECTED, None),
+    (
+        'think-generation model returned empty content',
+        GEN_MODEL_EMPTY_RESPONSE,
+        'think_generation',
+    ),
+    (
+        'answer-generation model returned empty content',
+        GEN_MODEL_EMPTY_RESPONSE,
+        'answer_generation',
+    ),
+    (
+        'No verified graph evidence was retrieved for any coverage goal.',
+        GEN_NO_COVERAGE_EVIDENCE,
+        'graph_retrieval',
+    ),
+    (
+        'No usable questions were generated for any matched coverage goal.',
+        GEN_NO_USABLE_QUESTIONS,
+        'question_generation',
+    ),
+    (
+        'No generated question had retrievable evidence for answer generation.',
+        GEN_NO_SUPPORTED_SAMPLES,
+        'answer_generation',
+    ),
+)
 
 
 class _JobProgressWatch:
@@ -663,8 +717,21 @@ class BusinessJobWorker:
             self._reconcile_terminal_jobs()
         else:
             credentials = _configured_model_credentials(self.settings)
-            public_error = _public_error(error, credentials)
-            retryable = _is_retryable(error)
+            generation_diagnostic = _generation_diagnostic_for_failure(
+                job,
+                latest,
+                error,
+                self.business_repository,
+            )
+            public_error = _public_error(
+                error,
+                credentials,
+                generation_diagnostic=generation_diagnostic,
+            )
+            retryable = _is_retryable(
+                error,
+                generation_diagnostic=generation_diagnostic,
+            )
             retry_delay_seconds = _retry_delay_seconds(
                 error,
                 job.attempt,
@@ -677,7 +744,10 @@ class BusinessJobWorker:
                     public_error,
                     retryable=retryable,
                     retry_delay_seconds=retry_delay_seconds,
-                    detail=_failure_event_detail(error),
+                    detail=_failure_event_detail(
+                        error,
+                        generation_diagnostic=generation_diagnostic,
+                    ),
                 )
             except LeaseLostError:
                 self._reconcile_terminal_jobs()
@@ -1291,7 +1361,11 @@ class BusinessJobWorker:
             progress = None
             # The stored value may predate the public catalog; only publish text
             # the same projection accepts.
-            error = public_job_error(failed.error)
+            error = (
+                _public_generation_task_error(job, failed)
+                if job.job_type == 'dataset_generation'
+                else public_job_error(failed.error)
+            )
         else:
             return
         task_id = generation_task_id(job)
@@ -1309,14 +1383,86 @@ class BusinessJobWorker:
         )
 
 
-def _failure_event_detail(error: Exception) -> dict[str, Any] | None:
+def _generation_diagnostic_for_failure(
+    job: Job,
+    latest: Job,
+    error: Exception,
+    repository: BusinessRepository,
+) -> GenerationDiagnostic | None:
+    """Classify a generation failure without changing its exception text."""
+    if job.job_type != 'dataset_generation':
+        return None
+    # Exact trusted business messages already have a fixed public form.
+    if (
+        isinstance(error, ValueError)
+        and public_job_error_message(error) != JOB_PUBLIC_FALLBACK_ERROR
+    ):
+        return None
+    task_id = generation_task_id(job)
+    task_status: str | None = None
+    if task_id is not None:
+        try:
+            task = repository.get_task(task_id)
+        except Exception:
+            task = None
+        if task is not None:
+            task_status = task.status
+    return classify_generation_failure(
+        error,
+        stage=latest.stage,
+        task_status=task_status,
+        task_id=str(task_id) if task_id is not None else None,
+    )
+
+
+def _public_generation_task_error(job: Job, failed: Job) -> str:
+    """Project a stored generation error onto the public generation catalog."""
+    task_id = generation_task_id(job)
+    task_id_text = str(task_id) if task_id is not None else None
+    stored = failed.error.strip() if isinstance(failed.error, str) else None
+    parsed = public_generation_message(stored or '')
+    if parsed is not None:
+        return parsed
+    stage = generation_stage_for_failure(failed.stage, None)
+    if stored in {JOB_TIMEOUT_ERRORS['total'], JOB_TIMEOUT_ERRORS['idle']}:
+        return make_generation_diagnostic(
+            GEN_JOB_TIMEOUT, stage=stage, task_id=task_id_text
+        ).public_message()
+    for message, code, stage_override in _LEGACY_GENERATION_ERRORS:
+        if stored == message:
+            return make_generation_diagnostic(
+                code,
+                stage=stage_override or stage,
+                task_id=task_id_text,
+            ).public_message()
+    projected = public_job_error(stored)
+    if projected is not None and projected != JOB_PUBLIC_UNVERIFIED_ERROR:
+        return projected
+    return make_generation_diagnostic(
+        GEN_INTERNAL_FAILED, stage=stage, task_id=task_id_text
+    ).public_message()
+
+
+def _failure_event_detail(
+    error: Exception,
+    *,
+    generation_diagnostic: GenerationDiagnostic | None = None,
+) -> dict[str, Any] | None:
+    if generation_diagnostic is not None:
+        return generation_diagnostic.event_detail()
     diagnostic = getattr(error, 'ingestion_diagnostic', None)
     if isinstance(diagnostic, IngestionDiagnostic):
         return diagnostic.event_detail()
     return None
 
 
-def _is_retryable(error: Exception) -> bool:
+def _is_retryable(
+    error: Exception,
+    *,
+    generation_diagnostic: GenerationDiagnostic | None = None,
+) -> bool:
+    if generation_diagnostic is not None:
+        return generation_diagnostic.retryable
     diagnostic = getattr(error, 'ingestion_diagnostic', None)
     if isinstance(diagnostic, IngestionDiagnostic):
         return diagnostic.retryable
@@ -1347,14 +1493,23 @@ def _error_status_code(error: BaseException) -> int | None:
     return None
 
 
-def _public_error(error: Exception, credentials: Iterable[str] = ()) -> str:
+def _public_error(
+    error: Exception,
+    credentials: Iterable[str] = (),
+    *,
+    generation_diagnostic: GenerationDiagnostic | None = None,
+) -> str:
     """Return only a fixed public message for a failed job.
 
-    A structured ingestion diagnostic and exact trusted business messages are
-    preserved. Any other exception is classified by type and status; its own
-    text is never copied into the Job API error field.
+    A structured ingestion or generation diagnostic and exact trusted business
+    messages are preserved. Any other exception is classified by type and
+    status; its own text is never copied into the Job API error field.
     """
-    message = public_job_error_message(error)
+    message = (
+        generation_diagnostic.public_message()
+        if generation_diagnostic is not None
+        else public_job_error_message(error)
+    )
     if is_generation_request_conflict_error(message):
         return message
     return _redact_credentials(message, credentials)[:1000]

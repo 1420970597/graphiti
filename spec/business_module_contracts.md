@@ -143,6 +143,7 @@
 
 - 成功作业返回 failed 结果时恢复“最近生成结果”，toast 提示“未生成样本：请查看覆盖报告和停止原因”，标题状态显示“处理失败”，并在覆盖详情前显示“未生成样本原因：<中文停止原因>”；未知停止原因原样回退，缺失字段显示“不可用”而非 0。
 - 指标区分“有效候选数”（各覆盖目标 `generated_question_count` 之和，不是关系单元数）、“问题生成调用”（`question_generation_call_count`）、“候选尝试”（`candidate_attempt_count / candidate_attempt_limit`）、“二次检索证据”（`retrieved_evidence_count`，只统计逐问题答案生成的二次检索，不含目标初检）和“已入库样本”（`sample_ids` 长度；旧结果缺该字段时才回退 `question_count`）；另列近重复过滤、无证据问题与场景快照。覆盖详情显示“X / Y 个关系单元，Z 个未覆盖”、停止原因、未覆盖配置目标、未覆盖关系单元（失败时无事实标签，只显示单元 ID）、回显的覆盖迭代策略与逐目标覆盖表（含单元覆盖与轮次）。
+- 生成任务失败同样经过有限公开目录：worker 将异常映射为固定阶段（任务准备、图谱检索、生成问题、生成分析内容、生成答案、样本校验、样本保存）、稳定错误码、是否可重试与固定处理建议，写入 Job/Task 的 `error`；前端按错误码映射中文摘要与建议，未知码使用固定泛化文案而不回显服务端任意文本，并提供复制脱敏诊断入口。对应回归见 [test_business_generation_diagnostics.py](../server/tests/test_business_generation_diagnostics.py) 与 [generation-diagnostics.test.js](../frontend/tests/generation-diagnostics.test.js)。
 
 ### 4.5 文档入图失败诊断与重试分类
 

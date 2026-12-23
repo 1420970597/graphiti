@@ -41,6 +41,10 @@ from pydantic import (
 )
 
 from graph_service.business.document_store import DocumentStore
+from graph_service.business.generation_diagnostics import (
+    classify_generation_failure,
+    diagnostic_for_failed_result,
+)
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
     EndpointCorrection,
@@ -2486,7 +2490,8 @@ class GenerationService:
 
             def failed_result(stop_reason: str, error: str, summary: str) -> GenerationResult:
                 self._check_cancelled()
-                self._mark_generation_failed(task.task_id, error)
+                diagnostic = diagnostic_for_failed_result(stop_reason, task_id=str(task.task_id))
+                self._mark_generation_failed(task.task_id, diagnostic.public_message())
                 return finalize_result(
                     status=TaskStatus.FAILED,
                     sample_ids=[],
@@ -4036,6 +4041,4 @@ def _parse_questions(response: str) -> list[str]:
 
 
 def _safe_error(error: Exception) -> str:
-    if isinstance(error, ValueError | KeyError):
-        return str(error)[:500]
-    return f'generation failed ({type(error).__name__})'
+    return classify_generation_failure(error).public_message()
