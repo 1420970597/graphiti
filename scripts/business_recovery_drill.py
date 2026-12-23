@@ -38,12 +38,13 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -62,6 +63,8 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationResult,
 )
+from graph_service.business.identity import BusinessUserStore
+from graph_service.business.job_authorization import authorize_job
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.models import (
     ScenarioInstanceCreate,
@@ -80,6 +83,14 @@ from graphiti_core.ingestion.sqlite_state_store import SQLiteIngestionStateStore
 
 DRILL_NAME = 'business-sqlite-backup-restore-queue-replay'
 DRILL_WORK_PREFIX = 'graphiti-business-recovery-drill-'
+DRILL_SCHEMA_VERSION = 1
+FACTS_FILE_NAME = 'facts.json'
+EVIDENCE_FILE_NAME = 'recovery-evidence.json'
+SOURCE_DIRECTORY_NAME = 'source'
+BACKUP_DIRECTORY_NAME = 'backup'
+RESTORE_DIRECTORY_NAME = 'restore'
+DRILL_PRINCIPAL_USERNAME = 'drill-preparer'
+DRILL_CORPUS_ID = 'drill-corpus'
 DOCUMENT_ID = 'drill-document-1'
 DOCUMENT_STORAGE_KEY = 'drill-document-1.pdf'
 DOCUMENT_BYTES = b'%PDF-1.4\n% synthetic neutral recovery drill document\n%%EOF\n'
@@ -133,7 +144,10 @@ def _database_files(root: Path) -> list[Path]:
 
 
 def _integrity_check(database: Path) -> None:
-    connection = sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro', uri=True)
+    # The snapshot is taken after a stopped-writer checkpoint, so an immutable
+    # read-only connection is safe and leaves no -wal/-shm side files behind
+    # (a plain mode=ro connection would create them and pollute the manifest).
+    connection = sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro&immutable=1', uri=True)
     try:
         row = connection.execute('PRAGMA integrity_check').fetchone()
     finally:
@@ -224,6 +238,7 @@ def _seed_generation_job(
     repository: BusinessRepository,
     *,
     label: str,
+    actor_user_id: str,
 ) -> dict[str, Any]:
     template = repository.create_template(
         ScenarioTemplateCreate(
@@ -268,12 +283,13 @@ def _seed_generation_job(
             'task_id': str(task.task_id),
             'request': request.model_dump(mode='json'),
             'graph_scope': f'drill-graph-{label}',
-            'corpus_ids': ['drill-corpus'],
+            'corpus_ids': [DRILL_CORPUS_ID],
             'all_scopes': False,
             'generation_parameters': {'temperature': 0.2},
             'model_id': 'drill-model',
             'base_url': 'https://drill.invalid/v1',
             'actor': 'drill-preparer',
+            'actor_user_id': actor_user_id,
         },
         max_attempts=1,
     )
@@ -308,11 +324,22 @@ def _seed_source(root: Path) -> dict[str, Any]:
     repository = BusinessRepository(database)
     store = DocumentStore(database, str(documents_dir))
     try:
+        # A synthetic preparer lives in the same source SQLite database as the
+        # jobs, so the verified snapshot restores the identity that authorizes
+        # them. Its password is random drill data, never a deployment secret.
+        user_store = BusinessUserStore(database, audit_repository=repository)
+        principal = user_store.create_user(
+            username=DRILL_PRINCIPAL_USERNAME,
+            password=f'drill-{uuid4().hex}',
+            roles=['data_preparer'],
+            corpus_ids={DRILL_CORPUS_ID},
+            graph_scopes={'drill-graph-lease', 'drill-graph-terminal'},
+        )
         text = 'A synthetic source-backed drill statement.'
         store.save(
             StoredDocument(
                 document_id=DOCUMENT_ID,
-                corpus_id='drill-corpus',
+                corpus_id=DRILL_CORPUS_ID,
                 group_id='drill-graph',
                 storage_key=DOCUMENT_STORAGE_KEY,
                 file_name=DOCUMENT_STORAGE_KEY,
@@ -324,7 +351,7 @@ def _seed_source(root: Path) -> dict[str, Any]:
                     DocumentChunk(
                         chunk_id='drill-corpus:drill-document-1:0',
                         document_id=DOCUMENT_ID,
-                        corpus_id='drill-corpus',
+                        corpus_id=DRILL_CORPUS_ID,
                         group_id='drill-graph',
                         text=text,
                         page_start=1,
@@ -351,8 +378,12 @@ def _seed_source(root: Path) -> dict[str, Any]:
         archived = retention.archive_audit_events(limit=2)
         _require(archived.archived == 2, 'the drill retention archive did not archive two events')
 
-        lease_job = _seed_generation_job(queue, repository, label='lease')
-        terminal_job = _seed_generation_job(queue, repository, label='terminal')
+        lease_job = _seed_generation_job(
+            queue, repository, label='lease', actor_user_id=principal['user_id']
+        )
+        terminal_job = _seed_generation_job(
+            queue, repository, label='terminal', actor_user_id=principal['user_id']
+        )
         terminal = queue.get(terminal_job['job_id'])
         _require(terminal.lease_token is not None, 'the terminal drill job has no lease token')
         completed = queue.complete(
@@ -395,6 +426,13 @@ def _seed_source(root: Path) -> dict[str, Any]:
     _checkpoint_databases(root)
     return {
         'parent_pid': os.getpid(),
+        'principal': {
+            'user_id': principal['user_id'],
+            'username': principal['username'],
+            'roles': sorted(principal['roles']),
+            'corpus_ids': sorted(principal['corpus_ids'] or []),
+            'graph_scopes': sorted(principal['graph_scopes'] or []),
+        },
         'lease_replay': lease_job,
         'terminal_reconcile': terminal_job,
         'document': {
@@ -411,37 +449,147 @@ def _seed_source(root: Path) -> dict[str, Any]:
     }
 
 
+def _archive_member_path(member: tarfile.TarInfo) -> PurePosixPath:
+    """Return a normalized relative member path or reject the member."""
+    _require('\x00' not in member.name, f'archive member contains a NUL byte: {member.name!r}')
+    path = PurePosixPath(member.name)
+    _require(not path.is_absolute(), f'archive member is absolute: {member.name}')
+    _require('..' not in path.parts, f'archive member escapes the destination: {member.name}')
+    parts = tuple(part for part in path.parts if part not in ('', '.'))
+    if not parts:
+        _require(member.isdir(), 'the archive root member must be a directory')
+        return PurePosixPath('.')
+    return PurePosixPath(*parts)
+
+
+def _inspect_archive(
+    archive_path: Path, *, expected_manifest: dict[str, dict[str, Any]] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Validate every archive member and hash the regular files it contains.
+
+    Only directories and regular files are accepted; links, devices and other
+    special members are rejected before anything is written. The returned
+    manifest maps relative path to SHA-256 and size, so a caller can compare the
+    archived data (not just the member names) with the source tree.
+    """
+    manifest: dict[str, dict[str, Any]] = {}
+    with tarfile.open(archive_path, 'r:gz') as archive:
+        members = archive.getmembers()
+        _require(bool(members), 'the drill snapshot is empty')
+        seen: set[str] = set()
+        for member in members:
+            path = _archive_member_path(member)
+            key = path.as_posix()
+            _require(key not in seen, f'duplicate archive member: {member.name}')
+            seen.add(key)
+            _require(
+                not (member.issym() or member.islnk()),
+                f'archive links are not accepted: {member.name}',
+            )
+            _require(
+                member.isdir() or member.isfile(),
+                f'unsupported archive member type: {member.name}',
+            )
+            if member.isdir():
+                continue
+            handle = archive.extractfile(member)
+            _require(handle is not None, f'archive file member is unreadable: {member.name}')
+            digest = hashlib.sha256()
+            size = 0
+            with handle:
+                while block := handle.read(1024 * 1024):
+                    digest.update(block)
+                    size += len(block)
+            _require(
+                size == member.size, f'archive member size changed while reading: {member.name}'
+            )
+            manifest[key] = {'sha256': digest.hexdigest(), 'size': size}
+
+    file_keys = set(manifest)
+    for key in seen:
+        for parent in PurePosixPath(key).parents:
+            _require(
+                parent.as_posix() not in file_keys,
+                f'archive member is nested under a regular file: {key}',
+            )
+    if expected_manifest is not None:
+        _require(
+            manifest == expected_manifest,
+            'the drill snapshot data does not match the source manifest',
+        )
+    return manifest
+
+
 def create_snapshot(source: Path, backup_dir: Path) -> Path:
-    """Take the documented stopped-writer archive, publishing only a verified file."""
+    """Take the documented stopped-writer archive, publishing only a verified file.
+
+    The archive stays ``.partial`` until every member has been validated and
+    each regular file's SHA-256 and size match the source tree, so a consumer
+    only ever sees a complete, data-verified snapshot.
+    """
+    source_manifest = _tree_manifest(source)
+    _require(bool(source_manifest), 'the drill source tree has no regular files')
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
     partial = backup_dir / f'business_data-{stamp}-{uuid4().hex[:8]}.tgz.partial'
-    with tarfile.open(partial, 'w:gz') as archive:
-        archive.add(source, arcname='.')
-    with tarfile.open(partial, 'r:gz') as archive:
-        members = archive.getmembers()
-        _require(bool(members), 'the drill snapshot is empty')
-        for member in members:
-            name = Path(member.name)
-            _require(
-                not name.is_absolute() and '..' not in name.parts,
-                f'unsafe snapshot member: {member.name}',
-            )
-    final = partial.with_suffix('')
-    partial.rename(final)
+    try:
+        with tarfile.open(partial, 'w:gz') as archive:
+            archive.add(source, arcname='.')
+        _inspect_archive(partial, expected_manifest=source_manifest)
+        final = partial.with_suffix('')
+        partial.rename(final)
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
     return final
 
 
-def restore_snapshot(archive_path: Path, destination: Path) -> None:
-    """Extract into a distinct empty destination with the validated data filter."""
-    if destination.exists() and any(destination.iterdir()):
-        raise DrillError(f'restore destination is not empty: {destination}')
+def restore_snapshot(
+    archive_path: Path,
+    destination: Path,
+    *,
+    expected_manifest: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Restore a snapshot into a fresh destination through validated members.
+
+    Nothing is extracted until the whole archive has been validated, and files
+    are then written one regular member at a time, so a rejected archive leaves
+    the destination empty and any pre-existing files untouched. There is no
+    ``extractall`` fallback.
+    """
+    if destination.is_symlink():
+        raise DrillError(f'restore destination must not be a symlink: {destination}')
+    if destination.exists():
+        if not destination.is_dir():
+            raise DrillError(f'restore destination is not a directory: {destination}')
+        if any(destination.iterdir()):
+            raise DrillError(f'restore destination is not empty: {destination}')
     destination.mkdir(parents=True, exist_ok=True)
+    resolved_destination = destination.resolve()
+    if resolved_destination != destination:
+        raise DrillError(f'restore destination must not traverse a symlink: {destination}')
+
+    manifest = _inspect_archive(archive_path, expected_manifest=expected_manifest)
     with tarfile.open(archive_path, 'r:gz') as archive:
-        if hasattr(tarfile, 'data_filter'):
-            archive.extractall(destination, filter='data')
-        else:  # pragma: no cover - Python 3.11 fallback; members were validated above
-            archive.extractall(destination)
+        for member in archive.getmembers():
+            relative = _archive_member_path(member)
+            target = destination / relative
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            _require(member.isfile(), f'unsupported archive member type: {member.name}')
+            _require(not target.is_symlink(), f'restore target must not be a symlink: {relative}')
+            _require(not target.exists(), f'restore target already exists: {relative}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _require(
+                target.resolve().is_relative_to(resolved_destination),
+                f'archive member escapes the restore destination: {member.name}',
+            )
+            handle = archive.extractfile(member)
+            _require(handle is not None, f'archive file member is unreadable: {member.name}')
+            with handle, target.open('xb') as output:
+                shutil.copyfileobj(handle, output)
+    return manifest
 
 
 def verify_restored_tree(source: Path, restore: Path) -> dict[str, Any]:
@@ -558,21 +706,111 @@ def _verify_ingestion(database: Path, expected: dict[str, Any]) -> None:
     _require(row[0] == expected['status'], 'the restored ingestion state unit changed')
 
 
-def _recover(restore_dir: Path, facts: dict[str, Any], evidence_path: Path) -> None:
-    """Fresh-process recovery: no in-memory state from the source run is reused."""
+def _require_real_directory(path: Path, label: str) -> None:
+    _require(not path.is_symlink(), f'{label} must not be a symlink: {path}')
+    _require(path.is_dir(), f'{label} is not a directory: {path}')
+
+
+def _validate_recovery_workspace(restore_dir: Path, facts_path: Path, evidence_path: Path) -> Path:
+    """Prove the recovery paths are the fixed children of a private drill workspace.
+
+    The workspace is created by ``run_drill`` with ``mkdtemp`` (private mode)
+    and a drill-specific prefix. Only the exact fixed layout is accepted, so the
+    internal recovery phase cannot be pointed at an arbitrary directory.
+    """
+    restore_dir = Path(restore_dir)
+    facts_path = Path(facts_path)
+    evidence_path = Path(evidence_path)
+    workspace = restore_dir.parent
+    _require(
+        restore_dir.name == RESTORE_DIRECTORY_NAME,
+        f'recovery must run on the drill {RESTORE_DIRECTORY_NAME} directory',
+    )
+    _require(
+        facts_path == workspace / FACTS_FILE_NAME,
+        f'recovery facts must be the drill workspace {FACTS_FILE_NAME}',
+    )
+    _require(
+        evidence_path == workspace / EVIDENCE_FILE_NAME,
+        f'recovery evidence must be the drill workspace {EVIDENCE_FILE_NAME}',
+    )
+    _require(
+        workspace.name.startswith(DRILL_WORK_PREFIX),
+        f'recovery workspace is not a drill workspace: {workspace}',
+    )
+    _require_real_directory(workspace, 'drill workspace')
+    workspace_stat = workspace.stat()
+    _require(
+        workspace_stat.st_uid == os.getuid(),
+        'the drill workspace must be owned by the current user',
+    )
+    _require(
+        stat.S_IMODE(workspace_stat.st_mode) & 0o077 == 0,
+        'the drill workspace must not be accessible by other users',
+    )
+    for name in (SOURCE_DIRECTORY_NAME, BACKUP_DIRECTORY_NAME, RESTORE_DIRECTORY_NAME):
+        _require_real_directory(workspace / name, f'drill {name} directory')
+    _require(
+        not facts_path.is_symlink() and facts_path.is_file(),
+        f'recovery facts are missing: {facts_path}',
+    )
+    _require(not evidence_path.is_symlink(), 'recovery evidence must not be a symlink')
+    return workspace
+
+
+def _recover(restore_dir: Path, facts_path: Path, evidence_path: Path) -> None:
+    """Fresh-process recovery inside a verified, drill-owned workspace.
+
+    The workspace layout, the recorded fixture identity and both tree manifests
+    are checked before any SQLite store is opened writable. A mismatched
+    directory is rejected without touching its contents, and the PID check is
+    only an additional fresh-process witness, never the identity proof.
+    """
+    workspace = _validate_recovery_workspace(restore_dir, facts_path, evidence_path)
+    facts = json.loads(facts_path.read_text())
+    _require(isinstance(facts, dict), 'the drill facts are not a JSON object')
+    _require(
+        facts.get('schema_version') == DRILL_SCHEMA_VERSION,
+        'the drill facts schema version changed',
+    )
+    drill_id = facts.get('drill_id')
+    _require(
+        isinstance(drill_id, str) and len(drill_id) == 32,
+        'the drill facts have no fixture identity',
+    )
+    source_manifest = _tree_manifest(workspace / SOURCE_DIRECTORY_NAME)
+    _require(
+        source_manifest == facts.get('source_manifest'),
+        'the drill source does not match its recorded manifest',
+    )
+    restored_manifest = _tree_manifest(restore_dir)
+    _require(
+        restored_manifest == facts.get('restore_manifest'),
+        'the restore directory is not the verified drill restore',
+    )
+    _require(
+        facts.get('restore_manifest') == facts.get('source_manifest'),
+        'the recorded restore manifest does not match the source manifest',
+    )
+    parent_pid = facts.get('parent_pid')
+    _require(isinstance(parent_pid, int), 'the drill facts have no parent process identity')
+
     _forbid_network()
     _forbid_model_services()
-    _require(os.getpid() != facts['parent_pid'], 'recovery must run in a fresh process')
+    _require(os.getpid() != parent_pid, 'recovery must run in a fresh process')
 
     database = str(restore_dir / 'business.db')
     queue = SQLiteJobQueue(database)
     repository = BusinessRepository(database)
     store = DocumentStore(database, str(restore_dir / 'documents'))
+    user_store = BusinessUserStore(database, audit_repository=repository)
     evidence: dict[str, Any] = {
         'fresh_process': True,
         'pid': os.getpid(),
         'network_forbidden': True,
         'model_services_forbidden': True,
+        'workspace_verified': True,
+        'fixture_id': drill_id,
     }
     try:
         lease_expected = facts['lease_replay']
@@ -595,12 +833,31 @@ def _recover(restore_dir: Path, facts: dict[str, Any], evidence_path: Path) -> N
         )
         evidence['lease_was_expired'] = True
 
+        # Live authorization against the restored account row: the queued job
+        # must resolve a real principal, never the synthetic fixture bypass.
+        authorization = authorize_job(lease_job, user_store)
+        _require(
+            authorization.synthetic_fixture is False,
+            'the drill job was authorized as a synthetic fixture instead of a principal',
+        )
+        _require(
+            authorization.actor_user_id == facts['principal']['user_id'],
+            'the drill job was authorized for a different principal',
+        )
+        evidence['live_authorization'] = {
+            'actor_user_id': authorization.actor_user_id,
+            'principal_user_id': facts['principal']['user_id'],
+            'synthetic_fixture': authorization.synthetic_fixture,
+            'graph_scope': authorization.graph_scope,
+        }
+
         worker = BusinessJobWorker(
             queue=queue,
             business_repository=repository,
             document_store=store,
             settings=_worker_settings(),
             worker_id='drill-recovery-worker',
+            user_store=user_store,
         )
 
         processed = asyncio.run(worker.run_once())
@@ -674,6 +931,62 @@ def _recover(restore_dir: Path, facts: dict[str, Any], evidence_path: Path) -> N
         evidence['duplicate_claim'] = False
         evidence['second_run_processed'] = False
 
+        # Fail-closed controls: with the restored UserStore configured, a
+        # revoked principal and a job without an actor identity must be denied,
+        # never fall back to the synthetic fixture bypass.
+        principal_id = facts['principal']['user_id']
+        _require(
+            user_store.update_user(principal_id, {'is_active': False}) is not None,
+            'could not revoke the drill principal',
+        )
+        revoked_job = queue.enqueue(
+            'dataset_generation',
+            {
+                'actor_user_id': principal_id,
+                'graph_scope': 'drill-graph-lease',
+                'corpus_ids': [DRILL_CORPUS_ID],
+            },
+            max_attempts=1,
+        )
+        missing_actor_job = queue.enqueue(
+            'dataset_generation',
+            {'graph_scope': 'drill-graph-lease', 'corpus_ids': [DRILL_CORPUS_ID]},
+            max_attempts=1,
+        )
+        for _ in range(2):
+            _require(
+                asyncio.run(worker.run_once()) is True,
+                'the fail-closed worker did not process a synthetic job',
+            )
+
+        def authorization_reasons(job_id: Any) -> list[str]:
+            return [
+                str((event.detail or {}).get('reason'))
+                for event in queue.list_events(job_id)
+                if event.event_type == 'authorization_revoked'
+            ]
+
+        _require(
+            queue.get(revoked_job.job_id).status is JobStatus.CANCELLED,
+            'a revoked principal could still execute a queued job',
+        )
+        _require(
+            queue.get(missing_actor_job.job_id).status is JobStatus.CANCELLED,
+            'a job without an actor identity could still execute',
+        )
+        _require(
+            authorization_reasons(revoked_job.job_id) == ['account_inactive'],
+            'the revoked principal was not denied for an inactive account',
+        )
+        _require(
+            authorization_reasons(missing_actor_job.job_id) == ['missing_actor_identity'],
+            'the missing actor identity was not denied',
+        )
+        evidence['fail_closed'] = {
+            'revoked_principal': 'account_inactive',
+            'missing_actor': 'missing_actor_identity',
+        }
+
         _verify_document(store, facts['document'])
         evidence['document_original_matches'] = True
         evidence['retention_archive'] = _verify_retention(
@@ -729,20 +1042,27 @@ def run_recovery_subprocess(
 
 def run_drill(work_root: Path | None = None, *, keep: bool = False) -> dict[str, Any]:
     root = Path(tempfile.mkdtemp(prefix=DRILL_WORK_PREFIX, dir=work_root))
-    source = root / 'source'
-    backup = root / 'backup'
-    restore = root / 'restore'
+    source = root / SOURCE_DIRECTORY_NAME
+    backup = root / BACKUP_DIRECTORY_NAME
+    restore = root / RESTORE_DIRECTORY_NAME
     try:
         facts = _seed_source(source)
-        facts_path = root / 'facts.json'
-        facts_path.write_text(json.dumps(facts, indent=2, sort_keys=True) + '\n')
         source_manifest = _tree_manifest(source)
 
         archive_path = create_snapshot(source, backup)
-        restore_snapshot(archive_path, restore)
+        restore_snapshot(archive_path, restore, expected_manifest=source_manifest)
         restored = verify_restored_tree(source, restore)
 
-        evidence_path = root / 'recovery-evidence.json'
+        # Record the fixture identity and both verified manifests only after the
+        # restore matched the source, so the recovery phase can re-prove it.
+        facts['schema_version'] = DRILL_SCHEMA_VERSION
+        facts['drill_id'] = uuid4().hex
+        facts['source_manifest'] = source_manifest
+        facts['restore_manifest'] = _tree_manifest(restore)
+        facts_path = root / FACTS_FILE_NAME
+        facts_path.write_text(json.dumps(facts, indent=2, sort_keys=True) + '\n')
+
+        evidence_path = root / EVIDENCE_FILE_NAME
         recovery = run_recovery_subprocess(restore, facts_path, evidence_path)
 
         _require(
@@ -790,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == '_recover':
             if args.restore_dir is None or args.facts is None or args.evidence is None:
                 raise DrillError('_recover requires --restore-dir, --facts and --evidence')
-            _recover(args.restore_dir, json.loads(args.facts.read_text()), args.evidence)
+            _recover(args.restore_dir, args.facts, args.evidence)
             return 0
         if args.work_root is not None and not args.work_root.is_dir():
             raise DrillError(f'work root is not a directory: {args.work_root}')
