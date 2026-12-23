@@ -70,6 +70,8 @@ def _enrich_page(
     ocr_text: str,
     image_description: str,
     has_embedded_images: bool = True,
+    document_id: str = 'visual-document',
+    page_number: int = 1,
 ) -> PageContent:
     enricher = OpenAICompatiblePageEnricher(
         api_key='test-key',
@@ -84,8 +86,8 @@ def _enrich_page(
         }
     )
     return enricher.enrich(
-        document_id='visual-document',
-        page_number=1,
+        document_id=document_id,
+        page_number=page_number,
         extracted_text=extracted_text,
         page_png=b'rendered-page',
         has_embedded_images=has_embedded_images,
@@ -263,6 +265,101 @@ def test_page_enrichment_dedupes_ocr_prefix_extension() -> None:
     assert page.ocr_status == 'completed'
 
 
+def test_page_enrichment_keeps_identical_text_once() -> None:
+    page = _enrich_page(
+        extracted_text='Height 120 cm.',
+        ocr_text='Height 120 cm.',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == 'Height 120 cm.'
+
+
+def test_page_enrichment_preserves_ocr_label_around_nested_selectable_digits() -> None:
+    page = _enrich_page(
+        extracted_text='12',
+        ocr_text='Height 120 cm.',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == '12\nHeight 120 cm.'
+    assert '120 cm.' in page.text
+
+
+def test_page_enrichment_keeps_ocr_label_nested_in_selectable_measurement() -> None:
+    page = _enrich_page(
+        extracted_text='Height 120 cm.',
+        ocr_text='12',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == 'Height 120 cm.\n12'
+    assert 'Height 120 cm.' in page.text
+
+
+@pytest.mark.parametrize(
+    ('selectable', 'ocr'),
+    [
+        ('12', 'Height 12.5 cm.'),
+        ('Height 12.5 cm.', '12'),
+        ('Height 12.5 cm.', '5 cm.'),
+        ('The stated depth is 12', '12.5 cm on the scale.'),
+        ('12', 'Distance 12,500 km.'),
+        ('Temperature -12 °C.', '12 °C.'),
+        ('12', 'Humidity 12%.'),
+        ('i', 'İ'),
+    ],
+)
+def test_page_enrichment_preserves_numeric_and_unicode_boundaries(
+    selectable: str,
+    ocr: str,
+) -> None:
+    page = _enrich_page(
+        extracted_text=selectable,
+        ocr_text=ocr,
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == f'{selectable}\n{ocr}'
+
+
+def test_page_enrichment_dedupes_ocr_contained_at_word_boundary() -> None:
+    page = _enrich_page(
+        extracted_text='Diameter 12 mm at the rim.',
+        ocr_text='12 mm',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == 'Diameter 12 mm at the rim.'
+
+
+def test_page_enrichment_keeps_ocr_context_around_boundary_contained_selectable_text() -> None:
+    page = _enrich_page(
+        extracted_text='12 mm',
+        ocr_text='Rim 12 mm wide',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == '12 mm\nRim\nwide'
+
+
+def test_page_enrichment_preserves_measurement_across_partial_overlap() -> None:
+    page = _enrich_page(
+        extracted_text='Shaft depth 120 cm',
+        ocr_text='120 cm below grade',
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == 'Shaft depth 120 cm\nbelow grade'
+
+
 def test_page_enrichment_rejects_empty_vision_response() -> None:
     with pytest.raises(ValueError, match='empty response'):
         _enrich_page(
@@ -339,6 +436,51 @@ def test_visual_description_resolves_empty_ocr_without_ingestion_override(
         'visual-document',
         allow_unresolved_pages=False,
     )
+    assert claimed is not None
+    assert claimed.ingest_status == 'processing'
+
+
+def test_enriched_measurement_survives_source_blocks_chunks_and_ingestion_claim(
+    document_store: DocumentStore,
+) -> None:
+    document_id = 'measurement-document'
+    original_page = PageContent(
+        document_id=document_id,
+        page_number=1,
+        ocr_status='pending',
+        image_status='unresolved',
+    )
+    _save_document(document_store, _new_document(document_id, [original_page]))
+
+    enriched_page = _enrich_page(
+        extracted_text='12',
+        ocr_text='Height 120 cm.',
+        image_description='',
+        has_embedded_images=False,
+        document_id=document_id,
+    )
+    assert enriched_page.text == '12\nHeight 120 cm.'
+    assert enriched_page.document_id == document_id
+    assert enriched_page.page_number == 1
+    assert enriched_page.enrichment_model_id == 'vision-test-model'
+
+    updated, persisted = document_store.update_page(
+        document_id=document_id,
+        expected_page=original_page,
+        page=enriched_page,
+    )
+
+    assert persisted is True
+    assert updated.pages[0].text == '12\nHeight 120 cm.'
+    assert updated.pages[0].enrichment_model_id == 'vision-test-model'
+    assert [block.text for block in updated.source_blocks] == ['12\nHeight 120 cm.']
+    assert [block.locator.enrichment_model_ids for block in updated.source_blocks] == [
+        ('vision-test-model',)
+    ]
+    assert [chunk.text for chunk in updated.chunks] == ['12\nHeight 120 cm.']
+    assert [chunk.enrichment_model_ids for chunk in updated.chunks] == [('vision-test-model',)]
+
+    claimed = document_store.claim_ingestion(document_id, allow_unresolved_pages=False)
     assert claimed is not None
     assert claimed.ingest_status == 'processing'
 
