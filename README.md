@@ -399,8 +399,9 @@ persistent defaults:
   `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. It must be an absolute path to an
   existing readable regular file; Compose resolves relative paths against the Compose project directory and refuses
   to create a missing host path. Leave it unset to trust no forwarded header; the tracked default is inert. Only list
-  the actual outer TLS proxy address/CIDR in that file. Run `bash scripts/check_business_trusted_proxies.sh` before
-  `up` to validate the path.
+  the actual outer TLS proxy address/CIDR in that file. Before `up`, pass the configured path explicitly to
+  `bash scripts/check_business_trusted_proxies.sh /etc/graphiti/trusted-proxies.conf`; Compose env files are not
+  automatically loaded by the shell script.
 
 Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
 `BUSINESS_TRUST_PROXY_HEADERS=true` (only the frontend's single resolved `X-Real-IP`, not arbitrary client
