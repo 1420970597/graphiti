@@ -2714,6 +2714,75 @@ def test_docx_rejects_unsafe_or_invalid_auxiliary_xml(monkeypatch) -> None:
         )
 
 
+def _docx_with_document_xml(document_xml: bytes) -> bytes:
+    return _zip_package(
+        [
+            ('[Content_Types].xml', b'<Types/>'),
+            ('word/document.xml', document_xml),
+        ]
+    )
+
+
+_DOCX_DTD_DOCUMENT_TEMPLATE = (
+    '<?xml version="1.0" encoding="{declared}"?>'
+    '<!DOCTYPE w:document [<!ENTITY payload "expanded">]>'
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:body><w:p><w:r><w:t>&payload;</w:t></w:r></w:p></w:body></w:document>'
+)
+
+_DOCX_BODY_DOCUMENT_TEMPLATE = (
+    '<?xml version="1.0" encoding="{declared}"?>'
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:body><w:p><w:r><w:t>UTF-16 body.</w:t></w:r></w:p></w:body></w:document>'
+)
+
+
+@pytest.mark.parametrize(
+    ('codec', 'bom', 'declared'),
+    [
+        ('utf-16', b'', 'UTF-16'),
+        ('utf-16-le', b'\xff\xfe', 'UTF-16'),
+        ('utf-16-be', b'\xfe\xff', 'UTF-16'),
+        ('utf-16-le', b'', 'UTF-16LE'),
+        ('utf-16-be', b'', 'UTF-16BE'),
+    ],
+    ids=[
+        'utf-16-bom',
+        'utf-16-le-bom',
+        'utf-16-be-bom',
+        'utf-16-le-declaration',
+        'utf-16-be-declaration',
+    ],
+)
+def test_docx_rejects_dtd_and_entity_declarations_in_utf16_xml(
+    codec: str, bom: bytes, declared: str
+) -> None:
+    document_xml = bom + _DOCX_DTD_DOCUMENT_TEMPLATE.format(declared=declared).encode(codec)
+
+    with pytest.raises(DocumentParseError, match='XML declarations'):
+        parse_text_document(
+            'source.docx', _docx_with_document_xml(document_xml), document_id='book'
+        )
+
+
+@pytest.mark.parametrize(
+    ('codec', 'declared'),
+    [
+        ('utf-16', 'UTF-16'),
+        ('utf-16-le', 'UTF-16LE'),
+        ('utf-16-be', 'UTF-16BE'),
+    ],
+)
+def test_docx_accepts_utf16_document_xml_without_declarations(codec: str, declared: str) -> None:
+    document_xml = _DOCX_BODY_DOCUMENT_TEMPLATE.format(declared=declared).encode(codec)
+
+    parsed = parse_text_document(
+        'source.docx', _docx_with_document_xml(document_xml), document_id='book'
+    )
+
+    assert [block.text for block in parsed.source_blocks] == ['UTF-16 body.']
+
+
 @pytest.mark.parametrize(
     ('failure', 'detail'),
     [
