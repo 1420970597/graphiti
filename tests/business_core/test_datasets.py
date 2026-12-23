@@ -867,6 +867,98 @@ def test_dpo_reader_preserves_absent_system_and_validates_present_value() -> Non
         with pytest.raises(DatasetValidationError, match='system must be a string or null'):
             read_dpo_jsonl(_jsonl(invalid))
 
+    for blank_system in ('', ' ', ' \t\n '):
+        blank = json.loads(content)
+        blank['system'] = blank_system
+        with pytest.raises(DatasetValidationError, match='system must not be blank'):
+            read_dpo_jsonl(_jsonl(blank))
+
+
+@pytest.mark.parametrize('schema_version', DpoExporter.legacy_schema_versions)
+def test_dpo_reader_normalizes_blank_system_in_legacy_schema_versions(
+    schema_version: str,
+) -> None:
+    record = DpoExporter.to_records([_dpo_sample()])[0]
+    record['metadata']['schema_version'] = schema_version
+    record['system'] = ' \t\n '
+
+    assert read_dpo_jsonl(_jsonl(record))[0]['system'] is None
+    assert read_llamafactory_dpo_zip(_llamafactory_v1_zip([record], dpo=True))[0]['system'] is None
+
+
+@pytest.mark.parametrize(
+    ('instruction', 'expected_system'),
+    [
+        ('', None),
+        (' \t\n ', None),
+        (' 系统说明 ', ' 系统说明 '),
+    ],
+    ids=['empty', 'whitespace-only', 'nonblank'],
+)
+def test_dpo_export_normalizes_blank_system_instructions(
+    instruction: str, expected_system: str | None
+) -> None:
+    sample = _dpo_sample(instruction=instruction)
+    record = DpoExporter.to_records([sample])[0]
+    assert record['system'] == expected_system
+
+    content = DpoExporter.to_jsonl([sample]).encode('utf-8')
+    assert read_dpo_jsonl(content) == [record]
+    validate_export_content('dpo', content)
+
+    zip_bytes = LlamaFactoryDpoExporter.to_zip_bytes([sample])
+    raw = _llamafactory_jsonl_records(_llamafactory_payloads(zip_bytes)['data.jsonl'])
+    assert raw[0]['system'] == (expected_system or '')
+    assert read_llamafactory_dpo_zip(zip_bytes) == [record]
+
+
+def test_llamafactory_dpo_reader_rejects_blank_system_values() -> None:
+    zip_bytes = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    payloads = _llamafactory_payloads(zip_bytes)
+    dataset_info = json.loads(payloads['dataset_info.json'])
+    raw = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    for blank_system in (' ', ' \t\n '):
+        records = copy.deepcopy(raw)
+        records[0]['system'] = blank_system
+        with pytest.raises(DatasetValidationError, match='system must not be blank'):
+            read_llamafactory_dpo_zip(_llamafactory_v2_zip(records, dataset_info))
+
+    # '' is LLaMA-Factory's v2 no-system sentinel in its string column ...
+    records = copy.deepcopy(raw)
+    records[0]['system'] = ''
+    assert (
+        read_llamafactory_dpo_zip(_llamafactory_v2_zip(records, dataset_info))[0]['system'] is None
+    )
+
+    # ... but a legacy data.json package stores canonical DPO records, where a
+    # blank string is not a valid system value (null is the absent marker).
+    legacy_records = DpoExporter.to_records([_dpo_sample()])
+    legacy_records[0]['system'] = ''
+    with pytest.raises(DatasetValidationError, match='system must not be blank'):
+        read_llamafactory_dpo_zip(_llamafactory_v1_zip(legacy_records, dpo=True))
+
+    legacy_absent = DpoExporter.to_records([_dpo_sample(instruction='')])
+    assert legacy_absent[0]['system'] is None
+    assert read_llamafactory_dpo_zip(_llamafactory_v1_zip(legacy_absent, dpo=True)) == legacy_absent
+
+
+@pytest.mark.parametrize('schema_version', DpoExporter.legacy_schema_versions)
+def test_llamafactory_v2_dpo_reader_normalizes_blank_system_for_legacy_schema(
+    schema_version: str,
+) -> None:
+    zip_bytes = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    payloads = _llamafactory_payloads(zip_bytes)
+    dataset_info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    records[0]['system'] = ' '
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['schema_version'] = schema_version
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+
+    assert (
+        read_llamafactory_dpo_zip(_llamafactory_v2_zip(records, dataset_info))[0]['system'] is None
+    )
+
 
 def test_llamafactory_dpo_zip_still_requires_the_system_column() -> None:
     records = DpoExporter.to_records([_dpo_sample()])
@@ -3458,7 +3550,7 @@ def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> N
     assert (
         json.loads(sft_raw_records[0]['metadata_json'])['schema_version'] == 'alpaca.single-turn.v4'
     )
-    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v4'
+    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v5'
     assert read_llamafactory_sft_zip(sft_zip) == expected_sft
     assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
     validate_export_content('llamafactory_sft', sft_zip)
