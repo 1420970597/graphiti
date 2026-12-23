@@ -201,6 +201,16 @@ web 以只读方式挂载该文件到 `/etc/nginx/snippets/trusted-proxies.conf`
 
 本次不向 API 传递客户端提供的 `X-Forwarded-For` 链或 `X-Forwarded-Proto`：web 代理显式清空这两个头，只保留解析后的单一 `X-Real-IP`；TLS 边界在外层代理，应用不消费 scheme。如果将来需要原始 scheme，必须像真实地址一样只从已列出的可信 hop 推导，不能让任意请求头决定。开发栈的 Vite 代理直接设置 `X-Real-IP`，不使用该生产 nginx 片段。
 
+### 队列可观测性与告警边界
+
+`GET /api/v1/jobs/queue-depth`（`system_admin`/`data_admin`）在活动深度、调用者活动数与配置上限之外返回：`oldest_claimable_waiting_age_seconds`（最老可领取等待时长，秒，浮点；`null` 表示观测时刻没有可领取的 queued/retry_wait 任务）、`expired_running_leases`（`lease_expires_at <= now` 的 running 任务数）和 `unreconciled_terminal`（`domain_reconciled = 0` 的终态任务数，不解析 payload）。这些是只读监控信号，不含任务、用户、范围或错误标识；接口和部署都不提供告警路由、阈值配置、指标导出或生产 SLA。运维应按自己的部署基线消费这些信号，例如：
+
+- 最老可领取等待时长持续上升或明显超过日常峰值：先判断是积压（可领取等待多）还是 worker 不再领取；积压时结合 `active` 与配置上限，worker 存活时检查其日志和并发。
+- `expired_running_leases` 持续大于 0：worker 崩溃、重启或被杀死后租约未续期；检查 worker 进程、重启次数与日志。
+- `unreconciled_terminal` 持续不降：终态对账补偿停滞；检查 worker 的对账循环、文档/任务状态和 `domain_reconciled=0` 的损坏行。
+
+当前没有内置的指标导出、告警路由、值班通知、SLO/SLA，也没有备份恢复、数据删除或密钥轮换演练；单节点 SQLite 队列的监控不代表多副本恢复或容灾已验收。
+
 
 ## 尚未完成的运行与发布工作
 
