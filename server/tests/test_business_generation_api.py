@@ -57,6 +57,7 @@ from graph_service.business.generation import (
     scenario_field_source_id,
 )
 from graph_service.business.generation_router import (
+    DATASET_SAMPLE_STALE_REVIEW_DETAIL,
     _scenario_field_errors,
     get_dataset_sample_repository,
     router,
@@ -73,7 +74,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
-from graph_service.business.model_admission import ModelCallAdmission
+from graph_service.business.model_admission import ModelCallAdmission, content_digest
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -4052,6 +4053,126 @@ async def test_review_and_audit_roll_back_together_when_audit_write_fails(
         ).fetchone()
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_review_if_match_requires_current_strong_revision_and_keeps_audit_gate(
+    client, app_state, api_app
+):
+    repository, samples, snapshot, task = app_state
+    to_approve = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    to_reject = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    save_supported_reviews_for_sample(repository, to_approve)
+    samples.create_many([to_approve, to_reject])
+
+    # Tokens are the same strong content digests the page envelope exposes.
+    tokens = {
+        sample.sample_id: content_digest(sample.model_dump(mode='json'))
+        for sample in (to_approve, to_reject)
+    }
+    approve_url = f'/api/v1/samples/{to_approve.sample_id}/review'
+    reject_url = f'/api/v1/samples/{to_reject.sample_id}/review'
+
+    # A bare digest is not a valid entity tag; a weak tag, the wildcard, a tag
+    # list (even one containing the matching tag), a single opaque tag that
+    # merely contains a wildcard/comma, and a malformed tag all fail closed.
+    token = tokens[to_approve.sample_id]
+    audit_before = repository._connection.execute(
+        'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?',
+        (to_approve.sample_id,),
+    ).fetchone()[0]
+    for header in (
+        token,
+        f'W/"{token}"',
+        '*',
+        f'"{token}", "other-revision"',
+        f'"{token}", *',
+        f'"*{token},mismatch"',
+        f'"{token}',
+        '',
+    ):
+        response = await client.patch(
+            approve_url,
+            headers={'If-Match': header},
+            json={'status': 'approved'},
+        )
+        assert response.status_code == 412, header
+        assert response.json() == {'detail': DATASET_SAMPLE_STALE_REVIEW_DETAIL}
+    assert samples.get(to_approve.sample_id).status is DatasetStatus.NEEDS_REVIEW
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?',
+            (to_approve.sample_id,),
+        ).fetchone()[0]
+        == audit_before
+    )
+
+    # The same content revision still permits a different operation; the token
+    # guards content, not the chosen transition.
+    rejected = await client.patch(
+        reject_url,
+        headers={'If-Match': f'"{tokens[to_reject.sample_id]}"'},
+        json={'status': 'rejected', 'reason': '证据不足，退回补充来源'},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()['status'] == 'rejected'
+
+    approved = await client.patch(
+        approve_url,
+        headers={'If-Match': f'"{tokens[to_approve.sample_id]}"'},
+        json={'status': 'approved'},
+    )
+    assert approved.status_code == 200
+    assert approved.json()['status'] == 'approved'
+
+    # Replaying the token after either write is stale: the row content changed,
+    # so no second write, audit event or export eligibility lands.
+    stale = await client.patch(
+        approve_url,
+        headers={'If-Match': f'"{tokens[to_approve.sample_id]}"'},
+        json={'status': 'rejected', 'reason': '重复提交'},
+    )
+    assert stale.status_code == 412
+    assert stale.json() == {'detail': DATASET_SAMPLE_STALE_REVIEW_DETAIL}
+    restored = samples.get(to_approve.sample_id)
+    assert restored.status is DatasetStatus.APPROVED
+    assert restored.review_reason is None
+
+    audit = repository._connection.execute(
+        'SELECT action, object_ref FROM audit_events WHERE object_ref IN (?, ?) ORDER BY event_id',
+        (to_reject.sample_id, to_approve.sample_id),
+    ).fetchall()
+    assert [(row['action'], row['object_ref']) for row in audit] == [
+        ('dataset_sample_review_rejected', to_reject.sample_id),
+        ('dataset_sample_review_approved', to_approve.sample_id),
+    ]
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 1
+
+    # Authorization is checked before the precondition, so a caller outside the
+    # sample scope sees the ordinary scope refusal, never a 412 oracle.
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='outsider-1',
+        roles={BusinessRole.REVIEWER},
+        graph_scopes={'other-graph'},
+        corpus_ids={'books'},
+    )
+    hidden = await client.patch(
+        approve_url,
+        headers={'If-Match': f'"{tokens[to_approve.sample_id]}"'},
+        json={'status': 'rejected', 'reason': '越权尝试'},
+    )
+    assert hidden.status_code == 403
+    assert samples.get(to_approve.sample_id).status is DatasetStatus.APPROVED
 
 
 def _evidence_sha256(evidence: list[EvidenceRef]) -> str:
