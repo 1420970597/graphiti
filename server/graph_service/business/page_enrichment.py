@@ -89,6 +89,33 @@ def _overlap_preserves_boundaries(
     return True
 
 
+def _boundary_preserving_occurrence(
+    container_text: str,
+    container: str,
+    container_positions: list[int],
+    needle: str,
+) -> tuple[int, int] | None:
+    """Return a normalized occurrence of needle whose edges keep word boundaries."""
+
+    if not needle:
+        return None
+    start = container.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        starts_at_boundary = start == 0 or not (
+            _is_word_character(container_text[container_positions[start] - 1])
+            and _is_word_character(container_text[container_positions[start]])
+        )
+        ends_at_boundary = end == len(container) or not (
+            _is_word_character(container_text[container_positions[end - 1]])
+            and _is_word_character(container_text[container_positions[end - 1] + 1])
+        )
+        if starts_at_boundary and ends_at_boundary:
+            return start, end
+        start = container.find(needle, start + 1)
+    return None
+
+
 def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
     """Append OCR text while removing overlap with already extracted selectable text."""
 
@@ -105,11 +132,18 @@ def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
         return ocr
     if not ocr_normalized:
         return extracted
-    if ocr_normalized in extracted_normalized:
+    if _boundary_preserving_occurrence(
+        extracted, extracted_normalized, extracted_positions, ocr_normalized
+    ):
         return extracted
-    if extracted_normalized in ocr_normalized:
-        occurrence_start = ocr_normalized.index(extracted_normalized)
-        occurrence_end = occurrence_start + len(extracted_normalized)
+    extracted_occurrence = _boundary_preserving_occurrence(
+        ocr,
+        ocr_normalized,
+        ocr_positions,
+        extracted_normalized,
+    )
+    if extracted_occurrence is not None:
+        occurrence_start, occurrence_end = extracted_occurrence
         before = ocr[: ocr_positions[occurrence_start]].strip() if occurrence_start > 0 else ''
         after = (
             ocr[ocr_positions[occurrence_end - 1] + 1 :].strip()
