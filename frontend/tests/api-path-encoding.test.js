@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { documentsApi, scenariosApi } from '../src/api.js'
+import { documentsApi, graphApi, scenariosApi } from '../src/api.js'
 
 const SPECIAL_SEGMENT = '样例 1/2?x=3#frag&a=b%c'
 const ENCODED_SPECIAL = encodeURIComponent(SPECIAL_SEGMENT)
@@ -221,6 +221,23 @@ test('keeps ordinary identifiers and numeric segments unchanged', async () => {
       method: 'POST',
       url: '/api/v1/documents/doc-456/ingest',
       run: () => documentsApi.ingest('doc-456'),
+    },
+  ])
+})
+
+test('graph search sends exact relation filter values and omits blank ones', async () => {
+  await assertTransportCases([
+    {
+      name: 'graphApi.search keeps surrounding whitespace in an exact relation name',
+      method: 'GET',
+      url: '/api/v1/graph/search?graph_scope=scope-a&query=alpha&limit=10&relation_type=+CONNECTED_TO+',
+      run: () => graphApi.search('scope-a', 'alpha', 10, { relation_type: ' CONNECTED_TO ' }),
+    },
+    {
+      name: 'graphApi.search omits a blank relation name',
+      method: 'GET',
+      url: '/api/v1/graph/search?graph_scope=scope-a&query=alpha&limit=10',
+      run: () => graphApi.search('scope-a', 'alpha', 10, { relation_type: '   ' }),
     },
   ])
 })

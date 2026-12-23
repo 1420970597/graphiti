@@ -431,6 +431,12 @@ export const scenariosApi = {
       { method: 'POST' },
     )
   },
+  instantiate(templateId, version, values) {
+    return request(
+      `/scenarios/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/instantiate`,
+      { method: 'POST', body: JSON.stringify(values) },
+    )
+  },
   getSnapshot(scenarioId, version) {
     return request(
       `/scenarios/instances/${encodeURIComponent(scenarioId)}/snapshots/${encodeURIComponent(version)}`,
@@ -522,9 +528,10 @@ export const samplesApi = {
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     })
   },
-  review(sampleId, values) {
+  review(sampleId, values, { ifMatch = '' } = {}) {
     return request(`/samples/${encodeURIComponent(sampleId)}/review`, {
       method: 'PATCH',
+      ...(ifMatch ? { headers: { 'If-Match': ifMatch } } : {}),
       body: JSON.stringify(values),
     })
   },
@@ -769,8 +776,13 @@ export const graphApi = {
       body: JSON.stringify({ graph_scope: graphScope, profile }),
     })
   },
-  search(graphScope, query, limit = 10) {
+  search(graphScope, query, limit = 10, filters = {}) {
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
+    const entityUuid = typeof filters.entity_uuid === 'string' ? filters.entity_uuid.trim() : ''
+    // Relation names are exact identifiers; only blank values are omitted.
+    const relationType = typeof filters.relation_type === 'string' ? filters.relation_type : ''
+    if (entityUuid) parameters.set('entity_uuid', entityUuid)
+    if (relationType.trim()) parameters.set('relation_type', relationType)
     return request(`/graph/search?${parameters}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS })
   },
   reviewRelation(edgeUuid, graphScope, values) {

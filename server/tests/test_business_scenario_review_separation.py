@@ -6,11 +6,12 @@ import threading
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.models import (
@@ -791,3 +792,229 @@ async def test_api_legacy_submission_recovery_is_explicit_and_legal(tmp_path) ->
     assert self_review.status_code == 403
     assert approved.status_code == 200
     assert approved.json()['status'] == 'approved'
+
+
+# Distinct single-role identities and one control identity, disjoint from the
+# fixture submitter/reviewer ids above, so review separation never decides a
+# matrix cell: only the role under test (or the permitted control) does.
+ROLE_USER_IDS = {
+    BusinessRole.DATA_ADMIN: 'user-00000000-0000-4000-8000-000000000011',
+    BusinessRole.DATA_PREPARER: 'user-00000000-0000-4000-8000-000000000012',
+    BusinessRole.REVIEWER: 'user-00000000-0000-4000-8000-000000000013',
+    BusinessRole.READ_ONLY: 'user-00000000-0000-4000-8000-000000000014',
+    BusinessRole.SYSTEM_ADMIN: 'user-00000000-0000-4000-8000-000000000015',
+}
+CONTROL_USER_ID = 'user-00000000-0000-4000-8000-000000000020'
+INSUFFICIENT_ROLE_DETAIL = {'detail': 'insufficient business role'}
+TRANSITION_OPERATIONS = frozenset({'submit', 'review', 'publish', 'disable'})
+
+
+@dataclass(frozen=True)
+class TemplateWriteOperation:
+    """Expected scenario-template write contract, declared independently of the router.
+
+    Permissions follow the documented product contract: ``data_admin`` and
+    ``system_admin`` create, copy, submit, publish and deactivate templates,
+    ``reviewer`` and ``system_admin`` review them, and ``data_preparer`` and
+    ``read_only`` hold no template write permission.
+    """
+
+    name: str
+    fixture_status: TemplateStatus | None
+    permitted_roles: frozenset[BusinessRole]
+    success_code: int
+    result_status: TemplateStatus
+
+
+TEMPLATE_WRITE_OPERATIONS = {
+    'create': TemplateWriteOperation(
+        'create',
+        None,
+        frozenset({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}),
+        201,
+        TemplateStatus.DRAFT,
+    ),
+    'copy': TemplateWriteOperation(
+        'copy',
+        TemplateStatus.DRAFT,
+        frozenset({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}),
+        201,
+        TemplateStatus.DRAFT,
+    ),
+    'submit': TemplateWriteOperation(
+        'submit',
+        TemplateStatus.DRAFT,
+        frozenset({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}),
+        200,
+        TemplateStatus.IN_REVIEW,
+    ),
+    'review': TemplateWriteOperation(
+        'review',
+        TemplateStatus.IN_REVIEW,
+        frozenset({BusinessRole.REVIEWER, BusinessRole.SYSTEM_ADMIN}),
+        200,
+        TemplateStatus.APPROVED,
+    ),
+    'publish': TemplateWriteOperation(
+        'publish',
+        TemplateStatus.APPROVED,
+        frozenset({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}),
+        200,
+        TemplateStatus.PUBLISHED,
+    ),
+    'disable': TemplateWriteOperation(
+        'disable',
+        TemplateStatus.PUBLISHED,
+        frozenset({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}),
+        200,
+        TemplateStatus.INACTIVE,
+    ),
+}
+
+TEMPLATE_WRITE_MATRIX = [
+    pytest.param(operation, role, id=f'{name}-{role.value}')
+    for name, operation in TEMPLATE_WRITE_OPERATIONS.items()
+    for role in BusinessRole
+]
+
+
+def prepare_template_for(
+    repository: BusinessRepository, operation: TemplateWriteOperation
+) -> ScenarioTemplate | None:
+    if operation.fixture_status is None:
+        return None
+    if operation.fixture_status is TemplateStatus.DRAFT:
+        return repository.create_template(ScenarioTemplateCreate(name='Synthetic matrix template'))
+    template = create_in_review(repository, name='Synthetic matrix template')
+    if operation.fixture_status is TemplateStatus.IN_REVIEW:
+        return template
+    template = repository.review_template(
+        template.template_id,
+        template.version,
+        approved=True,
+        actor='fixture-reviewer',
+        actor_id=REVIEWER_ID,
+    )
+    if operation.fixture_status is TemplateStatus.APPROVED:
+        return template
+    assert operation.fixture_status is TemplateStatus.PUBLISHED
+    return repository.set_template_status(
+        template.template_id,
+        template.version,
+        TemplateStatus.PUBLISHED,
+        actor='fixture-publisher',
+    )
+
+
+def template_catalog_state(repository: BusinessRepository) -> tuple[object, ...]:
+    templates = [
+        tuple(row)
+        for row in repository._connection.execute(
+            'SELECT template_id, version, status, payload, created_at, updated_at, '
+            'published_at, submitted_at, submitted_by_user_id, reviewed_at, '
+            'reviewed_by, review_note FROM scenario_templates '
+            'ORDER BY template_id, version'
+        )
+    ]
+    audit = repository._connection.execute(
+        'SELECT COUNT(*) AS total, COALESCE(MAX(event_id), 0) AS last_event_id FROM audit_events'
+    ).fetchone()
+    return (
+        templates,
+        audit['total'],
+        audit['last_event_id'],
+        scenario_template_audit_count(repository),
+    )
+
+
+async def perform_template_operation(
+    client: AsyncClient, operation: TemplateWriteOperation, template: ScenarioTemplate | None
+) -> Response:
+    if operation.name == 'create':
+        return await client.post(
+            '/api/v1/scenarios/templates', json={'name': 'Synthetic matrix template'}
+        )
+    assert template is not None
+    base = f'/api/v1/scenarios/templates/{template.template_id}/versions'
+    if operation.name == 'copy':
+        return await client.post(
+            base,
+            params={'expected_version': template.version},
+            json={'name': 'Synthetic matrix template copy'},
+        )
+    endpoint = {
+        'submit': 'submit',
+        'review': 'review',
+        'publish': 'publish',
+        'disable': 'deactivate',
+    }[operation.name]
+    if operation.name == 'review':
+        return await client.post(f'{base}/{template.version}/{endpoint}', json={'approved': True})
+    return await client.post(f'{base}/{template.version}/{endpoint}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('operation', 'role'), TEMPLATE_WRITE_MATRIX)
+async def test_single_role_template_write_permission_matrix(
+    tmp_path, operation: TemplateWriteOperation, role: BusinessRole
+) -> None:
+    actor = principal(f'synthetic-{role.value}', ROLE_USER_IDS[role], role)
+    async with review_api(tmp_path, separation=True, principal=actor) as (
+        client,
+        current,
+        repository,
+    ):
+        template = prepare_template_for(repository, operation)
+        audit_before = scenario_template_audit_count(repository)
+        state_before = template_catalog_state(repository)
+
+        response = await perform_template_operation(client, operation, template)
+
+        if role in operation.permitted_roles:
+            assert response.status_code == operation.success_code
+            assert response.json()['status'] == operation.result_status.value
+            stored_version = 1 if template is None else template.version
+            if operation.name == 'copy':
+                stored_version += 1
+            stored = repository.get_template(UUID(response.json()['template_id']), stored_version)
+            assert stored is not None
+            assert stored.status is operation.result_status
+            if operation.name in TRANSITION_OPERATIONS:
+                assert template is not None
+                assert operation.fixture_status is not None
+                assert scenario_template_audit_count(repository) == audit_before + 1
+                event = repository._connection.execute(
+                    'SELECT actor, object_ref, details_json FROM audit_events '
+                    "WHERE action = 'scenario_template_status_changed' "
+                    'ORDER BY event_id DESC LIMIT 1'
+                ).fetchone()
+                assert event is not None
+                assert event['actor'] == actor.subject
+                assert event['object_ref'] == (
+                    f'scenario-template:{template.template_id}:v{template.version}'
+                )
+                assert json.loads(event['details_json']) == {
+                    'from_status': operation.fixture_status.value,
+                    'to_status': operation.result_status.value,
+                    'review_note': '',
+                }
+            else:
+                # Creation and copying are not status transitions; the contract
+                # writes no scenario-template audit event for them.
+                assert scenario_template_audit_count(repository) == audit_before
+        else:
+            assert response.status_code == 403
+            assert response.json() == INSUFFICIENT_ROLE_DETAIL
+            assert template_catalog_state(repository) == state_before
+            assert scenario_template_audit_count(repository) == audit_before
+
+            # A permitted control principal accepts the same fixture, proving the
+            # denied operation was otherwise a legal transition.
+            control_role = (
+                BusinessRole.REVIEWER if operation.name == 'review' else BusinessRole.DATA_ADMIN
+            )
+            current['principal'] = principal(
+                'synthetic-matrix-control', CONTROL_USER_ID, control_role
+            )
+            control = await perform_template_operation(client, operation, template)
+            assert control.status_code == operation.success_code

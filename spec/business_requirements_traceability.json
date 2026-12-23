@@ -221,10 +221,11 @@
       "tests": [
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
+        "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；仍缺步骤模板版本审核与逐结论证据校验增强，需模板负责人确认验收口径。"
+      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；六种格式 think 开/关边界回归见 `server/tests/test_business_export_boundaries.py`；仍缺步骤模板版本审核与逐结论证据校验增强，需模板负责人确认验收口径。"
     },
     {
       "id": "FR-08",
@@ -281,6 +282,7 @@
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
+        "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_source_policy.py",
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py",
@@ -288,7 +290,7 @@
         "server/tests/test_business_graph_ranking.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；仍缺批量审核、大规模导出及正式审批责任人验收，需业务方指定审批责任人。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。"
     },
     {
       "id": "FR-11",
@@ -310,6 +312,7 @@
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
+        "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_generation_evidence_race.py"
@@ -344,6 +347,7 @@
         "server/tests/test_business_worker_retry_arbitration.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_generation_finalization.py",
+        "server/tests/test_business_recovery_drill.py",
         "server/tests/test_business_concurrent_startup.py",
         "server/tests/test_business_credential_security.py",
         "server/tests/test_business_graph_ingestion_invalidation_recovery.py",
@@ -592,7 +596,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵与按缺口迭代，需业务确认覆盖口径后验收。"
+      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）已实现并有合成测试；覆盖仅限配置目标且非穷尽，不代表人工接受。仍缺全图覆盖矩阵、真实语料与人工验收，需业务确认覆盖口径。"
     },
     {
       "id": "AC-06",
@@ -717,10 +721,11 @@
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
+        "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；项目读取器兼容旧 `data.json` 包，v2 仅含 `data.jsonl` 与 `dataset_info.json` 且以 `metadata_json` 保存导出元数据白名单追溯列、不进入训练/预处理；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方 `get_dataset_list`/`_get_merged_dataset`/`get_dataset` 实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），开发镜像未安装框架/模型；仍缺正式训练规模、真实已审批样本、其他目标训练框架读取器与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
+      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；项目读取器兼容旧 `data.json` 包，v2 仅含 `data.jsonl` 与 `dataset_info.json` 且以 `metadata_json` 保存导出元数据白名单追溯列、不进入训练/预处理；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方 `get_dataset_list`/`_get_merged_dataset`/`get_dataset` 实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），开发镜像未安装框架/模型；仍缺正式训练规模、真实已审批样本、其他目标训练框架读取器与真实大批次边界验收（合成边界回归见 `server/tests/test_business_export_boundaries.py`），需目标框架负责人确认读取器与字段约定。"
     },
     {
       "id": "AC-11",
@@ -737,6 +742,7 @@
       "tests": [
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
+        "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py"
       ],
       "gaps": ""
@@ -758,11 +764,12 @@
         "server/tests/test_business_provenance.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
+        "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_review_history_scope.py"
       ],
-      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
+      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；空证据/无定位/空白 source_id 与空白 provenance/阶段 provenance 的占位校验及审核状态过滤边界回归见 `server/tests/test_business_export_boundaries.py`；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
     },
     {
       "id": "AC-13",
@@ -791,6 +798,7 @@
         "server/tests/test_business_lease_clock.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_generation_finalization.py",
+        "server/tests/test_business_recovery_drill.py",
         "server/tests/test_business_worker_retry_arbitration.py",
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
@@ -838,13 +846,14 @@
         "server/tests/test_business_source_policy.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
+        "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_graph_ingestion_recovery.py",
         "server/tests/test_business_page_enrichment_regressions.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
     },
     {
       "id": "AC-15",

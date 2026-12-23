@@ -30,6 +30,7 @@ from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
+from graph_service.business import page_enrichment_work as page_enrichment_work_module
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessRole,
@@ -39,7 +40,6 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import (
     DocumentIngestionResult,
-    enrich_document_pages_work,
     get_document_store,
     get_model_call_admission,
     ingest_document_work,
@@ -53,6 +53,7 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.model_admission import ModelCallAdmission
+from graph_service.business.page_enrichment_work import enrich_document_pages_work
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
@@ -509,8 +510,8 @@ async def test_batch_page_enrichment_worker_rejects_missing_registered_digest(
         def __init__(self, **_kwargs):
             calls['enricher'] += 1
 
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
 
     with pytest.raises(ValueError, match='stored PDF'):
         await enrich_document_pages_work(
@@ -2208,8 +2209,8 @@ async def test_batch_page_enrichment_rejects_misbound_document_record(
     other_document = document_store.get(other.json()['document_id'])
     assert other_document is not None
     _misbind_stored_document(document_store, requested_id, other_document)
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     payload_before = _stored_document_payload(document_store, requested_id)
 
     queued = await client.post(f'/api/v1/documents/{requested_id}/page-enrichment-jobs', json={})
@@ -2283,8 +2284,8 @@ async def test_batch_page_enrichment_rechecks_misbound_document_record_per_page(
     requested_id = original.json()['document_id']
     other_document = document_store.get(other.json()['document_id'])
     assert other_document is not None
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     corrupted = {'done': False}
 
     def check_cancelled() -> None:
@@ -2403,8 +2404,8 @@ async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
         files={'file': ('batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
 
     out_of_range = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
@@ -2550,7 +2551,7 @@ async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_prog
         business_page_enrichment_concurrency=2,
     )
     monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -2562,7 +2563,7 @@ async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_prog
     )
     assert uploaded.status_code == 201, uploaded.text
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2, 3, 4]},
@@ -2652,7 +2653,7 @@ async def test_cancelling_concurrent_page_enrichment_awaits_inflight_pages(
         business_page_enrichment_concurrency=2,
     )
     monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -2665,7 +2666,7 @@ async def test_cancelling_concurrent_page_enrichment_awaits_inflight_pages(
     assert uploaded.status_code == 201, uploaded.text
     document_id = uploaded.json()['document_id']
     before = document_store.get(document_id)
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2]},
@@ -2743,8 +2744,8 @@ async def test_batch_page_enrichment_retry_skips_already_persisted_pages(
         files={'file': ('retry-batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2]},
