@@ -15,7 +15,7 @@ from graphiti_core.llm_client import (  # type: ignore
 from graphiti_core.llm_client.openai_base_client import DEFAULT_MODEL  # type: ignore
 from graphiti_core.nodes import EntityNode  # type: ignore
 
-from graph_service.config import ZepEnvDep
+from graph_service.config import ZepEnvDep, db_backend_error
 from graph_service.dto import FactResult
 
 
@@ -86,7 +86,7 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             database=settings.falkordb_database or 'default_db',  # type: ignore
         )
         return ZepGraphiti(graph_driver=driver, llm_runtime=_create_llm_runtime(settings))  # type: ignore
-    else:
+    elif settings.db_backend == 'neo4j':
         # Validate Neo4j settings are present
         if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
             raise ValueError(
@@ -101,6 +101,7 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
             ),
             llm_runtime=_create_llm_runtime(settings),
         )
+    raise ValueError(db_backend_error(settings.db_backend))
 
 
 async def get_graphiti(settings: ZepEnvDep):
