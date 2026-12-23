@@ -154,7 +154,7 @@ def test_file_backed_docx_parser_matches_byte_parser_without_read_bytes(
         'Opening synthetic paragraph.',
         'Closing synthetic paragraph.',
     ]
-    assert parsed.parser_version == 'docx-structure-v1'
+    assert parsed.parser_version == 'docx-structure-v2'
 
 
 def test_file_backed_docx_parser_matches_byte_parser_for_auxiliary_parts_and_header_only(
