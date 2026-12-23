@@ -52,7 +52,7 @@ class _FakeGraphiti:
 def _memory_payload(**overrides):
     payload = {
         'group_id': 'group-1',
-        'messages': [{'content': 'hello', 'role_type': 'user', 'role': None}],
+        'messages': [{'content': 'hello', 'role_type': 'user', 'role': 'user'}],
     }
     payload.update(overrides)
     return payload
@@ -134,8 +134,8 @@ async def test_get_memory_omitted_or_null_center_skips_lookup_and_keeps_default_
     assert [response.status_code for response in responses] == [200, 200]
     assert fake.lookups == []
     assert queries == [
-        {'group_ids': ['group-1'], 'query': 'user(): hello\n', 'limit': 10},
-        {'group_ids': ['group-1'], 'query': 'user(): hello\n', 'limit': 10},
+        {'group_ids': ['group-1'], 'query': 'user(user): hello\n', 'limit': 10},
+        {'group_ids': ['group-1'], 'query': 'user(user): hello\n', 'limit': 10},
     ]
 
 
@@ -156,7 +156,7 @@ async def test_get_memory_forwards_scoped_center_with_node_distance_reranker(cli
     assert queries == [
         {
             'group_ids': ['group-1'],
-            'query': 'user(): hello\n',
+            'query': 'user(user): hello\n',
             'limit': 3,
             'center_node_uuid': 'node-1',
             'reranker': 'node_distance',
