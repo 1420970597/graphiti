@@ -382,15 +382,15 @@ def test_html_declared_cjk_charset_decodes_text_and_records_the_codec(
 
 
 @pytest.mark.parametrize('label', ['ascii', 'us-ascii'])
-def test_html_ascii_charset_alias_uses_the_utf8_superset(label: str) -> None:
+def test_html_ascii_charset_alias_uses_windows_1252_codec(label: str) -> None:
     parsed = parse_text_document(
         'source.html',
-        f'<meta charset="{label}"><p>plain</p>'.encode(),
+        f'<meta charset="{label}"><p>'.encode() + b'\x80</p>',
         document_id='book',
     )
 
-    assert parsed.text_encoding == 'utf-8'
-    assert parsed.source_blocks[0].text == 'plain'
+    assert parsed.text_encoding == 'cp1252'
+    assert parsed.source_blocks[0].text == '€'
 
 
 def test_html_content_type_meta_charset_uses_the_same_declared_codec_rule() -> None:
