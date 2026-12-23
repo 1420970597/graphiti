@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from functools import lru_cache
 from typing import Annotated, Any
 from uuid import UUID
@@ -15,13 +16,16 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.jobs import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     Job,
     JobEvent,
     JobNotFoundError,
     JobStatus,
     SQLiteJobQueue,
+    generation_task_id,
 )
 from graph_service.business.models import TaskStatus
+from graph_service.business.public_errors import public_cancellation_error, public_job_error
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.config import get_settings
@@ -70,15 +74,51 @@ class JobResponse(BaseModel):
     result: dict[str, Any] | None = None
     cancellation_requested: bool = False
     page_numbers: list[int] | None = None
+    # Server record version: the queue persists it inside the write lock on
+    # every state change, so clients can order responses by it instead of by
+    # the order in which their own requests were sent.
+    updated_at: datetime | None = None
+
+
+class QueueDepthResponse(BaseModel):
+    """Aggregate queue depth for authorized operators, with no user or scope breakdown."""
+
+    active: int
+    queued: int
+    running: int
+    retry_wait: int
+    # Seconds since the oldest currently claimable waiting job became available;
+    # null when nothing is waiting. Exact aggregate counts below never carry
+    # job, actor or scope identifiers.
+    oldest_claimable_waiting_age_seconds: float | None
+    expired_running_leases: int
+    unreconciled_terminal: int
+    actor_active: int
+    active_limit: int | None = None
+    actor_active_limit: int | None = None
 
 
 @lru_cache
 def get_job_queue() -> SQLiteJobQueue:
     settings = get_settings()
-    return SQLiteJobQueue(settings.business_database_path)
+    return SQLiteJobQueue(
+        settings.business_database_path,
+        active_limit=getattr(settings, 'business_job_active_limit', None),
+        actor_active_limit=getattr(settings, 'business_job_actor_active_limit', None),
+    )
 
 
 JobQueueDep = Annotated[SQLiteJobQueue, Depends(get_job_queue)]
+
+
+def validate_idempotency_key_header(idempotency_key: str | None) -> None:
+    if idempotency_key is not None and (
+        not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(f'Idempotency-Key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'),
+        )
 
 
 def _get_document_store():
@@ -95,37 +135,57 @@ async def list_jobs(
     job_type: str | None = Query(default=None, min_length=1, max_length=100),
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> list[JobResponse]:
+    jobs = queue.list_jobs(
+        statuses=set(status_filter) if status_filter else None,
+        job_type=job_type,
+        limit=limit,
+        offset=0,
+        scope_visibility=True,
+        can_access_all_scopes=principal.can_access_all_scopes,
+        graph_scopes=principal.graph_scopes,
+        corpus_ids=principal.corpus_ids,
+    )
     visible: list[JobResponse] = []
-    offset = 0
-    page_size = min(1000, max(limit, 100))
-    while len(visible) < limit:
-        jobs = queue.list_jobs(
-            statuses=set(status_filter) if status_filter else None,
-            job_type=job_type,
-            limit=page_size,
-            offset=offset,
-        )
-        if not jobs:
-            break
-        for job in jobs:
-            try:
-                _require_access(job, principal)
-            except HTTPException as error:
-                if error.status_code == 404:
-                    continue
-                raise
-            visible.append(_response(job))
-            if len(visible) == limit:
-                break
-        offset += len(jobs)
+    for job in jobs:
+        try:
+            _require_access(job, principal)
+        except HTTPException as error:
+            if error.status_code == 404:
+                continue
+            raise
+        visible.append(job_response(job))
     return visible
+
+
+@router.get(
+    '/jobs/queue-depth',
+    response_model=QueueDepthResponse,
+    dependencies=[Depends(require_roles('system_admin', 'data_admin'))],
+    responses={403: FORBIDDEN_RESPONSE},
+)
+async def get_queue_depth(
+    queue: JobQueueDep, principal: BusinessPrincipalDep
+) -> QueueDepthResponse:
+    depth = queue.queue_depth()
+    return QueueDepthResponse(
+        active=depth.active,
+        queued=depth.queued,
+        running=depth.running,
+        retry_wait=depth.retry_wait,
+        oldest_claimable_waiting_age_seconds=depth.oldest_claimable_waiting_age_seconds,
+        expired_running_leases=depth.expired_running_leases,
+        unreconciled_terminal=depth.unreconciled_terminal,
+        actor_active=queue.active_job_count(actor_subject=principal.subject),
+        active_limit=queue.active_limit,
+        actor_active_limit=queue.actor_active_limit,
+    )
 
 
 @router.get('/jobs/{job_id}', response_model=JobResponse, responses={404: NOT_FOUND_RESPONSE})
 async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
-    return _response(job)
+    return job_response(job)
 
 
 @router.get(
@@ -166,18 +226,20 @@ async def cancel_job(
             JobStatus.CANCELLED,
         }
         cancelled = queue.request_cancel(job_id)
-        if cancelled.status.value == 'cancelled':
-            if not was_terminal:
-                task_id = cancelled.payload.get('task_id')
-                if isinstance(task_id, str):
-                    task = repository.get_task(UUID(task_id))
-                    if task and task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
-                        repository.update_task(
-                            task.task_id,
-                            TaskStatus.CANCELLED,
-                            task.progress,
-                            'Cancelled by user',
-                        )
+        if cancelled.status is JobStatus.CANCELLED:
+            # The same atomic path as the worker: it re-checks the task and job
+            # ownership in one repository transaction and preserves committed
+            # review/completed output or a newer job's progress. A repeated
+            # cancel still synchronizes a job an earlier DB error left pending.
+            if cancelled.job_type == 'dataset_generation':
+                task_id = generation_task_id(cancelled)
+                if task_id is not None:
+                    repository.reconcile_generation_task(
+                        task_id,
+                        job_id=cancelled.job_id,
+                        task_status=TaskStatus.CANCELLED,
+                        error=public_cancellation_error(cancelled.error, 'Cancelled by user'),
+                    )
             if cancelled.job_type == 'document_ingest':
                 document_store.reconcile_cancelled_ingestion(
                     str(cancelled.job_id),
@@ -187,7 +249,7 @@ async def cancel_job(
                 )
             if not cancelled.domain_reconciled:
                 queue.mark_domain_reconciled(job_id)
-        return _response(cancelled)
+        return job_response(cancelled)
     except JobNotFoundError as error:
         raise HTTPException(status_code=404, detail='job not found') from error
 
@@ -222,18 +284,30 @@ def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
             raise HTTPException(status_code=404, detail='job not found')
 
 
-def _response(job: Job) -> JobResponse:
+def job_response(job: Job, **overrides: Any) -> JobResponse:
+    """Project a queue record onto the public response, reusing every field.
+
+    Enqueue endpoints pass the identifiers they resolved from the request
+    (``document_id``/``task_id``) as overrides instead of rebuilding the
+    projection by hand, so a new public field such as ``updated_at`` is
+    threaded through list, get, cancel and all enqueue responses at once.
+    """
     page_numbers = job.payload.get('page_numbers')
-    return JobResponse(
-        job_id=job.job_id,
-        job_type=job.job_type,
-        task_id=job.payload.get('task_id'),
-        document_id=job.payload.get('document_id'),
-        status=job.status.value,
-        progress=job.progress,
-        stage=job.stage,
-        error=job.error,
-        result=job.result,
-        cancellation_requested=job.cancellation_requested,
-        page_numbers=page_numbers if isinstance(page_numbers, list) else None,
-    )
+    fields: dict[str, Any] = {
+        'job_id': job.job_id,
+        'job_type': job.job_type,
+        'task_id': job.payload.get('task_id'),
+        'document_id': job.payload.get('document_id'),
+        'status': job.status.value,
+        'progress': job.progress,
+        'stage': job.stage,
+        # The stored value may predate the public catalog; project it on every
+        # read instead of rewriting job history.
+        'error': public_job_error(job.error),
+        'result': job.result,
+        'cancellation_requested': job.cancellation_requested,
+        'page_numbers': page_numbers if isinstance(page_numbers, list) else None,
+        'updated_at': job.updated_at,
+    }
+    fields.update(overrides)
+    return JobResponse(**fields)

@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -14,23 +15,29 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.health import (
+    SQLITE_READINESS_TIMEOUT_SECONDS,
+    check_sqlite_call_readiness,
+)
 from graph_service.business.models import (
+    BoundedScenarioInstanceCreate,
+    BoundedScenarioTemplateCreate,
     DatasetTask,
     ScenarioInstance,
-    ScenarioInstanceCreate,
     ScenarioSnapshot,
     ScenarioTemplate,
-    ScenarioTemplateCreate,
     ScenarioTemplateDiff,
     ScenarioTemplateList,
     ScenarioTemplateReviewDecision,
     TaskCreate,
-    TaskUpdate,
     TemplateStatus,
 )
 from graph_service.business.repository import (
     BusinessRepository,
     IdempotencyConflictError,
+    TemplateConflictError,
+    TemplateReviewSeparationError,
+    TemplateSubmitterUnknownError,
     TemplateTransitionError,
     TemplateVersionConflictError,
 )
@@ -45,7 +52,10 @@ router = APIRouter(
 def get_business_repository() -> BusinessRepository:
     settings = get_settings()
     database_path = getattr(settings, 'business_database_path', 'business.db')
-    return BusinessRepository(database_path)
+    return BusinessRepository(
+        database_path,
+        scenario_review_separation=getattr(settings, 'business_scenario_review_separation', False),
+    )
 
 
 BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
@@ -73,7 +83,19 @@ def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | No
 
 
 @router.get('/health', response_model=dict[str, str])
-async def business_health(repository: BusinessRepositoryDep) -> dict[str, str]:
+async def business_health(repository: BusinessRepositoryDep) -> dict[str, str] | JSONResponse:
+    try:
+        ready = await check_sqlite_call_readiness(
+            repository.check_readiness,
+            timeout_seconds=SQLITE_READINESS_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        ready = False
+    if not ready:
+        return JSONResponse(
+            content={'status': 'unhealthy', 'database': 'unavailable'},
+            status_code=503,
+        )
     return {'status': 'healthy', 'database': 'ready'}
 
 
@@ -97,9 +119,12 @@ async def get_current_identity(principal: BusinessPrincipalDep) -> dict[str, obj
     dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
 )
 async def create_template(
-    request: ScenarioTemplateCreate, repository: BusinessRepositoryDep
+    request: BoundedScenarioTemplateCreate, repository: BusinessRepositoryDep
 ) -> ScenarioTemplate:
-    return repository.create_template(request)
+    try:
+        return repository.create_template(request)
+    except TemplateConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.get(
@@ -113,26 +138,28 @@ async def list_templates(
     template_status: Annotated[TemplateStatus | None, Query(alias='status')] = None,
     search: str | None = None,
     graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> ScenarioTemplateList:
+    allowed_statuses: set[TemplateStatus] | None = None
     if not principal.can_access_all_scopes:
         if BusinessRole.DATA_PREPARER in principal.roles:
             _require_scenario_catalog_access(principal, graph_scope)
-        allowed_statuses: set[TemplateStatus] = set()
+        allowed_statuses = set()
         if BusinessRole.DATA_PREPARER in principal.roles:
             allowed_statuses.add(TemplateStatus.PUBLISHED)
         if BusinessRole.REVIEWER in principal.roles:
             allowed_statuses.add(TemplateStatus.IN_REVIEW)
         if template_status is not None and template_status not in allowed_statuses:
             return ScenarioTemplateList(items=[], total=0)
-        items = [
-            item
-            for item in repository.list_templates(None, search)
-            if item.status in allowed_statuses
-            and (template_status is None or item.status is template_status)
-        ]
-    else:
-        items = repository.list_templates(template_status, search)
-    return ScenarioTemplateList(items=items, total=len(items))
+    items, total = repository.list_templates_page(
+        template_status,
+        search.strip() if search else None,
+        allowed_statuses=allowed_statuses,
+        limit=limit,
+        offset=offset,
+    )
+    return ScenarioTemplateList(items=items, total=total)
 
 
 @router.get(
@@ -214,7 +241,7 @@ async def diff_template_versions(
 )
 async def create_template_version(
     template_id: UUID,
-    request: ScenarioTemplateCreate,
+    request: BoundedScenarioTemplateCreate,
     repository: BusinessRepositoryDep,
     expected_version: Annotated[int, Query(ge=1)],
 ) -> ScenarioTemplate:
@@ -242,9 +269,16 @@ async def submit_template_for_review(
     principal: BusinessPrincipalDep,
 ) -> ScenarioTemplate:
     try:
-        return repository.submit_template_for_review(template_id, version, actor=principal.subject)
+        return repository.submit_template_for_review(
+            template_id,
+            version,
+            actor=principal.subject,
+            actor_id=principal.user_id,
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except TemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -267,10 +301,15 @@ async def review_template(
             version,
             approved=request.approved,
             actor=principal.subject,
+            actor_id=principal.user_id,
             note=request.note,
         )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except TemplateSubmitterUnknownError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except TemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except TemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
@@ -328,7 +367,7 @@ async def deactivate_template(
 async def instantiate_scenario_template(
     template_id: UUID,
     version: int,
-    request: ScenarioInstanceCreate,
+    request: BoundedScenarioInstanceCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> ScenarioInstance:
@@ -366,7 +405,7 @@ async def get_scenario_instance(
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
 )
 async def create_scenario_instance(
-    request: ScenarioInstanceCreate,
+    request: BoundedScenarioInstanceCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> ScenarioSnapshot:
@@ -452,26 +491,3 @@ async def get_dataset_task(
         raise HTTPException(status_code=404, detail='dataset task not found')
     require_graph_scope(principal, task.graph_scope)
     return task
-
-
-@router.patch(
-    '/tasks/{task_id}',
-    response_model=DatasetTask,
-    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
-)
-async def update_dataset_task(
-    task_id: UUID,
-    request: TaskUpdate,
-    repository: BusinessRepositoryDep,
-    principal: BusinessPrincipalDep,
-) -> DatasetTask:
-    task = repository.get_task(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail='dataset task not found')
-    require_graph_scope(principal, task.graph_scope)
-    try:
-        return repository.update_task(task_id, request.status, request.progress, request.error)
-    except KeyError as error_value:
-        raise HTTPException(status_code=404, detail=str(error_value)) from error_value
-    except ValueError as error_value:
-        raise HTTPException(status_code=422, detail=str(error_value)) from error_value

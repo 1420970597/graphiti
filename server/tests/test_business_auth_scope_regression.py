@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from graph_service.business.models import (
     TaskStatus,
     TemplateStatus,
 )
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -294,6 +296,31 @@ async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
 
 
 @pytest.mark.asyncio
+async def test_authorized_ingest_job_persists_stable_account_id_without_identity_drift(harness):
+    user, headers = await harness.account(
+        'ingest-job-owner',
+        roles=['data_preparer'],
+        corpus_ids={CORPUS_A},
+        graph_scopes={GRAPH_A},
+    )
+    document = await harness.create_document(headers)
+
+    response = await harness.client.post(
+        f'/api/v1/documents/{document.document_id}/ingest', headers=headers
+    )
+
+    assert response.status_code == 202, response.text
+    job = harness.queue.list_jobs(job_type='document_ingest')[-1]
+    assert job.payload['actor_user_id'] == user['user_id']
+    assert job.payload['actor'] == user['username']
+    identity = {key: value for key, value in job.payload.items() if key != 'actor_user_id'}
+    expected_hash = hashlib.sha256(
+        f'document_ingest\n{json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))}'.encode()
+    ).hexdigest()
+    assert job.request_hash == expected_hash
+
+
+@pytest.mark.asyncio
 async def test_same_token_after_role_demotion_loses_admin_and_document_write_access(harness):
     user, headers = await harness.account(
         'demoted-system-admin',
@@ -453,7 +480,9 @@ async def test_cross_scope_job_get_events_and_cancel_hide_markers_and_preserve_s
     before_events = await harness.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     assert before_get.status_code == 200, before_get.text
     assert before_get.json()['result'] == {'secret': JOB_RESULT}
-    assert before_get.json()['error'] == JOB_ERROR
+    # The read projection never publishes an unverified stored error.
+    assert before_get.json()['error'] == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert harness.queue.get(job.job_id).error == JOB_ERROR
     assert before_events.status_code == 200
     assert before_events.json()[-1]['detail'] == {'secret': JOB_EVENT}
     job_before = harness.queue.get(job.job_id)

@@ -24,6 +24,11 @@ class BusinessRole(StrEnum):
     SYSTEM_ADMIN = 'system_admin'
 
 
+JOB_EXECUTION_ROLES = frozenset(
+    {BusinessRole.DATA_ADMIN, BusinessRole.DATA_PREPARER, BusinessRole.SYSTEM_ADMIN}
+)
+
+
 class BusinessPrincipal(BaseModel):
     subject: str = Field(min_length=1)
     roles: set[BusinessRole] = Field(min_length=1)
@@ -48,6 +53,24 @@ def require_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
         return
     if not principal.graph_scopes or graph_scope not in principal.graph_scopes:
         raise HTTPException(status_code=403, detail='graph scope is not assigned')
+
+
+def narrow_corpus_scope(
+    principal: BusinessPrincipal, requested: set[str] | None
+) -> set[str] | None:
+    """Narrow queued corpus scope to current grants without ever broadening it.
+
+    ``requested`` and the return value use ``None`` for all scopes. A queued
+    all-scope request is limited to the current assignments after a demotion,
+    while a queued explicit selection stays explicit even for an all-scope
+    account.
+    """
+    if principal.can_access_all_scopes:
+        return requested
+    assigned = set(principal.corpus_ids or set())
+    if requested is None:
+        return assigned
+    return requested & assigned
 
 
 @lru_cache

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,7 +25,14 @@ from graph_service.business.exports import new_export_manifest
 from graph_service.business.generation import GenerationRequest
 from graph_service.business.generation_router import generate_task_samples
 from graph_service.business.jobs import SQLiteJobQueue
-from graph_service.business.models import TaskStatus
+from graph_service.business.models import (
+    ScenarioInstanceCreate,
+    ScenarioTemplateCreate,
+    TaskCreate,
+    TaskStatus,
+    TemplateStatus,
+)
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 from graph_service.config import Settings
 
@@ -220,28 +228,48 @@ def test_auth_bootstrap_consumer_retains_configured_password(
 
 
 @pytest.mark.asyncio
-async def test_generation_job_snapshot_does_not_persist_credentials() -> None:
-    scenario_id = uuid4()
-    task = SimpleNamespace(
-        graph_scope='books-graph', scenario_id=scenario_id, scenario_snapshot_version=1
-    )
-    repository = SimpleNamespace(
-        get_task=lambda _task_id: task,
-        get_snapshot=lambda _scenario_id, _version: SimpleNamespace(graph_scope='books-graph'),
-    )
+async def test_generation_job_snapshot_does_not_persist_credentials(tmp_path: Path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
     queue = SQLiteJobQueue(':memory:')
     try:
+        template = repository.create_template(
+            ScenarioTemplateCreate(
+                name='Credential snapshot scenario',
+                initial_situation={'area': 'test-area'},
+                forces=[{'unit': 'test-unit'}],
+            )
+        )
+        repository.submit_template_for_review(template.template_id, 1, actor='test-admin')
+        repository.review_template(template.template_id, 1, approved=True, actor='test-reviewer')
+        repository.set_template_status(
+            template.template_id, 1, TemplateStatus.PUBLISHED, actor='test-admin'
+        )
+        snapshot = repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=template.template_id,
+                template_version=1,
+                graph_scope='books-graph',
+            )
+        )
+        task = repository.create_task(
+            TaskCreate(
+                task_type='dataset_generation',
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
+                graph_scope='books-graph',
+            )
+        )
         response = await generate_task_samples(
-            uuid4(),
+            task.task_id,
             GenerationRequest(
-                scenario_id=scenario_id,
-                scenario_snapshot_version=1,
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
                 think_template='think',
                 think_template_version='think-v1',
                 answer_template='answer',
                 answer_template_version='answer-v1',
             ),
-            cast(Any, repository),
+            repository,
             _settings(),
             _principal(),
             queue,
@@ -252,6 +280,7 @@ async def test_generation_job_snapshot_does_not_persist_credentials() -> None:
         assert 'embedding_api_key' not in payload
     finally:
         queue.close()
+        repository.close()
 
 
 @pytest.mark.asyncio
@@ -294,7 +323,9 @@ async def test_ingestion_job_snapshot_does_not_persist_credentials(
         corpus_id='books',
         group_id='books-graph',
         text=chunk_text,
-        source_locators=(SourceLocator(kind='paragraph', block_start=0, block_end=0),),
+        page_start=1,
+        page_end=1,
+        source_locators=(SourceLocator(kind='pdf_page', page_start=1, page_end=1),),
         sequence=0,
         text_sha256=sha256_bytes(chunk_text.encode()),
         parser_version='parser-v1',
@@ -309,7 +340,7 @@ async def test_ingestion_job_snapshot_does_not_persist_credentials(
         chunk_min_characters=0,
         chunk_max_characters=4_000,
         chunk_overlap_characters=400,
-        page_count=0,
+        page_count=1,
         pages=[],
         source_blocks=[],
         chunks=[chunk],
@@ -351,7 +382,10 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     queue = SQLiteJobQueue(':memory:')
-    repository = SimpleNamespace(get_task=lambda _task_id: None)
+    repository = SimpleNamespace(
+        get_task=lambda _task_id: None,
+        reconcile_generation_task=lambda *_args, **_kwargs: None,
+    )
     worker = BusinessJobWorker(
         queue=queue,
         business_repository=cast(Any, repository),
@@ -360,7 +394,7 @@ async def test_worker_logs_and_job_errors_exclude_provider_credentials(
         worker_id='credential-test-worker',
     )
 
-    async def fail_with_provider_detail(_job, _cancelled):
+    async def fail_with_provider_detail(_job, _cancelled, _watch):
         raise RuntimeError(
             f'provider echoed {GENERATION_SECRET}, {EMBEDDING_SECRET}, '
             f'{NEO4J_SECRET}, and {BOOTSTRAP_SECRET}'
@@ -391,7 +425,9 @@ async def test_worker_redacts_credentials_from_public_passthrough_errors(
     task_updates = []
     repository = SimpleNamespace(
         get_task=lambda received_task_id: task if received_task_id == task_id else None,
-        update_task=lambda *args: task_updates.append(args),
+        reconcile_generation_task=lambda received_task_id, **kwargs: task_updates.append(
+            (received_task_id, kwargs)
+        ),
     )
     worker = BusinessJobWorker(
         queue=queue,
@@ -401,7 +437,7 @@ async def test_worker_redacts_credentials_from_public_passthrough_errors(
         worker_id='credential-test-worker',
     )
 
-    async def fail_with_provider_detail(_job, _cancelled):
+    async def fail_with_provider_detail(_job, _cancelled, _watch):
         detail = (
             f'provider echoed {GENERATION_SECRET}, {EMBEDDING_SECRET}, '
             f'{NEO4J_SECRET}, and {BOOTSTRAP_SECRET}'
@@ -439,11 +475,24 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
         page_count=1,
         pages=[page],
         file_sha256=sha256_bytes(b'pdf'),
+        parser_version='test-parser-v1',
     )
     repository = SimpleNamespace(
         get=lambda _document_id: document,
         read_pdf=lambda _document_id: b'pdf',
         update_page=lambda **_kwargs: None,
+    )
+    @asynccontextmanager
+    async def hold_lease(_ticket):
+        yield
+
+    admission = SimpleNamespace(
+        admit=lambda **_kwargs: SimpleNamespace(
+            admission_id='admission-1', lease_token='lease-1', idempotency_key=None
+        ),
+        fail=lambda _ticket: True,
+        complete=lambda _ticket, **_kwargs: True,
+        hold_lease=hold_lease,
     )
 
     class Parser:
@@ -466,7 +515,9 @@ async def test_page_enrichment_api_error_excludes_provider_credentials(
     monkeypatch.setattr(documents_router, 'OpenAICompatiblePageEnricher', FailingEnricher)
 
     with pytest.raises(HTTPException) as caught:
-        await enrich_document_page('book-1', 1, cast(Any, repository), _principal())
+        await enrich_document_page(
+            'book-1', 1, cast(Any, repository), _principal(), cast(Any, admission)
+        )
 
     assert caught.value.status_code == 502
     assert enrich_calls == 1

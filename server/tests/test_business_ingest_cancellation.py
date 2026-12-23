@@ -17,6 +17,7 @@ from graph_service.business.document_integrity import validate_document_source
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.jobs import Job, JobCancelledError, JobStatus, SQLiteJobQueue
 from graph_service.business.jobs_router import cancel_job
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -328,7 +329,7 @@ async def test_repeated_cancel_of_cancelled_job_preserves_later_failed_reason(tm
         failed_document = store.get(original.document_id)
         assert failed_document is not None
         assert failed_document.ingest_status == 'failed'
-        assert failed_document.ingest_error == 'later job failed'
+        assert failed_document.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
         assert failed_document.ingest_job_id is None
         assert failed_document.ingest_lease_token is None
 
@@ -344,7 +345,7 @@ async def test_repeated_cancel_of_cancelled_job_preserves_later_failed_reason(tm
         after = store.get(original.document_id)
         assert after is not None
         assert after.ingest_status == 'failed'
-        assert after.ingest_error == 'later job failed'
+        assert after.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
         assert after.ingest_job_id is None
         assert after.ingest_lease_token is None
 

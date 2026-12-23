@@ -143,7 +143,7 @@ async def test_stale_worker_cannot_claim_cancellation_recovery_for_reclaimed_job
         cancellation_time = replacement_time + timedelta(seconds=1)
         monkeypatch.setattr(jobs_module, '_utc_now', lambda: cancellation_time)
 
-        async def finish_with_stale_lease(_job, _cancelled):
+        async def finish_with_stale_lease(_job, _cancelled, _watch):
             replacement_lease_token = replacement.lease_token
             assert replacement_lease_token is not None
             stale_lease_token = stale.lease_token

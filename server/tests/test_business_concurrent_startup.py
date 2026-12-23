@@ -751,6 +751,15 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
     assert 'attempts' not in _columns(connection, 'business_login_attempts')
     profile_indexes = _indexes(connection, 'business_graph_extraction_profiles')
     assert not any(unique and origin == 'u' for unique, origin, _ in profile_indexes.values())
+    document_unique_columns = {
+        tuple(row[2] for row in connection.execute(f"PRAGMA index_info('{index_name}')"))
+        for index_name, (unique, _origin, _partial) in _indexes(
+            connection, 'business_documents'
+        ).items()
+        if unique
+    }
+    assert ('corpus_id', 'group_id', 'file_sha256') in document_unique_columns
+    assert ('corpus_id', 'file_sha256') not in document_unique_columns
 
     expected_indexes = {
         'dataset_samples_task_status': ('dataset_samples', False, False),

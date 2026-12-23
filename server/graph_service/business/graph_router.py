@@ -32,6 +32,10 @@ from graph_service.business.graph_resolution import (
     build_episode_resolution_response,
 )
 from graph_service.business.graph_review import relation_evidence_hash
+from graph_service.business.graph_search_filters import (
+    MAX_GRAPH_SEARCH_FILTER_LENGTH,
+    GraphSearchFilters,
+)
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
@@ -480,6 +484,8 @@ async def _search_verified_relations(
     graph_scope: str,
     query: str,
     limit: int,
+    entity_uuid: str | None = None,
+    relation_type: str | None = None,
 ) -> tuple[
     SearchResults,
     list[GraphEntity],
@@ -489,6 +495,7 @@ async def _search_verified_relations(
     bool,
     int,
 ]:
+    filters = GraphSearchFilters(entity_uuid=entity_uuid, relation_type=relation_type)
     episode_cache: dict[str, GraphEvidence | None] = {}
     document_cache: dict[str, Any | None] = {}
     allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
@@ -501,6 +508,7 @@ async def _search_verified_relations(
     corrections_cache: dict[str, EndpointCorrection] = {}
     entity_names: dict[str, str] = {}
     unverified_source_count = 0
+    baseline_unverified_source_count: int | None = None
     candidate_limit_reached = False
     search_candidate_limit = 0
     candidate_limits = authorization_search_candidate_limits(limit)
@@ -530,9 +538,15 @@ async def _search_verified_relations(
         relation_fingerprints = {}
         correction_states = []
         encountered_unverified_ids: set[str] = set()
+        authorized_seen = 0
         edge_offset = 0
         window_edges = min(max(limit - len(relations), 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
         while edge_offset < len(scoped_edges) and len(relations) < limit:
+            # Until the unfiltered search would have stopped, mirror its window
+            # progression and source disclosure exactly. Afterwards, backfill
+            # for filtered matches without observing further hidden sources.
+            baseline_active = baseline_unverified_source_count is None and authorized_seen < limit
+            authorized_before_window = authorized_seen
             window_size = min(
                 window_edges,
                 _EPISODE_LOOKUP_MAX_WINDOW_EDGES,
@@ -564,7 +578,12 @@ async def _search_verified_relations(
                 for episode_id in episode_ids:
                     source = episode_cache.get(episode_id)
                     if source is None:
-                        encountered_unverified_ids.add(episode_id)
+                        # A filtered search may scan past the point where an
+                        # unfiltered search would have stopped. Count only what
+                        # that unfiltered window would have read so a filter
+                        # cannot observe more hidden sources.
+                        if baseline_active:
+                            encountered_unverified_ids.add(episode_id)
                     else:
                         evidence.append(source)
                 if not episode_ids or len(evidence) != len(episode_ids):
@@ -627,6 +646,13 @@ async def _search_verified_relations(
                             source_node_uuid=effective_source_uuid,
                             target_node_uuid=effective_target_uuid,
                         )
+                authorized_seen += 1
+                if not filters.matches(
+                    source_uuid=effective_source_uuid,
+                    target_uuid=effective_target_uuid,
+                    relation_name=edge.name,
+                ):
+                    continue
                 relation = GraphRelation(
                     uuid=edge.uuid,
                     name=edge.name,
@@ -648,11 +674,25 @@ async def _search_verified_relations(
             edge_offset += len(window)
             if len(relations) >= limit:
                 break
-            if len(relations) == relations_before_window:
+            baseline_stopped = baseline_active and authorized_seen >= limit
+            if baseline_active and not baseline_stopped:
+                # The unfiltered search sized its windows from the growing
+                # authorized result count, not from filtered matches.
+                if authorized_seen == authorized_before_window:
+                    window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+                else:
+                    window_edges = max(limit - authorized_seen, 1)
+            elif len(relations) == relations_before_window:
                 window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
             else:
                 window_edges = max(limit - len(relations), 1)
-        unverified_source_count = len(encountered_unverified_ids)
+        if baseline_unverified_source_count is None and authorized_seen >= limit:
+            baseline_unverified_source_count = len(encountered_unverified_ids)
+        unverified_source_count = (
+            baseline_unverified_source_count
+            if baseline_unverified_source_count is not None
+            else len(encountered_unverified_ids)
+        )
         candidate_limit_reached = (
             len(relations) < limit
             and len(scoped_edges) >= candidate_limit
@@ -863,6 +903,12 @@ async def search_graph(
     principal: BusinessPrincipalDep,
     query: Annotated[str, Query(min_length=2, max_length=2_000)],
     limit: Annotated[int, Query(ge=1, le=25)] = 10,
+    entity_uuid: Annotated[
+        str | None, Query(min_length=1, max_length=MAX_GRAPH_SEARCH_FILTER_LENGTH)
+    ] = None,
+    relation_type: Annotated[
+        str | None, Query(min_length=1, max_length=MAX_GRAPH_SEARCH_FILTER_LENGTH)
+    ] = None,
 ) -> GraphSearchResult:
     try:
         (
@@ -881,6 +927,8 @@ async def search_graph(
             graph_scope=graph_scope,
             query=query,
             limit=limit,
+            entity_uuid=entity_uuid,
+            relation_type=relation_type,
         )
         allowed_corpus_ids = (
             None if principal.can_access_all_scopes else principal.corpus_ids or set()

@@ -45,9 +45,26 @@ class Settings(BaseSettings):
     business_auth_bootstrap_username: str | None = Field(None)
     business_auth_bootstrap_password: SecretStr | None = Field(None, repr=False, exclude=True)
     business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
+    business_scenario_review_separation: bool = Field(default=False)
     business_trust_proxy_headers: bool = Field(default=False)
     business_worker_concurrency: int = Field(default=4, ge=1, le=16)
     business_page_enrichment_concurrency: int = Field(default=2, ge=1, le=4)
+    business_job_active_limit: int = Field(default=200, ge=1)
+    business_job_actor_active_limit: int = Field(default=50, ge=1)
+    business_model_call_concurrency: int = Field(default=4, ge=1, le=16)
+    business_model_call_actor_concurrency: int = Field(default=1, ge=1, le=4)
+    business_model_call_actor_window_limit: int = Field(default=30, ge=1)
+    # The receipt window is one day, so a longer rolling window would be trimmed early.
+    business_model_call_actor_window_seconds: int = Field(default=900, ge=1, le=86400)
+    business_retention_archive_path: str | None = Field(None)
+    business_session_retention_days: int = Field(default=30, ge=1)
+    business_job_event_retention_days: int = Field(default=90, ge=1)
+    business_export_manifest_retention_days: int = Field(default=365, ge=1)
+    business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
+    business_retention_max_batches: int = Field(default=5, ge=1, le=100)
+    # 1.0 keeps the default full request audit; lower values may sample only
+    # the exact non-sensitive successful metadata reads in business_app.
+    business_audit_read_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
 
     @field_validator('openai_base_url', 'model_name', 'embedding_model_id', 'embedding_base_url')
     @classmethod

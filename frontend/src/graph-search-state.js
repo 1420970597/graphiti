@@ -1,3 +1,5 @@
+import { isRecord } from './api-data.js'
+
 function normalizeScope(value) {
   return String(value ?? '').trim()
 }
@@ -212,8 +214,122 @@ export function isCurrentGraphSearchRequest({
   activeRequestId,
   sessionEpoch,
   activeSessionEpoch,
+  searchKey,
+  activeSearchKey,
 }) {
-  return requestId === activeRequestId && sessionEpoch === activeSessionEpoch
+  if (requestId !== activeRequestId || sessionEpoch !== activeSessionEpoch) return false
+  if (searchKey === undefined || activeSearchKey === undefined) return true
+  return searchKey === activeSearchKey
+}
+
+const GRAPH_FILTER_SHORT_ID_LENGTH = 8
+
+function shortGraphLabel(value) {
+  const text = normalizeScope(value)
+  return text.length > GRAPH_FILTER_SHORT_ID_LENGTH
+    ? text.slice(0, GRAPH_FILTER_SHORT_ID_LENGTH)
+    : text
+}
+
+export function normalizeGraphSearchFilters(input = {}) {
+  const source = isRecord(input) ? input : {}
+  const relationType = source.relation_type ?? source.relationType
+  return {
+    entity_uuid: normalizeScope(source.entity_uuid ?? source.entityUuid),
+    // Relation names are exact backend identifiers: only blank values are
+    // dropped, never surrounding whitespace.
+    relation_type: typeof relationType === 'string' && relationType.trim() ? relationType : '',
+  }
+}
+
+export function graphSearchFilterKey(input = {}) {
+  const filters = normalizeGraphSearchFilters(input)
+  return JSON.stringify([filters.entity_uuid, filters.relation_type])
+}
+
+export function graphSearchSnapshot({ graphScope = '', query = '', filters = {} } = {}) {
+  const normalizedFilters = normalizeGraphSearchFilters(filters)
+  return {
+    graph_scope: normalizeScope(graphScope),
+    query: normalizeScope(query),
+    filters: normalizedFilters,
+    filter_key: graphSearchFilterKey(normalizedFilters),
+  }
+}
+
+export function graphSearchSnapshotKey(snapshot = {}) {
+  const source = isRecord(snapshot) ? snapshot : {}
+  return JSON.stringify([
+    normalizeScope(source.graph_scope),
+    normalizeScope(source.query),
+    graphSearchFilterKey(source.filters ?? source),
+  ])
+}
+
+export function graphSearchFilterDraft(snapshot = {}) {
+  const source = isRecord(snapshot) ? snapshot : {}
+  const filters = normalizeGraphSearchFilters(source.filters ?? source)
+  return {
+    entityUuid: filters.entity_uuid,
+    relationType: filters.relation_type,
+  }
+}
+
+export function withGraphSearchFilters(result = {}, filters = {}) {
+  const normalizedFilters = normalizeGraphSearchFilters(filters)
+  return {
+    ...(isRecord(result) ? result : {}),
+    filters: normalizedFilters,
+    filter_key: graphSearchFilterKey(normalizedFilters),
+  }
+}
+
+export function graphFilterOptionsFromResult(result = {}) {
+  const source = isRecord(result) ? result : {}
+  const entities = new Map()
+  const relationTypes = new Map()
+
+  function addEntity(uuid, name) {
+    const id = normalizeScope(uuid)
+    if (!id) return
+    const label = normalizeScope(name)
+    const existing = entities.get(id)
+    if (!existing) {
+      entities.set(id, { value: id, label: label || shortGraphLabel(id) })
+    } else if (label && existing.label === shortGraphLabel(id)) {
+      existing.label = label
+    }
+  }
+
+  for (const entity of Array.isArray(source.entities) ? source.entities : []) {
+    addEntity(entity?.uuid, entity?.name)
+  }
+  for (const relation of Array.isArray(source.relations) ? source.relations : []) {
+    addEntity(relation?.source_node_uuid, relation?.source_name)
+    addEntity(relation?.target_node_uuid, relation?.target_name)
+    // Relation names are exact backend identifiers: keep surrounding
+    // whitespace so distinct names never merge, and skip only blank values.
+    const name = typeof relation?.name === 'string' ? relation.name : ''
+    if (!name.trim()) continue
+    relationTypes.set(name, (relationTypes.get(name) ?? 0) + 1)
+  }
+
+  return {
+    entities: [...entities.values()].sort(
+      (left, right) => left.label.localeCompare(right.label) || left.value.localeCompare(right.value),
+    ),
+    relationTypes: [...relationTypes.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([value, count]) => ({ value, label: `${value} · ${count} 条` })),
+  }
+}
+
+export function activeGraphFilterLabels(filters = {}) {
+  const normalized = normalizeGraphSearchFilters(filters)
+  return [
+    normalized.entity_uuid ? `实体 ${shortGraphLabel(normalized.entity_uuid)}` : '',
+    normalized.relation_type ? `关系类型 ${normalized.relation_type}` : '',
+  ].filter(Boolean)
 }
 
 const UNAVAILABLE_PATTERNS = [
@@ -255,4 +371,85 @@ export function formatGraphSearchError(error) {
   }
   if (message.includes('图谱')) return message
   return `图谱检索失败：${message}`
+}
+
+function stringField(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []
+}
+
+function nonNegativeInteger(value) {
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
+  }
+  return Number.isInteger(value) && value >= 0 ? value : 0
+}
+
+function normalizeEvidenceReview(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    status: stringField(value.status),
+    note: stringField(value.note),
+    reviewer: stringField(value.reviewer),
+    updated_at: stringField(value.updated_at),
+    history: Array.isArray(value.history) ? value.history.filter(isRecord) : [],
+  }
+}
+
+// Mutations must use a real relation identifier. A normalized placeholder
+// (empty uuid) is display-only and must never reach review or correction APIs.
+export function graphRelationMutationId(relation) {
+  return typeof relation?.uuid === 'string' ? relation.uuid.trim() : ''
+}
+
+export function normalizeGraphRelation(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    uuid: stringField(value.uuid),
+    name: stringField(value.name),
+    fact: stringField(value.fact),
+    source_name: stringField(value.source_name),
+    target_name: stringField(value.target_name),
+    source_node_uuid: stringField(value.source_node_uuid),
+    target_node_uuid: stringField(value.target_node_uuid),
+    evidence: Array.isArray(value.evidence) ? value.evidence.filter(isRecord) : [],
+    evidence_review: normalizeEvidenceReview(value.evidence_review),
+    fact_truncated: value.fact_truncated === true,
+  }
+}
+
+export function normalizeGraphEntity(value) {
+  if (!isRecord(value)) return null
+  return {
+    ...value,
+    uuid: stringField(value.uuid),
+    name: stringField(value.name),
+    summary: stringField(value.summary),
+    labels: stringList(value.labels),
+  }
+}
+
+export function normalizeGraphSearchResult(value) {
+  const result = isRecord(value) ? value : {}
+  return {
+    ...result,
+    graph_scope: stringField(result.graph_scope),
+    query: stringField(result.query),
+    relations: Array.isArray(result.relations)
+      ? result.relations.map(normalizeGraphRelation).filter(Boolean)
+      : [],
+    entities: Array.isArray(result.entities)
+      ? result.entities.map(normalizeGraphEntity).filter(Boolean)
+      : [],
+    evidence_count: nonNegativeInteger(result.evidence_count),
+    unverified_source_count: nonNegativeInteger(result.unverified_source_count),
+    candidate_limit: nonNegativeInteger(result.candidate_limit),
+    candidate_limit_reached: result.candidate_limit_reached === true,
+  }
 }
