@@ -8,8 +8,15 @@ from graphiti_core.nodes import EpisodeType  # type: ignore
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data  # type: ignore
 
 from graph_service.config import ZepEnvDep
-from graph_service.dto import AddEntityNodeRequest, AddMessagesRequest, Message, Result
-from graph_service.zep_graphiti import ZepGraphitiDep, _create_graphiti_client
+from graph_service.dto import (
+    AddEntityNodeRequest,
+    AddMessagesRequest,
+    GroupId,
+    Message,
+    Result,
+)
+from graph_service.message_format import format_message
+from graph_service.zep_graphiti import ZepGraphitiFactoryDep, _create_graphiti_client
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +73,7 @@ async def add_messages(
                 uuid=m.uuid,
                 group_id=request.group_id,
                 name=m.name,
-                episode_body=f'{m.role or ""}({m.role_type}): {m.content}',
+                episode_body=format_message(m),
                 reference_time=m.timestamp,
                 source=EpisodeType.message,
                 source_description=m.source_description,
@@ -83,37 +90,42 @@ async def add_messages(
 @router.post('/entity-node', status_code=status.HTTP_201_CREATED)
 async def add_entity_node(
     request: AddEntityNodeRequest,
-    graphiti: ZepGraphitiDep,
+    graphiti_factory: ZepGraphitiFactoryDep,
 ):
-    node = await graphiti.save_entity_node(
-        uuid=request.uuid,
-        group_id=request.group_id,
-        name=request.name,
-        summary=request.summary,
-    )
+    async with graphiti_factory() as graphiti:
+        node = await graphiti.save_entity_node(
+            uuid=request.uuid,
+            group_id=request.group_id,
+            name=request.name,
+            summary=request.summary,
+        )
     return node
 
 
 @router.delete('/entity-edge/{uuid}', status_code=status.HTTP_200_OK)
-async def delete_entity_edge(uuid: str, group_id: str, graphiti: ZepGraphitiDep):
-    await graphiti.delete_entity_edge(uuid, group_id)
+async def delete_entity_edge(uuid: str, group_id: GroupId, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        await graphiti.delete_entity_edge(uuid, group_id)
     return Result(message='Entity Edge deleted', success=True)
 
 
 @router.delete('/group/{group_id}', status_code=status.HTTP_200_OK)
-async def delete_group(group_id: str, graphiti: ZepGraphitiDep):
-    await graphiti.delete_group(group_id)
+async def delete_group(group_id: GroupId, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        await graphiti.delete_group(group_id)
     return Result(message='Group deleted', success=True)
 
 
 @router.delete('/episode/{uuid}', status_code=status.HTTP_200_OK)
-async def delete_episode(uuid: str, group_id: str, graphiti: ZepGraphitiDep):
-    await graphiti.delete_episodic_node(uuid, group_id)
+async def delete_episode(uuid: str, group_id: GroupId, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        await graphiti.delete_episodic_node(uuid, group_id)
     return Result(message='Episode deleted', success=True)
 
 
 @router.post('/clear', status_code=status.HTTP_200_OK)
-async def clear(graphiti: ZepGraphitiDep):
-    await clear_data(graphiti.driver)
-    await graphiti.build_indices_and_constraints()
+async def clear(graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        await clear_data(graphiti.driver)
+        await graphiti.build_indices_and_constraints()
     return Result(message='Graph cleared', success=True)

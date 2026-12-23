@@ -90,17 +90,38 @@ docker compose -f docker/docker-compose-neo4j.yml up
 ### Setup
 
 1. Clone the repository and navigate to the mcp_server directory
-2. Use `uv` to create a virtual environment and install dependencies:
+2. Use `uv` to create a virtual environment and install the locked dependencies:
 
 ```bash
 # Install uv if you don't have it already
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Create a virtual environment and install dependencies in one step
-uv sync
+# Create a virtual environment and install the locked dependencies (uv.lock)
+uv sync --frozen
 
 # Optional: Install additional LLM providers (anthropic, gemini, groq, voyage, sentence-transformers)
-uv sync --extra providers
+uv sync --frozen --extra providers
+```
+
+3. Replace the published `graphiti-core` from the lock with this checkout:
+
+```bash
+# uv.lock pins the published graphiti-core release; install this checkout instead
+uv pip install -e "..[falkordb]"
+```
+
+The MCP server uses the current Graphiti core API (for example, `Graphiti.search(..., limit=...)`
+returns `SearchResults`), so it must run against this checkout's `graphiti_core`, not the published
+release pinned in `uv.lock`.
+
+`uv sync` removes the editable install, so rerun `uv pip install -e "..[falkordb]"` after every
+`uv sync` (including `--extra providers`).
+
+4. Launch the server with `uv run --no-sync` so `uv` does not resync the environment and revert the
+editable install:
+
+```bash
+uv run --no-sync main.py
 ```
 
 ## Configuration
@@ -279,6 +300,9 @@ Set these variables in a `.env` file in the project directory.
 
 ## Running the Server
 
+The direct-execution commands below assume the [local checkout setup](#setup):
+`uv run --no-sync` keeps the editable `graphiti-core` install instead of resyncing it from `uv.lock`.
+
 ### Default Setup (FalkorDB Combined Container)
 
 To run the Graphiti MCP server with the default FalkorDB setup:
@@ -315,13 +339,13 @@ export NEO4J_USER="neo4j"
 export NEO4J_PASSWORD="your_password"
 
 # Run with Neo4j
-uv run main.py --database-provider neo4j
+uv run --no-sync main.py --database-provider neo4j
 ```
 
 Or use the Neo4j configuration file:
 
 ```bash
-uv run main.py --config config/config-docker-neo4j.yaml
+uv run --no-sync main.py --config config/config-docker-neo4j.yaml
 ```
 
 ### Running with FalkorDB
@@ -341,13 +365,13 @@ export FALKORDB_URI="redis://localhost:6379"
 export FALKORDB_PASSWORD=""  # If password protected
 
 # Run with FalkorDB
-uv run main.py --database-provider falkordb
+uv run --no-sync main.py --database-provider falkordb
 ```
 
 Or use the FalkorDB configuration file:
 
 ```bash
-uv run main.py --config config/config-docker-falkordb.yaml
+uv run --no-sync main.py --config config/config-docker-falkordb.yaml
 ```
 
 ### Available Command-Line Arguments
@@ -530,6 +554,10 @@ To use the Graphiti MCP server with other MCP-compatible clients, configure it t
 > [!IMPORTANT]
 > You will need the Python package manager, `uv` installed. Please refer to the [`uv` install instructions](https://docs.astral.sh/uv/getting-started/installation/).
 >
+> Complete the [local checkout setup](#setup) in `mcp_server/` first. `--no-sync` makes the client
+> reuse that virtual environment (including the editable `graphiti-core` install) instead of
+> resyncing it from `uv.lock`.
+>
 > Ensure that you set the full path to the `uv` binary and your Graphiti project folder.
 
 ```json
@@ -540,9 +568,9 @@ To use the Graphiti MCP server with other MCP-compatible clients, configure it t
       "command": "/Users/<user>/.local/bin/uv",
       "args": [
         "run",
-        "--isolated",
+        "--no-sync",
         "--directory",
-        "/Users/<user>>/dev/zep/graphiti/mcp_server",
+        "/Users/<user>/dev/zep/graphiti/mcp_server",
         "--project",
         ".",
         "main.py",
@@ -630,7 +658,7 @@ To integrate the Graphiti MCP Server with the Cursor IDE, follow these steps:
 1. Run the Graphiti MCP server using the default HTTP transport:
 
 ```bash
-uv run main.py
+uv run --no-sync main.py
 ```
 
 Pass an explicit `group_id` or `group_ids` to each tool that reads or changes graph data.
@@ -669,7 +697,7 @@ The Graphiti MCP Server uses HTTP transport (at endpoint `/mcp/`). Claude Deskto
     ```bash
     docker compose up
     # Or run directly with uv:
-    uv run main.py
+    uv run --no-sync main.py
     ```
 
 2.  **(Optional) Install `mcp-remote` globally**:
