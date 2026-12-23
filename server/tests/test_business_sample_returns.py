@@ -25,6 +25,7 @@ from graph_service.business.generation import (
     DatasetSampleRepository,
     GenerationRequest,
     GenerationService,
+    generation_request_identity_payload,
 )
 from graph_service.business.generation_router import (
     get_dataset_sample_repository,
@@ -415,7 +416,7 @@ async def seed_generated_sample(
     request = generation_request(snapshot)
     request_fields = {
         'task_id': str(task.task_id),
-        'request': request.model_dump(mode='json'),
+        'request': generation_request_identity_payload(request),
         'graph_scope': task.graph_scope,
         'corpus_ids': [],
         'all_scopes': True,
