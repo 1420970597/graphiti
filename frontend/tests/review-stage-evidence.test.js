@@ -251,10 +251,25 @@ const unavailableCases = [
     mutate(sample) { sample.evidence.push(reference('graph_edge', 'edge-a')) },
   },
   {
+    name: 'graph evidence omitted by all stages',
+    problem: 'membership',
+    mutate(sample) { sample.evidence.push(reference('episode', 'unreferenced')) },
+  },
+  {
     name: 'think and answer source mismatches',
     problem: 'think-answer',
     mutate(sample) {
       sample.metadata.stage_sources.think.source_keys = ['episode:episode-b']
+    },
+  },
+  {
+    name: 'different think and answer keys with the same newline-joined text',
+    problem: 'think-answer',
+    mutate(sample) {
+      const combined = 'edge-a\nepisode:episode-b'
+      sample.evidence.push(reference('graph_edge', combined))
+      sample.metadata.stage_sources.think.source_keys = ['graph_edge:edge-a', 'episode:episode-b']
+      sample.metadata.stage_sources.answer.source_keys = [`graph_edge:${combined}`]
     },
   },
 ]

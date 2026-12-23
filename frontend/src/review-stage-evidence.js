@@ -165,11 +165,14 @@ export function resolveReviewStageEvidence(sample) {
     }))
   }
 
-  if (
-    includeThink
-    && stageKeys.think.join('\n') !== stageKeys.answer.join('\n')
-  ) {
+  const { question, think, answer } = stageKeys
+  if (includeThink && (
+    think.length !== answer.length || think.some((key, index) => key !== answer[index])
+  )) {
     return unavailable('think-answer')
+  }
+  if (new Set([...question, ...answer]).size !== recordsByKey.size) {
+    return unavailable('membership')
   }
 
   return { status: 'recorded', problem: '', note: STAGE_EVIDENCE_NOTE, stages }
