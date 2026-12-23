@@ -52,12 +52,12 @@ class TransitionRace:
             id='review-approve-vs-reject',
         ),
         pytest.param(
-            TransitionRace(TemplateStatus.APPROVED, 'approve', 'publish'),
-            id='approve-vs-publish',
+            TransitionRace(TemplateStatus.APPROVED, 'publish', 'publish'),
+            id='publish-vs-publish',
         ),
         pytest.param(
-            TransitionRace(TemplateStatus.PUBLISHED, 'approve', 'disable'),
-            id='approve-vs-disable',
+            TransitionRace(TemplateStatus.PUBLISHED, 'disable', 'disable'),
+            id='disable-vs-disable',
         ),
     ],
 )
