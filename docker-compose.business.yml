@@ -29,6 +29,11 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: ${NEO4J_USER:-neo4j}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      # Optional Neo4j fulltext index-hit cap shared by search paths in the API.
+      # Unset keeps exact post-filter recall; a smaller cap bounds hot-term
+      # queries but can hide valid results rejected by filters. See
+      # docs/neo4j-fulltext-candidate-limit.md.
+      GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT: ${GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT:-}
       BUSINESS_AUTH_BOOTSTRAP_USERNAME: ${BUSINESS_AUTH_BOOTSTRAP_USERNAME:-}
       BUSINESS_AUTH_BOOTSTRAP_PASSWORD: ${BUSINESS_AUTH_BOOTSTRAP_PASSWORD:-}
       BUSINESS_DATABASE_PATH: /data/business.db
@@ -109,6 +114,11 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: ${NEO4J_USER:-neo4j}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      # Optional Neo4j fulltext index-hit cap shared by worker search paths.
+      # Unset keeps exact post-filter recall; a smaller cap bounds hot-term
+      # queries but can hide valid results rejected by filters. See
+      # docs/neo4j-fulltext-candidate-limit.md.
+      GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT: ${GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT:-}
       BUSINESS_DATABASE_PATH: /data/business.db
       BUSINESS_GRAPH_INGESTION_STATE_PATH: ${BUSINESS_GRAPH_INGESTION_STATE_PATH:-}
       BUSINESS_GRAPH_INGESTION_WINDOW: ${BUSINESS_GRAPH_INGESTION_WINDOW:-4}
