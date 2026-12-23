@@ -134,6 +134,25 @@ The container always listens on port 8000 because the image command runs
 `127.0.0.1:8000:8000` for `graph` and `127.0.0.1:8001:8000` for `graph-falkordb`. To change the port you connect to,
 edit the left side of the mapping; `PORT` has no effect. The Neo4j browser is at `http://127.0.0.1:7474`.
 
+These Compose services build the image from this checkout by default. The image keeps the frozen
+server dependency set and then installs this repository's `graphiti-core` over it non-editably, so
+the container runs the local core code instead of a PyPI release. The `graph-falkordb` image
+installs the `falkordb` extra, which requires `falkordb>=1.8` even though `server/uv.lock` still
+resolves 1.6.1. To check what a built image contains:
+
+```bash
+docker compose run --rm --no-deps graph python -c \
+  "import importlib.metadata as m, graphiti_core; print(graphiti_core.__file__, m.version('graphiti-core'))"
+```
+
+The path is under `/app/.venv`, not `/src`, and the version matches the root `pyproject.toml`.
+To build from a published `graphiti-core` release instead of this checkout, set
+`GRAPHITI_VERSION` (the release workflow passes the same build argument):
+
+```bash
+GRAPHITI_VERSION=<version> docker compose build graph
+```
+
 To use the published image in your own Compose setup instead:
 
 ```yaml

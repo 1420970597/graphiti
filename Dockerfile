@@ -55,7 +55,17 @@ WORKDIR /app
 COPY ./server/pyproject.toml ./server/README.md ./server/uv.lock ./
 COPY ./server/graph_service ./graph_service
 
-# Sync the locked server dependencies, then replace graphiti-core with the requested version
+# The default local build installs this checkout instead of a PyPI graphiti-core.
+# Copy only what the graphiti-core wheel needs; a later RUN installs it non-editably,
+# so the running image does not import from this directory.
+COPY ./pyproject.toml ./README.md /src/
+COPY ./graphiti_core /src/graphiti_core
+
+# Sync the locked server dependencies, then replace graphiti-core with the requested version.
+# With GRAPHITI_VERSION set, install that published graphiti-core. Without it (the default
+# local Compose build), install the checkout copied to /src instead of a PyPI package. The
+# path install is non-editable, and the falkordb extra is required because the source needs
+# falkordb>=1.8 while the frozen server lock still resolves 1.6.1.
 # When socket_api_key is mounted (official releases), route through sfw;
 # otherwise install directly so public docker builds keep working.
 #
@@ -93,9 +103,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         fi; \
     else \
         if [ "$INSTALL_FALKORDB" = "true" ]; then \
-            $UV_CMD pip install --upgrade "graphiti-core[falkordb]"; \
+            $UV_CMD pip install "/src[falkordb]"; \
         else \
-            $UV_CMD pip install --upgrade graphiti-core; \
+            $UV_CMD pip install /src; \
         fi; \
     fi
 
