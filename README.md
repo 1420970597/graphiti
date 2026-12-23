@@ -443,6 +443,11 @@ trusts no forwarded header and all proxied clients share one login rate-limit ad
 `BUSINESS_TRUSTED_PROXIES_FILE` to a snippet that lists only the actual outer proxy address/CIDR; the trust boundary,
 Docker NAT caveat, and the unconfigured degradation are documented in [spec/business_deployment.md](spec/business_deployment.md).
 
+Shutdown is explicit and bounded: `stop_grace_period` is 120s for the API, worker, and Neo4j and 30s for web, so
+in-flight requests, running jobs, and database shutdown get more than Docker's 10s default without letting a stop
+hang. The worker stops claiming new jobs on SIGTERM and leaves unfinished jobs to lease recovery. Values and
+rationale are documented in [spec/business_deployment.md](spec/business_deployment.md).
+
 ## Limits and validation status
 
 Full first-phase acceptance is not complete. Open sign-off items and technical decisions are in
