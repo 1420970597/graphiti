@@ -5613,3 +5613,195 @@ def test_grpo_bounded_writer_preserves_established_bytes_and_is_deterministic() 
     second = GrpoExporter.to_parquet_bytes([sample])
     assert first == established
     assert second == first
+
+
+ISOLATED_SURROGATES = ['\ud800', '\udfff']
+
+
+def _surrogate_text_value(sample: DatasetSample, surrogate: str, field: str) -> DatasetSample:
+    if field == 'answer':
+        return sample.model_copy(update={'answer': f'answer {surrogate}'})
+    if field == 'completion':
+        completions = [
+            completion.model_copy(update={'answer': f'candidate {surrogate}'})
+            for completion in sample.completions
+        ]
+        return sample.model_copy(update={'completions': completions})
+    if field == 'metadata':
+        teacher_scoring = dict(sample.metadata.get('teacher_scoring') or {})
+        teacher_scoring['actor'] = surrogate
+        return sample.model_copy(
+            update={
+                'metadata': {
+                    **sample.metadata,
+                    'preference_reason': f'reason {surrogate}',
+                    'teacher_scoring': teacher_scoring,
+                }
+            }
+        )
+    raise AssertionError(f'unexpected surrogate field {field}')
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+def test_duplicate_training_content_rejects_isolated_surrogates(surrogate: str) -> None:
+    sample = _surrogate_text_value(_sample(), surrogate, 'answer')
+    with pytest.raises(DatasetValidationError, match='not valid UTF-8'):
+        duplicate_training_content_groups([sample], format_name='alpaca', include_think=True)
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+@pytest.mark.parametrize(
+    ('export', 'sample', 'field'),
+    [
+        (SftAlpacaExporter.to_jsonl, _sample(), 'answer'),
+        (SftShareGptExporter.to_jsonl, _sample(), 'answer'),
+        (DpoExporter.to_jsonl, _dpo_sample(), 'metadata'),
+        (LlamaFactorySftExporter.to_zip_bytes, _sample(), 'answer'),
+        (LlamaFactoryDpoExporter.to_zip_bytes, _dpo_sample(), 'metadata'),
+        (GrpoExporter.to_rows, _grpo_sample(), 'completion'),
+        (GrpoExporter.to_parquet_bytes, _grpo_sample(), 'completion'),
+    ],
+    ids=[
+        'alpaca',
+        'sharegpt',
+        'dpo',
+        'llamafactory-sft',
+        'llamafactory-dpo',
+        'grpo',
+        'grpo-parquet',
+    ],
+)
+def test_exporters_reject_isolated_surrogates(
+    export: Callable[..., Any], sample: DatasetSample, field: str, surrogate: str
+) -> None:
+    with pytest.raises(DatasetValidationError, match='not valid UTF-8') as error:
+        export([_surrogate_text_value(sample, surrogate, field)])
+
+    # The error detail itself must stay UTF-8 encodable so an HTTP response
+    # can render it instead of failing while echoing the offending text.
+    str(error.value).encode('utf-8')
+
+
+def _inject_alpaca_surrogate(record: dict[str, Any], surrogate: str) -> None:
+    record['output'] = f'answer {surrogate}'
+
+
+def _inject_sharegpt_surrogate(record: dict[str, Any], surrogate: str) -> None:
+    record['conversations'][-1]['value'] = f'answer {surrogate}'
+
+
+def _inject_dpo_surrogate(record: dict[str, Any], surrogate: str) -> None:
+    record['prompt'] = f'prompt {surrogate}'
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'sample', 'inject'),
+    [
+        (SftAlpacaExporter, read_alpaca_jsonl, _sample, _inject_alpaca_surrogate),
+        (SftShareGptExporter, read_sharegpt_jsonl, _sample, _inject_sharegpt_surrogate),
+        (DpoExporter, read_dpo_jsonl, _dpo_sample, _inject_dpo_surrogate),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_isolated_surrogates(
+    exporter: Any,
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    sample: Callable[..., DatasetSample],
+    inject: Callable[[dict[str, Any], str], None],
+    surrogate: str,
+) -> None:
+    record = exporter.to_records([sample()])[0]
+    inject(record, surrogate)
+    # Default ensure_ascii keeps the artifact valid UTF-8 while the decoded
+    # record holds the lone surrogate, exactly like an external producer.
+    payload = json.dumps(record)
+    for content in (payload, payload.encode('utf-8')):
+        with pytest.raises(DatasetValidationError, match='not valid UTF-8'):
+            reader(content)
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'sample'),
+    [
+        (SftAlpacaExporter, read_alpaca_jsonl, _sample),
+        (SftShareGptExporter, read_sharegpt_jsonl, _sample),
+        (DpoExporter, read_dpo_jsonl, _dpo_sample),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_nested_isolated_surrogates(
+    exporter: Any,
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    sample: Callable[..., DatasetSample],
+    surrogate: str,
+) -> None:
+    record = exporter.to_records([sample()])[0]
+    record['metadata'][f'key-{surrogate}'] = {'items': [{'note': surrogate}]}
+    with pytest.raises(DatasetValidationError, match='not valid UTF-8'):
+        reader(json.dumps(record))
+
+
+@pytest.mark.parametrize(
+    'reader',
+    [read_alpaca_jsonl, read_sharegpt_jsonl, read_dpo_jsonl],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_invalid_utf8_bytes(reader: Callable[[bytes | str], Any]) -> None:
+    with pytest.raises(DatasetValidationError, match='must be UTF-8 JSONL'):
+        reader(b'{"instruction": "\xff"}')
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+@pytest.mark.parametrize('dpo', [False, True], ids=['sft', 'dpo'])
+def test_llamafactory_v2_reader_rejects_isolated_surrogates(surrogate: str, dpo: bool) -> None:
+    exporter = LlamaFactoryDpoExporter if dpo else LlamaFactorySftExporter
+    reader = read_llamafactory_dpo_zip if dpo else read_llamafactory_sft_zip
+    sample = _dpo_sample() if dpo else _sample()
+    payloads = _llamafactory_payloads(exporter.to_zip_bytes([sample]))
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['nested'] = {'items': [surrogate]}
+    records[0]['metadata_json'] = json.dumps(metadata)
+    content = _llamafactory_zip(
+        {
+            'data.jsonl': '\n'.join(json.dumps(record) for record in records).encode('utf-8'),
+            'dataset_info.json': payloads['dataset_info.json'],
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='not valid UTF-8'):
+        reader(content)
+
+
+@pytest.mark.parametrize('surrogate', ISOLATED_SURROGATES)
+@pytest.mark.parametrize('dpo', [False, True], ids=['sft', 'dpo'])
+def test_llamafactory_legacy_reader_rejects_isolated_surrogates(surrogate: str, dpo: bool) -> None:
+    reader = read_llamafactory_dpo_zip if dpo else read_llamafactory_sft_zip
+    records = (
+        DpoExporter.to_records([_dpo_sample()])
+        if dpo
+        else SftAlpacaExporter.to_records([_sample()])
+    )
+    records[0]['metadata']['nested'] = [surrogate]
+    content = _llamafactory_zip(
+        {
+            'data.json': json.dumps(records).encode('utf-8'),
+            'dataset_info.json': json.dumps(_llamafactory_v1_info(dpo=dpo)).encode('utf-8'),
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='not valid UTF-8'):
+        reader(content)
+
+
+def test_exporters_and_readers_preserve_valid_unicode_text() -> None:
+    text = '中文 🚀 café e\u0301 \u2028'
+    sample = _sample(answer=text, think=None, metadata={'note': text})
+    jsonl = SftAlpacaExporter.to_jsonl([sample])
+    assert text in jsonl
+    assert read_alpaca_jsonl(jsonl)[0]['output'] == text
+
+    zip_bytes = LlamaFactorySftExporter.to_zip_bytes([sample])
+    payloads = _llamafactory_payloads(zip_bytes)
+    assert text in payloads['data.jsonl'].decode('utf-8')
+    assert read_llamafactory_sft_zip(zip_bytes)[0]['output'] == text

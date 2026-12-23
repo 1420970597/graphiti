@@ -63,15 +63,51 @@ def _parse_finite_json_float(token: str) -> float:
     return value
 
 
-def _strict_json_loads(text: str) -> Any:
-    """Decode JSON while rejecting duplicate keys and non-finite numbers."""
+def _validate_utf8_text(value: Any, *, context: str) -> None:
+    """Reject strings that cannot be encoded as strict UTF-8, such as lone surrogates.
 
-    return json.loads(
+    JSON decoders accept ``\\ud800`` escapes in memory even though the resulting
+    string cannot be written as UTF-8. Failing here keeps that input inside the
+    ``DatasetValidationError`` boundary instead of an unwrapped
+    ``UnicodeEncodeError`` at a later encode, file write, or reader use. The
+    offending text is never echoed because the error message itself must stay
+    UTF-8 encodable.
+    """
+
+    if isinstance(value, str):
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            # The context can embed caller identifiers, which may themselves
+            # hold a surrogate; escape only what cannot be encoded so the
+            # detail stays serializable without echoing the offending value.
+            safe_context = context.encode('utf-8', 'backslashreplace').decode('utf-8')
+            raise DatasetValidationError(
+                f'{safe_context} contains a string that is not valid UTF-8: '
+                f'{exc.reason} at character {exc.start}'
+            ) from exc
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _validate_utf8_text(key, context=context)
+            _validate_utf8_text(item, context=context)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_utf8_text(item, context=context)
+
+
+def _strict_json_loads(text: str, *, context: str = 'JSON content') -> Any:
+    """Decode JSON while rejecting duplicate keys, non-finite numbers and invalid UTF-8."""
+
+    value = json.loads(
         text,
         object_pairs_hook=_json_object_without_duplicate_keys,
         parse_constant=_reject_non_finite_json_constant,
         parse_float=_parse_finite_json_float,
     )
+    _validate_utf8_text(value, context=context)
+    return value
 
 
 def _json_contains_non_string_key(value: Any) -> bool:
@@ -99,6 +135,7 @@ def _strict_json_dumps(value: Any, *, context: str, **kwargs: Any) -> str:
                 f'{context} must not contain non-finite JSON numbers (NaN or Infinity): {exc}'
             ) from exc
         raise DatasetValidationError(f'{context} cannot be encoded as valid JSON: {exc}') from exc
+    _validate_utf8_text(raw, context=context)
     if not has_coerced_keys:
         return raw
     try:
@@ -118,7 +155,13 @@ _JSON_VALUE_ADAPTER = TypeAdapter(Any)
 
 
 def _json_payload_size(value: Any) -> int:
-    """Return the compact UTF-8 JSON size of a JSON-compatible value."""
+    """Return the compact UTF-8 JSON size of a JSON-compatible value.
+
+    Unpaired surrogates are counted as their three-byte generalized encoding,
+    matching ``_utf8_length_exceeds`` and the in-memory text ``json`` accepts.
+    The export writer rejects that text later; this size gate must not raise an
+    unwrapped ``UnicodeEncodeError`` first.
+    """
 
     payload = _JSON_VALUE_ADAPTER.dump_python(value, mode='json')
     encoded = json.dumps(
@@ -127,7 +170,7 @@ def _json_payload_size(value: Any) -> int:
         allow_nan=False,
         separators=(',', ':'),
     )
-    return len(encoded.encode('utf-8'))
+    return len(encoded.encode('utf-8', 'surrogatepass'))
 
 
 def _provenance_raw_json_value(value: Any) -> Any:
@@ -246,7 +289,7 @@ def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any
         if not line.strip():
             continue
         try:
-            value = _strict_json_loads(line)
+            value = _strict_json_loads(line, context=f'{format_name} export line {line_number}')
         except json.JSONDecodeError as exc:
             raise DatasetValidationError(
                 f'{format_name} export line {line_number} is not valid JSON'
@@ -259,6 +302,8 @@ def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any
             raise DatasetValidationError(
                 f'{format_name} export line {line_number} contains a {exc}'
             ) from exc
+        except DatasetValidationError:
+            raise
         except ValueError as exc:
             raise DatasetValidationError(
                 f'{format_name} export line {line_number} is not valid JSON'
@@ -587,6 +632,8 @@ def _validate_evidence_reference_payload(reference: Any, *, context: str) -> Non
             raise DatasetValidationError(
                 f'{context} evidence source_locators_json contains a {exc}'
             ) from exc
+        except DatasetValidationError:
+            raise
         except ValueError as exc:
             raise DatasetValidationError(
                 f'{context} evidence source_locators_json is not valid JSON'
@@ -694,6 +741,8 @@ def _validate_provenance_mapping(payload: Any, *, context: str) -> None:
         raise DatasetValidationError(
             f'{context}: provenance generation_stages_json contains a {exc}'
         ) from exc
+    except DatasetValidationError:
+        raise
     except ValueError as exc:
         raise DatasetValidationError(
             f'{context}: provenance generation_stages_json is not valid JSON'
@@ -1094,6 +1143,7 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
     rows = table.to_pylist()
     if not rows:
         raise DatasetValidationError('GRPO export must contain at least one record')
+    _validate_utf8_text(rows, context='GRPO export')
     seen_sample_ids: set[str] = set()
     for index, row in enumerate(rows, start=1):
         _validate_grpo_row(
@@ -1604,6 +1654,7 @@ def _training_content_sha256(
         sort_keys=True,
         separators=(',', ':'),
     )
+    _validate_utf8_text(canonical, context='training content')
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
@@ -2600,7 +2651,7 @@ def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label
     except UnicodeDecodeError as exc:
         raise DatasetValidationError(f'{format_name} {label} must be UTF-8 JSON') from exc
     try:
-        return _strict_json_loads(text)
+        return _strict_json_loads(text, context=f'{format_name} {label}')
     except json.JSONDecodeError as exc:
         raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
     except _DuplicateJsonKeyError as exc:
@@ -2609,6 +2660,8 @@ def _parse_llamafactory_json_document(payload: bytes, *, format_name: str, label
         ) from exc
     except _NonFiniteJsonNumberError as exc:
         raise DatasetValidationError(f'{format_name} {label} contains a {exc}') from exc
+    except DatasetValidationError:
+        raise
     except ValueError as exc:
         raise DatasetValidationError(f'{format_name} {label} is not valid JSON') from exc
 
@@ -2627,7 +2680,10 @@ def _parse_llamafactory_jsonl_document(
         if not line.strip():
             continue
         try:
-            value = _strict_json_loads(line)
+            value = _strict_json_loads(
+                line,
+                context=f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number}',
+            )
         except json.JSONDecodeError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
@@ -2641,6 +2697,8 @@ def _parse_llamafactory_jsonl_document(
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} contains a {exc}'
             ) from exc
+        except DatasetValidationError:
+            raise
         except ValueError as exc:
             raise DatasetValidationError(
                 f'{format_name} {LLAMAFACTORY_DATA_FILE} line {line_number} is not valid JSON'
@@ -2661,7 +2719,7 @@ def _parse_llamafactory_metadata_json(value: Any, *, context: str) -> dict[str, 
     if not isinstance(value, str):
         raise DatasetValidationError(f'{context} metadata_json must be a string')
     try:
-        metadata = _strict_json_loads(value)
+        metadata = _strict_json_loads(value, context=f'{context} metadata_json')
     except json.JSONDecodeError as exc:
         raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
     except _DuplicateJsonKeyError as exc:
@@ -2670,6 +2728,8 @@ def _parse_llamafactory_metadata_json(value: Any, *, context: str) -> dict[str, 
         ) from exc
     except _NonFiniteJsonNumberError as exc:
         raise DatasetValidationError(f'{context} metadata_json contains a {exc}') from exc
+    except DatasetValidationError:
+        raise
     except ValueError as exc:
         raise DatasetValidationError(f'{context} metadata_json is not valid JSON') from exc
     if not isinstance(metadata, dict):
