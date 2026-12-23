@@ -274,8 +274,11 @@
         "server/graph_service/business/exports.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/source_policy.py",
+        "server/graph_service/business/source_deletion.py",
+        "server/graph_service/business/source_deletion_router.py",
         "frontend/src/main.jsx",
         "frontend/src/DocumentExportPolicy.jsx",
+        "frontend/src/DocumentDeletionRequest.jsx",
         "server/graph_service/business/graph_corrections.py"
       ],
       "tests": [
@@ -284,11 +287,13 @@
         "server/tests/test_business_export_lifecycle.py",
         "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_source_policy.py",
+        "server/tests/test_business_source_deletion.py",
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_ranking.py",
-        "frontend/tests/export-filters.test.js"
+        "frontend/tests/export-filters.test.js",
+        "frontend/tests/document-deletion-request.test.js"
       ],
       "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。"
     },
@@ -853,7 +858,7 @@
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；仍缺处理副本删除、保留期限、审核/批准执行和正式审批责任人，需业务与合规确认。"
     },
     {
       "id": "AC-15",

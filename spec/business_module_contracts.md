@@ -26,6 +26,8 @@
 - 纯领域、存储和队列模块（`jobs`、`document_store`、`document_integrity`、`repository`、`models`、`request_limits`、`identity`、`exports`、`export_limits`、`generation`、`graph_corrections`、`graph_extraction_profiles`、`graph_ingestion`、`graph_resolution`、`graph_review`、`provenance`、`ingestion_diagnostics`、`retrieval`、`embedding`、`page_enrichment`、`page_enrichment_work`、`owned_work`、`provider_config`、`model_admission`、`retention`）不导入 HTTP router 或 `fastapi`/`starlette`。AST 回归扫描全部导入节点，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时测试失败，不会空跑通过。`provider_config.py` 负责队列页增强/单轮生成任务的非敏感 provider 目标、模型与配置指纹绑定校验，并拒绝非法/含凭据或查询片段的端点；无指纹旧载荷仅在显式记录的端点和模型均可验证匹配当前设置时兼容，漂移或不可验证状态以固定脱敏原因非重试失败；`jobs.py` 以独立内部请求身份兼容升级前幂等键与活动资源重放、以持久别名保持已接受键重放，并在页码集合与固定字段一致时为旧页码顺序比对历史哈希，而不改变其他任务类型哈希。
 - HTTP router/适配层（`auth_router`、`documents_router`、`generation_router`、`graph_router`、`jobs_router`、`router` 和混合的 `source_policy`）依赖认证、领域服务、仓储、配置和 Graphiti 适配器，由 `business_app.py` 装配。业务模块没有消息总线，队列事件表即持久事件流，任务进度经 `/api/v1` 查询，不依赖浏览器长连接。
 
+删除意向登记位于 HTTP-free `source_deletion.py`，其 `source_deletion_router.py` 作为适配层由 `business_app.py` 装配；此能力只登记待审核意向，不执行删除或启动 worker。
+
 ### 2.2 当前例外与非隔离事实
 
 1. **worker 仍依赖 router 文件内 work 函数**：`worker.py` 从 `page_enrichment_work.py` 导入 `enrich_document_pages_work`，仍从 `documents_router.py` 导入 `ingest_document_work`、`get_document_store`，并直接 `from fastapi import HTTPException`（重试分类）；`documents_router.py` 不在纯模块扫描范围内。
@@ -43,6 +45,7 @@
 | `SQLiteJobQueue` | `business_jobs`、`business_job_events`、`business_job_queue_migrations` | 保存任务、持久事件和队列迁移状态。 |
 | `BusinessRepository` | `scenario_templates`、`scenario_snapshots`、`dataset_tasks`、`dataset_samples`、`dataset_exports`、`graph_relation_reviews`、`graph_relation_endpoint_corrections`、`graph_relation_endpoint_provenance`、`audit_events`、`schema_migrations` | 初始化并主要管理这些表。`save_graph_relation_review` 同事务检查端点修订、写复核并写审计，`scenario_snapshots`、`audit_events` 和修订表有不可变/追加触发器。 |
 | `source_policy.py` | `source_export_policies`（经仓储连接懒创建） | `set_source_export_policy` 同事务写策略、按 manifest 来源扫描/撤销并清空 `dataset_exports`、写审计，`disabled_export_sources` 为只读辅助。 |
+| `source_deletion.py` | `document_deletion_requests`（经仓储连接懒创建） | 在同一 `BEGIN IMMEDIATE` 内重读并验证文档来源快照、执行范围授权、插入待审核请求并写审计；读取在一个快照中核对文档与请求。只登记意向，不删除数据。 |
 | `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见 2.4。 |
 | `BusinessRetention`（经 `BusinessRepository` 连接） | `business_sessions`（仅删除不可用行）、`business_job_events`（归档后删除受保护范围外的旧事件）、`dataset_exports`（仅已归档 manifest）、`business_retention_archives`、`dataset_export_manifest_tombstones` | 不删除 `business_jobs`、活动导出或审计事件；每批在同一 `BEGIN IMMEDIATE` 内重查保护条件，归档文件校验通过后才清行。 |
 
@@ -165,7 +168,13 @@
 - **DTO 单项与聚合上限**：覆盖目标每项 2,000 字符（30 项、总计 64 KiB UTF-8）；审核 `chosen`/`rejected` 各 50,000 字符；导出过滤项每项 500 字符、每个列表 1 MiB，`task_id` 200 字符；场景 `objectives`/`constraints` 每项 2,000 字符（各 100 项、64 KiB）；`forces` 100 项（每项 256 KiB JSON，总计 1 MiB）；任意场景 JSON map（`initial_situation`、`parameters`、`input_parameters`、`overrides`）256 KiB、10 层嵌套、20,000 个 JSON 值；评分 rubric 64 KiB、6 层。字节按紧凑 JSON 的 UTF-8 长度（`ensure_ascii=False`）计算。限额只作用于请求模型：持久化读取、场景实例化和旧生成作业载荷仍使用宽松模型，已存模板、快照与样本保持可读；超限字段返回 422 `HTTPValidationError`，其中限额错误只保留 `type`/`loc`/`msg` 等有界元数据，不回显字段值或整个请求体，其他校验错误保持 FastAPI 默认形状。
 - **版本演进**：接口使用 `/api/v1` 前缀。公开字段名、类型、可空性、状态枚举值、事件类型字符串和取消/终态语义构成当前 v1 契约，现有客户端（`frontend/src/api.js` 的 `jobsApi`）和回归测试依赖这些字段与形状。新增可选响应字段属于增量变更。删除或重命名字段、改变 `status`/`event_type`/`stage` 语义或改变终态/取消行为会破坏兼容，需要新 API 版本或同步更新模型、OpenAPI、契约测试和客户端。当前没有独立弃用流程或跨版本协商机制，`stage` 是自由字符串，客户端应按未知值回退处理。`result` 在 OpenAPI 中是普通对象，但 `dataset_generation` 的失败诊断字段、停止原因和覆盖结构已被前端与回归依赖，变更需同步客户端、OpenAPI/模型和测试。可选请求字段 `coverage_iteration` 同样是增量变更：省略时不进入请求身份，旧哈希与幂等重放保持兼容；旧结果缺少迭代字段时按默认值读取。`relation_type_coverage`/`source_coverage` 为可选增量字段，旧结果缺省为空列表。
 
-## 5. 验证与仍缺边界
+## 5. 文档删除意向登记契约（当前，仅待审核）
+
+`GET` 与 `POST /api/v1/documents/{document_id}/deletion-request` 使用共享业务数据库中的当前文档行。GET 要求已认证且通过文档范围授权，返回状态、页/结构块/片段计数及待审核请求是否匹配当前来源；来源摘要仅向管理员显示。POST 仅允许 `data_admin`/`system_admin`，要求 64 位小写 SHA-256 来源摘要和 trim 后 1–2000 字符原因。首次请求返回 201，同账号、同摘要和同原因重试返回原回执；来源陈旧或请求冲突返回固定 409，输入错误返回不回显内容的固定 422。不存在或不可见返回 404。
+
+POST 在一个 `BEGIN IMMEDIATE` 事务中重读并验证持久文档身份、来源快照和范围授权，然后插入唯一待审核请求并写审计；任何一步失败整体回滚。GET 只读并在同一快照内读取文档与请求。接口不删除原文件、页面、抽取文本、图谱、样本或导出，也不启动 worker；审核、批准执行、保留期限、图谱退役和处理副本删除仍未实现。回归见 [test_business_source_deletion.py](../server/tests/test_business_source_deletion.py) 与 [document-deletion-request.test.js](../frontend/tests/document-deletion-request.test.js)。
+
+## 6. 验证与仍缺边界
 
 - [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 OpenAPI v1 字段、约束、枚举集合和 401/403/404 `ErrorResponse` 声明。
 - [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口、筛选、迁移和并发初始化等基础行为。

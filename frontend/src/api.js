@@ -705,6 +705,18 @@ export const documentsApi = {
       }),
     })
   },
+  getDeletionRequest(documentId) {
+    return request(`/documents/${encodeURIComponent(documentId)}/deletion-request`)
+  },
+  createDeletionRequest(documentId, values) {
+    return request(`/documents/${encodeURIComponent(documentId)}/deletion-request`, {
+      method: 'POST',
+      body: JSON.stringify({
+        source_snapshot_sha256: values.source_snapshot_sha256,
+        reason: values.reason,
+      }),
+    })
+  },
   getChunks(documentId, chunkIds) {
     return request(`/documents/${encodeURIComponent(documentId)}/chunks/lookup`, {
       method: 'POST',

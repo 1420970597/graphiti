@@ -53,6 +53,7 @@ PURE_BUSINESS_MODULES = (
     'provider_config',
     'model_admission',
     'retention',
+    'source_deletion',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',
@@ -62,6 +63,7 @@ HTTP_ROUTER_MODULES = (
     'graph_service.business.jobs_router',
     'graph_service.business.router',
     'graph_service.business.source_policy',
+    'graph_service.business.source_deletion_router',
 )
 
 JOB_RESPONSE_FIELDS = {
