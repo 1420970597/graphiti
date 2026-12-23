@@ -916,6 +916,14 @@ _MARKDOWN_LIST_ITEM = re.compile(r'^[ \t]*(?:[-*+][ \t]+|\d+[.)][ \t]+)')
 _MARKDOWN_THEMATIC_BREAK = re.compile(
     r'^[ \t]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$'
 )
+_MARKDOWN_REFERENCE_DEFINITION = re.compile(
+    r'^[ \t]{0,3}\[([^\[\]\n]+)\]:[ \t]*(?:<([^<>\n]*)>|(\S+))'
+    r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\)))?[ \t]*$'
+)
+_MARKDOWN_FOOTNOTE_DEFINITION = re.compile(r'^[ \t]{0,3}\[\^([^\[\]\n]+)\]:[ \t]*(.*)$')
+# The HTML adapter never surfaces executable or non-rendered content; embedded
+# HTML in Markdown follows the same rule so script bodies cannot leak as text.
+_MARKDOWN_HTML_IGNORED_TAGS = frozenset({'script', 'style', 'noscript', 'template'})
 
 
 def _is_markdown_fence_closer(line: str, marker: str) -> bool:
@@ -982,26 +990,80 @@ def _markdown_html_tag_end(
     start: int,
     budget: _MarkdownInlineScanBudget,
 ) -> int | None:
+    """Return the index of the ``>`` ending a raw HTML tag at ``start``.
+
+    Only syntactic HTML is recognized: a tag name must start with a letter and
+    contain only letters, digits or hyphens, so autolinks such as
+    ``<https://example.test>`` and ``<user@example.test>`` stay literal text.
+    Comments, declarations and processing instructions are consumed up to their
+    terminator with the same bounded budget.
+    """
     if start + 1 >= len(text):
         return None
     next_char = text[start + 1]
-    if not (next_char.isalpha() or next_char in '/!?'):
-        return None
+    if next_char == '!':
+        if text.startswith('<!--', start):
+            cursor = start + 4
+            while cursor + 2 <= len(text):
+                if not budget.spend():
+                    return None
+                if text.startswith('-->', cursor):
+                    return cursor + 2
+                cursor += 1
+            return None
+        cursor = start + 2
+    elif next_char == '?':
+        cursor = start + 2
+    else:
+        cursor = start + 1
+        if text[cursor] == '/':
+            cursor += 1
+        name_start = cursor
+        while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == '-'):
+            if not budget.spend():
+                return None
+            cursor += 1
+        if cursor == name_start or not text[name_start].isalpha():
+            return None
+        if cursor < len(text) and text[cursor] not in ' \t\r\n/>':
+            return None
     quote: str | None = None
-    for index in range(start + 1, len(text)):
+    while cursor < len(text):
         if not budget.spend():
             return None
-        char = text[index]
+        char = text[cursor]
         if quote is not None:
             if char == quote:
                 quote = None
         elif char in {'"', "'"}:
             quote = char
         elif char == '>':
-            return index
+            return cursor
         elif char == '<':
             return None
+        cursor += 1
     return None
+
+
+def _markdown_html_tag_name(text: str, start: int) -> str | None:
+    """Return the lowercase name of an opening HTML tag, or None for closers."""
+    cursor = start + 1
+    if cursor < len(text) and text[cursor] == '/':
+        return None
+    name_start = cursor
+    while cursor < len(text) and (text[cursor].isalnum() or text[cursor] == '-'):
+        cursor += 1
+    if cursor == name_start or not text[name_start].isalpha():
+        return None
+    return text[name_start:cursor].lower()
+
+
+def _markdown_html_ignored_end(text: str, tag_name: str, start: int) -> int:
+    """Return the index just past a closing ignored tag, or the text end."""
+    closing = re.search(rf'</{re.escape(tag_name)}[ \t]*>', text[start:], re.IGNORECASE)
+    if closing is None:
+        return len(text)
+    return start + closing.end()
 
 
 def _markdown_link_destination_end(
@@ -1103,13 +1165,54 @@ def _markdown_code_span_closers(text: str) -> dict[int, int]:
     return closers
 
 
-def _normalize_markdown_inline(text: str) -> str:
-    if '[' not in text or '](' not in text:
+def _normalize_markdown_label(label: str) -> str:
+    """Normalize a link or footnote label the way CommonMark matches them."""
+    return ' '.join(label.split()).casefold()
+
+
+def _markdown_reference_label_end(
+    text: str,
+    start: int,
+    budget: _MarkdownInlineScanBudget,
+) -> int | None:
+    """Return the closing ``]`` of a reference label starting at ``start``."""
+    cursor = start + 1
+    while cursor < len(text):
+        if not budget.spend():
+            return None
+        char = text[cursor]
+        if char == '\\' and cursor + 1 < len(text):
+            cursor += 2
+            continue
+        if char == ']':
+            return cursor
+        if char == '[':
+            return None
+        cursor += 1
+    return None
+
+
+def _normalize_markdown_inline(
+    text: str,
+    *,
+    reference_labels: frozenset[str] = frozenset(),
+    footnote_labels: frozenset[str] = frozenset(),
+) -> str:
+    """Keep readable text from inline Markdown.
+
+    Inline links and images keep their display or alt text. Full, collapsed,
+    shortcut and image reference links resolve through ``reference_labels`` and
+    keep their text; footnote references with a known definition become a
+    plain ``[label]`` marker. Raw HTML tags are removed while their text content
+    stays, ``<br>`` becomes a space, and comments plus script/style bodies are
+    dropped. Unresolved or unfinished markup stays literal.
+    """
+    if '[' not in text and '<' not in text:
         return text
     budget = _MarkdownInlineScanBudget(len(text))
-    code_span_closers = _markdown_code_span_closers(text)
+    code_span_closers = _markdown_code_span_closers(text) if '`' in text else {}
     parts: list[str] = []
-    bracket_stack: list[int] = []
+    bracket_stack: list[tuple[int, int]] = []
     index = 0
     length = len(text)
     literal_start = 0
@@ -1125,17 +1228,30 @@ def _normalize_markdown_inline(text: str) -> str:
             closing_end = code_span_closers.get(index)
             index = closing_end if closing_end is not None else run_end
             continue
-        if char == '<':
+        if (
+            char == '<'
+            and index + 1 < length
+            and (text[index + 1].isalpha() or text[index + 1] in '/!?')
+        ):
             tag_end = _markdown_html_tag_end(text, index, budget)
             if tag_end is not None:
+                if literal_start < index:
+                    parts.append(text[literal_start:index])
+                tag_name = _markdown_html_tag_name(text, index)
+                tag_text = text[index : tag_end + 1]
+                if tag_name == 'br':
+                    parts.append(' ')
                 index = tag_end + 1
+                if tag_name in _MARKDOWN_HTML_IGNORED_TAGS and not tag_text.rstrip().endswith('/>'):
+                    index = _markdown_html_ignored_end(text, tag_name, index)
+                literal_start = index
                 continue
             if budget.exhausted:
                 break
         if char == '!' and index + 1 < length and text[index + 1] == '[':
             if literal_start < index:
                 parts.append(text[literal_start:index])
-            bracket_stack.append(len(parts))
+            bracket_stack.append((len(parts), index + 2))
             parts.append('![')
             index += 2
             literal_start = index
@@ -1143,14 +1259,19 @@ def _normalize_markdown_inline(text: str) -> str:
         if char == '[':
             if literal_start < index:
                 parts.append(text[literal_start:index])
-            bracket_stack.append(len(parts))
+            bracket_stack.append((len(parts), index + 1))
             parts.append('[')
             index += 1
             literal_start = index
             continue
         if char == ']' and bracket_stack:
-            open_index = bracket_stack.pop()
-            destination_end = _markdown_link_destination_end(text, index, budget)
+            open_index, content_start = bracket_stack.pop()
+            raw_content = text[content_start:index]
+            destination_end = (
+                _markdown_link_destination_end(text, index, budget)
+                if index + 1 < length and text[index + 1] == '('
+                else None
+            )
             if destination_end is not None:
                 if literal_start < index:
                     parts.append(text[literal_start:index])
@@ -1160,10 +1281,172 @@ def _normalize_markdown_inline(text: str) -> str:
                 continue
             if budget.exhausted:
                 break
+            if raw_content.startswith('^') and footnote_labels:
+                label_text = raw_content[1:]
+                if _normalize_markdown_label(label_text) in footnote_labels:
+                    parts[open_index] = ''
+                    parts.append(f'[{label_text}]')
+                    index += 1
+                    literal_start = index
+                    continue
+            reference_end = (
+                _markdown_reference_label_end(text, index + 1, budget)
+                if index + 1 < length and text[index + 1] == '['
+                else None
+            )
+            if reference_end is not None:
+                label_text = text[index + 2 : reference_end]
+                if not label_text.strip():
+                    label_text = raw_content
+                if _normalize_markdown_label(label_text) in reference_labels:
+                    if literal_start < index:
+                        parts.append(text[literal_start:index])
+                    parts[open_index] = ''
+                    index = reference_end + 1
+                    literal_start = index
+                    continue
+            if reference_labels and _normalize_markdown_label(raw_content) in reference_labels:
+                if literal_start < index:
+                    parts.append(text[literal_start:index])
+                parts[open_index] = ''
+                index += 1
+                literal_start = index
+                continue
+            if budget.exhausted:
+                break
         index += 1
     if literal_start < length:
         parts.append(text[literal_start:])
     return ''.join(parts)
+
+
+def _markdown_frontmatter_end(lines: list[str]) -> int:
+    """Return the body start after leading YAML frontmatter, or 0 if absent.
+
+    Frontmatter is recognized only when the first line is a ``---`` delimiter
+    and a later ``---`` closes it. Its lines are metadata, not Markdown blocks,
+    so they neither become Setext headings nor pollute the heading outline.
+    """
+    if not lines:
+        return 0
+    if lines[0].rstrip('\r\n').rstrip(' \t') != '---':
+        return 0
+    for index in range(1, len(lines)):
+        if lines[index].rstrip('\r\n').rstrip(' \t') == '---':
+            return index + 1
+    return 0
+
+
+def _markdown_leading_indent(line: str) -> int:
+    return _markdown_indentation_width(line[: len(line) - len(line.lstrip(' \t'))])
+
+
+def _strip_markdown_indent(line: str, width: int) -> str:
+    consumed = 0
+    index = 0
+    while index < len(line) and consumed < width and line[index] in ' \t':
+        consumed += 4 - (consumed % 4) if line[index] == '\t' else 1
+        index += 1
+    return line[index:]
+
+
+def _collect_markdown_definitions(
+    lines: list[str],
+    *,
+    start: int,
+) -> tuple[frozenset[str], frozenset[str], dict[int, str], frozenset[int]]:
+    """Collect link and footnote definitions outside fenced code.
+
+    Returns reference labels, footnote labels, normalized footnote text keyed by
+    the definition's first line, and every line that belongs to a definition.
+    Labels match case-insensitively with collapsed whitespace. Definitions are
+    recognized only where a block may start (document start, after a blank line,
+    heading, fence, thematic break or another definition), so a ``[label]:
+    value`` line that continues a paragraph stays ordinary text.
+    """
+    reference_labels: set[str] = set()
+    footnote_labels: set[str] = set()
+    footnote_blocks: dict[int, str] = {}
+    definition_lines: set[int] = set()
+    fence_marker: str | None = None
+    block_start = True
+    index = start
+    while index < len(lines):
+        clean = lines[index].rstrip('\r\n')
+        stripped = clean.strip()
+        if fence_marker is not None:
+            if _is_markdown_fence_closer(clean, fence_marker):
+                fence_marker = None
+                block_start = True
+            index += 1
+            continue
+        fence = re.match(r'^\s*(```+|~~~+)', clean)
+        if fence is not None:
+            fence_marker = fence.group(1)
+            block_start = False
+            index += 1
+            continue
+        if not stripped:
+            block_start = True
+            index += 1
+            continue
+        if block_start:
+            footnote = _MARKDOWN_FOOTNOTE_DEFINITION.match(clean)
+            if footnote is not None:
+                label_text = footnote.group(1).strip()
+                content_lines = [footnote.group(2).rstrip()]
+                definition_lines.add(index)
+                cursor = index + 1
+                while cursor < len(lines):
+                    raw = lines[cursor].rstrip('\r\n')
+                    if not raw.strip():
+                        lookahead = cursor + 1
+                        while lookahead < len(lines) and not lines[lookahead].strip():
+                            lookahead += 1
+                        if (
+                            lookahead < len(lines)
+                            and _markdown_leading_indent(lines[lookahead]) >= 4
+                        ):
+                            content_lines.append('')
+                            definition_lines.add(cursor)
+                            cursor += 1
+                            continue
+                        break
+                    if _markdown_leading_indent(raw) < 4:
+                        break
+                    content_lines.append(_strip_markdown_indent(raw, 4))
+                    definition_lines.add(cursor)
+                    cursor += 1
+                content = '\n'.join(content_lines).strip()
+                if label_text:
+                    footnote_labels.add(_normalize_markdown_label(label_text))
+                    footnote_blocks[index] = f'[{label_text}] {content}'.strip()
+                index = cursor
+                block_start = True
+                continue
+            reference = _MARKDOWN_REFERENCE_DEFINITION.match(clean)
+            if reference is not None:
+                label = _normalize_markdown_label(reference.group(1))
+                if label:
+                    reference_labels.add(label)
+                    definition_lines.add(index)
+                index += 1
+                block_start = True
+                continue
+        if _MARKDOWN_ATX_HEADING.match(clean) is not None or _MARKDOWN_SETEXT_UNDERLINE.match(
+            clean
+        ):
+            block_start = True
+            index += 1
+            continue
+        block_start = False
+        index += 1
+    return (
+        frozenset(reference_labels),
+        frozenset(footnote_labels),
+        footnote_blocks,
+        frozenset(definition_lines),
+    )
 
 
 def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]:
@@ -1172,11 +1455,14 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     Markdown block text removes heading markers, block-quote markers and line
     endings, uses link display text and image alt text, labels table cells with
     column headers, drops code fences, and keeps list continuation lines with
-    their list item. Raw document offsets cannot address normalized block text
-    that is later split into chunks. Each block therefore records a 0-based,
-    half-open Python ``str`` code-point range into its own normalized ``text``
-    (``char_start=0``, ``char_end=len(text)``), matching the HTML and DOCX
-    adapters. Document order and structure remain in ``sequence``,
+    their list item. Leading YAML frontmatter becomes metadata paragraph blocks
+    (one per non-empty line, outside the heading outline), link and footnote
+    definitions are collected and normalized, and embedded HTML tags are
+    removed while their text content stays. Raw document offsets cannot address
+    normalized block text that is later split into chunks. Each block therefore
+    records a 0-based, half-open Python ``str`` code-point range into its own
+    normalized ``text`` (``char_start=0``, ``char_end=len(text)``), matching the
+    HTML and DOCX adapters. Document order and structure remain in ``sequence``,
     ``section_path``, ``table_index`` and ``row_index``. Table headers use row
     index 0, data rows are numbered sequentially from 1 (the delimiter row is
     not emitted), and escaped pipes and pipes inside inline code spans remain
@@ -1227,7 +1513,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     def flush_paragraph() -> None:
         if not paragraph_lines:
             return
-        value = _normalize_markdown_inline(''.join(paragraph_lines).strip()).strip()
+        value = _normalize_markdown_inline(
+            ''.join(paragraph_lines).strip(),
+            reference_labels=reference_labels,
+            footnote_labels=footnote_labels,
+        ).strip()
         paragraph_lines.clear()
         if value:
             emit(value, 'paragraph')
@@ -1236,7 +1526,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
         nonlocal list_item_lines, list_content_indent, list_after_blank
         if not list_item_lines:
             return
-        value = _normalize_markdown_inline('\n'.join(list_item_lines).strip()).strip()
+        value = _normalize_markdown_inline(
+            '\n'.join(list_item_lines).strip(),
+            reference_labels=reference_labels,
+            footnote_labels=footnote_labels,
+        ).strip()
         list_item_lines = []
         list_content_indent = 0
         list_after_blank = False
@@ -1248,7 +1542,14 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
         if not table_lines:
             return
         rows = [
-            [_normalize_markdown_inline(cell) for cell in _markdown_cells(line)]
+            [
+                _normalize_markdown_inline(
+                    cell,
+                    reference_labels=reference_labels,
+                    footnote_labels=footnote_labels,
+                )
+                for cell in _markdown_cells(line)
+            ]
             for line in table_lines
         ]
         headers = rows[0] if rows else []
@@ -1286,7 +1587,20 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
         in_blockquote = quoted
 
     lines = text.splitlines(keepends=True)
+    body_start = _markdown_frontmatter_end(lines)
+    (
+        reference_labels,
+        footnote_labels,
+        footnote_blocks,
+        definition_lines,
+    ) = _collect_markdown_definitions(lines, start=body_start)
+    for frontmatter_line in lines[1 : body_start - 1] if body_start else ():
+        metadata = frontmatter_line.rstrip('\r\n').strip()
+        if metadata:
+            emit(metadata, 'paragraph')
     for line_index, line in enumerate(lines):
+        if line_index < body_start:
+            continue
         clean = line.rstrip('\r\n')
         line_ending = line[len(clean) :]
         quote_content, is_blockquote = _strip_markdown_blockquote_prefix(clean)
@@ -1312,6 +1626,21 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
 
         transition_blockquote(is_blockquote)
 
+        if line_index in definition_lines:
+            flush_paragraph()
+            flush_table()
+            flush_list_item()
+            footnote_text = footnote_blocks.get(line_index)
+            if footnote_text is not None:
+                normalized_note = _normalize_markdown_inline(
+                    footnote_text,
+                    reference_labels=reference_labels,
+                    footnote_labels=footnote_labels,
+                )
+                if normalized_note:
+                    emit(normalized_note, 'paragraph')
+            continue
+
         content = quote_content if is_blockquote else clean
         stripped = content.strip()
         content_line = content + line_ending
@@ -1335,7 +1664,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
 
         setext = _MARKDOWN_SETEXT_UNDERLINE.match(content)
         if setext and paragraph_lines:
-            title = _normalize_markdown_inline(''.join(paragraph_lines).strip()).strip()
+            title = _normalize_markdown_inline(
+                ''.join(paragraph_lines).strip(),
+                reference_labels=reference_labels,
+                footnote_labels=footnote_labels,
+            ).strip()
             paragraph_lines.clear()
             flush_list_item()
             if title:
@@ -1350,7 +1683,11 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             closing_hashes = _MARKDOWN_ATX_CLOSING.search(raw_title)
             if closing_hashes is not None:
                 raw_title = raw_title[: closing_hashes.start()]
-            title = _normalize_markdown_inline(raw_title.strip()).strip()
+            title = _normalize_markdown_inline(
+                raw_title.strip(),
+                reference_labels=reference_labels,
+                footnote_labels=footnote_labels,
+            ).strip()
             if title:
                 flush_paragraph()
                 flush_table()
@@ -2222,7 +2559,7 @@ def _parse_markdown_adapter(content: bytes, document_id: str) -> ParsedTextDocum
         source_format='md',
         content_type='text/markdown',
         text_encoding=encoding,
-        parser_version='markdown-structure-v3',
+        parser_version='markdown-structure-v4',
         source_blocks=tuple(_parse_markdown(text, document_id=document_id)),
     )
 
