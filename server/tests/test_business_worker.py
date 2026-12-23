@@ -120,6 +120,7 @@ class FakeDocumentStore:
             file_name='book.pdf',
             source_format='pdf',
             ingest_status='completed',
+            page_count=8,
             chunks=[chunk],
         )
 

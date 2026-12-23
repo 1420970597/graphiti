@@ -37,7 +37,10 @@ from graph_service.business.graph_review import (
 )
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
-from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.provenance import (
+    verified_episode_reference,
+    verified_stored_episode_reference,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
@@ -51,6 +54,19 @@ QUESTION_PROMPT_VERSION = 'question.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
+_GRAPH_EDGE_SOURCE_FIELDS = (
+    'document_id',
+    'source_title',
+    'page_start',
+    'page_end',
+    'source_locators',
+    'file_sha256',
+    'chunk_id',
+    'chunk_sha256',
+    'parser_version',
+    'chunking_strategy_version',
+    'enrichment_model_ids',
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,13 @@ def _review_supports_fingerprint(
         and isinstance(reviewer, str)
         and bool(reviewer.strip())
         and review.get('evidence_sha256') == fingerprint
+    )
+
+
+def _graph_edge_matches_source(edge: EvidenceRef, source: EvidenceRef) -> bool:
+    """Compare a persisted relation reference with one verified source reference."""
+    return all(
+        getattr(edge, field) == getattr(source, field) for field in _GRAPH_EDGE_SOURCE_FIELDS
     )
 
 
@@ -738,6 +761,47 @@ class GenerationService:
                         raise ValueError(
                             'sample source document is no longer valid for generation scope'
                         )
+                validated_references: set[EvidenceRef] = set()
+                for sample in samples:
+                    source_references: dict[str, EvidenceRef] = {}
+                    graph_edges: list[EvidenceRef] = []
+                    for reference in sample.evidence:
+                        if reference.kind == 'scenario_field' or reference.document_id is None:
+                            continue
+                        if reference.kind in {'episode', 'document_chunk'}:
+                            if reference not in validated_references:
+                                if not verified_stored_episode_reference(
+                                    reference,
+                                    document_store=self.document_store,
+                                    graph_scope=graph_scope,
+                                    allowed_corpus_ids=self.allowed_corpus_ids,
+                                ):
+                                    raise ValueError(
+                                        'sample source evidence is no longer valid for '
+                                        'generation scope'
+                                    )
+                                validated_references.add(reference)
+                            if reference.kind == 'episode':
+                                source_references[reference.source_id] = reference
+                        elif reference.kind == 'graph_edge':
+                            graph_edges.append(reference)
+                    for edge in graph_edges:
+                        linked_sources = [
+                            source_references.get(source_id)
+                            for source_id in edge.episode_source_ids
+                        ]
+                        if (
+                            not edge.episode_source_ids
+                            or any(source is None for source in linked_sources)
+                            or not any(
+                                _graph_edge_matches_source(edge, source)
+                                for source in linked_sources
+                                if source is not None
+                            )
+                        ):
+                            raise ValueError(
+                                'sample source evidence is no longer valid for generation scope'
+                            )
 
         return before_persist
 

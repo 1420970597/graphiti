@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
+from business_core.documents import EvidenceRef, SourceLocator
 from test_business_corrected_evidence import (
     CORRECTED_SOURCE,
     CORRECTION_DOCUMENT_IDS_KEY,
@@ -18,6 +21,8 @@ from test_business_corrected_evidence import (
     _save_source_correction,
 )
 from test_business_generation_api import (
+    SOURCE_NODE_UUID,
+    FakeDocumentStore,
     FakeGraphiti,
     create_snapshot_and_task,
     generation_request,
@@ -472,3 +477,115 @@ async def test_generation_rejects_relation_state_mix_between_question_and_answer
         await service.generate(str(state.task.task_id), _generation_request(state))
 
     _assert_not_persisted(state)
+
+
+def _stable_document_store() -> tuple[Any, Any]:
+    """Return a store whose registered book can be mutated between lookups."""
+    store = FakeDocumentStore()
+    original_get = store.get
+    book = original_get('book-1')
+    assert book is not None
+
+    def get(document_id: str) -> Any | None:
+        return book if document_id == 'book-1' else original_get(document_id)
+
+    store.get = get
+    return store, book
+
+
+def _mutate_chunk_text(book: Any) -> None:
+    chunk = book.chunks[0]
+    chunk.text = f'{chunk.text} late change'
+    chunk.text_sha256 = hashlib.sha256(chunk.text.encode()).hexdigest()
+
+
+def _mutate_chunk_locator(book: Any) -> None:
+    book.chunks[0].source_locators = (
+        SourceLocator(kind='pdf_page', block_start=1, block_end=1, page_start=8, page_end=8),
+    )
+
+
+def _mutate_document_declaration(book: Any) -> None:
+    book.author = 'Late Author'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mutate',
+    [_mutate_chunk_text, _mutate_chunk_locator, _mutate_document_declaration],
+    ids=['chunk-text', 'chunk-locator', 'document-declaration'],
+)
+async def test_generation_rolls_back_when_registered_source_changes_while_model_returns(
+    business_state, mutate
+):
+    state = business_state
+    documents, book = _stable_document_store()
+    _save_review(state.repository, source_node_uuid=SOURCE_NODE_UUID)
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            return '["实体甲与实体乙有什么关系？"]'
+        mutate(book)
+        return '依据图谱证据生成的回答。'
+
+    service = _service(state, document_store=documents, llm_call=llm_call)
+
+    with pytest.raises(ValueError, match='sample source evidence is no longer valid'):
+        await service.generate(str(state.task.task_id), _generation_request(state))
+
+    _assert_not_persisted(state)
+
+
+@pytest.mark.asyncio
+async def test_generation_persists_when_registered_source_is_unchanged(business_state):
+    state = business_state
+    documents, _ = _stable_document_store()
+    _save_review(state.repository, source_node_uuid=SOURCE_NODE_UUID)
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            return '["实体甲与实体乙有什么关系？"]'
+        return '依据图谱证据生成的回答。'
+
+    service = _service(state, document_store=documents, llm_call=llm_call)
+
+    result = await service.generate(str(state.task.task_id), _generation_request(state))
+    sample = state.samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert state.queue.get(state.job.job_id).result == result.model_dump(mode='json')
+    assert state.repository.get_task(state.task.task_id).status is TaskStatus.REVIEW
+
+
+def test_sample_persistence_guard_keeps_legacy_evidence_without_document(business_state):
+    state = business_state
+
+    async def llm_call(_: str) -> str:
+        raise AssertionError('legacy evidence guard must not call the model')
+
+    service = _service(state, document_store=FakeDocumentStore(), llm_call=llm_call)
+    sample = DatasetSample(
+        sample_id='legacy-sample',
+        task_id=str(state.task.task_id),
+        scenario_id=str(state.snapshot.scenario_id),
+        scenario_version=str(state.snapshot.snapshot_version),
+        question='What does the legacy evidence describe?',
+        answer='Legacy answer.',
+        evidence=[
+            EvidenceRef(kind='graph_node', source_id='legacy-node'),
+            EvidenceRef(kind='scenario_field', source_id='initial_situation', field_path='/area'),
+        ],
+        status=DatasetStatus.NEEDS_REVIEW,
+        provenance=GenerationProvenance(
+            graph_version='legacy-graph-v1',
+            scenario_snapshot_id=(
+                f'{state.snapshot.scenario_id}:{state.snapshot.snapshot_version}'
+            ),
+            model_id='test-model',
+            prompt_version='legacy-prompt-v1',
+            generator_version='legacy-generator-v1',
+            schema_version='dataset.sample.v1',
+        ),
+    )
+
+    service._sample_persistence_guard(GRAPH_SCOPE, [sample])()
