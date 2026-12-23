@@ -13,11 +13,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import graphiti_core
 import pymupdf
 import pytest
-from graph_service.business.models import ScenarioInstanceCreate, ScenarioTemplateCreate
-
-import graphiti_core
 from business_core.documents import (
     CorpusScope,
     DocumentManifest,
@@ -29,6 +27,8 @@ from business_core.documents import (
 )
 from business_core.parsers import PyMuPdfPageParser
 from examples.business_public_fixtures import builder, content
+
+from graph_service.business.models import ScenarioInstanceCreate, ScenarioTemplateCreate
 
 PARSER_VERSION = 'public-fixtures-acceptance-v1'
 CONTROLLED_OCR_MODEL_ID = 'public-fixture-controlled-ocr-v1'
