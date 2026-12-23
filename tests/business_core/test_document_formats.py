@@ -583,7 +583,7 @@ node_a -> node_b
         'table_row',
         'code_block',
     ]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     relation_heading = parsed.source_blocks[1]
     assert relation_heading.section_path == ('Chapter One', 'Relations')
     assert parsed.source_blocks[2].section_path == ('Chapter One', 'Relations')
@@ -1518,7 +1518,7 @@ def test_markdown_chunk_locators_recover_normalized_text_and_heading_context() -
     )
     parsed = parse_text_document('book.md', source.encode(), document_id='book')
 
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
@@ -2077,7 +2077,7 @@ def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
     parsed = parse_text_document('book.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.section_path == block.section_path
@@ -2268,7 +2268,7 @@ def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> N
     parsed = parse_text_document('source.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     assert [block.block_type for block in parsed.source_blocks] == [
         'heading',
         'paragraph',
@@ -2307,7 +2307,7 @@ def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> No
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(text)
@@ -2320,7 +2320,7 @@ def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() ->
 
     expected = f'{prose}See Guide for details.'
     assert [block.text for block in parsed.source_blocks] == [expected]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(expected)
@@ -2335,7 +2335,7 @@ def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch)
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
 
 
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:

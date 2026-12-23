@@ -96,7 +96,7 @@
 
 `output/verification/format-locators-1221.json` 核验 9 份文件：TXT 1、Markdown 4、HTML 2、DOCX 1、DOC 1。DOC/DOCX 由容器镜像内公开 Python IDLE 文档 `help.html` 在本机 LibreOffice、隔离 HOME 下转换，**不是用户真实原始 DOC/DOCX**，且不含表格行，不能评价真实 Word 版面保真。
 
-- **契约与版本：** `plain-text-structure-v1`（TXT）、`markdown-structure-v2`（Markdown）、`html-structure-v2`（HTML）、`docx-structure-v1`（DOCX）、`antiword-utf8-structure-v1`（DOC）。Markdown v1→v2 避免把旧 `document_relative` 偏移静默重解释为 `block_local`。TXT/旧 DOC 用 `document_relative`（`decoded_source[char_start:char_end] == block.text`），HTML/DOCX/Markdown v2 用 `block_local`（`char_start==0`、`char_end==len(block.text)`）。标题上下文 locator 单独校验，不要求逐字进入 chunk 正文。
+- **契约与版本：** `plain-text-structure-v1`（TXT）、`markdown-structure-v3`（Markdown）、`html-structure-v2`（HTML）、`docx-structure-v1`（DOCX）、`antiword-utf8-structure-v1`（DOC）。Markdown v1→v2 避免把旧 `document_relative` 偏移静默重解释为 `block_local`；v2→v3 仅改变表格提取语义（不规则行列对齐、行内代码管道），偏移仍为 `block_local`，已存储的 v2 清单/来源块快照保留原版本且不被重写。TXT/旧 DOC 用 `document_relative`（`decoded_source[char_start:char_end] == block.text`），HTML/DOCX/Markdown v2/v3 用 `block_local`（`char_start==0`、`char_end==len(block.text)`）。标题上下文 locator 单独校验，不要求逐字进入 chunk 正文。
 - **结果：** 9 份全部重解析成功。修复前 Markdown `chunk_locator_relative_bounds_invalid=490` 降为 **0**，正文片段缺失 `recovered_fragment_not_in_chunk_text=50`（混入按设计不逐字进入正文的标题上下文）降为 **0**。274 个标题上下文 locator 不逐字出现在 chunk 文本属预期契约。汇总 9 文件、2036 块、194 chunk、275407 chunk 字符、输入 364820 字节。确定性重解析均 true，chunk 文本 SHA-256 均有效、最大长度符合限制，非空白字符覆盖完整（`all_non_whitespace_block_text_characters_covered=true`）。
 - **边界：** `all_non_boilerplate_block_text_fully_covered=false`，9 文件均有块边界空白裁剪间隙（覆盖率约 0.90–0.994），不是非空白字符遗漏，不能称为逐字符全文覆盖。复杂 PDF/HTML/Word 版面、图像、页眉页脚、脚注、表格和真实用户原件仍待验收。
 

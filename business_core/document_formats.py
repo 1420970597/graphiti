@@ -2168,7 +2168,7 @@ def _parse_markdown_adapter(content: bytes, document_id: str) -> ParsedTextDocum
         source_format='md',
         content_type='text/markdown',
         text_encoding=encoding,
-        parser_version='markdown-structure-v2',
+        parser_version='markdown-structure-v3',
         source_blocks=tuple(_parse_markdown(text, document_id=document_id)),
     )
 
