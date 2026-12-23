@@ -13,6 +13,7 @@
 #                              GRAPHITI_CORE_VERSION)
 
 set -euo pipefail
+unset CDPATH
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd)
@@ -105,7 +106,14 @@ if [ "${GRAPHITI_CORE_USE_LATEST:-0}" = "1" ]; then
   echo "Querying PyPI for the latest graphiti-core version..."
   GRAPHITI_CORE_VERSION=$(
     curl -fsSL https://pypi.org/pypi/graphiti-core/json |
-      python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])'
+      python3 -c '
+import json
+import sys
+
+version = json.load(sys.stdin)["info"]["version"]
+if not isinstance(version, str) or not version.strip():
+    sys.exit("PyPI response did not contain a version string")
+print(version)'
   ) || die "failed to resolve the latest graphiti-core version from PyPI"
 elif [ -n "${GRAPHITI_CORE_VERSION:-}" ]; then
   : # explicit override

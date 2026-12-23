@@ -6,19 +6,19 @@
 # and from an unrelated directory, plus against small fake project trees for
 # version resolution and failure cases.
 #
-# Run from the repository root inside the development container:
-#   docker compose -f docker-compose.dev.yml run --rm app-dev \
-#     bash mcp_server/docker/tests/test-build-scripts.sh
+# Run from the mounted repository root in a development container with Bash
+# and Python 3.11 or newer: bash mcp_server/docker/tests/test-build-scripts.sh
 
 set -u
+unset CDPATH
 
-TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-DOCKER_DIR=$(cd -- "${TESTS_DIR}/.." && pwd)
-REPO_ROOT=$(cd -- "${DOCKER_DIR}/../.." && pwd)
+TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+DOCKER_DIR=$(cd -- "${TESTS_DIR}/.." && pwd) || exit 1
+REPO_ROOT=$(cd -- "${DOCKER_DIR}/../.." && pwd) || exit 1
 
 CHECKS=0
 FAILURES=0
-TMP=$(mktemp -d)
+TMP=$(cd -- "${TMPDIR:-/tmp}" && mktemp -d -- "$(pwd -P)/graphiti-mcp-build.XXXXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 pass() {
@@ -69,9 +69,9 @@ check_status() { # expected actual label
 STUB_BIN="$TMP/bin"
 STUB_DOCKER_LOG="$TMP/docker.log"
 STUB_CURL_LOG="$TMP/curl.log"
-mkdir -p "$STUB_BIN"
+mkdir -p "$STUB_BIN" || exit 1
 
-cat > "$STUB_BIN/docker" <<'STUB'
+cat > "$STUB_BIN/docker" <<'STUB' || exit 1
 #!/usr/bin/env bash
 {
   printf 'cwd=%s' "$PWD"
@@ -81,7 +81,7 @@ cat > "$STUB_BIN/docker" <<'STUB'
 exit "${STUB_DOCKER_EXIT:-0}"
 STUB
 
-cat > "$STUB_BIN/curl" <<'STUB'
+cat > "$STUB_BIN/curl" <<'STUB' || exit 1
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_CURL_LOG"
 if [ -n "${STUB_CURL_BODY:-}" ]; then
@@ -90,7 +90,7 @@ fi
 exit "${STUB_CURL_EXIT:-0}"
 STUB
 
-chmod +x "$STUB_BIN/docker" "$STUB_BIN/curl"
+chmod +x "$STUB_BIN/docker" "$STUB_BIN/curl" || exit 1
 export PATH="$STUB_BIN:$PATH"
 export STUB_DOCKER_LOG STUB_CURL_LOG
 
@@ -181,6 +181,10 @@ real_tree_case() { # script
     "$script produces identical Docker argv from repo root and script dir"
   check_eq "${logs[0]}" "${logs[2]}" \
     "$script produces identical Docker argv from an unrelated directory"
+
+  reset_stubs
+  run_script "mcp_server/docker/$script" "$REPO_ROOT" "CDPATH=."
+  check_status 0 "$RUN_STATUS" "$script accepts a relative path with CDPATH set"
 }
 
 # --- versions come from the fake project's pyproject.toml and uv.lock -------
@@ -324,7 +328,11 @@ for script in build-with-version.sh build-standalone.sh; do
   new_fake_project "$fake"
   expect_failure "$script" "$fake" "$script: failed PyPI lookup" \
     "failed to resolve the latest graphiti-core version from PyPI" \
-    "GRAPHITI_CORE_USE_LATEST=1" "STUB_CURL_EXIT=22"
+    "GRAPHITI_CORE_USE_LATEST=1" "STUB_CURL_EXIT=22" \
+    'STUB_CURL_BODY={"info":{"version":"9.9.9"}}'
+  expect_failure "$script" "$fake" "$script: null PyPI version" \
+    "failed to resolve the latest graphiti-core version from PyPI" \
+    "GRAPHITI_CORE_USE_LATEST=1" 'STUB_CURL_BODY={"info":{"version":null}}'
   check_contains "$(curl_log)" "-fsSL https://pypi.org/pypi/graphiti-core/json" \
     "$script: PyPI opt-in uses curl -fsSL"
 
