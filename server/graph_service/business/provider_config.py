@@ -178,6 +178,31 @@ def provider_config_fingerprint(base_url: str | None, model_id: str) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def recorded_provider_config(payload: Any) -> ProviderConfigBinding:
+    """Recover the non-secret provider binding a queued job recorded.
+
+    Unlike :func:`validate_queued_provider_config` this never compares the
+    recorded destination with current settings: a return manifest freezes the
+    configuration that actually produced the parent. The endpoint/model pair
+    must be present and valid, and a recorded fingerprint must match it.
+    Historical payloads without a fingerprint derive the same digest instead
+    of being rejected, so legacy jobs still freeze a verifiable binding.
+    """
+
+    if not isinstance(payload, Mapping) or 'base_url' not in payload:
+        raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR)
+    base_url = canonical_provider_base_url(payload.get('base_url'))
+    model_id = _normalize_model_id(payload.get('model_id'))
+    if base_url is None or model_id is None:
+        raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR)
+    fingerprint = provider_config_fingerprint(base_url, model_id)
+    if PROVIDER_CONFIG_FINGERPRINT_KEY in payload:
+        stored_fingerprint = payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
+        if not isinstance(stored_fingerprint, str) or stored_fingerprint != fingerprint:
+            raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR)
+    return ProviderConfigBinding(base_url=base_url, model_id=model_id, fingerprint=fingerprint)
+
+
 def bind_provider_config(settings: Any) -> ProviderConfigBinding:
     """Capture the effective non-secret LLM destination and model for a queued job."""
 

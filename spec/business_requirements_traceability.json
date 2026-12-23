@@ -273,6 +273,7 @@
         "business_core/datasets.py",
         "server/graph_service/business/exports.py",
         "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/sample_regeneration.py",
         "server/graph_service/business/source_policy.py",
         "server/graph_service/business/source_deletion.py",
         "server/graph_service/business/source_deletion_router.py",
@@ -283,6 +284,7 @@
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_sample_regeneration.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
         "server/tests/test_business_export_boundaries.py",
@@ -295,7 +297,7 @@
         "frontend/tests/export-filters.test.js",
         "frontend/tests/document-deletion-request.test.js"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
     },
     {
       "id": "FR-11",

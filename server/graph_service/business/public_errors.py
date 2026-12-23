@@ -43,6 +43,12 @@ from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     PROVIDER_CONFIG_UNVERIFIABLE_ERROR,
 )
+from graph_service.business.sample_returns import (
+    SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL,
+    SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL,
+    SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
+    SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL,
+)
 
 MAX_PUBLIC_JOB_ERROR_CHARACTERS = 1000
 
@@ -94,6 +100,13 @@ _KNOWN_PUBLIC_JOB_MESSAGES = (
             LEGACY_JOB_AUTHORIZATION_ERROR,
             INGESTION_CANCELLED_ERROR,
             'Cancelled by user',
+            # Returned-sample regeneration fixed denials.
+            SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
+            SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL,
+            SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL,
+            SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL,
+            'think-generation model returned empty content',
+            'answer-generation model returned empty content',
             # SQLiteJobQueue terminal recovery and payload validation.
             'worker lease expired after the final attempt',
             'job payload is invalid',

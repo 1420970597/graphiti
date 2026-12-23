@@ -86,6 +86,12 @@ from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
 )
+from graph_service.business.sample_returns import (
+    SAMPLE_RETURN_ALREADY_RETURNED_DETAIL,
+    SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL,
+    child_sample_id_for_return,
+)
+from graph_service.business.sample_revision import dataset_sample_revision
 
 LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
@@ -638,6 +644,25 @@ _GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
 # Requests queued before the optional coverage iteration policy existed omit it.
 _LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {'coverage_iteration'}
 _GENERATION_PARAMETER_FIELDS = frozenset(GenerationModelParameters.model_fields)
+# A return regeneration job is a generation owner too, but it regenerates one
+# frozen child instead of running a GenerationRequest. Its payload is the
+# dedicated shape below so the same ownership verification can read it.
+_RETURN_REGENERATION_PAYLOAD_FIELDS = frozenset(
+    {
+        'task_id',
+        'return_id',
+        'parent_sample_id',
+        'graph_scope',
+        'corpus_ids',
+        'all_scopes',
+        'actor',
+        'model_id',
+        'base_url',
+    }
+)
+_RETURN_REGENERATION_PAYLOAD_FIELDS_WITH_PROVIDER = _RETURN_REGENERATION_PAYLOAD_FIELDS | {
+    PROVIDER_CONFIG_FINGERPRINT_KEY
+}
 _GENERATION_SAMPLE_RECOVERY_STATUSES = frozenset(
     {
         TaskStatus.QUEUED,
@@ -668,6 +693,8 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     payload = job.payload
     if not isinstance(payload, dict):
         return False
+    if 'return_id' in payload:
+        return _return_regeneration_identity_verifiable(payload)
     request_payload = payload.get('request')
     if not isinstance(request_payload, dict):
         return False
@@ -726,6 +753,47 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _return_regeneration_identity_verifiable(payload: dict[str, Any]) -> bool:
+    """Validate the dedicated regeneration payload shape.
+
+    The stable account id is execution authorization stored beside the request
+    identity, exactly as for normal generation. Everything else is the bounded
+    set the API writes, so a hand-edited payload cannot claim ownership.
+    """
+
+    keys = frozenset(payload)
+    if 'actor_user_id' in keys:
+        actor_user_id = payload['actor_user_id']
+        if not isinstance(actor_user_id, str) or not actor_user_id:
+            return False
+        keys = keys - {'actor_user_id'}
+    expected = (
+        _RETURN_REGENERATION_PAYLOAD_FIELDS_WITH_PROVIDER
+        if PROVIDER_CONFIG_FINGERPRINT_KEY in keys
+        else _RETURN_REGENERATION_PAYLOAD_FIELDS
+    )
+    if keys != expected:
+        return False
+    for field in (
+        'task_id',
+        'return_id',
+        'parent_sample_id',
+        'graph_scope',
+        'actor',
+        'model_id',
+        'base_url',
+    ):
+        value = payload.get(field)
+        if not isinstance(value, str) or not value:
+            return False
+    if not isinstance(payload.get('all_scopes'), bool):
+        return False
+    corpus_ids = payload.get('corpus_ids')
+    return isinstance(corpus_ids, list) and all(
+        isinstance(corpus_id, str) for corpus_id in corpus_ids
+    )
 
 
 def validate_generation_job_identity(job: Job, *, task_id: str) -> None:
@@ -1041,6 +1109,135 @@ class DatasetSampleRepository:
             self.connection.rollback()
             raise
 
+    def persist_regenerated_child(
+        self,
+        child: DatasetSample,
+        *,
+        return_id: str,
+        job_id: str,
+        lease_token: str,
+        result: GenerationResult | dict[str, Any],
+        before_persist: Callable[[], None],
+        audit: Callable[[DatasetSample], None] | None = None,
+    ) -> DatasetSample:
+        """Commit the one deterministic child of a return in a fenced transaction.
+
+        The job lease and cancellation flag, the caller's manifest
+        revalidation, the task transition, the child row, the return-child
+        binding, the stored result and the audit all share one
+        ``BEGIN IMMEDIATE`` transaction. An exact retry of the same
+        deterministic child is a no-op; a different payload for the same
+        return fails closed.
+        """
+
+        expected_child_id = child_sample_id_for_return(return_id)
+        if child.sample_id != expected_child_id:
+            raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
+        result_payload = (
+            result.model_dump(mode='json') if isinstance(result, GenerationResult) else result
+        )
+        if not isinstance(result_payload, dict):
+            raise ValueError('generation result must be a JSON object')
+        try:
+            result_json = json.dumps(
+                result_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError('generation result must contain valid JSON data') from error
+        self.connection.execute('BEGIN IMMEDIATE')
+        try:
+            now = utc_now().isoformat()
+            job_row = self.connection.execute(
+                'SELECT job_type, payload, status, lease_token, lease_expires_at, '
+                'cancellation_requested FROM business_jobs WHERE job_id = ?',
+                (job_id,),
+            ).fetchone()
+            if job_row is not None and job_row['cancellation_requested']:
+                raise JobCancelledError('job cancellation requested')
+            if (
+                job_row is None
+                or job_row['status'] != 'running'
+                or job_row['lease_token'] != lease_token
+                or job_row['lease_expires_at'] is None
+                or job_row['lease_expires_at'] <= now
+            ):
+                raise LeaseLostError('job execution lease was lost before sample persistence')
+            if job_row['job_type'] != 'dataset_generation':
+                raise ValueError('job is not a dataset generation job')
+            try:
+                job_payload = json.loads(job_row['payload'])
+            except (TypeError, ValueError) as error:
+                raise ValueError('job payload is invalid') from error
+            job_task_id = job_payload.get('task_id') if isinstance(job_payload, dict) else None
+            if not isinstance(job_task_id, str) or not job_task_id:
+                raise ValueError('job payload is missing task_id')
+            if child.task_id != job_task_id:
+                raise ValueError('samples task_id does not match the job task_id')
+            before_persist()
+            existing = self.connection.execute(
+                'SELECT child_sample_id FROM dataset_sample_return_children WHERE return_id = ?',
+                (return_id,),
+            ).fetchone()
+            if existing is not None:
+                stored = self.connection.execute(
+                    'SELECT payload FROM dataset_samples WHERE sample_id = ?',
+                    (existing['child_sample_id'],),
+                ).fetchone()
+                if (
+                    existing['child_sample_id'] != expected_child_id
+                    or stored is None
+                    or stored['payload'] != child.model_dump_json()
+                ):
+                    raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
+                self.connection.commit()
+                return DatasetSample.model_validate_json(stored['payload'])
+            payload = child.model_dump_json()
+            if len(payload.encode('utf-8')) > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
+                raise DatasetValidationError(
+                    'dataset sample exceeds the allowed stored payload size of '
+                    f'{MAX_STORED_SAMPLE_PAYLOAD_BYTES} bytes'
+                )
+            owned_statuses = (
+                TaskStatus.QUEUED.value,
+                TaskStatus.QUESTION_GENERATION.value,
+                TaskStatus.THINK_GENERATION.value,
+                TaskStatus.ANSWER_GENERATION.value,
+            )
+            placeholders = ','.join('?' for _ in owned_statuses)
+            cursor = self.connection.execute(
+                'UPDATE dataset_tasks SET status = ?, progress = 90, error = NULL, updated_at = ? '
+                f'WHERE task_id = ? AND status IN ({placeholders})',
+                (TaskStatus.REVIEW.value, now, child.task_id, *owned_statuses),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError('sample return regeneration task is not owned by this job')
+            self.connection.execute(
+                'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
+                (child.sample_id, child.task_id, child.status.value, payload, now, now),
+            )
+            self.connection.execute(
+                'INSERT INTO dataset_sample_return_children '
+                '(child_sample_id, return_id, created_at) VALUES (?, ?, ?)',
+                (child.sample_id, return_id, now),
+            )
+            cursor = self.connection.execute(
+                'UPDATE business_jobs SET result = ?, stage = ?, updated_at = ? WHERE job_id = ?',
+                (result_json, 'review', now, job_id),
+            )
+            if cursor.rowcount != 1:
+                raise LeaseLostError('job execution lease was lost before sample persistence')
+            if audit is not None:
+                audit(child)
+            self.connection.commit()
+            return child
+        except BaseException:
+            self.connection.rollback()
+            raise
+
     def get(self, sample_id: str) -> DatasetSample | None:
         row = self.connection.execute(
             'SELECT payload FROM dataset_samples WHERE sample_id = ?', (sample_id,)
@@ -1054,6 +1251,19 @@ class DatasetSampleRepository:
         if row is None:
             return None
         return DatasetSample.model_validate_json(row['payload']), row['updated_at']
+
+    def get_with_revision(self, sample_id: str) -> tuple[DatasetSample, str, str] | None:
+        """Return the sample with the strong revision of the exact stored row."""
+        row = self.connection.execute(
+            'SELECT payload, updated_at FROM dataset_samples WHERE sample_id = ?', (sample_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            DatasetSample.model_validate_json(row['payload']),
+            row['updated_at'],
+            dataset_sample_revision(row['payload'], row['updated_at']),
+        )
 
     def list_sample_ids(self, *, task_id: str) -> list[str]:
         if not isinstance(task_id, str) or not task_id:
@@ -1740,6 +1950,15 @@ class DatasetSampleRepository:
             # A row that no longer fits the remaining budget stays unread for
             # the next page, which starts from the last accepted keyset entry.
 
+    def _sample_was_returned(self, sample_id: str) -> bool:
+        return (
+            self.connection.execute(
+                'SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ? LIMIT 1',
+                (sample_id,),
+            ).fetchone()
+            is not None
+        )
+
     def update_review(
         self,
         sample: DatasetSample,
@@ -1748,7 +1967,19 @@ class DatasetSampleRepository:
         expected_updated_at: str | None = None,
         commit: bool = True,
     ) -> DatasetSample:
-        conditions = ['sample_id = ?']
+        # A returned parent is a frozen lineage anchor. Every writer that can
+        # change a sample goes through this CAS, so the policy is enforced on
+        # the same connection and transaction as the write, and it survives
+        # concurrent writers on other SQLite connections.
+        if self._sample_was_returned(sample.sample_id):
+            raise DatasetSampleConflictError(SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
+        conditions = [
+            'sample_id = ?',
+            # Re-check inside the write itself: the early read above and this
+            # UPDATE are not one atomic step for direct callers on another
+            # connection, so a return committed in between must still block.
+            'NOT EXISTS (SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ?)',
+        ]
         payload = sample.model_dump_json()
         payload_bytes = len(payload.encode('utf-8'))
         if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
@@ -1779,6 +2010,7 @@ class DatasetSampleRepository:
             payload,
             utc_now().isoformat(),
             sample.sample_id,
+            sample.sample_id,
         ]
         if expected_status is not None:
             conditions.append('status = ?')
@@ -1792,6 +2024,10 @@ class DatasetSampleRepository:
             values,
         )
         if cursor.rowcount != 1:
+            # Keep the return policy's error ahead of the generic stale copy so
+            # a caller that raced a return sees the actionable reason.
+            if self._sample_was_returned(sample.sample_id):
+                raise DatasetSampleConflictError(SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
             if expected_status is not None or expected_updated_at is not None:
                 raise DatasetSampleConflictError('dataset sample changed during review or scoring')
             raise KeyError('dataset sample not found')
