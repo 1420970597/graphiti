@@ -25,7 +25,11 @@ from business_core.documents import (
     chunk_pages,
     sha256_bytes,
 )
-from business_core.parsers import PAGE_REGION_INVALID_ERROR, PAGE_REGION_TOO_LARGE_ERROR
+from business_core.parsers import (
+    PAGE_REGION_INVALID_ERROR,
+    PAGE_REGION_TOO_LARGE_ERROR,
+    PAGE_RENDER_TOO_LARGE_ERROR,
+)
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
@@ -742,6 +746,53 @@ async def test_page_image_region_rejects_oversized_pixel_request(client):
     assert oversized.json()['detail'] == PAGE_REGION_TOO_LARGE_ERROR
     assert small.status_code == 200, small.text
     assert small.headers['cache-control'] == 'private, no-store'
+
+
+@pytest.mark.asyncio
+async def test_page_image_rejects_oversized_full_page_render(client):
+    document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-full-page.pdf')
+
+    oversized = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+    small = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.01,0.01'},
+    )
+
+    assert oversized.status_code == 422, oversized.text
+    assert oversized.json()['detail'] == PAGE_RENDER_TOO_LARGE_ERROR
+    # The same page stays viewable through a bounded region request.
+    assert small.status_code == 200, small.text
+
+
+@pytest.mark.asyncio
+async def test_page_enrichment_rejects_oversized_page_and_records_failure(
+    client, document_store, monkeypatch
+):
+    class UncallableEnricher:
+        def __init__(self, **_kwargs):
+            pass
+
+        def enrich(self, **_kwargs):
+            raise AssertionError('an oversized page must not reach the enricher')
+
+    monkeypatch.setattr(
+        documents_router_module,
+        'get_settings',
+        lambda: SimpleNamespace(
+            model_name='vision-test-model', openai_api_key='test-key', openai_base_url=None
+        ),
+    )
+    monkeypatch.setattr(
+        documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher
+    )
+    document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-enrichment.pdf')
+
+    response = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
+
+    assert response.status_code == 422, response.text
+    assert response.json()['detail'] == PAGE_RENDER_TOO_LARGE_ERROR
+    stored_page = document_store.get(document_id).pages[0]
+    assert stored_page.ocr_status == 'failed'
 
 
 @pytest.mark.asyncio

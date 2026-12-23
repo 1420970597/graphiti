@@ -34,15 +34,19 @@ class PdfEncryptionError(ValueError):
     """The PDF requires a password, so no page can be read safely."""
 
 
-# A region is a fraction of the displayed page, so it can never exceed the
-# whole page. The pixel bound still matters for pathological page sizes: it is
-# checked before PyMuPDF allocates the pixmap.
-MAX_PAGE_REGION_PIXELS = 8_000_000
+# One bounded render budget is shared by full-page and region renders. The
+# pixmap size is estimated from the displayed rectangle and the render scale
+# before PyMuPDF allocates anything, so a pathological page cannot consume
+# unbounded memory or CPU.
+MAX_PAGE_RENDER_PIXELS = 8_000_000
+# Region rendering predates the shared budget; keep its public name as an alias.
+MAX_PAGE_REGION_PIXELS = MAX_PAGE_RENDER_PIXELS
 PAGE_REGION_INVALID_ERROR = (
     'region must be left,top,right,bottom as finite normalized numbers in [0,1] '
     'with left < right and top < bottom'
 )
 PAGE_REGION_TOO_LARGE_ERROR = 'region is too large to render safely'
+PAGE_RENDER_TOO_LARGE_ERROR = 'page is too large to render safely'
 
 
 class PageRegionError(ValueError):
@@ -51,6 +55,19 @@ class PageRegionError(ValueError):
 
 class PageRegionTooLargeError(PageRegionError):
     """The bounded region render would allocate more than the pixel limit."""
+
+
+class PageRenderTooLargeError(ValueError):
+    """The full-page render would allocate more than the pixel limit."""
+
+
+def _scaled_pixel_size(width: float, height: float, scale: float) -> tuple[int, int]:
+    """Overestimate a pixmap so a pixel limit is enforced before allocation.
+
+    Rounding in MuPDF can add a pixel per axis, so each axis is rounded up and
+    incremented. The estimate is never smaller than the pixmap PyMuPDF creates.
+    """
+    return math.ceil(width * scale) + 1, math.ceil(height * scale) + 1
 
 
 @dataclass(frozen=True)
@@ -218,6 +235,7 @@ class _PageRecord:
     text_error: Exception | None = None
     visual_content: bool | None = None
     page_png: bytes = b''
+    render_error: PageRenderTooLargeError | None = None
     text_blocks: tuple[str, ...] = ()
     layout_items: tuple[PdfLayoutItem, ...] = ()
 
@@ -419,6 +437,11 @@ class PyMuPdfPageParser:
                 record.page_png = self._render_page(page)
             except MemoryError:
                 raise
+            except PageRenderTooLargeError as error:
+                # Keep the page in the document but record that its image was
+                # refused, so its OCR/image state below cannot look successful.
+                record.render_error = error
+                record.page_png = b''
             except Exception:
                 record.page_png = b''
         try:
@@ -464,6 +487,7 @@ class PyMuPdfPageParser:
                 has_embedded_images=(bool(visual_content) if visual_content is not None else True),
             )
         else:
+            render_failed = record.render_error is not None
             page_content = PageContent(
                 document_id=document_id,
                 page_number=record.page_number,
@@ -472,10 +496,16 @@ class PyMuPdfPageParser:
                     'not_required'
                     if has_text
                     else 'failed'
-                    if record.text_error is not None
+                    if record.text_error is not None or render_failed
                     else 'pending'
                 ),
-                image_status='not_applicable' if visual_content is False else 'unresolved',
+                image_status=(
+                    'not_applicable'
+                    if visual_content is False
+                    else 'failed'
+                    if render_failed
+                    else 'unresolved'
+                ),
             )
         return page_content.model_copy(
             update={
@@ -537,11 +567,10 @@ class PyMuPdfPageParser:
                 )
                 if clip.is_empty or clip.width <= 0 or clip.height <= 0:
                     raise PageRegionError(PAGE_REGION_INVALID_ERROR)
-                # Rounding in MuPDF can add a pixel per axis; overestimate so the
-                # limit is enforced strictly before the pixmap is allocated.
-                pixel_width = math.ceil(clip.width * self._render_scale) + 1
-                pixel_height = math.ceil(clip.height * self._render_scale) + 1
-                if pixel_width * pixel_height > MAX_PAGE_REGION_PIXELS:
+                pixel_width, pixel_height = _scaled_pixel_size(
+                    clip.width, clip.height, self._render_scale
+                )
+                if pixel_width * pixel_height > MAX_PAGE_RENDER_PIXELS:
                     raise PageRegionTooLargeError(PAGE_REGION_TOO_LARGE_ERROR)
                 matrix = self._fitz.Matrix(self._render_scale, self._render_scale)
                 return page.get_pixmap(matrix=matrix, clip=clip, alpha=False).tobytes('png')
@@ -556,6 +585,12 @@ class PyMuPdfPageParser:
         return has_embedded_images is not False
 
     def _render_page(self, page: object) -> bytes:
+        display = page.rect  # type: ignore[union-attr]
+        pixel_width, pixel_height = _scaled_pixel_size(
+            display.width, display.height, self._render_scale
+        )
+        if pixel_width * pixel_height > MAX_PAGE_RENDER_PIXELS:
+            raise PageRenderTooLargeError(PAGE_RENDER_TOO_LARGE_ERROR)
         matrix = self._fitz.Matrix(self._render_scale, self._render_scale)
         return page.get_pixmap(matrix=matrix, alpha=False).tobytes('png')  # type: ignore[union-attr]
 
