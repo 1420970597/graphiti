@@ -198,15 +198,15 @@ uv add graphiti-core
 If you plan to use FalkorDB as your graph database backend, install with the FalkorDB extra:
 
 ```bash
-pip install graphiti-core[falkordb]
+pip install "graphiti-core[falkordb]"
 
 # or with uv
-uv add graphiti-core[falkordb]
+uv add "graphiti-core[falkordb]"
 
 # or embedded version (requires Python 3.12+)
-pip install graphiti-core[falkordblite]
+pip install "graphiti-core[falkordblite]"
 # or with uv
-uv add graphiti-core[falkordblite]
+uv add "graphiti-core[falkordblite]"
 ```
 
 ### Installing with Amazon Neptune Support
@@ -214,10 +214,10 @@ uv add graphiti-core[falkordblite]
 If you plan to use Amazon Neptune as your graph database backend, install with the Amazon Neptune extra:
 
 ```bash
-pip install graphiti-core[neptune]
+pip install "graphiti-core[neptune]"
 
 # or with uv
-uv add graphiti-core[neptune]
+uv add "graphiti-core[neptune]"
 ```
 
 ### Installing with Relate Support
@@ -226,10 +226,10 @@ Relate is an embedded graph database that runs inside your Python process, so it
 separate server. It requires Python 3.11 or later. Install the Relate extra:
 
 ```bash
-pip install graphiti-core[relate]
+pip install "graphiti-core[relate]"
 
 # or with uv
-uv add graphiti-core[relate]
+uv add "graphiti-core[relate]"
 ```
 
 ```python
@@ -248,19 +248,19 @@ The OpenAI-compatible client does not need a Groq extra.
 
 ```bash
 # Install with Anthropic support
-pip install graphiti-core[anthropic]
+pip install "graphiti-core[anthropic]"
 
 # Install with Google Gemini support
-pip install graphiti-core[google-genai]
+pip install "graphiti-core[google-genai]"
 
 # Install with multiple providers
-pip install graphiti-core[anthropic,google-genai]
+pip install "graphiti-core[anthropic,google-genai]"
 
 # Install with FalkorDB and LLM providers
-pip install graphiti-core[falkordb,anthropic,google-genai]
+pip install "graphiti-core[falkordb,anthropic,google-genai]"
 
 # Install with Amazon Neptune
-pip install graphiti-core[neptune]
+pip install "graphiti-core[neptune]"
 ```
 
 ## Default to Low Concurrency; LLM Provider 429 Rate Limit Errors
