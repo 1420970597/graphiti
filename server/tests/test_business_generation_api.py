@@ -5732,3 +5732,163 @@ async def test_teacher_scoring_stale_completion_rolls_back(client, app_state, ap
     stored = samples.get(sample.sample_id)
     assert stored is not None
     assert stored.rubric is None
+
+
+def _sample_audit_events(repository: BusinessRepository, sample_id: str) -> list[dict[str, Any]]:
+    rows = repository._connection.execute(
+        'SELECT actor, action, details_json FROM audit_events '
+        'WHERE object_ref = ? ORDER BY event_id',
+        (sample_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_scoring_and_review_permissions_keep_actor_separation(
+    client, app_state, api_app, monkeypatch
+):
+    """TODO 7.8: scoring and preference review stay with separate roles and actors."""
+
+    business_repository, samples, _, _ = app_state
+    sample = _scorable_sample(app_state)
+    preparer = BusinessPrincipal(
+        subject='preparer-1',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    reviewer = BusinessPrincipal(
+        subject='reviewer-1',
+        roles={BusinessRole.REVIEWER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    api_app.dependency_overrides[get_business_principal] = lambda: preparer
+    teacher_calls: list[str] = []
+    outputs = iter(
+        [
+            '{"dimensions":{"evidence":0.9,"format":0.8},"rationale":"evidence aligned"}',
+            '{"dimensions":{"evidence":0.5,"format":0.6},"rationale":"partial support"}',
+        ]
+    )
+
+    class FakeTeacher:
+        async def __call__(self, prompt: str) -> str:
+            teacher_calls.append(prompt)
+            return next(outputs)
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', lambda **_: FakeTeacher())
+
+    scored_response = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score', json=_scoring_request()
+    )
+    assert scored_response.status_code == 200, scored_response.text
+    scored = scored_response.json()
+    assert len(teacher_calls) == 2
+    assert scored['status'] == DatasetStatus.NEEDS_REVIEW.value
+    assert scored['metadata']['teacher_scoring']['actor'] == 'preparer-1'
+    assert [item['completion_id'] for item in scored['completions']] == [
+        'candidate-a',
+        'candidate-b',
+    ]
+    assert [item['reward']['total'] for item in scored['completions']] == pytest.approx(
+        [0.875, 0.525]
+    )
+    evidence_sha256 = scored['metadata']['teacher_scoring']['evidence_sha256']
+
+    audit_after_scoring = _sample_audit_events(business_repository, sample.sample_id)
+    assert [(row['actor'], row['action']) for row in audit_after_scoring] == [
+        ('preparer-1', 'dataset_sample_scored')
+    ]
+    stored_after_scoring = samples.get(sample.sample_id)
+    assert stored_after_scoring is not None
+    expected_evidence_sha256 = hashlib.sha256(
+        json.dumps(
+            [reference.model_dump(mode='json') for reference in stored_after_scoring.evidence],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode()
+    ).hexdigest()
+    assert evidence_sha256 == expected_evidence_sha256
+
+    denied_review = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': '候选答案乙',
+            'rejected': '候选答案甲',
+            'reason': '制备人员不应自行审核',
+        },
+    )
+    assert denied_review.status_code == 403
+    assert denied_review.json()['detail'] == 'insufficient business role'
+    stored_after_denied_review = samples.get(sample.sample_id)
+    assert stored_after_denied_review is not None
+    assert stored_after_denied_review.model_dump() == stored_after_scoring.model_dump()
+    assert _sample_audit_events(business_repository, sample.sample_id) == audit_after_scoring
+
+    api_app.dependency_overrides[get_business_principal] = lambda: reviewer
+    constructed_clients: list[dict[str, Any]] = []
+
+    def unexpected_model_client(**kwargs: Any) -> None:
+        constructed_clients.append(kwargs)
+        raise AssertionError('scoring must be denied before constructing a model client')
+
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', unexpected_model_client)
+    denied_score = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/score',
+        json=_scoring_request(version='rubric-v3'),
+    )
+    assert denied_score.status_code == 403
+    assert denied_score.json()['detail'] == 'insufficient business role'
+    assert constructed_clients == []
+    stored_after_denied_score = samples.get(sample.sample_id)
+    assert stored_after_denied_score is not None
+    assert stored_after_denied_score.model_dump() == stored_after_scoring.model_dump()
+
+    reason = '人工复核：乙候选虽教师分较低，但引用页码完整且证据可逐条核对。'
+    reviewed_response = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={
+            'status': DatasetStatus.APPROVED.value,
+            'chosen': '候选答案乙',
+            'rejected': '候选答案甲',
+            'reason': reason,
+        },
+    )
+    assert reviewed_response.status_code == 200, reviewed_response.text
+    reviewed = reviewed_response.json()
+    assert reviewed['status'] == DatasetStatus.APPROVED.value
+    assert reviewed['evidence'] == scored['evidence']
+    assert reviewed['rubric'] == scored['rubric']
+    assert [item['completion_id'] for item in reviewed['completions']] == [
+        'candidate-a',
+        'candidate-b',
+    ]
+    assert [item['reward'] for item in reviewed['completions']] == [
+        item['reward'] for item in scored['completions']
+    ]
+    assert reviewed['metadata']['teacher_scoring'] == scored['metadata']['teacher_scoring']
+    assert reviewed['metadata']['teacher_scoring']['evidence_sha256'] == evidence_sha256
+    preference_source = reviewed['metadata']['preference_source']
+    assert preference_source == 'teacher_scored_candidates_human_selected'
+    assert reviewed['metadata']['chosen_completion_id'] == 'candidate-b'
+    assert reviewed['metadata']['rejected_completion_id'] == 'candidate-a'
+    assert reviewed['metadata']['preference_reviewer'] == 'reviewer-1'
+    assert reviewed['metadata']['preference_reason'] == reason
+
+    audit = _sample_audit_events(business_repository, sample.sample_id)
+    assert [(row['actor'], row['action']) for row in audit] == [
+        ('preparer-1', 'dataset_sample_scored'),
+        ('reviewer-1', 'dataset_sample_review_approved'),
+    ]
+    assert audit[0]['actor'] != audit[1]['actor']
+    scoring_details = json.loads(audit[0]['details_json'])
+    assert scoring_details['completion_ids'] == ['candidate-a', 'candidate-b']
+    preference_details = json.loads(audit[1]['details_json'])
+    assert preference_details['status'] == DatasetStatus.APPROVED.value
+    assert preference_details['chosen_completion_id'] == 'candidate-b'
+    assert preference_details['rejected_completion_id'] == 'candidate-a'
+    assert preference_details['preference_reviewer'] == 'reviewer-1'
+    assert preference_details['preference_reason'] == reason
