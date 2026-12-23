@@ -930,9 +930,13 @@ class BusinessRepository:
             values.append(status.value)
         if search:
             clauses.append(
+                '('
                 "instr(lower(COALESCE(json_extract(payload, '$.name'), '')), lower(?)) > 0"
+                ' OR '
+                "instr(lower(COALESCE(json_extract(payload, '$.description'), '')), lower(?)) > 0"
+                ')'
             )
-            values.append(search)
+            values.extend((search, search))
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
         return where, values
 

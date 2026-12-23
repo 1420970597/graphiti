@@ -59,6 +59,7 @@ from graph_service.business.exports import (
 from graph_service.business.generation import (
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
+    QUESTION_REFILL_PROMPT_VERSION,
     SCENARIO_EVIDENCE_VERSION_V1,
     SCENARIO_EVIDENCE_VERSION_V2,
     SCENARIO_EVIDENCE_VERSIONS,
@@ -78,6 +79,7 @@ from graph_service.business.generation import (
     _generation_job_result_matches_samples,
     _source_key,
     document_sources_share_sqlite,
+    generation_request_identity_payload,
     has_unverifiable_generation_stop_reason,
     iter_legacy_scenario_field_values,
     pinned_correction_dependency_errors,
@@ -523,8 +525,8 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
     if not include_think_valid:
         errors.append('stage source metadata must declare a boolean include_think')
 
-    expected_stage_prompt_versions: dict[str, str] = {
-        'question': QUESTION_PROMPT_VERSION,
+    expected_stage_prompt_versions: dict[str, frozenset[str]] = {
+        'question': frozenset({QUESTION_PROMPT_VERSION, QUESTION_REFILL_PROMPT_VERSION}),
     }
     for stage, version_field, snapshot_field in (
         ('think', 'think_template_version', 'think_template_snapshot'),
@@ -548,8 +550,8 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         # Legacy include_think=false samples may retain both template fields; validate them.
         if stage == 'think' and include_think is False:
             continue
-        expected_stage_prompt_versions[stage] = (
-            f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'
+        expected_stage_prompt_versions[stage] = frozenset(
+            {f'{version}.{hashlib.sha256(snapshot.encode()).hexdigest()}'}
         )
 
     expected_stages: set[str] | None = None
@@ -575,11 +577,11 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
 
     for stage in sample.provenance.generation_stages:
         stage_prompt_version, stage_model_id = stage_fields(stage)
-        expected_prompt_version = expected_stage_prompt_versions.get(stage)
-        if expected_prompt_version is None:
+        expected_prompt_versions = expected_stage_prompt_versions.get(stage)
+        if expected_prompt_versions is None:
             errors.append(f'generation stage {stage} is unsupported')
             continue
-        if stage_prompt_version != expected_prompt_version:
+        if stage_prompt_version not in expected_prompt_versions:
             errors.append(f'{stage} generation stage prompt_version does not match metadata')
         if stage_model_id != sample.provenance.model_id:
             errors.append(f'{stage} generation stage model_id does not match provenance')
@@ -588,10 +590,17 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         stage in expected_stage_prompt_versions
         for stage in (('question', 'think', 'answer') if include_think else ('question', 'answer'))
     ):
-        expected_prompt_version = QUESTION_PROMPT_VERSION
+        question_stage_prompt, _ = stage_fields('question')
+        expected_prompt_version = (
+            question_stage_prompt
+            if isinstance(question_stage_prompt, str)
+            else QUESTION_PROMPT_VERSION
+        )
         if include_think:
-            expected_prompt_version += f';think.{expected_stage_prompt_versions["think"]}'
-        expected_prompt_version += f';answer.{expected_stage_prompt_versions["answer"]}'
+            think_stage_prompt, _ = stage_fields('think')
+            expected_prompt_version += f';think.{think_stage_prompt}'
+        answer_stage_prompt, _ = stage_fields('answer')
+        expected_prompt_version += f';answer.{answer_stage_prompt}'
         if sample.provenance.prompt_version != expected_prompt_version:
             errors.append('sample prompt_version does not match generation metadata')
 
@@ -642,8 +651,11 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
         if not _is_nonblank_text(prompt_version):
             errors.append(f'stage_sources.{stage}.prompt_version is missing or invalid')
         else:
-            expected_prompt_version = expected_stage_prompt_versions.get(stage)
-            if expected_prompt_version is not None and prompt_version != expected_prompt_version:
+            expected_prompt_versions = expected_stage_prompt_versions.get(stage)
+            if (
+                expected_prompt_versions is not None
+                and prompt_version not in expected_prompt_versions
+            ):
                 errors.append(f'stage_sources.{stage}.prompt_version does not match metadata')
             stage_prompt, _ = stage_fields(stage)
             if stage_prompt is not None and prompt_version != stage_prompt:
@@ -1450,7 +1462,7 @@ async def generate_task_samples(
         raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
     request_fields = {
         'task_id': str(task_id),
-        'request': request.model_dump(mode='json'),
+        'request': generation_request_identity_payload(request),
         'graph_scope': task.graph_scope,
         'corpus_ids': sorted(principal.corpus_ids or [])
         if not principal.can_access_all_scopes
@@ -1532,6 +1544,92 @@ class DatasetSamplePage(BaseModel):
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
     next_offset: int | None = Field(default=None, ge=0)
+    # Content revision tokens for rendered rows that the caller may batch
+    # review. Clients echo one back as a strong If-Match precondition so a
+    # review cannot silently overwrite content they never saw. The map stays
+    # optional for older clients and other list consumers.
+    review_tokens: dict[str, str] = Field(default_factory=dict)
+
+
+DATASET_SAMPLE_STALE_REVIEW_DETAIL = 'dataset sample changed; reload before reviewing'
+
+
+def _sample_review_token(sample: DatasetSample) -> str:
+    """Return the strong content revision token for one persisted sample."""
+
+    return content_digest(sample.model_dump(mode='json'))
+
+
+def _batch_review_tokens(items: list[DatasetSample]) -> dict[str, str]:
+    """Token only the visible authorized rows that are eligible for batch review."""
+
+    return {
+        sample.sample_id: _sample_review_token(sample)
+        for sample in items
+        if sample.status is DatasetStatus.NEEDS_REVIEW
+    }
+
+
+def _if_match_entity_tags(value: str) -> list[str] | None:
+    """Split an ``If-Match`` field into entity tags without breaking quoted tags.
+
+    A comma is legal inside an opaque tag, so splitting the raw field on commas
+    would turn one quoted tag into a list (and could make a fragment look like
+    the ``*`` wildcard). This scanner follows the RFC 9110 list grammar and
+    returns ``None`` for a malformed field instead of guessing.
+    """
+
+    tags: list[str] = []
+    index = 0
+    length = len(value)
+    while index < length:
+        while index < length and value[index] in ' \t':
+            index += 1
+        if index >= length:
+            return None
+        start = index
+        if value.startswith('W/', index):
+            index += 2
+        if index >= length or value[index] != '"':
+            return None
+        index += 1
+        while index < length and value[index] != '"':
+            code = ord(value[index])
+            # etagc = %x21 / %x23-7E / obs-text
+            if not (code == 0x21 or 0x23 <= code <= 0x7E or 0x80 <= code <= 0xFF):
+                return None
+            index += 1
+        if index >= length:
+            return None
+        index += 1
+        tags.append(value[start:index])
+        while index < length and value[index] in ' \t':
+            index += 1
+        if index >= length:
+            return tags
+        if value[index] != ',':
+            return None
+        index += 1
+    return None
+
+
+def _require_sample_review_precondition(sample: DatasetSample, if_match: str | None) -> None:
+    """Reject anything but this feature's exact strong revision with a fixed 412.
+
+    Omitted ``If-Match`` keeps the legacy behavior. When present, only one
+    strong entity tag that exactly equals the quoted content revision emitted
+    by the sample page satisfies it: ``*``, tag lists, weak tags, and malformed
+    fields all fail. The normal repository CAS on ``updated_at`` still guards
+    the write after this check.
+    """
+
+    if if_match is None:
+        return
+    revision = _sample_review_token(sample)
+    tags = _if_match_entity_tags(if_match)
+    if tags == [f'"{revision}"']:
+        return
+    raise HTTPException(status_code=412, detail=DATASET_SAMPLE_STALE_REVIEW_DETAIL)
 
 
 def _sample_list_access(
@@ -1705,6 +1803,7 @@ async def list_sample_page(
         limit=limit,
         offset=offset,
         next_offset=scan_offset if scan_offset < total else None,
+        review_tokens=_batch_review_tokens(items),
     )
 
 
@@ -1901,6 +2000,7 @@ async def review_sample(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
+    if_match: Annotated[str | None, Header(alias='If-Match')] = None,
 ) -> DatasetSample:
     versioned_sample = repository.get_with_updated_at(sample_id)
     if versioned_sample is None:
@@ -1909,6 +2009,9 @@ async def review_sample(
     _require_sample_scope(sample, principal, document_store, business_repository)
     _require_sample_not_returned(sample.sample_id, business_repository)
     await _verify_graph_edges(sample, graphiti, business_repository)
+    # The precondition is checked only after the caller is authorized to see
+    # the row, so a stale token can never distinguish hidden samples.
+    _require_sample_review_precondition(sample, if_match)
     try:
         values = sample.model_dump()
         values.update(review.model_dump(exclude_unset=True))

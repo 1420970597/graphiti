@@ -1,3 +1,4 @@
+import base64
 import copy
 import importlib.util
 import json
@@ -1433,6 +1434,63 @@ def test_every_evidence_reference_requires_provenance() -> None:
         SftAlpacaExporter.to_records([sample])
 
 
+def test_export_rejects_blank_evidence_source_before_serialization() -> None:
+    sample = _sample(
+        evidence=[
+            EvidenceRef(
+                kind='document_chunk',
+                source_id='   ',
+                document_id='book',
+                page_start=1,
+                page_end=1,
+            )
+        ]
+    )
+
+    with pytest.raises(DatasetValidationError, match='evidence reference requires source_id'):
+        SftAlpacaExporter.to_records([sample])
+
+
+def test_export_rejects_blank_provenance_fields_before_serialization() -> None:
+    provenance = _sample().provenance.model_copy(update={'model_id': '   '})
+    with pytest.raises(DatasetValidationError, match='provenance model_id must not be blank'):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+    stage = (
+        _sample()
+        .provenance.generation_stages['question']
+        .model_copy(update={'prompt_version': '   '})
+    )
+    provenance = _sample().provenance.model_copy(
+        update={
+            'generation_stages': {
+                **_sample().provenance.generation_stages,
+                'question': stage,
+            }
+        }
+    )
+    with pytest.raises(
+        DatasetValidationError,
+        match='provenance generation stage question requires model_id and prompt_version',
+    ):
+        SftAlpacaExporter.to_records([_sample(provenance=provenance)])
+
+
+@pytest.mark.parametrize(
+    ('reader', 'format_name'),
+    [
+        (read_alpaca_jsonl, 'Alpaca'),
+        (read_sharegpt_jsonl, 'ShareGPT'),
+        (read_dpo_jsonl, 'DPO'),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_reject_empty_export_artifacts(reader, format_name) -> None:
+    for content in (b'', b'\n  \n'):
+        with pytest.raises(DatasetValidationError, match=f'{format_name} export must contain'):
+            reader(content)
+
+
 def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
     sample = _sample(
         rubric=Rubric(
@@ -1580,7 +1638,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert pa.types.is_list(locator_type)
     assert pa.types.is_struct(locator_type.value_type)
     assert locator_type.value_type.field('kind').type == pa.string()
-    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v8'
     assert table.column('review_reason')[0].as_py() == sample.review_reason
     provenance = table.column('provenance')[0].as_py()
     exported_stages = json.loads(provenance['generation_stages_json'])
@@ -1596,6 +1654,161 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert rows[0]['evidence_refs'][0]['usage_note'] == 'Training and evaluation only.'
     assert rows[0]['review_reason'] == sample.review_reason
     validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
+
+
+def _docx_part_and_body_evidence() -> EvidenceRef:
+    """Body locator plus every supported DOCX auxiliary part role."""
+
+    return EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:docx-parts',
+        document_id='book',
+        source_locators=(
+            SourceLocator(kind='paragraph', block_start=1, block_end=1, char_start=0, char_end=12),
+            SourceLocator(
+                kind='paragraph',
+                block_start=2,
+                block_end=2,
+                char_start=0,
+                char_end=12,
+                part_path='word/header1.xml',
+                part_role='header',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=3,
+                block_end=3,
+                char_start=0,
+                char_end=12,
+                part_path='word/footer1.xml',
+                part_role='footer',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=4,
+                block_end=4,
+                char_start=0,
+                char_end=12,
+                part_path='word/footnotes.xml',
+                part_role='footnote',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=5,
+                block_end=5,
+                char_start=0,
+                char_end=12,
+                part_path='word/endnotes.xml',
+                part_role='endnote',
+            ),
+        ),
+    )
+
+
+def test_grpo_parquet_preserves_docx_part_locator_fields() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+
+    sample = _grpo_sample(evidence=[_docx_part_and_body_evidence()])
+    content = GrpoExporter.to_parquet_bytes([sample])
+    table = parquet.read_table(BytesIO(content))
+
+    locator_struct = (
+        table.schema.field('evidence_refs').type.value_type.field('source_locators').type.value_type
+    )
+    assert pa.types.is_struct(locator_struct)
+    assert locator_struct.field('part_path').type == pa.string()
+    assert locator_struct.field('part_role').type == pa.string()
+
+    parquet_file = parquet.ParquetFile(BytesIO(content))
+    assert parquet_file.metadata.num_row_groups == 1
+    assert parquet_file.metadata.num_rows == 1
+    assert 0 < len(content) <= datasets_module.GRPO_MAX_ARTIFACT_BYTES
+
+    rows = read_grpo_parquet(content)
+    locators = rows[0]['evidence_refs'][0]['source_locators']
+    expected = [locator.model_dump(mode='json') for locator in sample.evidence[0].source_locators]
+    # The body locator's JSON omits unset part fields; the typed Parquet column
+    # carries explicit nulls for them in the successor schema.
+    assert 'part_path' not in expected[0] and 'part_role' not in expected[0]
+    assert locators[0]['part_path'] is None
+    assert locators[0]['part_role'] is None
+    assert {key: value for key, value in locators[0].items() if not key.startswith('part_')} == (
+        expected[0]
+    )
+    assert locators[1:] == expected[1:]
+    assert [(locator['part_path'], locator['part_role']) for locator in locators[1:]] == [
+        ('word/header1.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/endnotes.xml', 'endnote'),
+    ]
+    validate_export_content('grpo', content)
+
+
+_GRPO_V7_ARTIFACT = Path(__file__).parent / 'fixtures' / 'grpo_v7_c95cabe8.parquet.b64'
+
+
+def _historical_grpo_v7_artifact() -> bytes:
+    """Genuine v7 Parquet bytes from the writer at c95cabe8, before part columns."""
+
+    return base64.b64decode(_GRPO_V7_ARTIFACT.read_bytes())
+
+
+def test_grpo_reader_accepts_historical_v7_artifact_without_part_fields() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    content = _historical_grpo_v7_artifact()
+
+    table = parquet.read_table(BytesIO(content))
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+    fixture_locator = (
+        table.schema.field('evidence_refs').type.value_type.field('source_locators').type.value_type
+    )
+    assert pa.types.is_struct(fixture_locator)
+    with pytest.raises(KeyError):
+        fixture_locator.field('part_path')
+
+    rows = read_grpo_parquet(content)
+    locator = rows[0]['evidence_refs'][0]['source_locators'][0]
+    assert locator['kind'] == 'paragraph'
+    assert locator['section_path'] == ['Chapter 1']
+    # v7 predates the typed part columns: legacy rows omit the keys entirely.
+    assert 'part_path' not in locator
+    assert 'part_role' not in locator
+    validate_export_content('grpo', content)
+
+
+def test_grpo_reader_binds_schema_version_to_physical_schema() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+
+    def _relabel(content: bytes, version: bytes) -> bytes:
+        table = parquet.read_table(BytesIO(content))
+        sink = pa.BufferOutputStream()
+        parquet.write_table(table.replace_schema_metadata({b'schema_version': version}), sink)
+        return sink.getvalue().to_pybytes()
+
+    v7_content = _historical_grpo_v7_artifact()
+    v8_content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+    assert parquet.read_table(BytesIO(v8_content)).schema.metadata[b'schema_version'] == (
+        b'grpo.parquet.v8'
+    )
+
+    # Neither a v8 artifact relabeled as v7 nor a genuine v7 artifact relabeled
+    # as v8 may pass: the declared version must match the physical schema.
+    for relabeled in (
+        _relabel(v8_content, b'grpo.parquet.v7'),
+        _relabel(v7_content, b'grpo.parquet.v8'),
+    ):
+        with pytest.raises(DatasetValidationError, match='schema'):
+            read_grpo_parquet(relabeled)
 
 
 def test_grpo_reader_rejects_invalid_arrow_field_types() -> None:
@@ -2161,12 +2374,30 @@ def test_grpo_parquet_rejects_invalid_typed_locators() -> None:
         {'table_index': -1},
         {'row_index': -1},
         {'enrichment_model_ids': ['']},
+        {'part_path': 'word/header1.xml'},
+        {'part_role': 'header'},
+        {'part_path': 'word/footer1.xml', 'part_role': 'header'},
+        {'part_path': 'word/header1.xml', 'part_role': 'body'},
+        {'part_path': 'word/header.xml', 'part_role': 'header'},
+        {'part_path': '', 'part_role': 'header'},
+        {'part_path': 'x' * 201, 'part_role': 'header'},
     ]
     for mutation in mutations:
         row = copy.deepcopy(base_row)
         row['evidence_refs'][0]['source_locators'][0].update(mutation)
         with pytest.raises(DatasetValidationError, match='source_locators'):
             read_grpo_parquet(_parquet_with_rows([row]))
+
+    accepted_row = copy.deepcopy(base_row)
+    accepted_row['evidence_refs'][0]['source_locators'][0].update(
+        {'part_path': 'word/header1.xml', 'part_role': 'header'}
+    )
+    accepted = read_grpo_parquet(_parquet_with_rows([accepted_row]))[0]
+    accepted_locator = accepted['evidence_refs'][0]['source_locators'][0]
+    assert (accepted_locator['part_path'], accepted_locator['part_role']) == (
+        'word/header1.xml',
+        'header',
+    )
 
 
 def test_grpo_parquet_accepts_valid_structural_locator_without_pages() -> None:
@@ -2629,6 +2860,90 @@ def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match
     content = _rewrite_grpo_parquet(GrpoExporter.to_parquet_bytes([_grpo_sample()]), mutate)
     with pytest.raises(DatasetValidationError, match=match):
         read_grpo_parquet(content)
+
+
+LLAMAFACTORY_MIXED_VALUES: tuple[str, int] = ('00042', 424242)
+
+
+def _llamafactory_reader_samples(
+    kind: str, include_think: bool
+) -> tuple[list[DatasetSample], list[str | int], list[str], list[str]]:
+    """Build the shared LLaMA-Factory reader fixture with metadata canaries.
+
+    The mixed string/integer scalar and the sentinel live in a generation-stage
+    parameter object: a legitimate free-valued provenance field that canonical
+    exports retain. The unexported canary sits at the metadata top level and
+    must be dropped by the export allowlist.
+    """
+
+    dpo_metadata = _dpo_sample().metadata if kind == 'dpo' else {}
+    mixed_values: list[str | int] = list(LLAMAFACTORY_MIXED_VALUES)
+    sentinels = [f'META_{kind}_{include_think}_{index}' for index in (1, 2)]
+    unexported = [f'UNEXPORTED_{kind}_{include_think}_{index}' for index in (1, 2)]
+    samples: list[DatasetSample] = []
+    for index, sample_id in enumerate(f'{kind}-{include_think}-{i}' for i in (0, 1)):
+        metadata = {**dpo_metadata, 'unexported_canary': unexported[index]}
+        sample = (
+            _sample(sample_id=sample_id, metadata=metadata)
+            if kind == 'sft'
+            else _dpo_sample(sample_id=sample_id, metadata=metadata)
+        )
+        samples.append(
+            _with_provenance_parameters(
+                sample,
+                {
+                    'temperature': 0.2,
+                    'mixed': mixed_values[index],
+                    'meta_only': sentinels[index],
+                },
+            )
+        )
+    return samples, mixed_values, sentinels, unexported
+
+
+@pytest.mark.parametrize('kind', ['sft', 'dpo'])
+@pytest.mark.parametrize('include_think', [True, False])
+def test_llamafactory_v2_reader_retains_provenance_and_drops_unknown_metadata(
+    kind: str, include_think: bool
+) -> None:
+    samples, mixed_values, sentinels, unexported = _llamafactory_reader_samples(kind, include_think)
+    if kind == 'sft':
+        exporter: Any = LlamaFactorySftExporter
+        logical_exporter: Any = SftAlpacaExporter
+        reader: Callable[[bytes], list[dict[str, Any]]] = read_llamafactory_sft_zip
+        text_fields = ('instruction', 'input', 'output')
+    else:
+        exporter = LlamaFactoryDpoExporter
+        logical_exporter = DpoExporter
+        reader = read_llamafactory_dpo_zip
+        text_fields = ('prompt', 'chosen', 'rejected')
+
+    expected = logical_exporter.to_records(samples, include_think=include_think)
+    exported = exporter.to_zip_bytes(samples, include_think=include_think)
+    payloads = _llamafactory_payloads(exported)
+    raw_records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    read_back = reader(exported)
+
+    assert read_back == expected
+    assert len(read_back) == len(raw_records) == 2
+    assert json.loads(payloads['dataset_info.json']) == exporter.dataset_info()
+    for record, raw, mixed, sentinel, unknown in zip(
+        read_back, raw_records, mixed_values, sentinels, unexported, strict=True
+    ):
+        parameters = record['metadata']['provenance']['generation_stages']['question']['parameters']
+        assert parameters == {'temperature': 0.2, 'mixed': mixed, 'meta_only': sentinel}
+        assert type(parameters['mixed']) is type(mixed)
+        assert not isinstance(parameters['mixed'], bool)
+        metadata = json.loads(raw['metadata_json'])
+        assert metadata == record['metadata']
+        assert metadata['provenance']['generation_stages']['question']['parameters'] == (parameters)
+        assert 'unexported_canary' not in metadata
+        assert unknown not in raw['metadata_json']
+        expected_keys = {*text_fields, 'metadata_json'} | ({'system'} if kind == 'dpo' else set())
+        assert set(raw) == expected_keys
+        assert all(raw[field] == record[field] for field in text_fields)
+        if kind == 'dpo':
+            assert raw['system'] == (record['system'] or '')
 
 
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
