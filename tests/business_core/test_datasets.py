@@ -1532,6 +1532,68 @@ def test_jsonl_readers_reject_empty_export_artifacts(reader, format_name) -> Non
             reader(content)
 
 
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'sample'),
+    [
+        (SftAlpacaExporter, read_alpaca_jsonl, _sample),
+        (SftShareGptExporter, read_sharegpt_jsonl, _sample),
+        (DpoExporter, read_dpo_jsonl, _dpo_sample),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_bound_input_bytes_before_decoding(
+    monkeypatch, exporter, reader, sample
+) -> None:
+    content = exporter.to_jsonl([sample()]).encode('utf-8')
+    text = content.decode('utf-8')
+
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(content))
+    assert reader(content)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(content) - 1)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        reader(content)
+
+    # The byte bound is checked before UTF-8 decoding.
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', 8)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        reader(b'\xff' * 9)
+
+    # str input is bounded by the same limit.
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(text))
+    assert reader(text)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(text) - 1)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        reader(text)
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'sample'),
+    [
+        (SftAlpacaExporter, read_alpaca_jsonl, _sample),
+        (SftShareGptExporter, read_sharegpt_jsonl, _sample),
+        (DpoExporter, read_dpo_jsonl, _dpo_sample),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_bound_record_count_before_parsing_the_next_line(
+    monkeypatch, exporter, reader, sample
+) -> None:
+    first = sample()
+    second = sample().model_copy(update={'sample_id': 'sample-2'})
+    content = exporter.to_jsonl([first, second]).encode('utf-8')
+
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_RECORDS', 2)
+    assert len(reader(content)) == 2
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_RECORDS', 1)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed record count'):
+        reader(content)
+
+    # A malformed line past the bound reports the bound, not a JSON error.
+    malformed = exporter.to_jsonl([first]).encode('utf-8') + b'\n{"not":'
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed record count'):
+        reader(malformed)
+
+
 def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
     sample = _sample(
         rubric=Rubric(
@@ -1909,6 +1971,107 @@ def test_grpo_reader_rejects_unknown_schema_version() -> None:
 
     with pytest.raises(DatasetValidationError, match='schema'):
         read_grpo_parquet(sink.getvalue().to_pybytes())
+
+
+def test_grpo_reader_bounds_input_bytes_before_parsing(monkeypatch) -> None:
+    pytest.importorskip('pyarrow')
+    content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(content))
+    assert read_grpo_parquet(content)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', len(content) - 1)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        read_grpo_parquet(content)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_INPUT_BYTES', 8)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed input size'):
+        read_grpo_parquet(b'\xff' * 9)
+
+
+def test_grpo_reader_rejects_declared_row_count_before_reading(monkeypatch) -> None:
+    pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_RECORDS', 1)
+    assert read_grpo_parquet(content)
+
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_RECORDS', 0)
+
+    def fail_read(*args: object, **kwargs: object) -> None:
+        raise AssertionError('Parquet data was read before the metadata row check')
+
+    monkeypatch.setattr(parquet.ParquetFile, 'read', fail_read)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed record count'):
+        read_grpo_parquet(content)
+
+
+def test_grpo_reader_checks_declared_row_group_bytes_before_reading(monkeypatch) -> None:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    row = GrpoExporter.to_rows([_grpo_sample()])[0]
+    row['completions'][0]['text'] = 'a' * (1024 * 1024)
+    table = pa.Table.from_pylist([row], schema=GrpoExporter.arrow_schema(pa))
+    sink = pa.BufferOutputStream()
+    parquet.write_table(table, sink, compression='gzip')
+    content = sink.getvalue().to_pybytes()
+
+    parquet_file = parquet.ParquetFile(BytesIO(content))
+    declared = sum(
+        parquet_file.metadata.row_group(index).total_byte_size
+        for index in range(parquet_file.metadata.num_row_groups)
+    )
+    actual = parquet.read_table(BytesIO(content)).nbytes
+    assert declared > len(content)
+
+    boundary = max(declared, actual)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_MATERIALIZED_BYTES', boundary)
+    assert read_grpo_parquet(content)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_MATERIALIZED_BYTES', boundary - 1)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed materialized size'):
+        read_grpo_parquet(content)
+
+    # Each row group is measured from the footer before its data is read.
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_MATERIALIZED_BYTES', declared - 1)
+
+    def fail_read(*args: object, **kwargs: object) -> None:
+        raise AssertionError('Parquet data was read before the metadata size check')
+
+    monkeypatch.setattr(parquet.ParquetFile, 'read', fail_read)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed materialized size'):
+        read_grpo_parquet(content)
+
+
+def test_grpo_reader_sums_row_group_metadata_across_groups(monkeypatch) -> None:
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    rows = GrpoExporter.to_rows(
+        [_grpo_sample(), _grpo_sample().model_copy(update={'sample_id': 'sample-2'})]
+    )
+    table = pa.Table.from_pylist(rows, schema=GrpoExporter.arrow_schema(pa))
+    sink = pa.BufferOutputStream()
+    parquet.write_table(table, sink, row_group_size=1)
+    content = sink.getvalue().to_pybytes()
+
+    parquet_file = parquet.ParquetFile(BytesIO(content))
+    assert parquet_file.metadata.num_row_groups == 2
+    group_sizes = [
+        parquet_file.metadata.row_group(index).total_byte_size
+        for index in range(parquet_file.metadata.num_row_groups)
+    ]
+    assert max(group_sizes) < sum(group_sizes)
+    monkeypatch.setattr(datasets_module, 'DATASET_MAX_MATERIALIZED_BYTES', sum(group_sizes) - 1)
+
+    def fail_read(*args: object, **kwargs: object) -> None:
+        raise AssertionError('Parquet data was read before the summed metadata check')
+
+    monkeypatch.setattr(parquet.ParquetFile, 'read', fail_read)
+    with pytest.raises(DatasetValidationError, match='exceeds the allowed materialized size'):
+        read_grpo_parquet(content)
+
+
+def test_grpo_reader_reports_unreadable_parquet_metadata() -> None:
+    with pytest.raises(DatasetValidationError, match='not a readable Parquet file'):
+        read_grpo_parquet(b'PAR1' + b'\x00' * 32)
 
 
 def test_rubric_rejects_non_finite_weights_and_thresholds() -> None:

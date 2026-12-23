@@ -165,18 +165,63 @@ def _has_non_finite_json_number(value: Any) -> bool:
     return False
 
 
+# Input bounds for the serialized dataset readers.
+#
+# These are the established export limits, not a new policy. The
+# LLaMA-Factory ZIP reader already caps its input at 128 MiB, the GRPO writer
+# already budgets 128 MiB of rendered rows, and one official export selects at
+# most 1,000 samples. Reusing them keeps every artifact this package writes
+# readable while an external JSONL or Parquet artifact can no longer force
+# unbounded decoding or table materialization.
+DATASET_MAX_INPUT_BYTES = 128 * 1024 * 1024
+DATASET_MAX_MATERIALIZED_BYTES = 128 * 1024 * 1024
+DATASET_MAX_RECORDS = 1_000
+
+
+def _iter_jsonl_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield physical line numbers and lines without materializing a line list."""
+
+    start = 0
+    line_number = 0
+    length = len(text)
+    while start < length:
+        end = text.find('\n', start)
+        if end < 0:
+            end = length
+        line_number += 1
+        yield line_number, text[start:end]
+        start = end + 1
+
+
 def _read_jsonl(content: bytes | str, *, format_name: str) -> list[dict[str, Any]]:
     if isinstance(content, bytes):
+        if len(content) > DATASET_MAX_INPUT_BYTES:
+            raise DatasetValidationError(
+                f'{format_name} export exceeds the allowed input size of '
+                f'{DATASET_MAX_INPUT_BYTES} bytes'
+            )
         try:
             text = content.decode('utf-8')
         except UnicodeDecodeError as exc:
             raise DatasetValidationError(f'{format_name} export must be UTF-8 JSONL') from exc
     else:
         text = content
+        # A str is already materialized and its UTF-8 encoding is never shorter
+        # than one byte per character, so the character count is a safe lower
+        # bound that avoids copying the whole payload just to measure it.
+        if len(text) > DATASET_MAX_INPUT_BYTES:
+            raise DatasetValidationError(
+                f'{format_name} export exceeds the allowed input size of '
+                f'{DATASET_MAX_INPUT_BYTES} bytes'
+            )
     records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(text.split('\n'), start=1):
+    for line_number, line in _iter_jsonl_lines(text):
         if not line.strip():
             continue
+        if len(records) >= DATASET_MAX_RECORDS:
+            raise DatasetValidationError(
+                f'{format_name} export exceeds the allowed record count of {DATASET_MAX_RECORDS}'
+            )
         try:
             value = _strict_json_loads(line)
         except json.JSONDecodeError as exc:
@@ -965,11 +1010,29 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
         raise RuntimeError(
             'GRPO Parquet validation requires the optional pyarrow dependency'
         ) from exc
+    if len(content) > DATASET_MAX_INPUT_BYTES:
+        raise DatasetValidationError(
+            f'GRPO export exceeds the allowed input size of {DATASET_MAX_INPUT_BYTES} bytes'
+        )
     try:
-        table = parquet.read_table(BytesIO(content))
+        parquet_file = parquet.ParquetFile(BytesIO(content))
     except Exception as exc:
         raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
-    actual_schema_version = (table.schema.metadata or {}).get(b'schema_version')
+    metadata = parquet_file.metadata
+    if metadata.num_rows > DATASET_MAX_RECORDS:
+        raise DatasetValidationError(
+            f'GRPO export exceeds the allowed record count of {DATASET_MAX_RECORDS}'
+        )
+    declared_bytes = 0
+    for group_index in range(metadata.num_row_groups):
+        declared_bytes += metadata.row_group(group_index).total_byte_size
+        if declared_bytes > DATASET_MAX_MATERIALIZED_BYTES:
+            raise DatasetValidationError(
+                'GRPO export exceeds the allowed materialized size of '
+                f'{DATASET_MAX_MATERIALIZED_BYTES} bytes'
+            )
+    schema = parquet_file.schema_arrow
+    actual_schema_version = (schema.metadata or {}).get(b'schema_version')
     schema_version = (
         actual_schema_version.decode('ascii', errors='replace')
         if actual_schema_version is not None
@@ -981,10 +1044,21 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
             'or a supported historical schema version'
         )
     expected_schema = GrpoExporter.arrow_schema(pa, schema_version=schema_version)
-    if not table.schema.equals(expected_schema):
+    if not schema.equals(expected_schema):
         raise DatasetValidationError(
             f'GRPO export schema does not match {GrpoExporter.schema_version} '
             'or a supported historical schema version'
+        )
+    try:
+        table = parquet_file.read()
+    except Exception as exc:
+        raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
+    # The footer is advisory: re-check the materialized Arrow buffers before
+    # converting them into Python rows.
+    if table.nbytes > DATASET_MAX_MATERIALIZED_BYTES:
+        raise DatasetValidationError(
+            'GRPO export exceeds the allowed materialized size of '
+            f'{DATASET_MAX_MATERIALIZED_BYTES} bytes'
         )
     rows = table.to_pylist()
     if not rows:
@@ -1896,7 +1970,7 @@ class SftShareGptExporter:
 # table copy of those rows, and the capped output buffer. The single-row-group
 # writer is unchanged; only the typed locator struct gained the nullable DOCX
 # part columns in ``grpo.parquet.v8``.
-GRPO_MAX_RENDERED_BYTES = 128 * 1024 * 1024
+GRPO_MAX_RENDERED_BYTES = DATASET_MAX_MATERIALIZED_BYTES
 GRPO_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
@@ -2270,7 +2344,7 @@ LLAMAFACTORY_DPO_DATASET_NAME = 'graphiti_dpo'
 # capped by the input bound. The input cap leaves headroom for ZIP overhead so valid
 # writer output within expanded caps stays readable. No compression-ratio cap is
 # applied: valid repetitive content remains readable.
-LLAMAFACTORY_MAX_INPUT_BYTES = 128 * 1024 * 1024
+LLAMAFACTORY_MAX_INPUT_BYTES = DATASET_MAX_INPUT_BYTES
 LLAMAFACTORY_MAX_DATASET_INFO_BYTES = 1 * 1024 * 1024
 LLAMAFACTORY_MAX_DATA_BYTES = 64 * 1024 * 1024
 LLAMAFACTORY_MAX_UNCOMPRESSED_BYTES = (
@@ -2518,7 +2592,7 @@ def _parse_llamafactory_jsonl_document(
             f'{format_name} {LLAMAFACTORY_DATA_FILE} must be UTF-8 JSONL'
         ) from exc
     records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(text.split('\n'), start=1):
+    for line_number, line in _iter_jsonl_lines(text):
         if not line.strip():
             continue
         try:
