@@ -183,6 +183,8 @@ Optional:
 > docker run -p 6379:6379 -p 3000:3000 -it --rm falkordb/falkordb:latest
 > ```
 
+Install the latest stable release from PyPI:
+
 ```bash
 pip install graphiti-core
 ```
@@ -192,6 +194,10 @@ or
 ```bash
 uv add graphiti-core
 ```
+
+The examples in this checkout track the code in this repository. To run them, install this
+checkout from its lockfile as described in the [Quickstart Example](examples/quickstart/README.md);
+if you use the stable release, use the examples from the matching release tag.
 
 ### Installing with FalkorDB Support
 

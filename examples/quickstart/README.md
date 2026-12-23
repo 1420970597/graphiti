@@ -11,7 +11,7 @@ This example demonstrates the basic functionality of Graphiti, including:
 
 ## Prerequisites
 
-- Python 3.9+  
+- Python 3.11+
 - OpenAI API key (set as `OPENAI_API_KEY` environment variable)  
 - **For Neo4j**:
   - Neo4j Desktop installed and running  
@@ -24,11 +24,32 @@ This example demonstrates the basic functionality of Graphiti, including:
 
 ## Setup Instructions
 
-1. Install the required dependencies:
+1. Install Graphiti.
+
+   To run these examples against this checkout, install it from the repository root with the
+   locked dependencies and the extras the examples import:
 
 ```bash
-pip install graphiti-core
+cd /path/to/graphiti  # the root of this checkout
+uv sync --frozen --extra falkordb --extra neptune
 ```
+
+   `--frozen` installs the exact versions from `uv.lock`. Neo4j is a core dependency, so it needs
+   no extra; the `falkordb` and `neptune` extras are only needed for `quickstart_falkordb.py` and
+   `quickstart_neptune.py`.
+
+   To use the latest stable release from PyPI instead, install the package and use the examples
+   from the release that matches it:
+
+```bash
+pip install "graphiti-core[falkordb,neptune]"
+```
+
+   The examples in this checkout track the current repository version, which may not match the
+   installed release. Check the installed version with
+   `python -c "import importlib.metadata as m; print(m.version('graphiti-core'))"`, then use
+   `examples/quickstart` from the matching `v<version>` tag (for `graphiti-core` 1.0.1, the
+   [`v1.0.1` examples](https://github.com/getzep/graphiti/tree/v1.0.1/examples/quickstart)).
 
 2. Set up environment variables:
 
@@ -57,16 +78,24 @@ TIP: For Amazon Neptune host string please use the following formats
 * For Neptune Database: `neptune-db://<cluster endpoint>`
 * For Neptune Analytics: `neptune-graph://<graph identifier>`
 
-3. Run the example:
+3. Run the example from the repository root:
 
 ```bash
-python quickstart_neo4j.py
+uv run --frozen python examples/quickstart/quickstart_neo4j.py
 
 # For FalkorDB
-python quickstart_falkordb.py
+uv run --frozen python examples/quickstart/quickstart_falkordb.py
 
 # For Amazon Neptune
-python quickstart_neptune.py
+uv run --frozen python examples/quickstart/quickstart_neptune.py
+```
+
+   If you installed the stable package, change into that release's `examples/quickstart`
+   directory and run the script directly instead:
+
+```bash
+cd examples/quickstart
+python quickstart_neo4j.py
 ```
 
 ## What This Example Demonstrates
