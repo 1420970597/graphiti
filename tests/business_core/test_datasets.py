@@ -2688,6 +2688,90 @@ def test_grpo_parquet_nested_provenance_uses_strict_json(stages_json: str, match
         read_grpo_parquet(content)
 
 
+LLAMAFACTORY_MIXED_VALUES: tuple[str, int] = ('00042', 424242)
+
+
+def _llamafactory_reader_samples(
+    kind: str, include_think: bool
+) -> tuple[list[DatasetSample], list[str | int], list[str], list[str]]:
+    """Build the shared LLaMA-Factory reader fixture with metadata canaries.
+
+    The mixed string/integer scalar and the sentinel live in a generation-stage
+    parameter object: a legitimate free-valued provenance field that canonical
+    exports retain. The unexported canary sits at the metadata top level and
+    must be dropped by the export allowlist.
+    """
+
+    dpo_metadata = _dpo_sample().metadata if kind == 'dpo' else {}
+    mixed_values: list[str | int] = list(LLAMAFACTORY_MIXED_VALUES)
+    sentinels = [f'META_{kind}_{include_think}_{index}' for index in (1, 2)]
+    unexported = [f'UNEXPORTED_{kind}_{include_think}_{index}' for index in (1, 2)]
+    samples: list[DatasetSample] = []
+    for index, sample_id in enumerate(f'{kind}-{include_think}-{i}' for i in (0, 1)):
+        metadata = {**dpo_metadata, 'unexported_canary': unexported[index]}
+        sample = (
+            _sample(sample_id=sample_id, metadata=metadata)
+            if kind == 'sft'
+            else _dpo_sample(sample_id=sample_id, metadata=metadata)
+        )
+        samples.append(
+            _with_provenance_parameters(
+                sample,
+                {
+                    'temperature': 0.2,
+                    'mixed': mixed_values[index],
+                    'meta_only': sentinels[index],
+                },
+            )
+        )
+    return samples, mixed_values, sentinels, unexported
+
+
+@pytest.mark.parametrize('kind', ['sft', 'dpo'])
+@pytest.mark.parametrize('include_think', [True, False])
+def test_llamafactory_v2_reader_retains_provenance_and_drops_unknown_metadata(
+    kind: str, include_think: bool
+) -> None:
+    samples, mixed_values, sentinels, unexported = _llamafactory_reader_samples(kind, include_think)
+    if kind == 'sft':
+        exporter: Any = LlamaFactorySftExporter
+        logical_exporter: Any = SftAlpacaExporter
+        reader: Callable[[bytes], list[dict[str, Any]]] = read_llamafactory_sft_zip
+        text_fields = ('instruction', 'input', 'output')
+    else:
+        exporter = LlamaFactoryDpoExporter
+        logical_exporter = DpoExporter
+        reader = read_llamafactory_dpo_zip
+        text_fields = ('prompt', 'chosen', 'rejected')
+
+    expected = logical_exporter.to_records(samples, include_think=include_think)
+    exported = exporter.to_zip_bytes(samples, include_think=include_think)
+    payloads = _llamafactory_payloads(exported)
+    raw_records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    read_back = reader(exported)
+
+    assert read_back == expected
+    assert len(read_back) == len(raw_records) == 2
+    assert json.loads(payloads['dataset_info.json']) == exporter.dataset_info()
+    for record, raw, mixed, sentinel, unknown in zip(
+        read_back, raw_records, mixed_values, sentinels, unexported, strict=True
+    ):
+        parameters = record['metadata']['provenance']['generation_stages']['question']['parameters']
+        assert parameters == {'temperature': 0.2, 'mixed': mixed, 'meta_only': sentinel}
+        assert type(parameters['mixed']) is type(mixed)
+        assert not isinstance(parameters['mixed'], bool)
+        metadata = json.loads(raw['metadata_json'])
+        assert metadata == record['metadata']
+        assert metadata['provenance']['generation_stages']['question']['parameters'] == (parameters)
+        assert 'unexported_canary' not in metadata
+        assert unknown not in raw['metadata_json']
+        expected_keys = {*text_fields, 'metadata_json'} | ({'system'} if kind == 'dpo' else set())
+        assert set(raw) == expected_keys
+        assert all(raw[field] == record[field] for field in text_fields)
+        if kind == 'dpo':
+            assert raw['system'] == (record['system'] or '')
+
+
 def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> None:
     sft_sample = _sample()
     dpo_sample = _dpo_sample()

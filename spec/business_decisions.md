@@ -98,7 +98,7 @@
 
 **待确认**：算法与训练数据负责人确认目标框架、四种内置格式与 LLaMA-Factory 包装映射、正式训练规模及真实已审批样本读取器/validator 验收方案。数据管理员确认导出审批责任人（见 0.10）。
 
-**核对**：[exports.py](../server/graph_service/business/exports.py)、[datasets.py](../business_core/datasets.py)、[project_llamafactory_trainer.py](../scripts/project_llamafactory_trainer.py)、[test_datasets.py](../tests/business_core/test_datasets.py)、[test_llamafactory_int.py](../tests/business_core/test_llamafactory_int.py)、[llamafactory-reader-v2-1222.json](../output/verification/llamafactory-reader-v2-1222.json)、[test_business_export_integrity.py](../server/tests/test_business_export_integrity.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)。
+**核对**：[exports.py](../server/graph_service/business/exports.py)、[datasets.py](../business_core/datasets.py)、[project_llamafactory_trainer.py](../scripts/project_llamafactory_trainer.py)、[test_datasets.py](../tests/business_core/test_datasets.py)、[test_llamafactory_int.py](../tests/business_core/test_llamafactory_int.py)、[test_business_export_integrity.py](../server/tests/test_business_export_integrity.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)。
 
 ## 0.9 场景版本、生成覆盖与审核评分
 
