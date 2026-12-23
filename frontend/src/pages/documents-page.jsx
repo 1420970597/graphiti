@@ -282,7 +282,7 @@ export default function renderDocumentsPage(app) {
                   {activeGraphFilterLabels(graphResults.filters).map((label) => <Tag key={label} size="sm" variant="info" text={label} />)}
                 </div>}
               </section>
-              {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
+              {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或选择实体后按来源文档定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
               {graphResults.entities.length > 0 && <details className="graph-entity-details">
                 <summary>命中实体 · {graphResults.entities.length}</summary>
                 <div className="graph-entity-list">{graphResults.entities.map((entity, entityIndex) => <article className="graph-entity" key={entity.uuid || `entity-${entityIndex}`}><div><strong>{entity.name || '未命名实体'}</strong><span>{entity.labels.join(' · ') || 'Entity'}</span></div>{entity.summary && <p>{entity.summary}</p>}</article>)}</div>
