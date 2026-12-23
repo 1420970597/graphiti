@@ -26,7 +26,7 @@ docker compose -f docker-compose.dev.yml --profile integration up -d neo4j busin
 
 仅在文件不存在时，将 `.env.business.example` 复制到仓库外受保护部署文件 `$HOME/.config/graphiti/.env.business`（权限 `600`，不纳入版本控制）；若文件已存在，原地保留并编辑，不要覆盖——它可能含真实部署凭据。设置唯一的初始管理员用户名和强密码、外部 LLM 与 Neo4j 凭据以及 `BUSINESS_CODE_VERSION`；如需在镜像回退与 OCI 标签中记录构建修订，也在同一 env 文件设置 `VCS_REF`。
 
-仓库跟踪的示例文件故意不完整：`NEO4J_PASSWORD`、`BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` 均留空，因此刚复制且未编辑的文件无法启动业务栈。`NEO4J_PASSWORD` 为空时 Compose 拒绝渲染配置；用户表为空且没有管理员时 API 拒绝启动。首次启动必须设置唯一的 `NEO4J_PASSWORD`，并同时设置两个 bootstrap 值以创建初始管理员；管理员就绪后应再次清空这两个 bootstrap 值，已有用户数据库会忽略它们并在不设置时正常重启。旧版模板副本若仍保留已公开的示例 bootstrap 密码，首次启动会以固定错误消息失败且不创建任何账户。已有部署的 env 文件与数据库保持原样：本次模板变更不会轮换密钥，也不会迁移已保存的用户。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
+仓库跟踪的示例文件故意不完整：`LLM_API_KEY`、`LLM_MODEL_ID`、`NEO4J_PASSWORD`、`BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` 均留空，因此刚复制且未编辑的文件无法启动业务栈。`LLM_API_KEY` 或 `NEO4J_PASSWORD` 为空时 Compose 拒绝渲染配置；用户表为空且没有管理员时 API 拒绝启动。首次启动必须设置真实 `LLM_API_KEY`、唯一的 `NEO4J_PASSWORD`，并同时设置两个 bootstrap 值以创建初始管理员；管理员就绪后应再次清空这两个 bootstrap 值，已有用户数据库会忽略它们并在不设置时正常重启。已公开的 `replace-with-...` 模板占位值会被拒绝：数据库密码占位会使启动直接失败，LLM/嵌入占位会让 `/readyz` 保持不可用，因此栈不会在模型调用必然失败时显示健康。旧版模板副本若仍保留已公开的示例 bootstrap 密码，首次启动会以固定错误消息失败且不创建任何账户。已有部署的 env 文件与数据库保持原样：本次模板变更不会轮换密钥，也不会迁移已保存的用户。用户账户、角色、语料范围、图谱范围和登录会话存放在业务 SQLite 数据库中。密码使用 scrypt 哈希，数据库只保存随机会话令牌的 SHA-256 摘要。管理员可通过系统设置创建和停用用户、分配角色与范围、重置密码。角色包括 `data_admin`、`data_preparer`、`reviewer`、`read_only` 和 `system_admin`。非管理员账户必须配置所需的语料和图谱范围，未配置范围的账户不具备相应范围访问权限。`data_admin` 与 `system_admin` 可跨范围访问。bootstrap 环境变量只在用户表为空时使用，首位管理员就绪后可从部署环境移除，后续账户变更以数据库记录为准。
 
 ```sh
 set -eu
@@ -54,7 +54,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 
 ### 可选配置与默认值
 
-`.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须同时提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。只设置其中一项会启动失败；即使提供了用户名，已公开的示例 bootstrap 密码也会被拒绝。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
+`.env.business` 仅配置 `docker-compose.business.yml` 显式传入的值。`LLM_API_KEY` 与 `NEO4J_PASSWORD` 为必填（缺失时 Compose 拒绝渲染配置）；空数据库首次启动必须同时提供 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`，首位管理员创建后可留空。只设置其中一项会启动失败；即使提供了用户名，已公开的 `replace-with-...` 占位 bootstrap 密码也会被拒绝。`/readyz` 的 `checks.llm` 与 `checks.embedding` 会报告占位或缺失的模型凭据配置（嵌入未配置远程模型时为 `not_configured`，使用本地模型）。正式导出优先读取 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置的 `VCS_REF`。最终版本去除首尾空白后为空或为 `unknown` 时，仍可启动并使用导出预览。其余设置因 Compose 提供默认值或应用派生持久默认路径而保持可选：
 
 - `BUSINESS_WORKER_CONCURRENCY`（1-16，默认 4）与 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`（1-4，默认 2）分别控制 `business-worker` 的任务并发和批量页增强页级并发。每个作业尝试另有基于单调时钟的总时限/无进展时限：生成 1 小时/5 分钟、文档入图 4 小时/15 分钟、页增强 2 小时/15 分钟；租约续期不计为进展，超时后先取消下游，能排空的尝试才按有界策略重试，不能排空的尝试直接终态。PDF 渲染和同步 SDK 调用运行在原生线程中，asyncio 取消不能强制终止线程；业务写入仍由作业租约围栏保护，同时运行的作业尝试（含未排空的保留任务）合计不超过 `BUSINESS_WORKER_CONCURRENCY` 个，占满后暂停领取新作业。
 - `BUSINESS_JOB_ACTIVE_LIMIT`（默认 200）与 `BUSINESS_JOB_ACTOR_ACTIVE_LIMIT`（默认 50）由 `business-api` 读取，在同一入队写事务内分别限制全局活动任务积压和单个已认证账号的活动任务数；精确幂等/活动资源重放不受上限影响，超限分别返回固定脱敏 503 与 429。旧任务没有可信账号归属时只计入全局积压。`system_admin`/`data_admin` 可通过 `GET /api/v1/jobs/queue-depth` 查看聚合深度和配置上限。
@@ -265,7 +265,7 @@ compose() {
    ```sh
    bash scripts/check_business_compose_config.sh
    ```
-   该脚本仅使用临时合成值校验 Compose dotenv 引号与插值、API/worker 共用后端镜像和 `business_data` 卷、日志轮转与 pids 上限、默认代理信任 snippet 挂载、开发测试覆盖，以及未编辑的 `.env.business.example` 在 `NEO4J_PASSWORD` 为空时拒绝渲染。它需要 Docker/Compose 插件（含 `!override`/`!reset` 语法支持；容器 smoke 文档记录为 Compose 2.24.4+），不验证真实部署 env、外部网络或 Neo4j 状态。
+   该脚本仅使用临时合成值校验 Compose dotenv 引号与插值、API/worker 共用后端镜像和 `business_data` 卷、日志轮转与 pids 上限、默认代理信任 snippet 挂载、开发测试覆盖，以及未编辑的 `.env.business.example` 在 `LLM_API_KEY` 为空时拒绝渲染。它需要 Docker/Compose 插件（含 `!override`/`!reset` 语法支持；容器 smoke 文档记录为 Compose 2.24.4+），不验证真实部署 env、外部网络或 Neo4j 状态。
 3. 对真实部署 env 只做静默插值检查，避免把完整渲染结果中的秘密打印到终端或工单：
    ```sh
    compose config --quiet
@@ -279,7 +279,7 @@ compose() {
 
 ### 首位管理员（bootstrap）创建与移除
 
-前提：`NEO4J_PASSWORD` 非空；首次启动用户数据库为空；用户名 3–64 字符且不含控制或格式字符；密码 12–1024 字符，不能使用旧模板公开的示例占位密码（空用户表遇到该密码会以固定错误拒绝且不创建账户）。`BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` 必须成对设置或成对清空；只设置其中一个会启动失败（该检查先于“已有用户”判断）。
+前提：`NEO4J_PASSWORD` 非空；首次启动用户数据库为空；用户名 3–64 字符且不含控制或格式字符；密码 12–1024 字符，不能使用已公开的 `replace-with-...` 前缀示例占位值（空用户表遇到该值会以固定错误拒绝且不创建账户；账户创建、密码修改与登录同样拒绝该值）。`BUSINESS_AUTH_BOOTSTRAP_USERNAME` 与 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` 必须成对设置或成对清空；只设置其中一个会启动失败（该检查先于“已有用户”判断）。
 
 1. 在 `$BUSINESS_ENV` 临时设置唯一管理员用户名和高强度密码，首次启动或重建 API：
    ```sh
@@ -349,7 +349,7 @@ compose() {
   ```
 - 日志：`compose logs --no-color --tail 100 business-api business-worker web neo4j`，或 `compose logs --no-color --since 10m -f business-worker`。四个服务的 stdout/stderr 使用 Docker json-file 轮转（每文件 10 MiB、保留 3 个，约 30 MiB/容器）；Neo4j 容器内 `/logs` 文件不受该轮转也不在 `business_data`/`neo4j_data` 备份范围。容器日志可能包含文档/图谱范围 ID、任务 ID、错误类型/HTTP 状态和入图错误码；读取或转发日志时按敏感运行信息处理，不要把 env、完整 `docker inspect` 输出或带凭据的请求日志贴入工单。
 - 常见故障定位：
-  - `business-api` 反复重启/`/readyz` 不通过：先看 `compose logs business-api`。空用户数据库缺少 bootstrap、只设置一项 bootstrap、旧模板公开占位密码、SQLite 文件或卷属主不可写、Neo4j 未就绪或凭据与现有卷不匹配、schema 初始化异常都可能在启动阶段失败；按“首位管理员（bootstrap）”或“运行身份、持久卷属主与资源上限”处理，不要在写入时改属主。`/readyz` 的 `checks.sqlite` 为 `unavailable` 时检查 `/data` 卷及日志；`checks.neo4j` 为 `unavailable` 时检查 Neo4j 健康/日志和 `NEO4J_PASSWORD`。
+  - `business-api` 反复重启/`/readyz` 不通过：先看 `compose logs business-api`。空用户数据库缺少 bootstrap、只设置一项 bootstrap、已公开的 `replace-with-...` 占位凭据、SQLite 文件或卷属主不可写、Neo4j 未就绪或凭据与现有卷不匹配、schema 初始化异常都可能在启动阶段失败；按“首位管理员（bootstrap）”或“运行身份、持久卷属主与资源上限”处理，不要在写入时改属主。`/readyz` 的 `checks.sqlite` 为 `unavailable` 时检查 `/data` 卷及日志；`checks.neo4j` 为 `unavailable` 时检查 Neo4j 健康/日志和 `NEO4J_PASSWORD`（占位值也会保持不可用）；`checks.llm`/`checks.embedding` 为 `unavailable` 时核对 `LLM_*`/`EMBEDDING_*` 是否仍为模板占位值或缺少密钥与端点。
   - `business-worker` 不健康或任务不推进：worker 依赖 API 与 Neo4j 健康，且 `/readyz` 要求全部槽位心跳；查看 `compose logs business-worker`、`compose ps` 和 `GET /api/v1/jobs/queue-depth` 的 `expired_running_leases`/`unreconciled_terminal`/最老等待时长。重启 worker 后过期租约可被重新领取（受最大尝试次数限制），终态失败不会自动重提；不要通过手工编辑 SQLite 伪造租约或状态。
   - `web` 异常/502/413：检查 `compose logs web` 与 `compose exec -T business-api ... /readyz`；413 通常为文档登记超过代理/API 上限，按“上传大小与临时存储”检查；502/504 检查 API 健康与 nginx 上游日志。需要核对 nginx 配置或响应头时在独立临时容器运行 `scripts/check_business_upload_proxy_smoke.sh`、`scripts/check_business_nginx_security_headers.sh` 或 `scripts/check_business_real_ip_smoke.sh`（仅合成上游/字节，不发布端口、不读取真实凭据；前两项属于业务 CI，真实地址脚本需 Docker 和已固定镜像，均不代表目标部署）。
   - 文档/任务失败：按上一节查看任务事件、文档 `ingest_diagnostic` 和诊断指引；模型鉴权/限流/响应格式错误先核对部署 env 是否被错误重建或 key 是否失效，不要直接重试前跳过来源与嵌入配置检查。`scripts/check_business_compose_config.sh` 和 `scripts/check_business_container_smoke.sh` 可用于验证 Compose 合成配置、镜像 digest/多架构 manifest、镜像内工具和 Neo4j 健康探针（需要 Docker/Compose 与镜像访问，不读取真实部署 env、不替代目标环境检查）。
