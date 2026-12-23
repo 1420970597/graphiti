@@ -895,7 +895,10 @@ function instantiationFields(harness) {
 }
 
 test('scenario library instantiation is role-exact, validates typed fields, and shows the server result', async (t) => {
-  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  const harness = await renderApp(t, {
+    roles: ['data_preparer'],
+    identity: { graph_scopes: ['library-scope'] },
+  })
   await openScenarioLibrary(harness, [
     publishedScenarioFixture(),
     publishedScenarioFixture({ version: 4, status: 'draft', description: '合成草稿' }),
@@ -981,6 +984,48 @@ test('scenario library instantiation rejects an unauthorized graph scope before 
   const errorCallout = inModal(harness, (element) => element.props?.title === '实例化未完成')
   assert.ok(errorCallout)
   assert.match(errorCallout.props.description, /other-scope 不在当前账号授权范围内/)
+  harness.unmount()
+})
+
+test('scenario instantiation requires assignments for preparers and permits administrator scopes', async (t) => {
+  for (const [role, graph_scopes, expectedCalls] of [
+    ['data_preparer', null, 0],
+    ['data_admin', ['assigned-scope'], 1],
+    ['system_admin', [], 1],
+  ]) {
+    const harness = await renderApp(t, { roles: [role], identity: { graph_scopes } })
+    await openScenarioLibrary(harness)
+    openInstantiation(harness)
+    const calls = []
+    scenariosApi.instantiate = async (...args) => { calls.push(args); return syntheticInstance() }
+    instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+    instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+    await flushPromises()
+    assert.equal(calls.length, expectedCalls, role)
+    harness.unmount()
+  }
+})
+
+test('scenario instantiation accepts one submit before the dialog re-renders', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_admin'] })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+
+  const pending = deferred()
+  let calls = 0
+  scenariosApi.instantiate = () => { calls += 1; return pending.promise }
+  const submit = instantiationForm(harness).props.onSubmit
+  const close = instantiateModal(harness).props.onClose
+  submit({ preventDefault() {} })
+  submit({ preventDefault() {} })
+  close()
+  assert.equal(calls, 1)
+  assert.ok(instantiateModal(harness))
+
+  pending.resolve(syntheticInstance())
+  await flushPromises()
+  assert.match(textOf(instantiateModal(harness)), /服务端已创建场景快照/)
   harness.unmount()
 })
 

@@ -1170,7 +1170,11 @@ export function AppContent({ sessionEpoch }) {
   // Reopening or closing supersedes the previous request id so a late
   // response can never settle into a different dialog owner.
   const [scenarioInstantiateTarget, setScenarioInstantiateTarget] = useState(null)
-  const scenarioInstantiateRequest = useRef(0)
+  const scenarioInstantiateOperation = useRef(createDialogOperationState())
+  const assignedScenarioScopes = Array.isArray(identity?.graph_scopes) ? identity.graph_scopes : []
+  const scenarioInstantiationScopes = includesAnyRole(identity?.roles, ['data_admin', 'system_admin'])
+    ? null
+    : assignedScenarioScopes
   const [scenarioReviewDialog, setScenarioReviewDialog] = useState(null)
   const [scenarioReviewNote, setScenarioReviewNote] = useState('')
   const [scenarioReviewError, setScenarioReviewError] = useState('')
@@ -3025,14 +3029,13 @@ export function AppContent({ sessionEpoch }) {
     if (!canInstantiateScenario(identity?.roles ?? [])) return
     const target = createScenarioInstantiationTarget(scenario)
     if (!target) return
-    // Supersede any earlier dialog owner; its late response must not settle here.
-    scenarioInstantiateRequest.current += 1
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
     setScenarioInstantiateTarget(target)
   }
 
   function closeScenarioInstantiation() {
-    if (scenarioInstantiateTarget?.saving) return
-    scenarioInstantiateRequest.current += 1
+    if (scenarioInstantiateOperation.current.active) return
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
     setScenarioInstantiateTarget(null)
   }
 
@@ -3058,7 +3061,7 @@ export function AppContent({ sessionEpoch }) {
     try {
       const scope = validateScenarioInstantiationScope(
         target.graphScope,
-        identity?.graph_scopes ?? null,
+        scenarioInstantiationScopes,
       )
       if (!scope.valid) throw new Error(scope.error)
       request = buildScenarioInstanceRequest({
@@ -3074,28 +3077,30 @@ export function AppContent({ sessionEpoch }) {
       ))
       return
     }
-    const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(scenarioInstantiateOperation.current, sessionEpoch.current)
+    if (!operation) return
     const ownerKey = target.templateKey
-    const requestId = scenarioInstantiateRequest.current + 1
-    scenarioInstantiateRequest.current = requestId
     setScenarioInstantiateTarget((current) => (
       current && current.templateKey === ownerKey
         ? { ...current, saving: true, error: '' }
         : current
     ))
-    const isCurrent = () => (
-      sessionEpoch.current === epoch && scenarioInstantiateRequest.current === requestId
+    const settle = () => settleDialogOperation(
+      scenarioInstantiateOperation.current,
+      operation,
+      sessionEpoch.current,
     )
     try {
       const instance = await scenariosApi.instantiate(target.templateId, target.version, request)
-      if (!isCurrent()) return
+      const result = describeScenarioInstantiationResult(instance)
+      if (!settle()) return
       setScenarioInstantiateTarget((current) => (
         current && current.templateKey === ownerKey
-          ? { ...current, saving: false, result: describeScenarioInstantiationResult(instance) }
+          ? { ...current, saving: false, result }
           : current
       ))
     } catch (error) {
-      if (!isCurrent()) return
+      if (!settle()) return
       setScenarioInstantiateTarget((current) => (
         current && current.templateKey === ownerKey
           ? { ...current, saving: false, error: `实例化失败：${error.message}` }
@@ -4074,7 +4079,7 @@ export function AppContent({ sessionEpoch }) {
     generationTemplateRequest.current += 1
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
-    scenarioInstantiateRequest.current += 1
+    invalidateDialogOperation(scenarioInstantiateOperation.current)
     jobSession.reset()
     generationResultRef.current = null
   }
@@ -4450,7 +4455,7 @@ export function AppContent({ sessionEpoch }) {
                 placeholder="必须与已入图文档的 graph scope 一致"
               />
             </Field>
-            {Array.isArray(identity?.graph_scopes) && <p className="secondary-text">当前账号授权范围：{identity.graph_scopes.join('、') || '未分配范围'}。超出范围会被服务端拒绝。</p>}
+            {scenarioInstantiationScopes !== null && <p className="secondary-text">当前账号授权范围：{scenarioInstantiationScopes.join('、') || '未分配范围'}。超出范围会被服务端拒绝。</p>}
             <ScenarioInstanceFields
               template={scenarioInstantiateTarget.template}
               draft={scenarioInstantiateTarget.draft}
