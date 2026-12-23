@@ -127,6 +127,21 @@ def test_identical_annotations_at_distinct_positions_are_both_kept() -> None:
     assert [item.text for item in layout_items] == ['Same note', 'Same note']
 
 
+def test_identical_annotations_at_sub_point_distinct_positions_are_both_kept() -> None:
+    page = _LayoutPage(
+        blocks=[],
+        annotations=[
+            _fake_annotation('Text', 'Same note', (10.1, 20.1, 30.1, 40.1)),
+            _fake_annotation('Text', 'Same note', (10.4, 20.4, 50.4, 60.4)),
+        ],
+    )
+
+    text_blocks, layout_items = parsers_module._extract_pdf_layout(page, 'fallback')
+
+    assert text_blocks == ('Same note', 'Same note')
+    assert [item.text for item in layout_items] == ['Same note', 'Same note']
+
+
 def test_freetext_annotation_overlapping_extracted_text_is_not_duplicated() -> None:
     page = _LayoutPage(
         blocks=[(100, 100, 320, 140, 'Free text note', 0, 0)],

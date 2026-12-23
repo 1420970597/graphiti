@@ -775,13 +775,14 @@ def _pdf_annotation_texts(page: object) -> tuple[_PdfAnnotationEntry, ...]:
     Sticky notes, free text and review comments live outside the page content
     stream, so plain text extraction never sees them. Each annotation stays a
     separate entry at its page position instead of being merged into page text.
+    Only the Popup wrapper of a note is skipped; distinct annotations are never
+    deduplicated by text and rounded position.
     """
 
     annots = getattr(page, 'annots', None)
     if annots is None:
         return ()
     entries: list[_PdfAnnotationEntry] = []
-    seen: set[tuple[str, int, int]] = set()
     try:
         for annotation in annots():
             try:
@@ -802,10 +803,6 @@ def _pdf_annotation_texts(page: object) -> tuple[_PdfAnnotationEntry, ...]:
                 raise
             except Exception:
                 continue
-            key = (text, round(y0), round(x0))
-            if key in seen:
-                continue
-            seen.add(key)
             entries.append(
                 _PdfAnnotationEntry(x0=x0, y0=y0, x1=x1, y1=y1, type_name=type_name, text=text)
             )
