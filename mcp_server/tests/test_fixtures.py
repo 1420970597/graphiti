@@ -3,6 +3,7 @@ Shared test fixtures and utilities for Graphiti MCP integration tests.
 """
 
 import contextlib
+import json
 import os
 import random
 import time
@@ -15,6 +16,58 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 fake = Faker()
+
+
+def tool_result_text(result: Any) -> str:
+    """Return the concatenated text blocks of an MCP CallToolResult."""
+    content = getattr(result, 'content', None) or []
+    return '\n'.join(
+        block.text for block in content if isinstance(getattr(block, 'text', None), str)
+    )
+
+
+def tool_result_payload(result: Any) -> Any:
+    """Decode a CallToolResult payload from its text content or structured content."""
+    text = tool_result_text(result)
+    if text:
+        try:
+            return json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            return text
+    structured = getattr(result, 'structured_content', None)
+    # MCPServer wraps a tool's return value in {"result": ...} for structured output.
+    if isinstance(structured, dict) and set(structured) == {'result'}:
+        return structured['result']
+    return structured
+
+
+def tool_result_error(result: Any) -> str | None:
+    """Return the error message when an MCP tool call was unsuccessful.
+
+    MCP has two legitimate failure envelopes, and tests that count successes must
+    treat both as failures:
+
+    - ``CallToolResult.is_error`` (wire name ``isError``), set by the server when
+      the call itself failed, e.g. argument validation or a tool exception;
+    - a normal result whose payload is Graphiti's in-band ``ErrorResponse``
+      (``{"error": ...}``), which has ``isError`` unset.
+    """
+    if result is None:
+        return 'tool returned no result'
+
+    payload = tool_result_payload(result)
+    if isinstance(payload, dict):
+        payload_error = payload.get('error')
+    else:
+        payload_error = getattr(payload, 'error', None)
+
+    is_error = getattr(result, 'is_error', False) or getattr(result, 'isError', False)
+    if is_error:
+        message = payload_error or tool_result_text(result)
+        return str(message).strip() or 'tool returned isError=True'
+    if payload_error:
+        return str(payload_error)
+    return None
 
 
 class TestDataGenerator:

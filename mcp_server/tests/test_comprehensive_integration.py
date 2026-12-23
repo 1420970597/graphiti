@@ -9,12 +9,13 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import TextContent
+
+from tests.test_fixtures import tool_result_error, tool_result_text
 
 
 @dataclass
@@ -33,6 +34,13 @@ class TestMetrics:
         return self.end_time - self.start_time
 
 
+def parse_tool_content(content: Any) -> dict[str, Any]:
+    """Parse a tool's content and require an object payload."""
+    payload = json.loads(content) if isinstance(content, str) else content
+    assert isinstance(payload, dict), f'unexpected tool payload: {payload!r}'
+    return payload
+
+
 class GraphitiTestClient:
     """Enhanced test client for comprehensive Graphiti MCP testing."""
 
@@ -40,6 +48,8 @@ class GraphitiTestClient:
         self.test_group_id = test_group_id or f'test_{int(time.time())}'
         self.session: ClientSession | None = None
         self.metrics: list[TestMetrics] = []
+        # Expected-error calls are kept apart so they never inflate success metrics.
+        self.expected_error_metrics: list[TestMetrics] = []
         self.default_timeout = 30  # seconds
 
     async def __aenter__(self):
@@ -75,9 +85,17 @@ class GraphitiTestClient:
             await self.client_context.__aexit__(exc_type, exc_val, exc_tb)
 
     async def call_tool_with_metrics(
-        self, tool_name: str, arguments: dict[str, Any], timeout: float | None = None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        timeout: float | None = None,
+        expect_error: bool = False,
     ) -> tuple[Any, TestMetrics]:
-        """Call a tool and capture performance metrics."""
+        """Call a tool and capture performance metrics.
+
+        A call that returns ``isError`` or an in-band ``{"error": ...}`` payload is
+        recorded as a failure, not as a success.
+        """
         start_time = time.time()
         timeout = timeout or self.default_timeout
         session = self.session
@@ -89,9 +107,14 @@ class GraphitiTestClient:
                 session.call_tool(tool_name, arguments), timeout=timeout
             )
 
-            content = cast(TextContent, result.content[0]).text if result.content else None
-            success = True
-            details = {'result': content, 'tool': tool_name}
+            content = tool_result_text(result) or None
+            error = tool_result_error(result)
+            if error is None:
+                success = True
+                details = {'result': content, 'tool': tool_name}
+            else:
+                success = False
+                details = {'error': error, 'result': content, 'tool': tool_name}
 
         except TimeoutError:
             content = None
@@ -111,9 +134,22 @@ class GraphitiTestClient:
             success=success,
             details=details,
         )
-        self.metrics.append(metric)
+        if expect_error:
+            self.expected_error_metrics.append(metric)
+        else:
+            self.metrics.append(metric)
 
         return content, metric
+
+    async def call_tool_expecting_error(
+        self, tool_name: str, arguments: dict[str, Any], timeout: float | None = None
+    ) -> TestMetrics:
+        """Call a tool that must fail, keeping the result out of success metrics."""
+        _, metric = await self.call_tool_with_metrics(
+            tool_name, arguments, timeout=timeout, expect_error=True
+        )
+        assert not metric.success, f'{tool_name} unexpectedly succeeded: {metric.details}'
+        return metric
 
     async def wait_for_episode_processing(
         self, expected_count: int = 1, max_wait: int = 60, poll_interval: int = 2
@@ -132,18 +168,19 @@ class GraphitiTestClient:
         start_time = time.time()
 
         while (time.time() - start_time) < max_wait:
-            result, _ = await self.call_tool_with_metrics(
+            result, metric = await self.call_tool_with_metrics(
                 'get_episodes',
                 {'group_ids': self.test_group_id, 'max_episodes': 100},
             )
+            if not metric.success:
+                raise AssertionError(f'get_episodes failed while waiting: {metric.details}')
 
-            if result:
-                try:
-                    episodes = json.loads(result) if isinstance(result, str) else result
-                    if len(episodes.get('episodes', [])) >= expected_count:
-                        return True
-                except (json.JSONDecodeError, AttributeError):
-                    pass
+            try:
+                episodes = json.loads(result) if isinstance(result, str) else result
+            except json.JSONDecodeError:
+                episodes = None
+            if isinstance(episodes, dict) and len(episodes.get('episodes', [])) >= expected_count:
+                return True
 
             await asyncio.sleep(poll_interval)
 
@@ -272,7 +309,7 @@ class TestSearchOperations:
             )
 
             # Wait for processing
-            await client.wait_for_episode_processing()
+            assert await client.wait_for_episode_processing()
 
             # Search for nodes
             result, metric = await client.call_tool_with_metrics(
@@ -285,7 +322,7 @@ class TestSearchOperations:
             )
 
             assert metric.success
-            assert result is not None
+            assert isinstance(parse_tool_content(result).get('nodes'), list)
 
     @pytest.mark.asyncio
     async def test_search_facts_with_filters(self):
@@ -303,7 +340,7 @@ class TestSearchOperations:
                 },
             )
 
-            await client.wait_for_episode_processing()
+            assert await client.wait_for_episode_processing()
 
             # Search with date filter
             result, metric = await client.call_tool_with_metrics(
@@ -317,6 +354,7 @@ class TestSearchOperations:
             )
 
             assert metric.success
+            assert isinstance(parse_tool_content(result).get('facts'), list)
 
     @pytest.mark.asyncio
     async def test_hybrid_search(self):
@@ -341,7 +379,7 @@ class TestSearchOperations:
                 memory['source_description'] = 'documentation'
                 await client.call_tool_with_metrics('add_memory', memory)
 
-            await client.wait_for_episode_processing(expected_count=2)
+            assert await client.wait_for_episode_processing(expected_count=2)
 
             # Test semantic + keyword search
             result, metric = await client.call_tool_with_metrics(
@@ -354,6 +392,7 @@ class TestSearchOperations:
             )
 
             assert metric.success
+            assert isinstance(parse_tool_content(result).get('nodes'), list)
 
 
 class TestEpisodeManagement:
@@ -376,16 +415,17 @@ class TestEpisodeManagement:
                     },
                 )
 
-            await client.wait_for_episode_processing(expected_count=5)
+            assert await client.wait_for_episode_processing(expected_count=5)
 
-            # Test pagination
+            # Test pagination: five episodes were persisted, so the page is full.
             result, metric = await client.call_tool_with_metrics(
                 'get_episodes', {'group_ids': client.test_group_id, 'max_episodes': 3}
             )
 
             assert metric.success
-            episodes = json.loads(result) if isinstance(result, str) else result
-            assert len(episodes.get('episodes', [])) <= 3
+            episodes = parse_tool_content(result).get('episodes', [])
+            assert len(episodes) == 3
+            assert len({episode['uuid'] for episode in episodes}) == 3
 
     @pytest.mark.asyncio
     async def test_delete_episode(self):
@@ -403,19 +443,19 @@ class TestEpisodeManagement:
                 },
             )
 
-            await client.wait_for_episode_processing()
+            assert await client.wait_for_episode_processing()
 
             # Get episode UUID
             result, _ = await client.call_tool_with_metrics(
                 'get_episodes', {'group_ids': client.test_group_id, 'max_episodes': 1}
             )
 
-            episodes = json.loads(result) if isinstance(result, str) else result
-            episode_uuid = episodes['episodes'][0]['uuid']
+            episodes = parse_tool_content(result)['episodes']
+            episode_uuid = episodes[0]['uuid']
 
-            # Delete the episode
+            # Delete the episode (the tool takes uuid + group_id).
             result, metric = await client.call_tool_with_metrics(
-                'delete_episode', {'episode_uuid': episode_uuid}
+                'delete_episode', {'uuid': episode_uuid, 'group_id': client.test_group_id}
             )
 
             assert metric.success
@@ -441,13 +481,15 @@ class TestEntityAndEdgeOperations:
                 },
             )
 
-            await client.wait_for_episode_processing()
+            assert await client.wait_for_episode_processing()
 
             # Search for nodes to get UUIDs
-            result, _ = await client.call_tool_with_metrics(
+            result, metric = await client.call_tool_with_metrics(
                 'search_nodes',
                 {'query': 'TechCorp', 'group_ids': client.test_group_id, 'max_nodes': 5},
             )
+            assert metric.success
+            assert isinstance(parse_tool_content(result).get('nodes'), list)
 
             # Note: This test assumes edges are created between entities
             # Actual edge retrieval would require valid edge UUIDs
@@ -466,14 +508,16 @@ class TestErrorHandling:
     async def test_invalid_tool_arguments(self):
         """Test handling of invalid tool arguments."""
         async with GraphitiTestClient() as client:
-            # Missing required arguments
-            result, metric = await client.call_tool_with_metrics(
+            # Missing required arguments: this call is expected to fail, so it is
+            # tracked apart from the success metrics.
+            metric = await client.call_tool_expecting_error(
                 'add_memory',
                 {'name': 'Incomplete'},  # Missing required fields
             )
 
-            assert not metric.success
-            assert 'error' in str(metric.details).lower()
+            assert 'error' in metric.details
+            assert client.expected_error_metrics == [metric]
+            assert metric not in client.metrics
 
     @pytest.mark.asyncio
     async def test_timeout_handling(self):
@@ -556,6 +600,7 @@ class TestPerformance:
 
                 # Log performance metrics
                 print(f'{tool_name}: {metric.duration:.2f}s')
+                assert metric.success, f'{tool_name} failed: {metric.details}'
 
                 # Basic latency assertions
                 if tool_name == 'get_episodes':

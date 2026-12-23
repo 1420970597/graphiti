@@ -12,9 +12,11 @@ from typing import cast
 
 import pytest
 from mcp.types import TextContent
-from test_fixtures import (
+
+from tests.test_fixtures import (
     TestDataGenerator,
     graphiti_test_client,
+    tool_result_error,
 )
 
 
@@ -36,7 +38,6 @@ class TestAsyncQueueManagement:
                         'source': 'text',
                         'source_description': 'sequential test',
                         'group_id': group_id,
-                        'reference_id': f'seq_{i}',  # Add reference for tracking
                     },
                 )
                 episodes.append(result)
@@ -87,8 +88,10 @@ class TestAsyncQueueManagement:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             execution_time = time.time() - start_time
 
-            # Verify all succeeded
-            failures = [r for r in results if isinstance(r, Exception)]
+            # Verify all succeeded: exceptions and tool error envelopes both fail.
+            failures = [
+                r for r in results if isinstance(r, Exception) or tool_result_error(r) is not None
+            ]
             assert not failures, f'Concurrent operations failed: {failures}'
 
             # Check that execution was actually concurrent (should be faster than sequential)
@@ -117,8 +120,10 @@ class TestAsyncQueueManagement:
             # Execute with gathering to catch any failures
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            # Count successful queuing
-            successful = sum(1 for r in results if not isinstance(r, Exception))
+            # Count successful queuing (a tool error envelope is not a success)
+            successful = sum(
+                1 for r in results if not isinstance(r, Exception) and tool_result_error(r) is None
+            )
 
             # Should handle overflow gracefully
             assert successful > 0, 'No episodes were queued successfully'
@@ -180,8 +185,10 @@ class TestConcurrentOperations:
             results = await asyncio.gather(*search_tasks, return_exceptions=True)
             search_time = time.time() - start_time
 
-            # Verify all searches completed
-            failures = [r for r in results if isinstance(r, Exception)]
+            # Verify all searches completed: exceptions and tool error envelopes both fail.
+            failures = [
+                r for r in results if isinstance(r, Exception) or tool_result_error(r) is not None
+            ]
             assert not failures, f'Search operations failed: {failures}'
 
             # Verify concurrent execution efficiency
@@ -236,9 +243,10 @@ class TestConcurrentOperations:
             # Execute all concurrently
             results = await asyncio.gather(*operations, return_exceptions=True)
 
-            # Check results
+            # Check results: exceptions and tool error envelopes both fail.
             for i, result in enumerate(results):
                 assert not isinstance(result, Exception), f'Operation {i} failed: {result}'
+                assert tool_result_error(result) is None, f'Operation {i} failed: {result}'
 
 
 class TestAsyncErrorHandling:
@@ -348,8 +356,10 @@ class TestAsyncPerformance:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             total_time = time.time() - start_time
 
-            # Calculate metrics
-            successful = sum(1 for r in results if not isinstance(r, Exception))
+            # Calculate metrics (a tool error envelope is not a success)
+            successful = sum(
+                1 for r in results if not isinstance(r, Exception) and tool_result_error(r) is None
+            )
             throughput = successful / total_time
 
             performance_benchmark.record('async_throughput', throughput)
