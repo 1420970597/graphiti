@@ -53,11 +53,10 @@ def _parse_scenario_time(value: Any, field_name: str) -> datetime:
     if isinstance(value, bool):
         raise ValueError(f'{field_name} must be an ISO-8601 timestamp or a finite number')
     if isinstance(value, int | float):
-        timestamp = float(value)
-        if not isfinite(timestamp):
+        if isinstance(value, float) and not isfinite(value):
             raise ValueError(f'{field_name} must be finite')
         try:
-            return datetime.fromtimestamp(timestamp, UTC)
+            return datetime.fromtimestamp(value, UTC)
         except (OverflowError, OSError, ValueError) as error:
             raise ValueError(f'{field_name} is outside the supported timestamp range') from error
     if isinstance(value, str) and value.strip():

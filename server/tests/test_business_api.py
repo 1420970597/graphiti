@@ -870,6 +870,22 @@ async def test_scenario_api_rejects_out_of_range_finite_epoch(client, timestamp)
 
 
 @pytest.mark.asyncio
+async def test_scenario_api_rejects_nested_epoch_too_large_for_float(client):
+    before = await client.get('/api/v1/scenarios/templates')
+    assert before.status_code == 200
+    response = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Observatory', 'forces': [{'units': [{'timestamp': 10**400}]}]},
+    )
+
+    assert response.status_code == 422
+    assert 'forces[0].units[0].timestamp is outside the supported timestamp range' in response.text
+    after = await client.get('/api/v1/scenarios/templates')
+    assert after.status_code == 200
+    assert after.json() == before.json()
+
+
+@pytest.mark.asyncio
 async def test_scenario_template_version_rejects_masked_time_inversion(client):
     created = await client.post('/api/v1/scenarios/templates', json={'name': 'Version guard'})
     assert created.status_code == 201
@@ -929,10 +945,7 @@ async def test_scenario_instance_rejects_invalid_merged_parameters_without_new_s
             'template_id': template_id,
             'template_version': 1,
             'graph_scope': 'public-books',
-            'input_parameters': {
-                'start_time': '2031-08-02T00:00:00Z',
-                'end_time': '2031-08-01T00:00:00Z',
-            },
+            'input_parameters': {'start_time': '2031-08-02T00:00:00Z'},
         },
     )
 
