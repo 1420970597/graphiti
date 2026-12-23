@@ -204,7 +204,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、按缺口迭代与问题编辑锁定。"
+      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败处理，以及仅基于配置目标候选证据的关系类型与主文档来源候选/已覆盖/未覆盖清单（确定排序、受既有候选上限约束、非穷尽，旧结果兼容）；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、主题/子图/场景类别维度、数据稀疏/无来源区域分析、按缺口迭代与问题编辑锁定。"
     },
     {
       "id": "FR-07",
@@ -274,8 +274,11 @@
         "server/graph_service/business/exports.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/source_policy.py",
+        "server/graph_service/business/source_deletion.py",
+        "server/graph_service/business/source_deletion_router.py",
         "frontend/src/main.jsx",
         "frontend/src/DocumentExportPolicy.jsx",
+        "frontend/src/DocumentDeletionRequest.jsx",
         "server/graph_service/business/graph_corrections.py"
       ],
       "tests": [
@@ -284,11 +287,13 @@
         "server/tests/test_business_export_lifecycle.py",
         "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_source_policy.py",
+        "server/tests/test_business_source_deletion.py",
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_ranking.py",
-        "frontend/tests/export-filters.test.js"
+        "frontend/tests/export-filters.test.js",
+        "frontend/tests/document-deletion-request.test.js"
       ],
       "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。"
     },
@@ -596,7 +601,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）已实现并有合成测试；覆盖仅限配置目标且非穷尽，不代表人工接受。仍缺全图覆盖矩阵、真实语料与人工验收，需业务确认覆盖口径。"
+      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展、零样本失败处理及配置目标候选证据的关系类型/主文档来源清单（非穷尽、旧结果兼容）；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）已实现并有合成测试；覆盖仅限配置目标且非穷尽，不代表人工接受。仍缺全图覆盖矩阵、主题/子图/场景类别维度、真实语料与人工验收，需业务确认覆盖口径。"
     },
     {
       "id": "AC-06",
@@ -853,7 +858,7 @@
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；仍缺处理副本删除、保留期限和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；仍缺处理副本删除、保留期限、审核/批准执行和正式审批责任人，需业务与合规确认。"
     },
     {
       "id": "AC-15",
