@@ -2152,7 +2152,7 @@ async def return_sample_for_regeneration(
     versioned_sample = repository.get_with_revision(sample_id)
     if versioned_sample is None:
         raise HTTPException(status_code=404, detail='dataset sample not found')
-    sample, _, current_revision = versioned_sample
+    sample = versioned_sample[0]
     # Normal per-sample detail guard: hidden, out-of-scope or unverifiable
     # sources fail exactly like the detail read, before any return state leaks.
     _require_sample_scope(sample, principal, document_store, business_repository)
@@ -2163,88 +2163,6 @@ async def return_sample_for_regeneration(
     await _verify_graph_edges(sample, graphiti, business_repository)
 
     request_key = sample_return_request_key(idempotency_key) if idempotency_key else None
-    request_sha256 = sample_return_request_sha256(
-        sample_id=sample.sample_id,
-        pre_revision=expected_revision,
-        reason=request.reason,
-        actor=principal.subject,
-    )
-    return_store = SampleReturnStore(business_repository._connection)
-    replayed = return_store.find_by_request_key(request_key)
-    if replayed is not None:
-        if replayed.request_sha256 != request_sha256:
-            raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)
-        return replayed.receipt()
-    if return_store.find_by_parent(sample_id) is not None:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
-
-    if sample.status is not DatasetStatus.NEEDS_REVIEW:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_STATUS_DETAIL)
-    if current_revision != expected_revision:
-        raise HTTPException(status_code=409, detail=SAMPLE_REVISION_STALE_DETAIL)
-
-    if 'stage_sources_version' not in sample.metadata or 'stage_sources' not in sample.metadata:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    if _stage_source_validation_errors(sample):
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    try:
-        validate_sample(sample, require_approved=False)
-    except DatasetValidationError as error:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL) from error
-    if _export_sample_binding_errors(sample, business_repository):
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-
-    try:
-        task = business_repository.get_task(UUID(sample.task_id))
-        snapshot = business_repository.get_snapshot(
-            UUID(sample.scenario_id), int(sample.scenario_version)
-        )
-    except (TypeError, ValueError):
-        task, snapshot = None, None
-    if task is None or snapshot is None:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-
-    sample_ids = repository.list_sample_ids(task_id=sample.task_id)
-    if sample.sample_id not in sample_ids:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    ownership = _verified_generation_ownership(queue, task_id=sample.task_id, sample_ids=sample_ids)
-
-    # Root provenance comes only from the fenced child table a regeneration
-    # transaction writes. A lineage marker without that row fails closed.
-    previous = return_store.find_for_child(sample_id)
-    lineage_marker = sample.metadata.get(SAMPLE_RETURN_LINEAGE_METADATA_KEY)
-    if previous is None:
-        if lineage_marker is not None:
-            raise HTTPException(status_code=409, detail=SAMPLE_RETURN_LINEAGE_DETAIL)
-        root_sample_id = sample_id
-        original_task_id = sample.task_id
-        previous_return_id = None
-    else:
-        marker_return_id = (
-            lineage_marker.get('return_id')
-            if isinstance(lineage_marker, Mapping)
-            else lineage_marker
-        )
-        if lineage_marker is not None and marker_return_id != previous.return_id:
-            raise HTTPException(status_code=409, detail=SAMPLE_RETURN_LINEAGE_DETAIL)
-        root_sample_id = previous.root_sample_id
-        original_task_id = previous.original_task_id
-        previous_return_id = previous.return_id
-
-    manifest = build_return_input_manifest(
-        sample=sample,
-        task=task,
-        snapshot=snapshot,
-        ownership=ownership,
-        root_sample_id=root_sample_id,
-        original_task_id=original_task_id,
-        previous_return_id=previous_return_id,
-    )
-    try:
-        manifest_json, manifest_sha256 = freeze_return_manifest(manifest)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL) from error
-    return_id = new_sample_return_id(sample_id, expected_revision)
 
     database = business_repository._connection
     with business_repository._lock:
@@ -2258,21 +2176,109 @@ async def return_sample_for_regeneration(
                 raise HTTPException(status_code=404, detail='dataset sample not found')
             stored_sample = DatasetSample.model_validate_json(row['payload'])
             stored_revision = dataset_sample_revision(row['payload'], row['updated_at'])
+            request_sha256 = sample_return_request_sha256(
+                sample_id=stored_sample.sample_id,
+                pre_revision=expected_revision,
+                reason=request.reason,
+                actor=principal.subject,
+            )
+            return_store = SampleReturnStore(database)
+            # The graph await above runs outside SQLite, so source access,
+            # status or evidence may have changed since the early guard. Re-read
+            # the persisted sample and revalidate its source under the write
+            # transaction, where no other connection can commit, before a
+            # replay receipt or any return state, manifest or audit can answer.
+            _require_sample_scope(stored_sample, principal, document_store, business_repository)
+
             # A concurrent identical retry may have committed while this
             # request waited for the write lock; replay it instead of writing.
             replay = return_store.find_by_request_key(request_key)
             if replay is not None:
                 if replay.request_sha256 != request_sha256:
                     raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)
+                if _export_sample_binding_errors(stored_sample, business_repository):
+                    raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
                 database.rollback()
                 return replay.receipt()
             if return_store.find_by_parent(sample_id) is not None:
                 raise HTTPException(status_code=409, detail=SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
-            if (
-                stored_revision != expected_revision
-                or stored_sample.status is not DatasetStatus.NEEDS_REVIEW
-            ):
+            if stored_sample.status is not DatasetStatus.NEEDS_REVIEW:
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_STATUS_DETAIL)
+            if stored_revision != expected_revision:
                 raise HTTPException(status_code=409, detail=SAMPLE_REVISION_STALE_DETAIL)
+
+            if (
+                'stage_sources_version' not in stored_sample.metadata
+                or 'stage_sources' not in stored_sample.metadata
+            ):
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
+            if _stage_source_validation_errors(stored_sample):
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
+            try:
+                validate_sample(stored_sample, require_approved=False)
+            except DatasetValidationError as error:
+                raise HTTPException(
+                    status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL
+                ) from error
+            if _export_sample_binding_errors(stored_sample, business_repository):
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
+
+            try:
+                task = business_repository.get_task(UUID(stored_sample.task_id))
+                snapshot = business_repository.get_snapshot(
+                    UUID(stored_sample.scenario_id), int(stored_sample.scenario_version)
+                )
+            except (TypeError, ValueError):
+                task, snapshot = None, None
+            if task is None or snapshot is None:
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
+
+            sample_ids = repository.list_sample_ids(task_id=stored_sample.task_id)
+            if stored_sample.sample_id not in sample_ids:
+                raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
+            ownership = _verified_generation_ownership(
+                queue, task_id=stored_sample.task_id, sample_ids=sample_ids
+            )
+
+            # Root provenance comes only from the fenced child table a
+            # regeneration transaction writes. A lineage marker without that
+            # row fails closed.
+            previous = return_store.find_for_child(sample_id)
+            lineage_marker = stored_sample.metadata.get(SAMPLE_RETURN_LINEAGE_METADATA_KEY)
+            if previous is None:
+                if lineage_marker is not None:
+                    raise HTTPException(status_code=409, detail=SAMPLE_RETURN_LINEAGE_DETAIL)
+                root_sample_id = sample_id
+                original_task_id = stored_sample.task_id
+                previous_return_id = None
+            else:
+                marker_return_id = (
+                    lineage_marker.get('return_id')
+                    if isinstance(lineage_marker, Mapping)
+                    else lineage_marker
+                )
+                if lineage_marker is not None and marker_return_id != previous.return_id:
+                    raise HTTPException(status_code=409, detail=SAMPLE_RETURN_LINEAGE_DETAIL)
+                root_sample_id = previous.root_sample_id
+                original_task_id = previous.original_task_id
+                previous_return_id = previous.return_id
+
+            manifest = build_return_input_manifest(
+                sample=stored_sample,
+                task=task,
+                snapshot=snapshot,
+                ownership=ownership,
+                root_sample_id=root_sample_id,
+                original_task_id=original_task_id,
+                previous_return_id=previous_return_id,
+            )
+            try:
+                manifest_json, manifest_sha256 = freeze_return_manifest(manifest)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL
+                ) from error
+            return_id = new_sample_return_id(sample_id, expected_revision)
             updated = stored_sample.model_copy(update={'status': DatasetStatus.REJECTED})
             repository.update_review(
                 updated,

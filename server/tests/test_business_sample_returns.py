@@ -13,7 +13,7 @@ import pytest_asyncio
 from business_core.datasets import DatasetSample, DatasetStatus
 from business_core.documents import CHUNKING_STRATEGY_VERSION, SourceLocator
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from graph_service.business import generation_router
 from graph_service.business import worker as worker_module
@@ -170,9 +170,14 @@ class FakeSettings:
 
 
 class FakeDocumentStore:
+    def __init__(self) -> None:
+        self.book: Any | None = None
+
     def get(self, document_id):
         if document_id != 'book-1':
             return None
+        if self.book is not None:
+            return self.book
         chunk = SimpleNamespace(
             chunk_id=CHUNK_ID,
             document_id='book-1',
@@ -195,7 +200,7 @@ class FakeDocumentStore:
             chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
             enrichment_model_ids=(),
         )
-        return SimpleNamespace(
+        self.book = SimpleNamespace(
             document_id='book-1',
             group_id='books-graph',
             corpus_id='books',
@@ -209,6 +214,7 @@ class FakeDocumentStore:
             page_count=8,
             chunks=[chunk],
         )
+        return self.book
 
 
 def publish_template_for_test(repository: BusinessRepository, template) -> None:
@@ -502,6 +508,61 @@ def return_rows(repository: BusinessRepository) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def persisted_return_state(repository: BusinessRepository) -> dict[str, list[tuple]]:
+    connection = repository._connection
+    return {
+        'samples': [
+            tuple(row)
+            for row in connection.execute(
+                'SELECT sample_id, task_id, status, payload, created_at, updated_at '
+                'FROM dataset_samples ORDER BY sample_id'
+            )
+        ],
+        'returns': [
+            tuple(row)
+            for row in connection.execute('SELECT * FROM dataset_sample_returns ORDER BY return_id')
+        ],
+        'audit': [
+            tuple(row) for row in connection.execute('SELECT * FROM audit_events ORDER BY event_id')
+        ],
+    }
+
+
+def audit_count(repository: BusinessRepository) -> int:
+    return repository._connection.execute('SELECT COUNT(*) AS total FROM audit_events').fetchone()[
+        'total'
+    ]
+
+
+def gate_graph_verification(monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the live-edge await open so a test can mutate persisted state inside it."""
+    original_verify = generation_router._verify_graph_edges
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_verify(sample_value, graphiti, business_repository=None):
+        started.set()
+        await release.wait()
+        return await original_verify(sample_value, graphiti, business_repository)
+
+    monkeypatch.setattr(generation_router, '_verify_graph_edges', gated_verify)
+    return started, release
+
+
+def mutate_registered_chunk(document_store: FakeDocumentStore) -> None:
+    book = document_store.get('book-1')
+    assert book is not None
+    chunk = book.chunks[0]
+    chunk.text = f'{chunk.text} late change'
+    chunk.text_sha256 = hashlib.sha256(chunk.text.encode()).hexdigest()
+
+
+def mutate_registered_document_scope(document_store: FakeDocumentStore) -> None:
+    book = document_store.get('book-1')
+    assert book is not None
+    book.group_id = 'other-graph'
+
+
 @pytest.mark.parametrize(
     ('username', 'password', 'expected_status'),
     [
@@ -784,6 +845,7 @@ async def test_return_retry_with_same_key_returns_exact_receipt(client, business
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json() == first.json()
+    assert second.content == first.content
     assert changed.status_code == 409
     assert changed.json()['detail'] == SAMPLE_RETURN_KEY_REUSED_DETAIL
     assert other_key.status_code == 409
@@ -1423,6 +1485,149 @@ async def test_return_replay_after_live_edge_change_fails_like_detail_without_wr
         ).fetchone()['total']
         == audit_before
     )
+
+
+@pytest.mark.asyncio
+async def test_return_rejects_source_retired_while_graph_verifies(
+    client, business_env, monkeypatch
+):
+    sample, _ = await seed_generated_sample(business_env)
+    headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, headers)
+    started, release = gate_graph_verification(monkeypatch)
+
+    request_task = asyncio.create_task(
+        client.post(
+            f'/api/v1/samples/{sample.sample_id}/return',
+            json={'reason': 'synthetic return reason'},
+            headers={
+                **headers,
+                'If-Match': etag,
+                'Idempotency-Key': 'return-source-retired-race',
+            },
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    set_source_export_policy(
+        business_env.repository,
+        'book-1',
+        export_enabled=False,
+        reason='retired during graph verification',
+        actor='admin-one',
+    )
+    state_after_mutation = persisted_return_state(business_env.repository)
+    return_count_before = len(state_after_mutation['returns'])
+    audit_count_before = audit_count(business_env.repository)
+    release.set()
+    response = await request_task
+
+    assert isinstance(response, Response)
+    assert response.status_code == 409
+    assert response.json()['detail'] == SAMPLE_RETURN_PROVENANCE_DETAIL
+    assert persisted_return_state(business_env.repository) == state_after_mutation
+    assert len(return_rows(business_env.repository)) == return_count_before == 0
+    assert audit_count(business_env.repository) == audit_count_before
+
+
+@pytest.mark.parametrize(
+    'mutate',
+    [mutate_registered_chunk, mutate_registered_document_scope],
+    ids=['changed-chunk-evidence', 'changed-document-scope'],
+)
+@pytest.mark.asyncio
+async def test_return_rejects_source_changed_while_graph_verifies(
+    client, business_env, api_app, monkeypatch, mutate
+):
+    sample, _ = await seed_generated_sample(business_env)
+    headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, headers)
+    document_store = FakeDocumentStore()
+    api_app.dependency_overrides[get_document_store] = lambda: document_store
+    started, release = gate_graph_verification(monkeypatch)
+    state_before = persisted_return_state(business_env.repository)
+    audit_count_before = audit_count(business_env.repository)
+
+    request_task = asyncio.create_task(
+        client.post(
+            f'/api/v1/samples/{sample.sample_id}/return',
+            json={'reason': 'synthetic return reason'},
+            headers={
+                **headers,
+                'If-Match': etag,
+                'Idempotency-Key': 'return-source-evidence-race',
+            },
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    mutate(document_store)
+    release.set()
+    response = await request_task
+
+    assert isinstance(response, Response)
+    assert response.status_code == 403
+    assert persisted_return_state(business_env.repository) == state_before
+    assert return_rows(business_env.repository) == []
+    assert audit_count(business_env.repository) == audit_count_before
+
+
+@pytest.mark.parametrize('mutation', ['retired-source', 'changed-evidence'])
+@pytest.mark.asyncio
+async def test_return_replay_revalidates_source_after_graph_await(
+    client, business_env, api_app, monkeypatch, mutation
+):
+    sample, _ = await seed_generated_sample(business_env)
+    headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, headers)
+    document_store = FakeDocumentStore()
+    api_app.dependency_overrides[get_document_store] = lambda: document_store
+    request_headers = {
+        **headers,
+        'If-Match': etag,
+        'Idempotency-Key': 'return-replay-source-race',
+    }
+
+    first = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers=request_headers,
+    )
+    assert first.status_code == 200, first.text
+
+    started, release = gate_graph_verification(monkeypatch)
+    replay_task = asyncio.create_task(
+        client.post(
+            f'/api/v1/samples/{sample.sample_id}/return',
+            json={'reason': 'synthetic return reason'},
+            headers=request_headers,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    if mutation == 'retired-source':
+        set_source_export_policy(
+            business_env.repository,
+            'book-1',
+            export_enabled=False,
+            reason='retired during replay graph verification',
+            actor='admin-one',
+        )
+    else:
+        mutate_registered_chunk(document_store)
+    state_after_mutation = persisted_return_state(business_env.repository)
+    return_count_before = len(state_after_mutation['returns'])
+    audit_count_before = audit_count(business_env.repository)
+    release.set()
+    response = await replay_task
+
+    assert isinstance(response, Response)
+    if mutation == 'retired-source':
+        assert response.status_code == 409
+        assert response.json()['detail'] == SAMPLE_RETURN_PROVENANCE_DETAIL
+    else:
+        assert response.status_code == 403
+    assert response.json() != first.json()
+    assert persisted_return_state(business_env.repository) == state_after_mutation
+    assert len(return_rows(business_env.repository)) == return_count_before == 1
+    assert audit_count(business_env.repository) == audit_count_before
 
 
 def test_return_record_and_child_binding_are_immutable(business_env):
