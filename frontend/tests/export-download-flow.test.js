@@ -1,9 +1,10 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { createServer } from 'vite'
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 
 const filters = {
   format: 'alpaca',

@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -12,7 +13,7 @@ let getWorkspaceCapabilities
 let resolveSettingsAccess
 let shouldLoadSettingsUsers
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const baseNavigationIds = [
   'overview',
   'scenarios',

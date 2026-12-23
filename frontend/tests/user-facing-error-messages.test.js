@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -691,7 +692,7 @@ test('ingestion submission failures and terminal toasts reuse safe diagnostics a
 })
 
 test('business error paths use localized helpers while preserving session, toast, counts, gates, and diagnostics', () => {
-  const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+  const mainSource = workspaceSource
   const errorsSource = readFileSync(new URL('../src/user-facing-errors.js', import.meta.url), 'utf8')
   const apiSource = readFileSync(new URL('../src/api.js', import.meta.url), 'utf8')
 

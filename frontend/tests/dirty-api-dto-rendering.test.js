@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -32,7 +33,7 @@ after(async () => {
   await vite?.close()
 })
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 
 test('a dirty document DTO renders a safe format label instead of throwing', () => {
   const markup = renderToStaticMarkup(React.createElement(OverviewRecentDocuments, {
