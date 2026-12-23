@@ -888,6 +888,7 @@ _CLAUSE_SPLIT_SEPARATOR = re.compile(r'[，、：,:]+')
 _WHITESPACE_SPLIT_SEPARATOR = re.compile(r'\s+')
 
 # Tokens whose trailing period is part of the token, not a sentence ending.
+# shortcut: finite abbreviation list, add corpus-confirmed tokens when they cause false splits.
 _ABBREVIATIONS = frozenset(
     {
         'al',
@@ -951,7 +952,7 @@ _ABBREVIATIONS = frozenset(
 def _is_sentence_period(text: str, period: int, end: int) -> bool:
     """Return whether the period at ``period`` closes a sentence.
 
-    Dotted tokens (``e.g``, ``U.S``), initials (``J.``), known abbreviations
+    Known dotted abbreviations (``e.g``, ``U.S``), initials (``J.``), abbreviations
     (``Dr``), and decimal numbers (``3.14``) keep their periods inside the
     sentence so fragments never rejoin with a line break mid-sentence.
     """
@@ -965,7 +966,7 @@ def _is_sentence_period(text: str, period: int, end: int) -> bool:
         return True
     if token[-1].isdigit():
         return True
-    if '.' in token or (len(token) == 1 and token.isalpha()):
+    if len(token) == 1 and token.isalpha():
         return False
     return token.casefold() not in _ABBREVIATIONS
 

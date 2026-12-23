@@ -261,6 +261,17 @@ def test_recursive_chunk_split_keeps_abbreviations_and_decimals_inside_sentences
             assert not following.isdigit()
 
 
+def test_sentence_boundary_splits_unlisted_dotted_tokens() -> None:
+    text = 'The filename is config.json. Then continue.'
+    period = text.index('. Then')
+
+    assert documents_module._is_sentence_period(text, period, len(text))
+
+    for text in ('Use e.g. this example.', 'A U.S. rule applies.'):
+        period = text.index('. ')
+        assert not documents_module._is_sentence_period(text, period, len(text))
+
+
 def test_recursive_chunk_split_falls_back_to_bounded_character_ranges() -> None:
     text = '无分隔符' * 70
     block = DocumentSourceBlock(
