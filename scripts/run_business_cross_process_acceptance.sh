@@ -7,7 +7,7 @@
 #   * one uniquely named internal bridge network with an explicitly chosen
 #     private subnet, created because the Docker default address pool may be
 #     exhausted
-#   * one host artifact directory under output/acceptance/<run-id>
+#   * one uniquely tagged application image and one retained artifact directory
 #
 # It never touches other Compose projects, containers, networks or volumes and
 # never prunes or restarts Docker.
@@ -16,7 +16,7 @@
 #   * Docker/Compose run with a sterile client environment and no project
 #     dotenv file, so the caller's shell, .env or .llm_config cannot change
 #     what is started.
-#   * The application image is built from the checked-out sources and the
+#   * The application image and Compose inputs come from the recorded commit. The
 #     Compose app service mounts no host source tree, so the container sees
 #     only the reviewed sources baked into the image.
 #   * Neo4j runs on the internal network with no host port and one generated
@@ -36,17 +36,22 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-image=graphiti-acceptance-app-dev:local
-run_id="$(date +%Y%m%d%H%M%S)-$$"
+code_version="$(git rev-parse --verify HEAD)"
+if ! git show "${code_version}:scripts/run_business_cross_process_acceptance.sh" \
+  | cmp -s - "${repo_root}/scripts/${BASH_SOURCE[0]##*/}"; then
+  echo 'commit the acceptance runner before running it' >&2
+  exit 1
+fi
+
+docker_bin="$(command -v docker)"
+run_id="$(date +%Y%m%d%H%M%S)-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 project="graphiti-acceptance-${run_id}"
+image="${project}:local"
 network="${project}-net"
 artifacts="${repo_root}/output/acceptance/${run_id}"
 workdir="$(mktemp -d)"
 network_created=false
 
-mkdir -p "$artifacts" "${workdir}/home"
-
-docker_bin="$(command -v docker)"
 # Sterile Docker CLI environment: no caller dotenv, shell settings or Docker
 # credentials take part in this run.
 docker_env=(env -i PATH="$PATH" HOME="${workdir}/home")
@@ -60,8 +65,8 @@ docker_cli() {
 compose() {
   docker_cli compose \
     --env-file /dev/null \
-    -f docker-compose.dev.yml \
-    -f docker-compose.test.yml \
+    -f "${workdir}/docker-compose.dev.yml" \
+    -f "${workdir}/docker-compose.test.yml" \
     -f "${workdir}/network.yml" \
     -p "$project" \
     "$@"
@@ -89,6 +94,12 @@ cleanup() {
       echo "could not remove acceptance network ${network}" >&2
     fi
   fi
+  if docker_cli image inspect "$image" >/dev/null 2>&1; then
+    if ! docker_cli image rm --no-prune "$image" >/dev/null 2>&1; then
+      teardown_failed=true
+      echo "could not remove acceptance image ${image}" >&2
+    fi
+  fi
   rm -rf "$workdir"
   if [ -d "$artifacts" ] && [ -z "$(ls -A "$artifacts" 2>/dev/null)" ]; then
     rmdir "$artifacts" 2>/dev/null || true
@@ -96,11 +107,18 @@ cleanup() {
   if [ "$teardown_failed" = true ] && [ "$status" -eq 0 ]; then
     status=1
   fi
+  if [ "$status" -eq 0 ]; then
+    echo "acceptance passed at ${code_version}"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+mkdir -p "$artifacts" "${workdir}/home"
+git show "${code_version}:docker-compose.dev.yml" > "${workdir}/docker-compose.dev.yml"
+git show "${code_version}:docker-compose.test.yml" > "${workdir}/docker-compose.test.yml"
 
 # Allocate an explicitly subnetted internal network instead of pruning anyone
 # else's networks. The loop is bounded and skips subnets the kernel or Docker
@@ -145,7 +163,7 @@ services:
       NEO4J_AUTH: neo4j/${neo4j_password}
 YAML
 
-# Build the exact checked-out sources into the disposable application image.
+# Build the exact recorded commit into the disposable application image.
 # Docker's layer cache keeps repeat runs cheap; no host source tree is mounted
 # into the test container. Set DOCKER_BUILD_NETWORK=host only when the daemon's
 # default bridge is unavailable for build steps; the acceptance runtime still
@@ -154,14 +172,13 @@ build_network_args=()
 if [ -n "${DOCKER_BUILD_NETWORK:-}" ]; then
   build_network_args=(--network "$DOCKER_BUILD_NETWORK")
 fi
-echo "building ${image} from the checked-out sources"
-docker_cli build "${build_network_args[@]}" -f Dockerfile.dev -t "$image" .
+echo "building ${image} from ${code_version}"
+git archive "$code_version" | docker_cli build "${build_network_args[@]}" -f Dockerfile.dev -t "$image" -
 
 # Start only the disposable graph database. docker-compose.test.yml removes its
 # host port mappings, and the network override keeps it internal.
 compose --profile integration up -d --wait --wait-timeout 180 neo4j
 
-code_version="$(git rev-parse HEAD)"
 compose run --rm -T \
   -e BUSINESS_ACCEPTANCE_ISOLATED=1 \
   -e BUSINESS_ACCEPTANCE_ROOT=/artifacts \
@@ -173,5 +190,3 @@ compose run --rm -T \
   -v "${artifacts}:/artifacts" \
   app-dev \
   bash -c 'cd /workspace/server && PYTHONPATH=/workspace:/workspace/server /opt/server-venv/bin/python -m pytest tests/test_business_cross_process_acceptance.py -q -p no:cacheprovider'
-
-echo "acceptance passed at ${code_version}"
