@@ -1,5 +1,6 @@
 import base64
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -333,7 +334,7 @@ def test_alpaca_exporter_preserves_metadata_and_optional_think() -> None:
     assert with_think['input'] == '仅模拟态势。\n\n问题：依据图谱证据说明关联事实。'
     assert with_think['output'].startswith('<think>')
     assert without_think['output'] == sample.answer
-    assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v3'
+    assert with_think['metadata']['schema_version'] == 'alpaca.single-turn.v4'
 
 
 def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> None:
@@ -347,7 +348,7 @@ def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> N
 
     metadata = SftAlpacaExporter.to_records([sample])[0]['metadata']
 
-    assert metadata['schema_version'] == 'alpaca.single-turn.v3'
+    assert metadata['schema_version'] == 'alpaca.single-turn.v4'
     assert metadata['sample_id'] == sample.sample_id
     assert metadata['provenance'] == sample.provenance.model_dump(mode='json')
 
@@ -519,6 +520,29 @@ def test_jsonl_readers_round_trip_real_export_bytes() -> None:
     assert read_sharegpt_jsonl(sharegpt)[0]['conversations'][-1]['from'] == 'gpt'
     validate_export_content('alpaca', alpaca)
     validate_export_content('sharegpt', sharegpt)
+
+
+@pytest.mark.parametrize(
+    ('exporter', 'reader', 'sample'),
+    [
+        (SftAlpacaExporter, read_alpaca_jsonl, _sample),
+        (SftShareGptExporter, read_sharegpt_jsonl, _sample),
+        (DpoExporter, read_dpo_jsonl, _dpo_sample),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_readers_accept_current_and_legacy_schema_versions(
+    exporter: Any,
+    reader: Callable[..., list[dict[str, Any]]],
+    sample: Callable[[], DatasetSample],
+) -> None:
+    record = exporter.to_records([sample()])[0]
+    for version in exporter.readable_schema_versions:
+        record['metadata']['schema_version'] = version
+        assert reader(_jsonl(record))[0]['metadata']['schema_version'] == version
+    record['metadata']['schema_version'] = 'unknown.schema.v0'
+    with pytest.raises(DatasetValidationError, match='metadata.schema_version'):
+        reader(_jsonl(record))
 
 
 def test_jsonl_readers_accept_crlf_and_reject_multiline_records() -> None:
@@ -3432,15 +3456,35 @@ def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> N
         }
         assert json.loads(raw_record['metadata_json']) == expected_record['metadata']
     assert (
-        json.loads(sft_raw_records[0]['metadata_json'])['schema_version'] == 'alpaca.single-turn.v3'
+        json.loads(sft_raw_records[0]['metadata_json'])['schema_version'] == 'alpaca.single-turn.v4'
     )
-    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v3'
+    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v4'
     assert read_llamafactory_sft_zip(sft_zip) == expected_sft
     assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
     validate_export_content('llamafactory_sft', sft_zip)
     validate_export_content('llamafactory_dpo', dpo_zip)
     with pytest.raises(DatasetValidationError, match='unsupported dataset export format'):
         validate_export_content('llamafactory_unknown', sft_zip)
+
+
+@pytest.mark.parametrize('dpo', [False, True], ids=['sft', 'dpo'])
+def test_llamafactory_v2_reader_accepts_legacy_inner_metadata_schema(dpo: bool) -> None:
+    package_exporter = LlamaFactoryDpoExporter if dpo else LlamaFactorySftExporter
+    inner_exporter = DpoExporter if dpo else SftAlpacaExporter
+    reader = read_llamafactory_dpo_zip if dpo else read_llamafactory_sft_zip
+    sample = _dpo_sample() if dpo else _sample()
+
+    payloads = _llamafactory_payloads(package_exporter.to_zip_bytes([sample]))
+    raw_records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    legacy_version = inner_exporter.legacy_schema_versions[0]
+    metadata = json.loads(raw_records[0]['metadata_json'])
+    metadata['schema_version'] = legacy_version
+    raw_records[0]['metadata_json'] = json.dumps(
+        metadata, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    )
+    legacy_zip = _llamafactory_v2_zip(raw_records, json.loads(payloads['dataset_info.json']))
+
+    assert reader(legacy_zip)[0]['metadata']['schema_version'] == legacy_version
 
 
 def test_llamafactory_data_member_is_bounded_while_writing(monkeypatch) -> None:
@@ -3763,10 +3807,81 @@ def test_jsonl_writers_preserve_valid_mixed_key_coercion_unicode_and_list_order(
         '中文键': '保留值🙂',
     }
     assert exported == normalized
-    assert list(exported) == ['3', '中文键', '1.5', 'true', 'null', 'nested', 'items']
+    # Object keys are canonicalized at every nesting level, including keys that
+    # were coerced from other Python types, while list order stays as written.
+    assert list(exported) == ['1.5', '3', 'items', 'nested', 'null', 'true', '中文键']
     assert list(exported['nested']) == ['7', 'a']
-    assert list(exported['nested']['a']) == ['z', '2']
-    assert exported['items'][-1] == '甲'
+    assert list(exported['nested']['a']) == ['2', 'z']
+    assert [
+        item.get('right') or item.get('left') or item if isinstance(item, dict) else item
+        for item in exported['items']
+    ] == ['右', '左', '甲']
+
+
+@pytest.mark.parametrize(
+    ('export', 'reader', 'make_sample'),
+    [
+        (
+            SftAlpacaExporter.to_jsonl,
+            read_alpaca_jsonl,
+            lambda metadata: _sample(metadata=metadata),
+        ),
+        (
+            SftShareGptExporter.to_jsonl,
+            read_sharegpt_jsonl,
+            lambda metadata: _sample(metadata=metadata),
+        ),
+        (
+            DpoExporter.to_jsonl,
+            read_dpo_jsonl,
+            lambda metadata: _dpo_with_metadata(metadata),
+        ),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_jsonl_export_bytes_are_stable_for_equivalent_object_key_orders(
+    export: Callable[..., str],
+    reader: Callable[[bytes | str], list[dict[str, Any]]],
+    make_sample: Callable[[dict[str, Any]], DatasetSample],
+) -> None:
+    metadata = {
+        'stage_sources': {
+            'answer': {'prompt_version': 'answer-v1', 'source_keys': ['a', 'b']},
+            'question': {'parameters': {'temperature': 0.2, 'top_p': 0.9}},
+        },
+        'coverage_goals': ['关系识别', '表格行'],
+    }
+
+    def reverse_object_key_order(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: reverse_object_key_order(value[key]) for key in reversed(list(value))}
+        if isinstance(value, list):
+            return [reverse_object_key_order(item) for item in value]
+        return value
+
+    reordered = reverse_object_key_order(metadata)
+    assert reordered == metadata
+    assert list(reordered['stage_sources']) != list(metadata['stage_sources'])
+    assert list(reordered['stage_sources']['question']['parameters']) != list(
+        metadata['stage_sources']['question']['parameters']
+    )
+
+    content = export([make_sample(metadata)])
+    reordered_content = export([make_sample(reordered)])
+
+    assert content == reordered_content
+    # The export manifest hashes the artifact bytes, so equal bytes mean the
+    # manifest file_sha256 and its request identity are stable as well.
+    assert (
+        hashlib.sha256(content.encode('utf-8')).hexdigest()
+        == hashlib.sha256(reordered_content.encode('utf-8')).hexdigest()
+    )
+    # Every object key is rendered in sorted order; lists keep their order.
+    line = content.split('\n')[0]
+    assert line == json.dumps(json.loads(line), ensure_ascii=False, sort_keys=True)
+    exported = reader(content.encode('utf-8'))[0]['metadata']
+    assert exported['coverage_goals'] == ['关系识别', '表格行']
+    assert exported['stage_sources']['answer']['source_keys'] == ['a', 'b']
 
 
 @pytest.mark.parametrize(
@@ -3844,7 +3959,7 @@ def test_grpo_serialized_provenance_rejects_ambiguous_and_preserves_mixed_keys()
         'generation_stages'
     ]['question']['parameters']
     assert sft_params['raw_parameters'] == raw
-    assert list(sft_params['raw_parameters']) == ['3', '中文键', 'null', 'true', '1.5', 'items']
+    assert list(sft_params['raw_parameters']) == ['1.5', '3', 'items', 'null', 'true', '中文键']
     assert sft_params['raw_parameters']['items'] == [
         '甲',
         {'right': '右', '2': 'two'},
@@ -4021,7 +4136,7 @@ def test_llamafactory_v2_metadata_json_preserves_heterogeneous_values_without_ar
     assert sft_metadata[0]['review_reason'] == '已核对来源证据。'
     assert sft_metadata[0]['status'] == DatasetStatus.APPROVED.value
     assert sft_metadata[0]['provenance']['schema_version'] == 'sample.v1'
-    assert sft_metadata[0]['schema_version'] == 'alpaca.single-turn.v3'
+    assert sft_metadata[0]['schema_version'] == 'alpaca.single-turn.v4'
     dpo_metadata = [json.loads(record['metadata_json']) for record in dpo_raw]
     assert dpo_metadata == [
         DpoExporter.to_records([sample])[0]['metadata'] for sample in dpo_samples
