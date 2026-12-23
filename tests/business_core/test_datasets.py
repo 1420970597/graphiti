@@ -874,6 +874,18 @@ def test_dpo_reader_preserves_absent_system_and_validates_present_value() -> Non
             read_dpo_jsonl(_jsonl(blank))
 
 
+@pytest.mark.parametrize('schema_version', DpoExporter.legacy_schema_versions)
+def test_dpo_reader_normalizes_blank_system_in_legacy_schema_versions(
+    schema_version: str,
+) -> None:
+    record = DpoExporter.to_records([_dpo_sample()])[0]
+    record['metadata']['schema_version'] = schema_version
+    record['system'] = ' \t\n '
+
+    assert read_dpo_jsonl(_jsonl(record))[0]['system'] is None
+    assert read_llamafactory_dpo_zip(_llamafactory_v1_zip([record], dpo=True))[0]['system'] is None
+
+
 @pytest.mark.parametrize(
     ('instruction', 'expected_system'),
     [
@@ -928,6 +940,24 @@ def test_llamafactory_dpo_reader_rejects_blank_system_values() -> None:
     legacy_absent = DpoExporter.to_records([_dpo_sample(instruction='')])
     assert legacy_absent[0]['system'] is None
     assert read_llamafactory_dpo_zip(_llamafactory_v1_zip(legacy_absent, dpo=True)) == legacy_absent
+
+
+@pytest.mark.parametrize('schema_version', DpoExporter.legacy_schema_versions)
+def test_llamafactory_v2_dpo_reader_normalizes_blank_system_for_legacy_schema(
+    schema_version: str,
+) -> None:
+    zip_bytes = LlamaFactoryDpoExporter.to_zip_bytes([_dpo_sample()])
+    payloads = _llamafactory_payloads(zip_bytes)
+    dataset_info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    records[0]['system'] = ' '
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['schema_version'] = schema_version
+    records[0]['metadata_json'] = json.dumps(metadata, ensure_ascii=False)
+
+    assert (
+        read_llamafactory_dpo_zip(_llamafactory_v2_zip(records, dataset_info))[0]['system'] is None
+    )
 
 
 def test_llamafactory_dpo_zip_still_requires_the_system_column() -> None:
@@ -3520,7 +3550,7 @@ def test_llamafactory_v2_exporters_emit_jsonl_zip_packages_and_round_trip() -> N
     assert (
         json.loads(sft_raw_records[0]['metadata_json'])['schema_version'] == 'alpaca.single-turn.v4'
     )
-    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v4'
+    assert json.loads(dpo_raw_records[0]['metadata_json'])['schema_version'] == 'dpo.preference.v5'
     assert read_llamafactory_sft_zip(sft_zip) == expected_sft
     assert read_llamafactory_dpo_zip(dpo_zip) == expected_dpo
     validate_export_content('llamafactory_sft', sft_zip)

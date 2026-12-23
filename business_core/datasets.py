@@ -1027,13 +1027,16 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         system = record.get('system')
         if system is not None and not isinstance(system, str):
             raise DatasetValidationError(f'{context} system must be a string or null')
-        if isinstance(system, str) and not system.strip():
-            raise DatasetValidationError(f'{context} system must not be blank')
-        if record['chosen'] == record['rejected']:
-            raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
             record, schema_versions=DpoExporter.readable_schema_versions, index=index
         )
+        if isinstance(system, str) and not system.strip():
+            if metadata['schema_version'] in DpoExporter.legacy_schema_versions:
+                record['system'] = None
+            else:
+                raise DatasetValidationError(f'{context} system must not be blank')
+        if record['chosen'] == record['rejected']:
+            raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         _validate_jsonl_metadata(
             metadata,
             context=context,
@@ -2453,8 +2456,10 @@ class GrpoExporter:
 
 
 class DpoExporter:
-    schema_version = 'dpo.preference.v4'
-    legacy_schema_versions = ('dpo.preference.v3',)
+    schema_version = 'dpo.preference.v5'
+    # v3/v4 allowed blank system strings. They remain readable and normalize
+    # that old no-system value to null; v5 rejects it at the trust boundary.
+    legacy_schema_versions = ('dpo.preference.v4', 'dpo.preference.v3')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod

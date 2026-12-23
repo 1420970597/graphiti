@@ -103,8 +103,8 @@ registration completed on the server.
   `prompt` column, rendered as user content by LLaMA-Factory's default SFT template, with no system
   column), ShareGPT uses an optional system message, and DPO/LLaMA-Factory DPO map it to `system`.
   A blank instruction is omitted from ShareGPT and written as a null DPO system, never as an empty
-  turn; DPO readers reject blank `system` strings, while LLaMA-Factory v2 normalizes its `''`
-  no-system string-column sentinel back to null.
+  turn; the current DPO schema rejects blank `system` strings, while historical v3/v4 records
+  normalize them to null. LLaMA-Factory v2 also normalizes its `''` no-system column sentinel.
   These are established versioned mappings, not interchangeable field conventions. Stored
   samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think
   export also drops the free-form think template snapshot. New scenario-field evidence is written as
