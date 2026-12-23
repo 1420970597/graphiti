@@ -245,6 +245,34 @@ def test_analyze_chunk_strategy_handles_missing_char_start_without_silent_covera
     assert missing_based_stats['coverage']['uncovered_nonwhitespace_characters'] == 3
 
 
+def test_analyze_chunk_strategy_counts_duplicate_block_starts_and_invalidates_coverage() -> None:
+    boilerplate = _block(
+        '页眉',
+        block_type='boilerplate',
+        sequence=0,
+        block_start=7,
+        char_start=0,
+    )
+    body = _block('正文', sequence=1, block_start=7, char_start=0)
+    chunk = _chunk('正文', (_body_locator(body, 0, 2),), sequence=0)
+
+    stats = _analyze([boilerplate, body], [chunk])
+
+    assert stats['integrity']['duplicate_block_starts'] == 1
+    assert stats['integrity']['locator_invalid_block_references'] == 1
+    assert stats['integrity']['total_anomalies'] == 2
+    assert stats['coverage']['uncovered_nonwhitespace_characters'] == 2
+    assert stats['coverage']['nonwhitespace_coverage_complete'] is False
+
+    whitespace_first = _block(' ', sequence=2, block_start=9, char_start=0)
+    whitespace_second = _block(' ', sequence=3, block_start=9, char_start=0)
+    whitespace_stats = _analyze([whitespace_first, whitespace_second], [])
+
+    assert whitespace_stats['integrity']['duplicate_block_starts'] == 1
+    assert whitespace_stats['coverage']['nonwhitespace_characters_total'] == 0
+    assert whitespace_stats['coverage']['nonwhitespace_coverage_complete'] is False
+
+
 def test_pdf_layout_header_boilerplate_table_row_and_heading_boundaries() -> None:
     pages = []
     expected_versions = {'baseline': BASELINE_STRATEGY, 'candidate': CANDIDATE_STRATEGY}
@@ -866,6 +894,8 @@ def test_build_comparison_report_sums_boundary_counts_without_averaging_ratios()
     }
     assert report['totals']['different_chunk_count'] == 3
     assert report['totals']['failed_document_count'] == 1
+    assert report['duplicate_skipped_count'] == 0
+    assert report['totals']['duplicate_skipped_count'] == 0
     empty = comparison.build_comparison_report(
         [],
         min_characters=0,
@@ -939,6 +969,112 @@ def test_cli_outputs_only_sanitized_json_and_parses_once(
     assert marker not in captured.out
     assert captured.out.strip().startswith('{')
     assert captured.out.strip().endswith('}')
+
+
+def test_cli_reports_duplicate_pdf_skips_without_filenames(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf_bytes = b'%PDF-duplicate-bytes'
+    (tmp_path / 'a-private-copy.pdf').write_bytes(pdf_bytes)
+    (tmp_path / 'b-private-copy.pdf').write_bytes(pdf_bytes)
+    parsed_ids: list[str] = []
+
+    class FakeParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            del pdf_bytes
+            parsed_ids.append(document_id)
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='正文。',
+                    image_status='not_applicable',
+                )
+            ]
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            del pdf_bytes
+            return 1
+
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', FakeParser)
+    exit_code = comparison.main([str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ''
+    report = json.loads(captured.out)
+    assert report['document_count'] == 1
+    assert report['duplicate_skipped_count'] == 1
+    assert report['totals']['document_count'] == 1
+    assert report['totals']['failed_document_count'] == 0
+    assert report['totals']['duplicate_skipped_count'] == 1
+    assert parsed_ids == [sha256_bytes(pdf_bytes)]
+    assert 'a-private-copy' not in captured.out
+    assert 'b-private-copy' not in captured.out
+    assert str(tmp_path) not in captured.out
+
+
+def test_cli_rejects_oversized_pdf_without_parsing_or_leaking_path(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf_bytes = b'%PDF-oversized-private-bytes'
+    (tmp_path / 'private-oversized-book.pdf').write_bytes(pdf_bytes)
+
+    class ForbiddenParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            raise AssertionError(f'unexpected parse call: {len(pdf_bytes)} {document_id}')
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            raise AssertionError(f'unexpected page count call: {len(pdf_bytes)}')
+
+    monkeypatch.setattr(comparison, 'MAX_PDF_BYTES', len(pdf_bytes) - 1, raising=False)
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', lambda: ForbiddenParser())
+    exit_code = comparison.main([str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert captured.err == ''
+    report = json.loads(captured.out)
+    assert report['documents'] == [
+        {'status': 'failed', 'file_sha256': None, 'error_type': 'ValueError'}
+    ]
+    assert report['totals']['failed_document_count'] == 1
+    assert 'private-oversized-book' not in captured.out
+    assert '%PDF-oversized-private-bytes' not in captured.out
+    assert str(tmp_path) not in captured.out
+
+
+def test_cli_accepts_pdf_at_exact_size_limit(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf_bytes = b'%PDF-exact-size'
+    (tmp_path / 'exact-size.pdf').write_bytes(pdf_bytes)
+
+    class FakeParser:
+        def parse(self, pdf_bytes: bytes, *, document_id: str) -> list[PageContent]:
+            del pdf_bytes
+            return [
+                PageContent(
+                    document_id=document_id,
+                    page_number=1,
+                    text='正文。',
+                    image_status='not_applicable',
+                )
+            ]
+
+        def declared_page_count(self, pdf_bytes: bytes) -> int:
+            del pdf_bytes
+            return 1
+
+    monkeypatch.setattr(comparison, 'MAX_PDF_BYTES', len(pdf_bytes), raising=False)
+    monkeypatch.setattr(comparison, 'PyMuPdfPageParser', FakeParser)
+    exit_code = comparison.main([str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    report = json.loads(captured.out)
+    assert report['documents'][0]['status'] == 'ok'
+    assert report['totals']['failed_document_count'] == 0
 
 
 def test_cli_sanitizes_parse_failure_without_message_or_filename(
@@ -1044,12 +1180,12 @@ def test_cli_sanitizes_read_failure_and_continues_other_pdfs(
     broken.write_bytes(b'%PDF-broken')
     good_bytes = b'%PDF-good'
     good.write_bytes(good_bytes)
-    original_read_bytes = Path.read_bytes
+    original_read_pdf_bytes = comparison._read_pdf_bytes
 
-    def read_bytes(path: Path) -> bytes:
+    def read_pdf_bytes(path: Path) -> bytes:
         if path.name == broken.name:
             raise OSError(f'{path} /secret/body')
-        return original_read_bytes(path)
+        return original_read_pdf_bytes(path)
 
     parsed_ids: list[str] = []
 
@@ -1070,7 +1206,7 @@ def test_cli_sanitizes_read_failure_and_continues_other_pdfs(
             del pdf_bytes
             return 1
 
-    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
+    monkeypatch.setattr(comparison, '_read_pdf_bytes', read_pdf_bytes)
     monkeypatch.setattr(comparison, 'PyMuPdfPageParser', FakeParser)
     exit_code = comparison.main([str(tmp_path)])
     captured = capsys.readouterr()
@@ -1256,3 +1392,119 @@ def test_cli_restores_streams_when_comparison_raises(
     assert exit_code == 2
     assert captured.out == ''
     assert captured.err == 'compare_chunk_profiles: RuntimeError\n'
+
+
+def test_analyze_chunk_strategy_reports_measured_diagnostics_without_source_text() -> None:
+    marker = 'SECRET_HEADING_MATERIAL'
+    blocks = [
+        _block(
+            marker,
+            block_type='heading',
+            locator_kind='heading',
+            sequence=0,
+            section_path=(marker,),
+        ),
+        _block('Short body.', sequence=1, section_path=('Section',)),
+        _block(
+            'H | V',
+            block_type='table_row',
+            locator_kind='table_row',
+            sequence=2,
+            section_path=('Section',),
+            table_index=0,
+            row_index=0,
+        ),
+        _block(
+            'A | B',
+            block_type='table_row',
+            locator_kind='table_row',
+            sequence=3,
+            section_path=('Section',),
+            table_index=0,
+            row_index=1,
+        ),
+    ]
+    scope = CorpusScope(
+        corpus_id=comparison.DEFAULT_CORPUS_ID,
+        group_id=comparison.DEFAULT_GROUP_ID,
+        display_name='test',
+    )
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=PARSER_VERSION,
+        max_characters=256,
+        overlap_characters=0,
+        min_characters=50,
+    )
+    stats = _analyze(
+        blocks,
+        chunks,
+        min_characters=50,
+        max_characters=256,
+        overlap_characters=0,
+    )
+
+    diagnostics = stats['diagnostics']
+    assert diagnostics['min_characters'] == 50
+    assert diagnostics['max_characters'] == 256
+    assert diagnostics['overlap_characters'] == 0
+    assert diagnostics['chunk_count'] == len(chunks) == stats['chunk_count']
+    assert diagnostics['below_min_chunk_count'] == len(diagnostics['below_min_chunks'])
+    assert diagnostics['below_min_chunk_count'] == stats['length']['below_min_count'] > 0
+    chunks_by_sequence = {chunk.sequence: chunk for chunk in chunks}
+    for item in diagnostics['below_min_chunks']:
+        chunk = chunks_by_sequence[item['sequence']]
+        assert item['length'] == len(chunk.text) < 50
+        assert item['overlap_characters'] == chunk.overlap_characters
+        assert item['reason'] == 'structure_boundary'
+    assert diagnostics['dropped_header_only_block_count'] == 1
+    assert diagnostics['dropped_header_only_blocks'] == [
+        {
+            'document_id': DOC_ID,
+            'sequence': 0,
+            'block_start': 0,
+            'block_end': 0,
+            'kind': 'heading',
+            'char_start': 0,
+            'char_end': len(marker),
+            'page_start': 1,
+            'page_end': 1,
+            'length': len(marker),
+            'reason': 'no_adjacent_content',
+        }
+    ]
+    serialized = json.dumps(stats, sort_keys=True)
+    assert marker not in serialized
+    assert 'Short body.' not in serialized
+
+
+def test_compare_document_pages_high_overlap_reports_bounded_overlap_and_coverage() -> None:
+    text = ' '.join(f'word{index:02d}' for index in range(60))
+    report = comparison.compare_document_pages(
+        document_id=DOC_ID,
+        declared_page_count=1,
+        pages=[PageContent(document_id=DOC_ID, page_number=1, text=text)],
+        min_characters=0,
+        max_characters=256,
+        overlap_characters=200,
+        parser_version=PARSER_VERSION,
+        baseline_version=BASELINE_STRATEGY,
+        candidate_version=CANDIDATE_STRATEGY,
+    )
+
+    assert report['status'] == 'ok'
+    assert report['effective_block_count'] == 1
+    for role in ('baseline', 'candidate'):
+        stats = report['strategies'][role]
+        assert stats['chunk_count'] > 1
+        assert stats['coverage']['nonwhitespace_coverage_complete'] is True
+        assert stats['integrity']['total_anomalies'] == 0
+        assert stats['length']['exceeds_max_count'] == 0
+        assert stats['length']['max'] <= 256
+        assert stats['overlap']['exceeds_configured_count'] == 0
+        assert stats['overlap']['exceeds_half_core_count'] == 0
+        assert stats['overlap']['bound_violation_count'] == 0
+        assert 0 < stats['overlap']['max'] <= 85
+        assert stats['diagnostics']['overlap_characters'] == 200
+        assert stats['diagnostics']['effective_overlap_characters'] == 85

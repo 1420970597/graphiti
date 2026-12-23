@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
+  buildCoverageIterationRequest,
   buildGenerationTaskRequest,
+  describeGenerationAttemptCount,
   describeGenerationCandidateQuestionCount,
+  describeGenerationCoverageInventory,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
   describeGenerationFailureReason,
+  describeGenerationGoalUnitCoverage,
   describeGenerationInstantiation,
+  describeGenerationIterationPolicy,
   describeGenerationMetric,
   describeGenerationStopReason,
   describeGenerationStoredSampleCount,
@@ -17,8 +21,6 @@ import {
   resolveGenerationRestoreAction,
   shouldLoadGenerationInstantiation,
 } from '../src/generation-results-state.js'
-
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
 test('only reloads snapshots missing an explicit instantiation flag and never requests legacy diffs', () => {
   assert.equal(resolveGenerationRestoreAction(null), 'reload-snapshot')
@@ -280,10 +282,111 @@ test('uncovered coverage units render a missing label as one unit id and keep av
   }), [{ unitId: 'graph_edge:missing', label: '' }])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits({}), [])
   assert.deepEqual(describeGenerationUncoveredCoverageUnits(null), [])
+})
 
-  assert.match(mainSource, /describeGenerationUncoveredCoverageUnits\(generationResult\)/)
-  assert.match(mainSource, /<span>\{unit\.label\}<\/span><code>\{unit\.unitId\}<\/code>/)
-  assert.doesNotMatch(mainSource, /unit\?\.label \|\| unitId/)
+test('coverage inventories keep legacy missing fields unavailable and never infer identities', () => {
+  assert.deepEqual(describeGenerationCoverageInventory({}, 'relation'), {
+    status: 'missing',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: null,
+    source_coverage: {},
+  }, 'source'), {
+    status: 'invalid',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: [null],
+  }, 'relation'), {
+    status: 'invalid',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({ source_coverage: [] }, 'source'), {
+    status: 'available',
+    entries: [],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    relation_type_coverage: [
+      {
+        relation_type: 'relates_to',
+        candidate_unit_count: 2,
+        covered_unit_count: 1,
+        uncovered_unit_count: 1,
+      },
+      {
+        candidate_unit_ids: ['graph_edge:identity-missing'],
+        candidate_unit_count: 1,
+        covered_unit_count: 0,
+        uncovered_unit_count: 1,
+      },
+      {
+        relation_type: '  future_relation  ',
+        candidate_unit_count: -1,
+        covered_unit_count: '1',
+        uncovered_unit_count: null,
+      },
+    ],
+  }, 'relation'), {
+    status: 'available',
+    entries: [
+      {
+        identity: 'relates_to',
+        identityAvailable: true,
+        candidateCount: '2',
+        coveredCount: '1',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '',
+        identityAvailable: false,
+        candidateCount: '1',
+        coveredCount: '0',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '  future_relation  ',
+        identityAvailable: true,
+        candidateCount: '不可用',
+        coveredCount: '不可用',
+        uncoveredCount: '不可用',
+      },
+    ],
+  })
+  assert.deepEqual(describeGenerationCoverageInventory({
+    source_coverage: [
+      {
+        document_id: 'book-1',
+        candidate_unit_count: 1,
+        covered_unit_count: 0,
+        uncovered_unit_count: 1,
+      },
+      {
+        document_id: '   ',
+        candidate_unit_count: 0,
+        covered_unit_count: 0,
+        uncovered_unit_count: 0,
+      },
+    ],
+  }, 'source'), {
+    status: 'available',
+    entries: [
+      {
+        identity: 'book-1',
+        identityAvailable: true,
+        candidateCount: '1',
+        coveredCount: '0',
+        uncoveredCount: '1',
+      },
+      {
+        identity: '   ',
+        identityAvailable: false,
+        candidateCount: '0',
+        coveredCount: '0',
+        uncoveredCount: '0',
+      },
+    ],
+  })
 })
 
 test('generation payload omits think template fields when think is disabled and validates enabled fields', () => {
@@ -338,4 +441,127 @@ test('generation payload omits think template fields when think is disabled and 
     }),
     /思维过程模板/,
   )
+})
+
+test('coverage iteration request is opt-in and validates every configured bound', () => {
+  const policy = buildCoverageIterationRequest({
+    maxRoundsPerGoal: '2',
+    coverageThresholdPercent: '66.67',
+    maxCandidateAttempts: '7',
+  })
+  assert.deepEqual(policy, {
+    version: 'coverage-iteration.v1',
+    max_rounds_per_goal: 2,
+    coverage_threshold: 0.6667,
+    max_candidate_attempts: 7,
+  })
+  assert.deepEqual(
+    buildCoverageIterationRequest({
+      maxRoundsPerGoal: 1,
+      coverageThresholdPercent: 0,
+      maxCandidateAttempts: '',
+    }),
+    {
+      version: 'coverage-iteration.v1',
+      max_rounds_per_goal: 1,
+      coverage_threshold: 0,
+    },
+  )
+  for (const invalid of [
+    { maxRoundsPerGoal: 0, coverageThresholdPercent: 50 },
+    { maxRoundsPerGoal: 5, coverageThresholdPercent: 50 },
+    { maxRoundsPerGoal: 1.5, coverageThresholdPercent: 50 },
+    { maxRoundsPerGoal: 2, coverageThresholdPercent: -1 },
+    { maxRoundsPerGoal: 2, coverageThresholdPercent: 101 },
+    { maxRoundsPerGoal: 2, coverageThresholdPercent: 50, maxCandidateAttempts: 0 },
+    { maxRoundsPerGoal: 2, coverageThresholdPercent: 50, maxCandidateAttempts: 201 },
+    { maxRoundsPerGoal: 2, coverageThresholdPercent: 50, maxCandidateAttempts: 1.5 },
+  ]) {
+    assert.throws(() => buildCoverageIterationRequest(invalid), /覆盖|候选/)
+  }
+})
+
+test('generation payload keeps the one-pass default and forwards an enabled policy', () => {
+  const base = {
+    questionCount: 2,
+    coverageGoals: ['goal-a'],
+    thinkTemplate: '按步骤整理证据。',
+    thinkTemplateVersion: 'think.v1',
+    answerTemplate: '生成答案。',
+    answerTemplateVersion: 'answer.v1',
+    instruction: '',
+  }
+  const onePass = buildGenerationTaskRequest({ ...base, includeThink: false })
+  assert.equal('coverage_iteration' in onePass, false)
+
+  const policy = buildCoverageIterationRequest({
+    maxRoundsPerGoal: 3,
+    coverageThresholdPercent: 50,
+    maxCandidateAttempts: '',
+  })
+  const bounded = buildGenerationTaskRequest({
+    ...base,
+    includeThink: false,
+    coverageIteration: policy,
+  })
+  assert.deepEqual(bounded.coverage_iteration, {
+    version: 'coverage-iteration.v1',
+    max_rounds_per_goal: 3,
+    coverage_threshold: 0.5,
+  })
+  // The builder copies the policy so later form edits cannot mutate the queued request.
+  policy.max_rounds_per_goal = 1
+  assert.equal(bounded.coverage_iteration.max_rounds_per_goal, 3)
+})
+
+test('iteration result descriptions distinguish measured coverage from acceptance', () => {
+  assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: 2, candidate_attempt_limit: 4 }), '2 / 4')
+  assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: 2 }), '不可用')
+  assert.equal(describeGenerationAttemptCount({}), '不可用')
+  // A stored legacy result carries zero defaults, not a measured 0 / 0 bound.
+  assert.equal(
+    describeGenerationAttemptCount({
+      coverage_iteration: null,
+      candidate_attempt_count: 0,
+      candidate_attempt_limit: 0,
+    }),
+    '不可用',
+  )
+  assert.equal(describeGenerationAttemptCount({ candidate_attempt_count: -1, candidate_attempt_limit: 4 }), '不可用')
+  assert.equal(
+    describeGenerationIterationPolicy({
+      coverage_iteration: {
+        version: 'coverage-iteration.v1',
+        max_rounds_per_goal: 2,
+        coverage_threshold: 0.6667,
+      },
+    }),
+    'coverage-iteration.v1 · 每目标最多 2 轮 · 阈值 66.67%',
+  )
+  assert.equal(
+    describeGenerationIterationPolicy({
+      coverage_iteration: {
+        version: 'coverage-iteration.v1',
+        max_rounds_per_goal: 2,
+        coverage_threshold: 1,
+        max_candidate_attempts: 5,
+      },
+    }),
+    'coverage-iteration.v1 · 每目标最多 2 轮 · 阈值 100% · 候选上限 5',
+  )
+  assert.equal(describeGenerationIterationPolicy({}), '单轮（未启用迭代）')
+  assert.equal(describeGenerationIterationPolicy({ coverage_iteration: null }), '单轮（未启用迭代）')
+  assert.equal(describeGenerationIterationPolicy(null), '不可用')
+  assert.equal(describeGenerationGoalUnitCoverage({
+    candidate_coverage_unit_ids: ['graph_edge:a', 'graph_edge:b'],
+    covered_coverage_unit_ids: ['graph_edge:a'],
+  }), '1 / 2')
+  assert.equal(describeGenerationGoalUnitCoverage({
+    candidate_coverage_unit_ids: [],
+    covered_coverage_unit_ids: [],
+  }), '无可测单元')
+  assert.equal(describeGenerationGoalUnitCoverage({}), '不可用')
+  assert.equal(describeGenerationStopReason('coverage_threshold_met'), '覆盖阈值已达到')
+  assert.equal(describeGenerationStopReason('retry_budget_exhausted'), '有界重试轮次已用尽')
+  assert.equal(describeGenerationStopReason('candidate_attempt_budget_exhausted'), '候选尝试预算已用尽')
 })

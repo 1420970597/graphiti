@@ -9,6 +9,9 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient, Response
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -710,6 +713,33 @@ async def test_scenario_api_accepts_unmarked_template_and_rejects_unpublished_in
 
 
 @pytest.mark.asyncio
+async def test_scenario_template_list_pages_with_stable_total_and_order(client):
+    for index in range(3):
+        created = await client.post(
+            '/api/v1/scenarios/templates', json={'name': f'Paged template {index}'}
+        )
+        assert created.status_code == 201
+    full = await client.get('/api/v1/scenarios/templates')
+    assert full.status_code == 200
+    total = full.json()['total']
+    full_ids = [item['template_id'] for item in full.json()['items']]
+    assert total == len(full_ids)
+    assert total >= 3
+
+    first = await client.get('/api/v1/scenarios/templates', params={'limit': 1})
+    second = await client.get('/api/v1/scenarios/templates', params={'limit': 1, 'offset': 1})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()['total'] == total
+    assert second.json()['total'] == total
+    assert [item['template_id'] for item in first.json()['items']] == full_ids[:1]
+    assert [item['template_id'] for item in second.json()['items']] == full_ids[1:2]
+    beyond = await client.get('/api/v1/scenarios/templates', params={'limit': 5, 'offset': total})
+    assert beyond.status_code == 200
+    assert beyond.json() == {'items': [], 'total': total}
+
+
+@pytest.mark.asyncio
 async def test_scenario_api_validates_structured_time_and_force_fields(client):
     invalid_time = await client.post(
         '/api/v1/scenarios/templates',
@@ -763,6 +793,175 @@ async def test_scenario_api_validates_structured_time_and_force_fields(client):
     assert 'duplicate force id' in duplicate_force.text
     assert qualitative_strength.status_code == 201
     assert negative_strength.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_scenario_api_checks_each_complete_time_pair_independently(client):
+    masked_start_end = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Masked start end inversion',
+            'initial_situation': {
+                'start_time': '2031-06-02T00:00:00Z',
+                'end_time': '2031-06-01T00:00:00Z',
+                'valid_from': '2031-05-01T00:00:00Z',
+                'valid_to': '2031-07-01T00:00:00Z',
+            },
+        },
+    )
+    masked_validity = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Masked validity inversion',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-06-02T00:00:00Z',
+                'valid_to': '2031-06-01T00:00:00Z',
+            },
+        },
+    )
+    equal_instants = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Equivalent timezones',
+            'initial_situation': {
+                'start_time': '2031-05-06T12:00:00+02:00',
+                'end_time': '2031-05-06T10:00:00Z',
+            },
+        },
+    )
+    disjoint_pairs = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Disjoint valid pairs',
+            'parameters': {
+                'start_time': '2031-05-06T00:00:00Z',
+                'end_time': '2031-05-07T00:00:00Z',
+                'valid_from': '2031-07-01T00:00:00',
+                'valid_to': '2031-08-01T00:00:00+00:00',
+            },
+        },
+    )
+    mixed_aliases = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Mixed aliases',
+            'initial_situation': {
+                'start_time': '2031-05-08T00:00:00Z',
+                'valid_to': '2031-05-07T00:00:00Z',
+            },
+        },
+    )
+
+    assert masked_start_end.status_code == 422
+    assert 'start_time is after end_time' in masked_start_end.text
+    assert masked_validity.status_code == 422
+    assert 'valid_from is after valid_to' in masked_validity.text
+    assert equal_instants.status_code == 201
+    assert disjoint_pairs.status_code == 201
+    assert mixed_aliases.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('timestamp', [1e20, -1e20, 253402300800.0, -62135596801.0])
+async def test_scenario_api_rejects_out_of_range_finite_epoch(client, timestamp):
+    response = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Out of range epoch', 'initial_situation': {'timestamp': timestamp}},
+    )
+
+    assert response.status_code == 422
+    assert 'outside the supported timestamp range' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_api_rejects_nested_epoch_too_large_for_float(client):
+    before = await client.get('/api/v1/scenarios/templates')
+    assert before.status_code == 200
+    response = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Observatory', 'forces': [{'units': [{'timestamp': 10**400}]}]},
+    )
+
+    assert response.status_code == 422
+    assert 'forces[0].units[0].timestamp is outside the supported timestamp range' in response.text
+    after = await client.get('/api/v1/scenarios/templates')
+    assert after.status_code == 200
+    assert after.json() == before.json()
+
+
+@pytest.mark.asyncio
+async def test_scenario_template_version_rejects_masked_time_inversion(client):
+    created = await client.post('/api/v1/scenarios/templates', json={'name': 'Version guard'})
+    assert created.status_code == 201
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{created.json()["template_id"]}/versions',
+        params={'expected_version': 1},
+        json={
+            'name': 'Version guard',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-06-02T00:00:00Z',
+                'valid_to': '2031-06-01T00:00:00Z',
+            },
+        },
+    )
+
+    assert response.status_code == 422
+    assert 'valid_from is after valid_to' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_rejects_invalid_merged_parameters_without_new_snapshot(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Merged time guard',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-05-02T00:00:00Z',
+                'valid_to': '2031-05-03T00:00:00Z',
+            },
+        },
+    )
+    assert created.status_code == 201
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+    scenario_id = str(uuid4())
+    first = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'scenario_id': scenario_id,
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'input_parameters': {'phase': 'first'},
+        },
+    )
+    assert first.status_code == 201
+    first_snapshot = first.json()
+
+    rejected = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'scenario_id': scenario_id,
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'input_parameters': {'start_time': '2031-08-02T00:00:00Z'},
+        },
+    )
+
+    assert rejected.status_code == 422
+    assert 'start_time is after end_time' in rejected.text
+    unchanged = await client.get(f'/api/v1/scenarios/instances/{scenario_id}/snapshots/1')
+    missing = await client.get(f'/api/v1/scenarios/instances/{scenario_id}/snapshots/2')
+    assert unchanged.status_code == 200
+    assert unchanged.json() == first_snapshot
+    assert missing.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1826,6 +2025,135 @@ async def test_task_api_enforces_assigned_graph_scopes(client, repository):
         },
     )
     assert cross_scope_snapshot_create.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_task_status_is_not_publicly_writable(client, repository):
+    template = repository.create_template(ScenarioTemplateCreate(name='Status ownership'))
+    published = publish_template(repository, template)
+    snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=published.template_id,
+            template_version=published.version,
+            graph_scope='books-a',
+        )
+    )
+    task = repository.create_task(
+        TaskCreate(
+            task_type='generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-a',
+        )
+    )
+    forged_payload = {'status': 'completed', 'progress': 100, 'error': 'forged by preparer'}
+
+    admin_forged = await client.patch(f'/api/v1/tasks/{task.task_id}', json=forged_payload)
+    missing_task_forged = await client.patch(f'/api/v1/tasks/{uuid4()}', json=forged_payload)
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='scoped-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-a'},
+        corpus_ids={'corpus-a'},
+    )
+    scoped_forged = await client.patch(
+        f'/api/v1/tasks/{task.task_id}',
+        json={'status': 'failed', 'progress': 5, 'error': 'x' * 4000},
+    )
+    readable = await client.get(f'/api/v1/tasks/{task.task_id}')
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='other-scope-preparer',
+        roles={BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-b'},
+        corpus_ids={'corpus-a'},
+    )
+    cross_scope_read = await client.get(f'/api/v1/tasks/{task.task_id}')
+    cross_scope_forged = await client.patch(f'/api/v1/tasks/{task.task_id}', json=forged_payload)
+    task_operations = app.openapi()['paths']['/api/v1/tasks/{task_id}']
+
+    assert admin_forged.status_code == 405
+    assert missing_task_forged.status_code == 405
+    assert scoped_forged.status_code == 405
+    assert cross_scope_forged.status_code == 405
+    assert set(task_operations) == {'get'}
+    stored = repository.get_task(task.task_id)
+    assert stored is not None
+    assert (stored.status, stored.progress, stored.error) == (TaskStatus.QUEUED, 0, None)
+    assert readable.status_code == 200
+    assert readable.json()['status'] == 'queued'
+    assert cross_scope_read.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_job_cancel_remains_the_task_status_owner_after_patch_removal(tmp_path):
+    database_path = str(tmp_path / 'task-status-ownership.db')
+    repository = BusinessRepository(database_path)
+    queue = SQLiteJobQueue(database_path)
+    document_store = DocumentStore(database_path, str(tmp_path / 'documents'))
+    overrides = {
+        get_business_repository: lambda: repository,
+        get_business_principal: lambda: BusinessPrincipal(
+            subject='scoped-preparer',
+            roles={BusinessRole.DATA_PREPARER},
+            graph_scopes={'books-a'},
+            corpus_ids={'corpus-a'},
+        ),
+        get_job_queue: lambda: queue,
+        _get_document_store: lambda: document_store,
+    }
+    app.dependency_overrides.update(overrides)
+    try:
+        template = repository.create_template(ScenarioTemplateCreate(name='Queue ownership'))
+        published = publish_template(repository, template)
+        snapshot = repository.create_snapshot(
+            ScenarioInstanceCreate(
+                template_id=published.template_id,
+                template_version=published.version,
+                graph_scope='books-a',
+            )
+        )
+        task = repository.create_task(
+            TaskCreate(
+                task_type='generation',
+                scenario_id=snapshot.scenario_id,
+                scenario_snapshot_version=snapshot.snapshot_version,
+                graph_scope='books-a',
+                idempotency_key='queue-owned-task',
+            )
+        )
+        job = queue.enqueue(
+            'dataset_generation',
+            {
+                'task_id': str(task.task_id),
+                'graph_scope': 'books-a',
+                'corpus_ids': ['corpus-a'],
+            },
+        )
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            cancelled = await client.post(f'/api/v1/jobs/{job.job_id}/cancel')
+            forged = await client.patch(
+                f'/api/v1/tasks/{task.task_id}',
+                json={'status': 'completed', 'progress': 100},
+            )
+            readable = await client.get(f'/api/v1/tasks/{task.task_id}')
+
+        stored = repository.get_task(task.task_id)
+        assert cancelled.status_code == 200
+        assert cancelled.json()['status'] == 'cancelled'
+        assert forged.status_code == 405
+        assert stored is not None
+        assert stored.status is TaskStatus.CANCELLED
+        assert stored.progress == 0
+        assert stored.error == 'Cancelled by user'
+        assert readable.status_code == 200
+        assert readable.json()['status'] == 'cancelled'
+    finally:
+        for dependency in overrides:
+            app.dependency_overrides.pop(dependency, None)
+        document_store.close()
+        queue.close()
+        repository.close()
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,14 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
-from business_core.datasets import DatasetSample, DatasetStatus
+from business_core.datasets import (
+    CandidateCompletion,
+    DatasetSample,
+    DatasetStatus,
+    RewardScore,
+    read_alpaca_jsonl,
+    read_sharegpt_jsonl,
+)
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef
 from fastapi import HTTPException
 from test_business_generation_api import (
@@ -16,14 +23,21 @@ from test_business_generation_api import (
     FILE_HASH,
     FakeDocumentStore,
     FakeGraphiti,
+    _tampered_historical_sample,
     approved_sample,
+    historical_scenario_sample,
     publish_template_for_test,
     save_supported_reviews_for_sample,
 )
 
 from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.exports import DatasetExportRepository
-from graph_service.business.generation import DatasetSampleRepository, ExportRequest
+from graph_service.business.generation import (
+    SCENARIO_FIELD_EXCERPT_LIMIT,
+    SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
+    DatasetSampleRepository,
+    ExportRequest,
+)
 from graph_service.business.generation_router import (
     DatasetExportRevokeRequest,
     download_dataset_export,
@@ -216,6 +230,200 @@ async def test_graph_scope_filter_is_explicit_authorized_and_recorded(export_sta
 
 
 @pytest.mark.asyncio
+async def test_preview_and_export_report_duplicate_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    second = persist_valid_sample(export_state)
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 2
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert len(result.sample_issues) == 1
+    issue = result.sample_issues[0]
+    assert issue.sample_id in {first.sample_id, second.sample_id}
+    assert any('duplicate training content' in message for message in issue.errors)
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+    export_state.samples.update_review(
+        second.model_copy(update={'status': DatasetStatus.REJECTED}),
+        expected_status=DatasetStatus.APPROVED,
+    )
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_count == 1
+    assert manifest.sample_ids == [first.sample_id]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gate_ignores_think_only_when_output_omits_it(export_state):
+    first = persist_valid_sample(export_state)
+    second = first.model_copy(update={'sample_id': str(uuid4()), 'think': '另一个推理过程。'})
+    export_state.samples.create_many([second])
+
+    omitted_preview = await preview(export_state, export_request(export_state, include_think=False))
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted_preview.eligible_sample_count == 1
+    assert omitted_preview.invalid_sample_count == 1
+    assert any(
+        'duplicate training content' in item
+        for issue in omitted_preview.sample_issues
+        for item in issue.errors
+    )
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    included_preview = await preview(export_state, export_request(export_state, include_think=True))
+    response = await formal_export(export_state, export_request(export_state, include_think=True))
+
+    assert included_preview.eligible_sample_count == 2
+    assert included_preview.invalid_sample_count == 0
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format_name', ['alpaca', 'llamafactory_sft'])
+async def test_duplicate_gate_for_sft_ignores_scoring_only_differences(export_state, format_name):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    export_state.samples.create_many([first])
+    changed = first.completions[0].model_copy(
+        update={
+            'reward': first.completions[0].reward.model_copy(
+                update={'total': 0.8, 'dimensions': {'evidence': 0.8, 'format': 0.8}}
+            )
+        }
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': str(uuid4()),
+            'completions': [changed, *first.completions[1:]],
+        }
+    )
+    export_state.samples.create_many([second])
+    request = ExportRequest(format=format_name, task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format_name', ['dpo', 'llamafactory_dpo'])
+async def test_duplicate_gate_for_dpo_ignores_unused_candidates_and_trace_data(
+    export_state, format_name
+):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_dpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    export_state.samples.create_many([first])
+    unused = CandidateCompletion(
+        completion_id='completion-unused',
+        answer='未选择的候选答案',
+        reward=RewardScore(
+            total=0.5,
+            dimensions={'evidence': 0.5, 'format': 0.5},
+            rationale='未选择的候选理由。',
+            reward_model_version='teacher-v1',
+        ),
+    )
+    second = first.model_copy(
+        update={
+            'sample_id': str(uuid4()),
+            'metadata': {**first.metadata, 'preference_reason': '另一个选择理由。'},
+            'completions': [
+                first.completions[0].model_copy(
+                    update={
+                        'reward': first.completions[0].reward.model_copy(
+                            update={'rationale': '变化的评分理由。'}
+                        )
+                    }
+                ),
+                *first.completions[1:],
+                unused,
+            ],
+        }
+    )
+    export_state.samples.create_many([second])
+    request = ExportRequest(format=format_name, task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 1
+    assert error.value.status_code == 422
+    assert 'duplicate training content' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_gate_for_grpo_keeps_distinct_reward_inputs(export_state):
+    first = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot, with_grpo=True
+    )
+    save_supported_reviews_for_sample(export_state.repository, first)
+    changed = first.completions[0].model_copy(
+        update={
+            'reward': RewardScore(
+                total=0.8,
+                dimensions={'evidence': 0.82, 'format': 0.74},
+                rationale='changed rationale',
+                reward_model_version='teacher-v1',
+            )
+        }
+    )
+    second = first.model_copy(
+        update={'sample_id': str(uuid4()), 'completions': [changed, *first.completions[1:]]}
+    )
+    export_state.samples.create_many([first, second])
+    request = ExportRequest(format='grpo', task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 2
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_export_keeps_samples_with_distinct_training_content(export_state):
+    first = persist_valid_sample(export_state)
+    distinct = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'answer': '另一个可区分的训练答案。'})
+    export_state.samples.create_many([distinct])
+
+    result = await preview(export_state, export_request(export_state))
+    response = await formal_export(export_state, export_request(export_state))
+
+    assert result.eligible_sample_count == 2
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [first.sample_id, distinct.sample_id]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('configured', [None, ' unknown '])
 async def test_code_version_gate_rejects_export_but_preview_reports_issue(
     export_state, monkeypatch, configured
@@ -386,6 +594,38 @@ async def test_corpus_filter_selects_whole_samples_only_when_all_source_corpora_
             'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('instruction', 'expected_turns', 'expected_system'),
+    [
+        ('', ['human', 'gpt'], None),
+        (' \t\n ', ['human', 'gpt'], None),
+        (' 按模板回答。 ', ['system', 'human', 'gpt'], ' 按模板回答。 '),
+    ],
+    ids=['empty', 'whitespace-only', 'nonblank'],
+)
+async def test_sharegpt_export_omits_only_blank_system_instructions(
+    export_state, instruction, expected_turns, expected_system
+):
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'instruction': instruction})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='sharegpt', task_id=str(export_state.task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = read_sharegpt_jsonl(bytes(response.body))[0]
+    assert [message['from'] for message in record['conversations']] == expected_turns
+    if expected_system is not None:
+        assert record['conversations'][0]['value'] == expected_system
 
 
 @pytest.mark.asyncio
@@ -609,6 +849,7 @@ def new_stage_sample(
     legacy_think_template_metadata: bool = True,
     with_grpo: bool = False,
     with_dpo: bool = False,
+    question_prompt_version: str = 'question.v1',
 ):
     sample = approved_sample(
         str(state.task.task_id),
@@ -628,13 +869,13 @@ def new_stage_sample(
     answer_template = '按训练公文结构生成答案。'
     think_prompt = f'think-v1.{hashlib.sha256(think_template.encode()).hexdigest()}'
     answer_prompt = f'answer-v1.{hashlib.sha256(answer_template.encode()).hexdigest()}'
-    prompt_version = 'question.v1;'
+    prompt_version = f'{question_prompt_version};'
     if include_think:
         prompt_version += f'think.{think_prompt};'
     prompt_version += f'answer.{answer_prompt}'
     stage_sources = {
         'question': {
-            'prompt_version': 'question.v1',
+            'prompt_version': question_prompt_version,
             'source_keys': list(source_keys),
             'source_sha256': source_sha256,
             'goal': '关系识别',
@@ -649,7 +890,7 @@ def new_stage_sample(
     generation_stages = {
         'question': {
             'model_id': 'test-model',
-            'prompt_version': 'question.v1',
+            'prompt_version': question_prompt_version,
             'parameters': {'temperature': 0.2},
         },
         'answer': {
@@ -764,6 +1005,13 @@ def tampered_stage_sample(sample, tamper: str):
         raw['provenance']['prompt_version'] = 'question.v1;answer.other'
     elif tamper == 'template_snapshot_mismatch':
         metadata['answer_template_snapshot'] = '篡改后的模板。'
+    elif tamper == 'question_source_stage_version_mismatch':
+        raw['provenance']['generation_stages']['question']['prompt_version'] = 'question.refill.v1'
+        raw['provenance']['prompt_version'] = raw['provenance']['prompt_version'].replace(
+            'question.v1;', 'question.refill.v1;', 1
+        )
+    elif tamper == 'unknown_question_prompt_version':
+        stage_sources['question']['prompt_version'] = 'question.v9'
     elif tamper == 'graph_version_mismatch':
         raw['provenance']['graph_version'] = f'evidence-sha256:{"0" * 64}'
     elif tamper == 'goal_mismatch':
@@ -849,6 +1097,23 @@ async def test_new_stage_source_samples_are_valid_for_preview_and_export(
 
 
 @pytest.mark.asyncio
+async def test_new_stage_source_samples_accept_question_refill_prompt_version(export_state):
+    sample = new_stage_sample(export_state, question_prompt_version='question.refill.v1')
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 1
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert result.sample_issues == []
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('include_think', [True, False])
 async def test_new_stage_source_samples_without_unused_think_templates_export(
     export_state, include_think
@@ -885,6 +1150,184 @@ async def test_new_stage_source_samples_without_unused_think_templates_export(
 
 
 @pytest.mark.asyncio
+async def test_omit_think_export_redacts_legacy_think_template_snapshot(export_state):
+    sample = new_stage_sample(export_state, include_think=False)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state, include_think=False)
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    serialized = bytes(response.body).decode()
+    assert '"think_template_snapshot"' not in serialized
+    assert '按步骤整理证据依据。' not in serialized
+    assert sample.metadata['think_template_snapshot'] == '按步骤整理证据依据。'
+
+
+@pytest.mark.asyncio
+async def test_large_scenario_field_export_uses_bounded_evidence(export_state):
+    huge = '态势' * 20_000
+    template = export_state.repository.create_template(
+        ScenarioTemplateCreate(
+            name='Large export scenario',
+            initial_situation={'situation': huge},
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(export_state.repository, template)
+    snapshot = export_state.repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = export_state.repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='alpaca', task_id=str(task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = json.loads(bytes(response.body))
+    scenario_references = [
+        reference
+        for reference in record['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert all(
+        len(reference['excerpt']) <= SCENARIO_FIELD_EXCERPT_LIMIT
+        for reference in scenario_references
+    )
+    assert any(
+        reference['excerpt'].endswith(SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK)
+        for reference in scenario_references
+    )
+    assert record['metadata']['scenario_evidence_version'] == 'snapshot-fields.v2'
+
+
+def _scenario_snapshot_and_task(export_state, initial_situation):
+    template = export_state.repository.create_template(
+        ScenarioTemplateCreate(
+            name='Scenario evidence export',
+            initial_situation=initial_situation,
+            forces=[{'unit': 'training-unit'}],
+        )
+    )
+    publish_template_for_test(export_state.repository, template)
+    snapshot = export_state.repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id,
+            template_version=template.version,
+            graph_scope='books-graph',
+        )
+    )
+    task = export_state.repository.create_task(
+        TaskCreate(
+            task_type='dataset_generation',
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            graph_scope='books-graph',
+        )
+    )
+    return snapshot, task
+
+
+@pytest.mark.asyncio
+async def test_historical_v1_scenario_evidence_still_previews_and_exports(export_state):
+    snapshot, task = _scenario_snapshot_and_task(export_state, {'situation': '态' * 2_500})
+    sample = historical_scenario_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = ExportRequest(format='alpaca', task_id=str(task.task_id))
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    record = json.loads(bytes(response.body))
+    scenario_references = [
+        reference
+        for reference in record['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert any(
+        len(reference['excerpt']) > SCENARIO_FIELD_EXCERPT_LIMIT
+        for reference in scenario_references
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('tamper', 'expected_error'),
+    [
+        ('tampered-excerpt', 'sample scenario field provenance is invalid'),
+        ('missing-reference', 'sample scenario field provenance is incomplete'),
+        ('duplicate-reference', 'sample scenario field provenance is incomplete'),
+        ('unknown-version', 'sample scenario evidence version is unknown or unsupported'),
+    ],
+)
+async def test_export_rejects_tampered_or_unknown_scenario_evidence(
+    export_state, tamper, expected_error
+):
+    sample = _tampered_historical_sample(
+        historical_scenario_sample(str(export_state.task.task_id), snapshot=export_state.snapshot),
+        tamper,
+    )
+
+    await assert_new_stage_sample_rejected(export_state, sample, expected_error)
+
+
+@pytest.mark.asyncio
+async def test_empty_key_scenario_identity_survives_export_roundtrip(export_state):
+    snapshot, task = _scenario_snapshot_and_task(export_state, {'': 'empty-key-child'})
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    scenario_references = [
+        (reference.field_path, reference.source_id, reference.excerpt)
+        for reference in sample.evidence
+        if reference.kind == 'scenario_field'
+    ]
+    empty_key_paths = [
+        reference for reference in scenario_references if reference[0] == '/initial_situation/'
+    ]
+    assert len(empty_key_paths) == 1
+    assert '#' not in {field_path for field_path, _, _ in scenario_references}
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    response = await formal_export(
+        export_state, ExportRequest(format='alpaca', task_id=str(task.task_id))
+    )
+
+    assert response.status_code == 200
+    records = read_alpaca_jsonl(bytes(response.body))
+    exported = [
+        (reference['field_path'], reference['source_id'], reference['excerpt'])
+        for reference in records[0]['metadata']['evidence_refs']
+        if reference['kind'] == 'scenario_field'
+    ]
+    assert exported == scenario_references
+
+
+@pytest.mark.asyncio
 async def test_new_stage_source_sample_with_teacher_scoring_uses_full_evidence(export_state):
     sample = new_stage_sample(export_state, with_grpo=True)
     save_supported_reviews_for_sample(export_state.repository, sample)
@@ -905,7 +1348,7 @@ async def test_new_stage_source_sample_with_teacher_scoring_uses_full_evidence(e
         ('only_version', 'marker is incomplete'),
         ('only_sources', 'marker is incomplete'),
         ('unknown_version', 'stage_sources_version is unknown or unsupported'),
-        ('missing_scenario_marker', 'snapshot-fields.v1 scenario evidence'),
+        ('missing_scenario_marker', 'supported scenario evidence'),
     ],
 )
 async def test_new_stage_marker_requires_complete_known_version(
@@ -946,6 +1389,8 @@ async def test_new_stage_sources_reject_tampered_sources_and_digests(
     ('tamper', 'expected_error'),
     [
         ('stage_prompt_version_mismatch', 'prompt_version does not match metadata'),
+        ('question_source_stage_version_mismatch', 'does not match generation stage'),
+        ('unknown_question_prompt_version', 'prompt_version does not match metadata'),
         ('generation_stage_prompt_mismatch', 'generation stage prompt_version'),
         ('provenance_prompt_mismatch', 'sample prompt_version does not match'),
         ('template_snapshot_mismatch', 'prompt_version does not match metadata'),
@@ -1144,3 +1589,81 @@ async def test_disabled_think_is_not_leaked_in_preview_or_formal_export(
         assert record['metadata']['include_think'] is False
         assert sample.think not in json.dumps(record, ensure_ascii=False)
     assert export_state.exports.list()[0].validation['passed'] is True
+
+
+@pytest.mark.asyncio
+async def test_embedded_think_marker_blocks_preview_and_export(export_state):
+    think_open = '<' + 'think>'
+    think_close = '</' + 'think>'
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'answer': f'visible {think_open} hidden {think_close} suffix'})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.eligible_sample_count == 0
+    assert result.invalid_sample_count == 1
+    assert any('reserved think boundary' in message for message in result.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert 'reserved think boundary' in error.value.detail
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.asyncio
+async def test_metadata_think_marker_is_scoped_to_disabled_think(export_state):
+    think_close = '</' + 'think>'
+    base = approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot)
+    sample = base.model_copy(
+        update={
+            'metadata': {
+                **base.metadata,
+                'answer_template_snapshot': f'prefix {think_close} suffix',
+            }
+        }
+    )
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    omitted = await preview(export_state, export_request(export_state, include_think=False))
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted.invalid_sample_count == 1
+    assert any("export field 'metadata'" in message for message in omitted.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    response = await formal_export(export_state, export_request(export_state))
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_provenance_think_marker_blocks_omitted_preview_and_export(export_state):
+    think_close = '</' + 'think>'
+    base = approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot)
+    stage = base.provenance.generation_stages['question'].model_copy(
+        update={'parameters': {'trace': f'prefix {think_close} suffix'}}
+    )
+    provenance = base.provenance.model_copy(
+        update={'generation_stages': {**base.provenance.generation_stages, 'question': stage}}
+    )
+    sample = base.model_copy(update={'provenance': provenance})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+
+    omitted = await preview(export_state, export_request(export_state, include_think=False))
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, export_request(export_state, include_think=False))
+
+    assert omitted.invalid_sample_count == 1
+    assert any("export field 'metadata'" in message for message in omitted.sample_issues[0].errors)
+    assert error.value.status_code == 422
+    assert export_state.exports.list() == []
+
+    response = await formal_export(export_state, export_request(export_state))
+    assert response.status_code == 200

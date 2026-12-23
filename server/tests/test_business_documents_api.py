@@ -1,10 +1,13 @@
 import asyncio
 import json
+import warnings
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from typing import cast
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pymupdf as fitz
 import pytest
@@ -22,10 +25,12 @@ from business_core.documents import (
     chunk_pages,
     sha256_bytes,
 )
+from business_core.parsers import PAGE_REGION_INVALID_ERROR, PAGE_REGION_TOO_LARGE_ERROR
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
+from graph_service.business import page_enrichment_work as page_enrichment_work_module
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessRole,
@@ -35,8 +40,8 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import (
     DocumentIngestionResult,
-    enrich_document_pages_work,
     get_document_store,
+    get_model_call_admission,
     ingest_document_work,
 )
 from graph_service.business.graph_extraction_profiles import DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH
@@ -47,6 +52,8 @@ from graph_service.business.jobs import (
     SQLiteJobQueue,
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.model_admission import ModelCallAdmission
+from graph_service.business.page_enrichment_work import enrich_document_pages_work
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
@@ -105,7 +112,10 @@ async def test_document_format_list_reflects_registered_extensions(client, monke
     response = await client.get('/api/v1/documents/formats')
 
     assert response.status_code == 200, response.text
-    assert response.json() == {'extensions': ['.custom', '.pdf']}
+    assert response.json() == {
+        'extensions': ['.custom', '.pdf'],
+        'max_file_bytes': documents_router_module.MAX_DOCUMENT_BYTES,
+    }
 
 
 @pytest.mark.asyncio
@@ -156,6 +166,29 @@ async def test_document_format_list_requires_an_authenticated_principal(client):
     response = await client.get('/api/v1/documents/formats')
 
     assert response.status_code == 401
+
+
+def _synthetic_docx_xml() -> bytes:
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>Synthetic paragraph.</w:t></w:r></w:p></w:body>'
+        b'</w:document>'
+    )
+
+
+def _docx_package(entries: list[tuple[str, bytes]]) -> bytes:
+    buffer = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _synthetic_docx() -> bytes:
+    return _docx_package([('word/document.xml', _synthetic_docx_xml())])
 
 
 def _text_pdf() -> bytes:
@@ -477,8 +510,8 @@ async def test_batch_page_enrichment_worker_rejects_missing_registered_digest(
         def __init__(self, **_kwargs):
             calls['enricher'] += 1
 
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
 
     with pytest.raises(ValueError, match='stored PDF'):
         await enrich_document_pages_work(
@@ -541,6 +574,212 @@ async def test_page_image_rejects_misbound_document_record_after_scope(client, d
     assert response.status_code == 409, response.text
     assert other_document.file_sha256 not in response.text
     assert other_document.storage_key not in response.text
+
+
+def _quadrant_pdf(
+    *, rotation: int = 0, cropbox: tuple[float, float, float, float] | None = None
+) -> bytes:
+    pdf = fitz.open()
+    page = pdf.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(0, 0, 100, 50), fill=(1, 0, 0), color=None)
+    page.draw_rect(fitz.Rect(100, 0, 200, 50), fill=(0, 1, 0), color=None)
+    page.draw_rect(fitz.Rect(0, 50, 100, 100), fill=(0, 0, 1), color=None)
+    page.draw_rect(fitz.Rect(100, 50, 200, 100), fill=(1, 1, 0), color=None)
+    if cropbox is not None:
+        page.set_cropbox(fitz.Rect(*cropbox))
+    if rotation:
+        page.set_rotation(rotation)
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+def _huge_page_pdf() -> bytes:
+    pdf = fitz.open()
+    pdf.new_page(width=4000, height=4000)
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+def _png_sample(content: bytes, x_fraction: float, y_fraction: float) -> tuple[int, ...]:
+    pixmap = fitz.Pixmap(content)
+    x = min(pixmap.width - 1, max(0, int(pixmap.width * x_fraction)))
+    y = min(pixmap.height - 1, max(0, int(pixmap.height * y_fraction)))
+    index = y * pixmap.stride + x * pixmap.n
+    return tuple(pixmap.samples[index : index + pixmap.n])
+
+
+async def _upload_pdf(client, content: bytes, name: str) -> str:
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': (name, content, 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    return uploaded.json()['document_id']
+
+
+@pytest.mark.asyncio
+async def test_page_image_region_renders_clipped_png_without_persisting_metadata(
+    client, document_store
+):
+    document_id = await _upload_pdf(client, _quadrant_pdf(), 'regions.pdf')
+    detail_before = (await client.get(f'/api/v1/documents/{document_id}')).json()
+
+    full_page = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+    region = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.5,0.5'},
+    )
+
+    for response in (full_page, region):
+        assert response.status_code == 200, response.text
+        assert response.headers['content-type'] == 'image/png'
+        assert response.headers['cache-control'] == 'private, no-store'
+        assert response.content.startswith(b'\x89PNG\r\n\x1a\n')
+    assert region.content != full_page.content
+    assert _png_sample(region.content, 0.5, 0.5) == (255, 0, 0)
+    assert _png_sample(full_page.content, 0.25, 0.25) == (255, 0, 0)
+    region_pixmap = fitz.Pixmap(region.content)
+    full_pixmap = fitz.Pixmap(full_page.content)
+    assert region_pixmap.width < full_pixmap.width
+    assert region_pixmap.height < full_pixmap.height
+    # Rendering a region is a read: the stored document and its metadata stay put.
+    assert (await client.get(f'/api/v1/documents/{document_id}')).json() == detail_before
+    assert document_store.get(document_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_page_image_region_uses_display_coordinates_for_rotated_page(client):
+    document_id = await _upload_pdf(client, _quadrant_pdf(rotation=90), 'rotated.pdf')
+
+    full_page = await client.get(f'/api/v1/documents/{document_id}/pages/1/image')
+    top_left = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.5,0.5'},
+    )
+
+    assert full_page.status_code == 200, full_page.text
+    assert top_left.status_code == 200, top_left.text
+    # Display coordinates: the top-left region of a rotated page is the
+    # top-left part of the rotated image, not of the unrotated media box.
+    assert _png_sample(top_left.content, 0.5, 0.5) == _png_sample(full_page.content, 0.25, 0.25)
+    full_pixmap = fitz.Pixmap(full_page.content)
+    region_pixmap = fitz.Pixmap(top_left.content)
+    assert (region_pixmap.width, region_pixmap.height) == (
+        full_pixmap.width // 2,
+        full_pixmap.height // 2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_image_region_uses_cropped_display_rectangle(client):
+    document_id = await _upload_pdf(
+        client,
+        _quadrant_pdf(cropbox=(50, 25, 150, 75)),
+        'cropped.pdf',
+    )
+
+    top_left = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.5,0.5'},
+    )
+    bottom_right = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0.5,0.5,1,1'},
+    )
+
+    assert top_left.status_code == 200, top_left.text
+    assert bottom_right.status_code == 200, bottom_right.text
+    assert _png_sample(top_left.content, 0.5, 0.5) == (255, 0, 0)
+    assert _png_sample(bottom_right.content, 0.5, 0.5) == (255, 255, 0)
+
+
+@pytest.mark.parametrize(
+    'region',
+    [
+        '',
+        '0.1,0.2,0.8',
+        'nan,0,1,1',
+        '0.5,0.1,0.5,0.9',
+        '0.8,0.2,0.4,0.5',
+        '-0.1,0,0.5,0.5',
+        '0,0,1.1,1',
+    ],
+)
+@pytest.mark.asyncio
+async def test_page_image_region_rejects_invalid_rectangle(client, region):
+    document_id = await _upload_pdf(client, _text_pdf(), 'invalid-region.pdf')
+
+    response = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': region},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()['detail'] == PAGE_REGION_INVALID_ERROR
+
+
+@pytest.mark.asyncio
+async def test_page_image_region_rejects_oversized_pixel_request(client):
+    document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-page.pdf')
+
+    oversized = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,1,1'},
+    )
+    small = await client.get(
+        f'/api/v1/documents/{document_id}/pages/1/image',
+        params={'region': '0,0,0.01,0.01'},
+    )
+
+    assert oversized.status_code == 422, oversized.text
+    assert oversized.json()['detail'] == PAGE_REGION_TOO_LARGE_ERROR
+    assert small.status_code == 200, small.text
+    assert small.headers['cache-control'] == 'private, no-store'
+
+
+@pytest.mark.asyncio
+async def test_page_image_region_keeps_scope_and_digest_checks(client, document_store):
+    document_id = await _upload_pdf(client, _quadrant_pdf(), 'scoped-region.pdf')
+    url = f'/api/v1/documents/{document_id}/pages/1/image'
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='wrong-corpus-reader',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'other-corpus'},
+        graph_scopes={'public-books-graph'},
+    )
+    denied_corpus = await client.get(url, params={'region': '0,0,0.5,0.5'})
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='wrong-graph-reader',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'public-books'},
+        graph_scopes={'other-graph'},
+    )
+    denied_graph = await client.get(url, params={'region': '0,0,0.5,0.5'})
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
+    )
+    missing_page = await client.get(
+        f'/api/v1/documents/{document_id}/pages/2/image',
+        params={'region': '0,0,0.5,0.5'},
+    )
+    document = document_store.get(document_id)
+    assert document is not None
+    (document_store.storage_path / document.storage_key).write_bytes(_blank_pdf())
+    mismatched = await client.get(url, params={'region': '0,0,0.5,0.5'})
+
+    assert denied_corpus.status_code == 403
+    assert denied_graph.status_code == 403
+    assert missing_page.status_code == 404
+    assert mismatched.status_code == 409, mismatched.text
+    assert document.file_sha256 not in mismatched.text
+    assert document.storage_key not in mismatched.text
 
 
 @pytest.mark.asyncio
@@ -891,6 +1130,107 @@ async def test_markdown_upload_preserves_section_and_block_provenance(client):
 
 
 @pytest.mark.asyncio
+async def test_markdown_upload_applies_fidelity_rules_and_preserves_source_bytes(
+    client, document_store
+):
+    source = (
+        b'Fleet Overview\n'
+        b'==============\n\n'
+        b'> Quoted [Alpha](https://example.test) with ![chart](chart.png).\n\n'
+        b'- Alpha acts\n'
+        b'  and reports readiness.\n\n'
+        b'# C#\n\n'
+        b'```text\n'
+        b'# literal [link](https://example.test)\n'
+        b'```\n'
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('notes.md', source, 'text/markdown')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['file_sha256'] == sha256_bytes(source)
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.parser_version == 'markdown-structure-v2'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [(block['block_type'], block['text'], block['section_path']) for block in blocks] == [
+        ('heading', 'Fleet Overview', ['Fleet Overview']),
+        ('paragraph', 'Quoted Alpha with chart.', ['Fleet Overview']),
+        ('list_item', '- Alpha acts\n  and reports readiness.', ['Fleet Overview']),
+        ('heading', 'C#', ['C#']),
+        ('code_block', '# literal [link](https://example.test)', ['C#']),
+    ]
+    for block in blocks:
+        locator = block['locator']
+        assert locator['section_path'] == block['section_path']
+        assert locator['char_start'] == 0
+        assert locator['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_markdown_upload_scopes_blockquote_headings_and_fences(client, document_store):
+    source = (
+        b'# Outer Section\n\n'
+        b'> ## Quoted Heading\n'
+        b'> ```text\n'
+        b'> quoted code\n'
+        b'After quote prose.\n\n'
+        b'Inline `alpha ``` [kept](https://example.test) beta` stays literal.\n'
+    )
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('blockquote.md', source, 'text/markdown')},
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'md'
+    assert summary['file_sha256'] == sha256_bytes(source)
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.parser_version == 'markdown-structure-v2'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    blocks = detail.json()['source_blocks']
+    assert [(block['block_type'], block['text'], block['section_path']) for block in blocks] == [
+        ('heading', 'Outer Section', ['Outer Section']),
+        ('heading', 'Quoted Heading', ['Outer Section', 'Quoted Heading']),
+        ('code_block', 'quoted code', ['Outer Section', 'Quoted Heading']),
+        ('paragraph', 'After quote prose.', ['Outer Section']),
+        (
+            'paragraph',
+            'Inline `alpha ``` [kept](https://example.test) beta` stays literal.',
+            ['Outer Section'],
+        ),
+    ]
+    for block in blocks:
+        locator = block['locator']
+        assert locator['section_path'] == block['section_path']
+        assert locator['char_start'] == 0
+        assert locator['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
 async def test_html_upload_preserves_section_and_table_locators(client):
     response = await client.post(
         '/api/v1/documents',
@@ -921,6 +1261,174 @@ async def test_html_upload_preserves_section_and_table_locators(client):
     assert blocks[1]['section_path'] == ['Fleet']
     assert blocks[2]['locator']['table_index'] == 0
     assert blocks[2]['locator']['row_index'] == 0
+
+
+@pytest.mark.asyncio
+async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
+    client, document_store
+):
+    source = b'<meta charset="iso-8859-1"><p>caf\xe9A \x80 \x93quoted\x94</p>'
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('legacy.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'html'
+    assert summary['text_encoding'] == 'cp1252'
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.text_encoding == 'cp1252'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    block = detail.json()['source_blocks'][0]
+    assert block['text'] == 'caféA € “quoted”'
+    assert block['locator']['char_start'] == 0
+    assert block['locator']['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_text_upload_ignores_meta_looking_text_in_attributes_and_raw_contexts(
+    client,
+    document_store,
+):
+    source = (
+        b'<div title="<meta charset=\'windows-1252\'>">'
+        b'<template><meta charset="iso-8859-1"></template>'
+        b'<p>caf\xc3\xa9</p></div>'
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Synthetic benign fixture',
+        },
+        files={'file': ('prose.html', source, 'text/html')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'html'
+    assert summary['text_encoding'] == 'utf-8'
+    document = document_store.get(summary['document_id'])
+    assert document is not None
+    assert document.text_encoding == 'utf-8'
+    assert (document_store.storage_path / document.storage_key).read_bytes() == source
+
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    block = detail.json()['source_blocks'][0]
+    assert block['text'] == 'café'
+    assert block['locator']['char_start'] == 0
+    assert block['locator']['char_end'] == len(block['text'])
+
+
+@pytest.mark.asyncio
+async def test_docx_upload_validates_package_and_maps_parse_errors_to_422(client, monkeypatch):
+    async def upload(content: bytes):
+        return await client.post(
+            '/api/v1/documents',
+            params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+            files={
+                'file': (
+                    'source.docx',
+                    content,
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                )
+            },
+        )
+
+    valid = await upload(_synthetic_docx())
+    assert valid.status_code == 201, valid.text
+    assert valid.json()['source_format'] == 'docx'
+    assert valid.json()['source_block_count'] == 1
+
+    corrupt = await upload(b'PKnot-a-valid-zip-package')
+    assert corrupt.status_code == 422
+    assert corrupt.json()['detail'] == 'DOCX package is invalid'
+
+    duplicate = await upload(
+        _docx_package(
+            [
+                ('word/document.xml', _synthetic_docx_xml()),
+                ('word/document.xml', _synthetic_docx_xml()),
+            ]
+        )
+    )
+    assert duplicate.status_code == 422
+    assert 'duplicate member names' in duplicate.json()['detail']
+
+    def fail_read(self, name):
+        raise RuntimeError(
+            "File 'word/document.xml' is encrypted, password required for extraction"
+        )
+
+    monkeypatch.setattr(ZipFile, 'read', fail_read)
+    encrypted = await upload(_synthetic_docx())
+    assert encrypted.status_code == 422
+    assert 'encrypted' in encrypted.json()['detail']
+
+    listed = await client.get('/api/v1/documents', params={'corpus_id': 'public-books'})
+    assert listed.status_code == 200
+    assert [item['document_id'] for item in listed.json()] == [valid.json()['document_id']]
+
+
+@pytest.mark.asyncio
+async def test_docx_header_only_upload_registers_with_part_provenance(client):
+    document_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:sectPr/></w:body></w:document>'
+    )
+    header_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:p><w:r><w:t>Header only notice.</w:t></w:r></w:p></w:hdr>'
+    )
+    content = _docx_package([('word/document.xml', document_xml), ('word/header1.xml', header_xml)])
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={
+            'file': (
+                'header-only.docx',
+                content,
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    summary = response.json()
+    assert summary['source_format'] == 'docx'
+    assert summary['page_count'] == 0
+    assert summary['source_block_count'] == 1
+    assert summary['chunk_count'] == 1
+    detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
+    assert detail.status_code == 200
+    payload = detail.json()
+    block = payload['source_blocks'][0]
+    assert block['text'] == 'Header only notice.'
+    assert block['locator']['part_path'] == 'word/header1.xml'
+    assert block['locator']['part_role'] == 'header'
+    assert block['locator']['char_start'] == 0
+    assert block['locator']['char_end'] == len('Header only notice.')
+    assert block['locator']['page_start'] is None
+    assert block['locator']['page_end'] is None
+    chunk = payload['chunks'][0]
+    assert chunk['page_start'] is None
+    assert chunk['page_end'] is None
+    assert chunk['source_locators'][0]['part_path'] == 'word/header1.xml'
+    assert chunk['source_locators'][0]['part_role'] == 'header'
 
 
 @pytest.mark.asyncio
@@ -1351,6 +1859,40 @@ async def test_pdf_upload_keeps_rights_metadata_optional_and_rejects_duplicate_i
 
 
 @pytest.mark.asyncio
+async def test_same_source_registers_independently_across_graph_scopes(client, document_store):
+    pdf_content = _text_pdf()
+    first = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-a'},
+        files={'file': ('book.pdf', pdf_content, 'application/pdf')},
+    )
+    second = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-b'},
+        files={'file': ('book.pdf', pdf_content, 'application/pdf')},
+    )
+    duplicate = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph-a'},
+        files={'file': ('renamed.pdf', pdf_content, 'application/pdf')},
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    first_id = first.json()['document_id']
+    second_id = second.json()['document_id']
+    assert first_id != second_id
+    assert second.json()['group_id'] == 'public-books-graph-b'
+    assert duplicate.status_code == 409, duplicate.text
+    detail = duplicate.json()['detail']
+    assert first_id in detail
+    assert second_id not in detail
+    assert sorted(path.name for path in document_store.storage_path.iterdir()) == sorted(
+        [f'{first_id}.pdf', f'{second_id}.pdf']
+    )
+
+
+@pytest.mark.asyncio
 async def test_document_operations_enforce_corpus_and_graph_assignments(client, document_store):
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='scoped-preparer',
@@ -1667,8 +2209,8 @@ async def test_batch_page_enrichment_rejects_misbound_document_record(
     other_document = document_store.get(other.json()['document_id'])
     assert other_document is not None
     _misbind_stored_document(document_store, requested_id, other_document)
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     payload_before = _stored_document_payload(document_store, requested_id)
 
     queued = await client.post(f'/api/v1/documents/{requested_id}/page-enrichment-jobs', json={})
@@ -1742,8 +2284,8 @@ async def test_batch_page_enrichment_rechecks_misbound_document_record_per_page(
     requested_id = original.json()['document_id']
     other_document = document_store.get(other.json()['document_id'])
     assert other_document is not None
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     corrupted = {'done': False}
 
     def check_cancelled() -> None:
@@ -1862,8 +2404,8 @@ async def test_batch_page_enrichment_job_tracks_progress_and_page_provenance(
         files={'file': ('batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
 
     out_of_range = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
@@ -2009,7 +2551,7 @@ async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_prog
         business_page_enrichment_concurrency=2,
     )
     monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -2021,7 +2563,7 @@ async def test_batch_page_enrichment_uses_bounded_concurrency_and_monotonic_prog
     )
     assert uploaded.status_code == 201, uploaded.text
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2, 3, 4]},
@@ -2111,7 +2653,7 @@ async def test_cancelling_concurrent_page_enrichment_awaits_inflight_pages(
         business_page_enrichment_concurrency=2,
     )
     monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     uploaded = await client.post(
         '/api/v1/documents',
         params={
@@ -2124,7 +2666,7 @@ async def test_cancelling_concurrent_page_enrichment_awaits_inflight_pages(
     assert uploaded.status_code == 201, uploaded.text
     document_id = uploaded.json()['document_id']
     before = document_store.get(document_id)
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2]},
@@ -2202,8 +2744,8 @@ async def test_batch_page_enrichment_retry_skips_already_persisted_pages(
         files={'file': ('retry-batch.pdf', _blank_pdf_pages(2), 'application/pdf')},
     )
     document_id = uploaded.json()['document_id']
-    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
-    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    monkeypatch.setattr(page_enrichment_work_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(page_enrichment_work_module, 'OpenAICompatiblePageEnricher', Enricher)
     queued = await client.post(
         f'/api/v1/documents/{document_id}/page-enrichment-jobs',
         json={'page_numbers': [1, 2]},
@@ -2295,10 +2837,16 @@ async def test_cancelling_page_enrichment_job_does_not_change_ingest_status(
     document_id = uploaded.json()['document_id']
     queued = await client.post(f'/api/v1/documents/{document_id}/page-enrichment-jobs', json={})
 
+    assert queued.status_code == 202, queued.text
+    queued_at = datetime.fromisoformat(queued.json()['updated_at'].replace('Z', '+00:00'))
     cancelled = await client.post(f'/api/v1/jobs/{queued.json()["job_id"]}/cancel')
 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
+    # The enqueue projection carries the server record version, and the cancel
+    # response never reports an older version than the record it replaced.
+    cancelled_at = datetime.fromisoformat(cancelled.json()['updated_at'].replace('Z', '+00:00'))
+    assert cancelled_at >= queued_at
     assert document_store.get(document_id).ingest_status == 'not_started'
 
 
@@ -2668,6 +3216,9 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(client, documen
     assert document_store.get(document_id).ingest_status == 'not_started'
     job = job_queue.get(queued.json()['job_id'])
     assert job.job_type == 'document_ingest'
+    assert (
+        datetime.fromisoformat(queued.json()['updated_at'].replace('Z', '+00:00')) == job.updated_at
+    )
     assert job.payload['corpus_id'] == 'public-books'
     assert job.payload['graph_extraction_profile'] == {
         'version': None,
@@ -2681,6 +3232,10 @@ async def test_document_ingestion_is_queued_and_can_be_cancelled(client, documen
 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
+    assert (
+        datetime.fromisoformat(cancelled.json()['updated_at'].replace('Z', '+00:00'))
+        >= job.updated_at
+    )
     assert document_store.get(document_id).ingest_status == 'failed'
 
 
@@ -3116,3 +3671,384 @@ async def test_interrupted_document_ingestion_is_marked_retryable(client, docume
     assert recovered_count == 1
     assert recovered.ingest_status == 'failed'
     assert 'retry available' in recovered.ingest_error
+
+
+def _enrichment_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name='vision-test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://provider.example.invalid/v1',
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=100,
+        business_model_call_actor_window_seconds=60,
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_bounds_actor_concurrency(client, monkeypatch):
+    started = Event()
+    release = Event()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError('test did not release the first enrichment')
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('admission.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = asyncio.create_task(client.post(f'/api/v1/documents/{document_id}/pages/1/enrich'))
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=6)
+    try:
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/documents/{document_id}/pages/2/enrich'),
+            timeout=2,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=6)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    assert int(second.headers['Retry-After']) >= 1
+    assert 'provider.example.invalid' not in second.text
+    assert 'test-key' not in second.text
+
+    retried = await client.post(f'/api/v1/documents/{document_id}/pages/2/enrich')
+    assert retried.status_code == 200, retried.text
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_renews_lease_while_model_runs(
+    client, repository, monkeypatch
+):
+    started = Event()
+    release = Event()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            started.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError('test did not release the first enrichment')
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('renew.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = asyncio.create_task(client.post(f'/api/v1/documents/{document_id}/pages/1/enrich'))
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), timeout=11)
+    try:
+        # The lease is one second; the in-flight owner must renew it instead of
+        # letting a second request reclaim the slot.
+        await asyncio.sleep(1.6)
+        second = await asyncio.wait_for(
+            client.post(f'/api/v1/documents/{document_id}/pages/2/enrich'),
+            timeout=5,
+        )
+    finally:
+        release.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+
+    assert first_response.status_code == 200, first_response.text
+    assert second.status_code == 429, second.text
+    assert second.json()['detail'] == (
+        'active model call limit reached for this account; retry later'
+    )
+    retried = await client.post(f'/api/v1/documents/{document_id}/pages/2/enrich')
+    assert retried.status_code == 200, retried.text
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_stale_owner_cannot_overwrite_newer_result(
+    client, repository, document_store, monkeypatch
+):
+    first_started = Event()
+    second_started = Event()
+    release_first = Event()
+    release_second = Event()
+    calls = {'count': 0}
+    calls_lock = Lock()
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            with calls_lock:
+                calls['count'] += 1
+                index = calls['count']
+            if index == 1:
+                first_started.set()
+                release_first.wait(timeout=15)
+                text = 'stale enrichment'
+            else:
+                second_started.set()
+                release_second.wait(timeout=15)
+                text = 'newer enrichment'
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text=text,
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_model_call_admission,
+        lambda: ModelCallAdmission(
+            repository,
+            global_limit=4,
+            actor_limit=1,
+            actor_window_limit=100,
+            actor_window_seconds=60,
+            lease_seconds=1,
+            max_lifetime_seconds=60,
+        ),
+    )
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('stale.pdf', _blank_pdf_pages(1), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    url = f'/api/v1/documents/{document_id}/pages/1/enrich'
+
+    first = asyncio.create_task(client.post(url, headers={'Idempotency-Key': 'stale-1'}))
+    assert await asyncio.wait_for(asyncio.to_thread(first_started.wait, 10), timeout=11)
+    # Simulate the lease being declared lost while the worker is still running.
+    repository._connection.execute("UPDATE business_model_call_admissions SET status = 'expired'")
+    repository._connection.commit()
+    second = asyncio.create_task(client.post(url, headers={'Idempotency-Key': 'stale-1'}))
+    assert await asyncio.wait_for(asyncio.to_thread(second_started.wait, 10), timeout=11)
+
+    release_first.set()
+    first_response = await asyncio.wait_for(first, timeout=10)
+    release_second.set()
+    second_response = await asyncio.wait_for(second, timeout=10)
+
+    # The stale owner's page write and receipt must not commit after the newer
+    # owner took the lease, and the newer owner's result must survive.
+    assert first_response.status_code == 409, first_response.text
+    assert second_response.status_code == 200, second_response.text
+    stored = document_store.get(document_id)
+    assert stored is not None
+    assert stored.pages[0].text == 'newer enrichment'
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_idempotency_replays_completed_page(client, monkeypatch):
+    calls = 0
+
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('replay.pdf', _blank_pdf_pages(1), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+    request_url = f'/api/v1/documents/{document_id}/pages/1/enrich'
+
+    first = await client.post(request_url, headers={'Idempotency-Key': 'enrich-1'})
+    second = await client.post(request_url, headers={'Idempotency-Key': 'enrich-1'})
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json() == second.json()
+    assert calls == 1
+
+    repeated = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-1'},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json() == first.json()
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_single_page_enrichment_idempotency_conflicts_and_stale_replay(
+    client, document_store, monkeypatch
+):
+    class Parser:
+        def render_page(self, pdf_bytes, page_number):
+            return '', b'rendered-page', True
+
+    class Enricher:
+        def __init__(self, **kwargs):
+            self.model_id = kwargs['model_id']
+
+        def enrich(self, **kwargs):
+            return PageContent(
+                document_id=kwargs['document_id'],
+                page_number=kwargs['page_number'],
+                text='Recognized page.',
+                ocr_status='completed',
+                image_status='not_applicable',
+                enrichment_model_id=self.model_id,
+            )
+
+    settings = _enrichment_settings()
+    monkeypatch.setattr(documents_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Open publication',
+        },
+        files={'file': ('stale.pdf', _blank_pdf_pages(2), 'application/pdf')},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()['document_id']
+    monkeypatch.setattr(documents_router_module, 'PyMuPdfPageParser', Parser)
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', Enricher)
+
+    first = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert first.status_code == 200, first.text
+    different_page = await client.post(
+        f'/api/v1/documents/{document_id}/pages/2/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert different_page.status_code == 409
+    assert different_page.json()['detail'] == (
+        'idempotency key is already bound to a different request'
+    )
+
+    stored = document_store.get(document_id)
+    document_store.update_page(
+        document_id=document_id,
+        expected_page=stored.pages[0],
+        page=stored.pages[0].model_copy(update={'text': 'Edited after enrichment'}),
+    )
+    stale = await client.post(
+        f'/api/v1/documents/{document_id}/pages/1/enrich',
+        headers={'Idempotency-Key': 'enrich-stale'},
+    )
+    assert stale.status_code == 409
+    assert stale.json()['detail'] == (
+        'the resource changed after the original request; use a new idempotency key'
+    )

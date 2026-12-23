@@ -1,8 +1,11 @@
 name: "CLA Assistant"
+# pull_request_target runs this workflow file from the base branch with a
+# token that can update CLA status. This copy is scoped to the business base
+# branch and never checks out or executes pull request code. Comment-triggered
+# signing stays on the default branch's workflow.
 on:
-  issue_comment:
-    types: [created]
   pull_request_target:
+    branches: [codex/business-container-guidance]
     types: [opened, closed, synchronize]
 
 # explicitly configure permissions, in case your GITHUB_TOKEN workflow permissions are set to read-only in repository settings
@@ -14,6 +17,9 @@ permissions:
 
 jobs:
   CLAAssistant:
+    # Opt in only when the CLA App is configured; without CLA_APP_ID the job is
+    # explicitly skipped instead of failing in the token step.
+    if: vars.CLA_APP_ID != ''
     runs-on: ubuntu-latest
     steps:
       # Mint a short-lived GitHub App installation token (≈1h, auto-revoked at job

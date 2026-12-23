@@ -11,20 +11,70 @@ from typing import Any
 
 ALLOWED_STATUSES = {'done', 'partial', 'planned', 'future'}
 REQUIRED_FIELDS = {'id', 'type', 'title', 'status', 'implementation', 'tests', 'gaps'}
+TEST_MANIFEST = 'frontend/package.json'
 
 
 def load_matrix(path: Path) -> dict[str, Any]:
     with path.open(encoding='utf-8') as handle:
         matrix = json.load(handle)
-    if not isinstance(matrix, dict) or not isinstance(matrix.get('requirements'), list):
+    if not isinstance(matrix, dict):
+        raise ValueError('matrix must be a JSON object')
+    requirements = matrix.get('requirements')
+    if not isinstance(requirements, list):
         raise ValueError('matrix must contain a requirements list')
+    if not requirements:
+        raise ValueError('matrix requirements must not be empty')
     return matrix
 
 
-def validate_matrix(matrix: dict[str, Any], root: Path) -> list[str]:
+def _is_recognized_test_path(path: str) -> bool:
+    name = path.rsplit('/', maxsplit=1)[-1]
+    if path.startswith(('tests/', 'server/tests/')):
+        return name.startswith('test_') and name.endswith('.py')
+    if path.startswith('frontend/tests/'):
+        return name.endswith('.test.js')
+    return False
+
+
+def _resolve_reference(value: str, root: Path, owner: str) -> tuple[Path | None, list[str]]:
+    referenced_path = Path(value)
+    if referenced_path.is_absolute() or '..' in referenced_path.parts:
+        return None, [f'{owner}: reference must stay within repository: {value}']
+    try:
+        resolved = (root / referenced_path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None, [f'{owner}: referenced path does not exist: {value}']
+    if not resolved.is_relative_to(root):
+        return None, [f'{owner}: reference must stay within repository: {value}']
+    try:
+        is_file = resolved.is_file()
+    except OSError:
+        is_file = False
+    if not is_file:
+        return None, [f'{owner}: referenced path must be a regular file: {value}']
+    return resolved, []
+
+
+def validate_matrix(matrix: Any, root: Path) -> list[str]:
+    if not isinstance(matrix, dict):
+        return ['matrix must be a JSON object']
+    requirements = matrix.get('requirements')
+    if not isinstance(requirements, list):
+        return ['matrix must contain a requirements list']
+    if not requirements:
+        return ['matrix requirements must not be empty']
+
     errors: list[str] = []
+    root = root.resolve()
+    source = matrix.get('source')
+    if not isinstance(source, str) or not source.strip():
+        errors.append('matrix.source must be a non-empty string')
+    else:
+        _, source_errors = _resolve_reference(source, root, 'matrix.source')
+        errors.extend(source_errors)
+
     seen: set[str] = set()
-    for index, item in enumerate(matrix['requirements']):
+    for index, item in enumerate(requirements):
         prefix = f'requirements[{index}]'
         if not isinstance(item, dict):
             errors.append(f'{prefix} must be an object')
@@ -32,42 +82,91 @@ def validate_matrix(matrix: dict[str, Any], root: Path) -> list[str]:
         missing = REQUIRED_FIELDS - item.keys()
         errors.extend(f'{prefix} missing {field}' for field in sorted(missing))
         identifier = item.get('id')
-        if not isinstance(identifier, str) or not identifier:
+        if not isinstance(identifier, str) or not identifier.strip():
             errors.append(f'{prefix}.id must be a non-empty string')
+            reference_owner = prefix
         elif identifier in seen:
             errors.append(f'duplicate requirement id {identifier}')
+            reference_owner = identifier
         else:
             seen.add(identifier)
+            reference_owner = identifier
+        for field in ('type', 'title'):
+            value = item.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f'{prefix}.{field} must be a non-empty string')
         status = item.get('status')
-        if status not in ALLOWED_STATUSES:
+        if not isinstance(status, str) or status not in ALLOWED_STATUSES:
             errors.append(f'{prefix}.status must be one of {sorted(ALLOWED_STATUSES)}')
-        if status == 'done' and item.get('gaps'):
+        elif status == 'done' and item.get('gaps'):
             errors.append(f'{prefix}.done requirements cannot have unresolved gaps')
         for field in ('implementation', 'tests'):
             values = item.get(field)
             if (
                 not isinstance(values, list)
                 or not values
-                or not all(isinstance(value, str) and value for value in values)
+                or not all(isinstance(value, str) and value.strip() for value in values)
             ):
                 errors.append(f'{prefix}.{field} must contain one or more paths')
                 continue
+            has_test_file = False
             for value in values:
-                referenced_path = Path(value)
-                if referenced_path.is_absolute() or '..' in referenced_path.parts:
-                    errors.append(f'{identifier}: reference must stay within repository: {value}')
-                elif not (root / referenced_path).exists():
-                    errors.append(f'{identifier}: referenced path does not exist: {value}')
+                resolved, reference_errors = _resolve_reference(value, root, reference_owner)
+                errors.extend(reference_errors)
+                if resolved is None or field != 'tests':
+                    continue
+                lexical_path = Path(value).as_posix()
+                resolved_path = resolved.relative_to(root).as_posix()
+                if _is_recognized_test_path(lexical_path) and _is_recognized_test_path(
+                    resolved_path
+                ):
+                    has_test_file = True
+                elif lexical_path != TEST_MANIFEST or resolved_path != TEST_MANIFEST:
+                    errors.append(
+                        f'{reference_owner}: test reference must be a recognized '
+                        f'repository test file: {value}'
+                    )
+            if field == 'tests' and not has_test_file:
+                errors.append(
+                    f'{reference_owner}: tests must include at least one repository test file'
+                )
         if not isinstance(item.get('gaps'), str):
             errors.append(f'{prefix}.gaps must be a string')
     return errors
 
 
+def _escape_markdown_cell(value: str) -> str:
+    escaped: list[str] = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == '\r':
+            if index + 1 < len(value) and value[index + 1] == '\n':
+                index += 2
+            else:
+                index += 1
+            escaped.append('<br>')
+            continue
+        if char in {'\n', '\u2028', '\u2029'}:
+            escaped.append('<br>')
+        elif char == '|':
+            escaped.append('\\|')
+        elif char == '\\':
+            escaped.append('\\\\')
+        elif ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F:
+            escaped.append(f'&#x{ord(char):X};')
+        else:
+            escaped.append(char)
+        index += 1
+    return ''.join(escaped)
+
+
 def render_markdown(matrix: dict[str, Any]) -> str:
+    source = _escape_markdown_cell(f'`{matrix.get("source", "")}`')
     lines = [
         '# 业务需求追踪矩阵',
         '',
-        f'来源规格：`{matrix.get("source", "")}`。',
+        f'来源规格：{source}。',
         '',
         '| ID | 类型 | 需求 | 状态 | API | 页面 | 数据契约/模型 | 测试 | 差距 |',
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -97,14 +196,20 @@ def render_markdown(matrix: dict[str, Any]) -> str:
                 'provenance.py',
             }
         ]
-        api_text = '<br>'.join(f'`{value}`' for value in api) or '无'
-        page_text = '<br>'.join(f'`{value}`' for value in pages) or '无'
-        model_text = '<br>'.join(f'`{value}`' for value in data_models) or '无'
-        tests = '<br>'.join(f'`{value}`' for value in item['tests'])
-        gap = item['gaps'] or '无'
+        api_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in api) or '无'
+        page_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in pages) or '无'
+        model_text = (
+            '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in data_models) or '无'
+        )
+        test_text = '<br>'.join(_escape_markdown_cell(f'`{value}`') for value in item['tests'])
+        gap = _escape_markdown_cell(item['gaps']) or '无'
+        identifier = _escape_markdown_cell(f'`{item["id"]}`')
+        requirement_type = _escape_markdown_cell(item['type'])
+        title = _escape_markdown_cell(item['title'])
+        status = _escape_markdown_cell(item['status'])
         lines.append(
-            f'| `{item["id"]}` | {item["type"]} | {item["title"]} | {item["status"]} | '
-            f'{api_text} | {page_text} | {model_text} | {tests} | {gap} |'
+            f'| {identifier} | {requirement_type} | {title} | {status} | '
+            f'{api_text} | {page_text} | {model_text} | {test_text} | {gap} |'
         )
     lines.extend(
         [

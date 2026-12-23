@@ -25,9 +25,82 @@ document-relative line spans that included markup, fences and line endings.
 Stored v1 documents keep that parser version and are not silently reinterpreted;
 re-parsing produces v2 block-local locators.
 
+Markdown v2 table parsing emits the header row with `row_index=0` and numbers
+data rows sequentially from `1`, matching HTML and DOCX; the delimiter row is not
+emitted. Single-column tables, short delimiter cells (`-`, `--`, and optional
+alignment colons) and escaped pipes (`\|`) within cells are supported, with
+escaped pipes rendered as literal cell text. These table fixes preserve the
+Markdown v2 block-local offset contract, so the parser version stays
+`markdown-structure-v2`. Stored manifests and source-block snapshots keep their
+recorded parser version and are not rewritten; only newly parsed or re-parsed
+Markdown documents use the corrected table behavior.
+
+Markdown v2 also normalizes Setext headings, block-quote markers, link display
+text, image alt text and list continuation paragraphs, and only treats trailing
+`#` runs as ATX heading closers when preceded by whitespace (so headings such as
+`# C#` keep the literal trailing hash). Fenced code remains literal, inline code
+spans and HTML tags are not rewritten, and table escaping semantics are
+unchanged. These fidelity fixes preserve the Markdown v2 block-local offset
+contract, so the parser version stays `markdown-structure-v2`. Stored manifests
+and source-block snapshots keep their recorded parser version and are not
+rewritten; only newly parsed or re-parsed Markdown documents use the corrected
+normalization.
+
 Document position for normalized formats remains explicit through `sequence`,
 `block_start`/`block_end`, `section_path`, `table_index` and `row_index`. No page
 numbers are fabricated for non-PDF formats.
+
+## DOCX parts, headings and relationship boundaries
+
+DOCX `docx-structure-v1` emits body blocks from `word/document.xml` first in
+document order (preserving existing body sequences and table indexes), then
+extracts supported canonical internal parts in deterministic order:
+
+1. `word/header1.xml`, `word/header2.xml`, ... sorted numerically;
+2. `word/footer1.xml`, `word/footer2.xml`, ... sorted numerically;
+3. `word/footnotes.xml` (children in XML order);
+4. `word/endnotes.xml` (children in XML order).
+
+Each auxiliary block keeps normalized block-local offsets (`char_start == 0`,
+`char_end == len(block.text)`), sequence and block locators, and sets
+`locator.part_path` to the actual validated ZIP member name and `locator.part_role`
+to `header`, `footer`, `footnote` or `endnote`. Body blocks and legacy stored
+locators leave both fields unset; serialization omits unset part fields so prior
+source snapshots, `source_blocks_sha256`, and stored locator JSON stay byte-stable.
+Typed dataset exports keep both fields end to end: JSONL records carry them in
+their locator objects, and GRPO Parquet `grpo.parquet.v8` declares nullable
+`part_path`/`part_role` columns in the typed locator struct. Historical
+`grpo.parquet.v7` artifacts have no such columns and remain readable; their
+locators keep the legacy omitted-field shape.
+Auxiliary parts continue global `table_index` numbering, preserve paragraph,
+list-item and table row order within each part, and never set page fields or
+fabricate page numbers. Chunking treats each part as a structure boundary so
+chunks and overlap do not merge across body, header, footer, footnote or endnote
+parts.
+
+Paragraph headings in DOCX body and auxiliary parts use only exact supported
+paragraph style names: case-insensitive `heading` optionally followed by spaces
+or a tab and a single digit `1`..`9` (`Heading1`..`Heading9`). Character styles
+such as `Heading1Char`, unsupported prefixes/suffixes and `Heading0`/`Heading10`
+are not headings. `w:outlineLvl` values `0`..`8` map to heading levels `1`..`9`;
+value `9` denotes body text and is not a heading. Missing, non-integer or
+out-of-range outline values are ignored without changing the active heading
+ancestors, and invalid levels are never pushed into the heading outline.
+
+Auxiliary extraction reads only exact canonical internal ZIP member names after
+the existing package checks (member count, duplicate names, encryption flags,
+total size, compression ratio and per-part XML size), and applies the same
+safe XML rule rejecting `DOCTYPE`/`ENTITY` declarations. Relationship parts
+(`word/_rels/document.xml.rels`) and body header/footer/footnote references are
+not used to discover or fetch content: missing relation data does not fabricate
+blocks (canonical internal parts are still read), duplicate references or
+duplicate relationship entries cannot duplicate blocks, and external or escaping
+relationship targets are never followed. Unsupported content (images,
+drawing/shape modeling, comments, tracked changes, equations, block-level
+content controls, non-canonical part names, external targets and per-section/page
+header/footer mapping) is not extracted or claimed as complete at registration;
+packages with no extractable text in supported locations still fail the existing
+no-text check.
 
 ## Chunk fragment recovery
 

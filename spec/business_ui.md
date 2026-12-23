@@ -7,8 +7,8 @@
 | 项 | 现状（仓库可复核） | 边界 |
 |---|---|---|
 | OpenUI React UI | [package.json](../frontend/package.json) 锁定 `@openuidev/react-ui@0.20.6`；[main.jsx](../frontend/src/main.jsx) 及各业务组件直接引用 Button、IconButton、Input、TextArea、Label、FormControl、Select、Table、Tabs、Tag、Callout 与 `styles/index.css` | 业务页控件与外观以此为准；不要另起按钮/表格/标签样式体系 |
-| OpenUI Headless | `@openuidev/react-headless@0.20.6` 已在 [package.json](../frontend/package.json) 与 lockfile 锁定；`frontend/src` 无直接 import | 属于锁定依赖，不等于页面已直接接入其 API |
-| OpenUI Lang | `@openuidev/react-lang@1.3.0` 用于 [openui-runtime.jsx](../frontend/src/openui-runtime.jsx) 的受限组件库；OpenUI Lang Renderer 未挂载到业务页（见[前端说明](../frontend/README.md)） | 当前生成流程是固定 React 表单，不新增 Lang 渲染依赖 |
+| OpenUI Headless | `@openuidev/react-headless@0.20.6` 由 [lockfile](../frontend/package-lock.json) 作为 `@openuidev/react-ui` 的 peer 解析安装；[package.json](../frontend/package.json) 与 `frontend/src` 均无直接声明或 import | 属于锁定 peer 依赖，不等于页面已直接接入其 API |
+| OpenUI Lang | `@openuidev/react-lang@1.3.0` 作为 `@openuidev/react-ui` 的 peer 在 [package.json](../frontend/package.json) 与 lockfile 中固定；业务页未直接 import，OpenUI Lang Renderer 未挂载到业务页（见[前端说明](../frontend/README.md)） | 当前生成流程是固定 React 表单，不新增 Lang 渲染依赖 |
 | Radix Dialog | `@radix-ui/react-dialog@1.3.4` 由 [main.jsx](../frontend/src/main.jsx) 的 `Modal` 统一封装，提供标题/描述与焦点管理 | 新对话框复用 `Modal`，不绕开封装另建弹层 |
 | Cytoscape | `cytoscape@3.35.1` 在 [GraphNeighborhood.jsx](../frontend/src/GraphNeighborhood.jsx) 内按需加载，仅用于关系网络画布 | 画布是辅助视图；关系列表与详情为可读、可聚焦的主路径，不把画布当作唯一操作入口 |
 | 来源与分块组件 | [GraphEvidenceSource.jsx](../frontend/src/GraphEvidenceSource.jsx) 统一来源元数据/定位/摘录与按需完整分块；[graph-review-evidence.js](../frontend/src/graph-review-evidence.js) 集中校验证据与分块响应；[ChunkPreviewSummary.jsx](../frontend/src/ChunkPreviewSummary.jsx) 展示分块长度摘要与异常筛选 | `1ef441c` 来源元数据由双书/浏览器核验覆盖；`43ba907` 摘要与异常筛选已纳入 `a114c25` 隔离只读预览核验（第 5 节）；`4070750` 集中校验仍仅前端单测覆盖，浏览器未点击完整分块 lookup |
@@ -19,6 +19,7 @@
 - 骨架：左侧固定导航 236px；顶栏 53px；内容区 `min(1320px, 100%)`，内边距 25/28px；侧栏 8 个入口为工作台、场景库、文档与图谱、数据生成、审核与评分、数据集导出、系统设置、帮助手册。
 - 页面头用 `PageHeader`（eyebrow、标题、短说明、右侧主操作）；业务区用 `.panel`/`.page-panel`；长流程用 `.workflow-tabs`（文档与图谱、数据生成）分区，不堆叠说明文字，扩展说明放帮助手册。
 - 审核页为队列/详情并排（`.review-workspace`，960px 以下单列）；详情内证据/答案与评分/审核双栏；文档详情为右侧抽屉，页面工作区左右分栏；导出页按筛选、预检、历史顺序排列。
+- 批量审核（审核页队列）：只有当前可见、已授权且带内容修订令牌的“待审核”样本可勾选，最多 20 条，不提供跨未加载页面的“全选”；已有 DPO 偏好对的样本只在单项流程处理。筛选、搜索、翻页或会话变化会清空或收缩选择；批量批准/拒绝逐条串行复用单样本审核请求并携带该行令牌，拒绝需共享原因，两种操作均需人工确认。每条独立提交与审计；界面逐条显示并汇总已完成、被拒绝、无权限、结果未知和剩余条数，不自动重试；401 或退出登录后不再发起后续写入，结算后重载队列与详情。
 - 主题色来自 [styles.css](../frontend/src/styles.css) 变量：`--ink #202a2d`、`--muted #69777a`、`--line #dce4e0`、`--surface #fff`、`--teal #087f76`、`--amber #a75e13`、`--red #b54343`、`--blue #386a9b`；页面底色 `#f2f5f3`。
 - 密度：正文/表格多为 11–12px，长答案与证据正文 13px；面板圆角 5–7px；间距以 4/6/8/12/16px 为主；长文本用 `overflow-wrap:anywhere` 防溢出；长文件名/长标题不得压缩列宽到不可读，须保留最小可读宽度并允许换行；不要把说明性段落塞进表格主列。
 
@@ -36,7 +37,7 @@
 
 ## 4. 角色、异步与长来源披露
 
-- 角色差异（已有约定）：`system_admin` 额外管理用户与角色；`data_admin`/`system_admin` 管理场景、图谱配置、审核发布相关管理员操作与导出撤销；`data_preparer` 可登记文档、评分、导出但 UI 不显示其不能执行的样本人工审核；`reviewer` 可审核样本/场景但不能写入文档或导出；`read_only` 只读并显示只读 Callout。隐藏入口之外，服务端权限仍需校验。
+- 角色差异（已有约定）：`system_admin` 额外管理用户与角色；`data_admin`/`system_admin` 管理场景、图谱配置、审核发布相关管理员操作与导出撤销；`data_preparer` 可登记文档、评分、导出并在场景库实例化已发布场景版本（与 `data_admin`/`system_admin` 相同 API 角色），UI 不显示其不能执行的样本人工审核；`reviewer` 可审核样本/场景但不能写入文档或导出，也不能实例化场景；`read_only` 只读并显示只读 Callout。隐藏入口之外，服务端权限仍需校验。
 - 异步状态：任务状态含 queued/running/retry_wait/succeeded/failed/cancelled 等；生成/入图/页增强等长任务通过轮询状态接口更新，不依赖长连接。直接单页视觉增强 API 同步执行；UI 提交一页或多页批量增强时进入后台队列异步处理并轮询。按钮在保存/提交/取消中使用禁用 + 进行中文案（如“正在提交…”），轮询错误单独显示且不清空已有结果；请求带序号/上下文校验防旧响应覆盖新选择。
 - 长来源渐进披露：证据默认显示短摘录（[GraphEvidenceSource.jsx](../frontend/src/GraphEvidenceSource.jsx) 上限 140 字）；多定位折叠为 `<details>`；完整来源分块按需显式加载并可收起，加载/失败/过期有独立状态与重试；PDF 页面预览仅在请求页码后加载。沿用该模式，不默认拉取或展开全部原文。完整分块/页图像按钮存在且初始折叠不等于已点击验证。
 

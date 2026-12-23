@@ -8,16 +8,24 @@ Graphiti ingestion share the same stable identifiers and source references.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
+import unicodedata
+from bisect import bisect_left, bisect_right
+from collections import deque
 from typing import Annotated, Literal
 
+import regex
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StringConstraints,
+    ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -31,6 +39,13 @@ ChunkingStrategyVersion = Literal[
 CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v2'
 SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v1'
 SourceFormat = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
+SOURCE_PART_PATH_MAX_LENGTH = 200
+_SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
+    'header': re.compile(r'word/header[1-9][0-9]*\.xml'),
+    'footer': re.compile(r'word/footer[1-9][0-9]*\.xml'),
+    'footnote': re.compile(r'word/footnotes\.xml'),
+    'endnote': re.compile(r'word/endnotes\.xml'),
+}
 
 
 def sha256_bytes(content: bytes) -> str:
@@ -259,6 +274,12 @@ class SourceLocator(BaseModel):
     char_end - block.locator.char_start]`` recovers the fragment. Heading-kind
     chunk locators may be retained as section context and are not required to
     appear verbatim in the rendered chunk text.
+
+    Non-body DOCX blocks extracted from canonical header, footer, footnote or
+    endnote parts keep normalized block-local offsets and record the actual
+    package part in ``part_path`` plus its purpose in ``part_role``. Body blocks
+    and legacy stored locators leave both fields unset and serialize without
+    them, preserving prior source snapshots.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -276,9 +297,31 @@ class SourceLocator(BaseModel):
     table_index: int | None = Field(default=None, ge=0)
     row_index: int | None = Field(default=None, ge=0)
     enrichment_model_ids: tuple[str, ...] = ()
+    part_path: str | None = Field(
+        default=None, min_length=1, max_length=SOURCE_PART_PATH_MAX_LENGTH
+    )
+    part_role: Literal['header', 'footer', 'footnote', 'endnote'] | None = None
+
+    @model_serializer(mode='wrap')
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Keep the serializer return annotation implicit: a broad `-> Any` return
+        # collapses Pydantic's serialization JSON schema and FastAPI's OpenAPI DTO.
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.part_path is None:
+                data.pop('part_path', None)
+            if self.part_role is None:
+                data.pop('part_role', None)
+        return data
 
     @model_validator(mode='after')
     def validate_bounds(self) -> SourceLocator:
+        if (self.part_path is None) != (self.part_role is None):
+            raise ValueError('part_path and part_role must be provided together')
+        if self.part_path is not None and self.part_role is not None:
+            pattern = _SOURCE_PART_PATH_PATTERNS.get(self.part_role)
+            if pattern is None or pattern.fullmatch(self.part_path) is None:
+                raise ValueError('part_path must match the canonical part for part_role')
         if (self.block_start is None) != (self.block_end is None):
             raise ValueError('block_start and block_end must be provided together')
         if (self.char_start is None) != (self.char_end is None):
@@ -325,8 +368,11 @@ class DocumentSourceBlock(BaseModel):
 
     @field_validator('text')
     @classmethod
-    def normalize_block_text(cls, value: str) -> str:
-        return value.replace('\x00', '').strip()
+    def normalize_block_text(cls, value: str, info: ValidationInfo) -> str:
+        normalized = value.replace('\x00', '')
+        if info.data.get('block_type') == 'code_block' and normalized.strip():
+            return normalized
+        return normalized.strip()
 
 
 class DocumentChunk(BaseModel):
@@ -358,6 +404,81 @@ class DocumentChunk(BaseModel):
             raise ValueError('page_start and page_end must be provided together')
         if self.page_start is None and not self.source_locators:
             raise ValueError('a document chunk must have a source locator')
+        return self
+
+
+ChunkBelowMinReason = Literal[
+    'source_shorter_than_min',
+    'section_boundary',
+    'structure_boundary',
+    'max_characters_budget',
+]
+DroppedHeaderOnlyReason = Literal['no_adjacent_content', 'size_limit']
+
+
+class ChunkBelowMinDiagnostic(BaseModel):
+    """Explain an observed below-minimum chunk without altering its measured length."""
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str = Field(min_length=1, max_length=200)
+    sequence: int = Field(ge=0)
+    length: int = Field(ge=0)
+    min_characters: int = Field(ge=0)
+    overlap_characters: int = Field(default=0, ge=0)
+    reason: ChunkBelowMinReason
+
+
+class DroppedHeaderOnlyDiagnostic(BaseModel):
+    """Track source heading material that could not be retained in any chunk."""
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str = Field(min_length=1, max_length=200)
+    sequence: int = Field(ge=0)
+    block_start: int = Field(ge=0)
+    block_end: int = Field(ge=0)
+    kind: Literal[
+        'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+    ]
+    char_start: int | None = Field(default=None, ge=0)
+    char_end: int | None = Field(default=None, ge=0)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    length: int = Field(ge=0)
+    reason: DroppedHeaderOnlyReason
+
+
+class ChunkDiagnostics(BaseModel):
+    """Deterministic chunk-quality report derived from the produced chunks and source blocks."""
+
+    model_config = ConfigDict(frozen=True)
+
+    min_characters: int = Field(ge=0)
+    max_characters: int = Field(ge=1)
+    overlap_characters: int = Field(ge=0)
+    effective_overlap_characters: int | None = Field(default=None, ge=0)
+    chunk_count: int = Field(ge=0)
+    below_min_chunks: list[ChunkBelowMinDiagnostic] = Field(default_factory=list)
+    below_min_chunk_count: int = Field(default=0, ge=0)
+    dropped_header_only_blocks: list[DroppedHeaderOnlyDiagnostic] = Field(default_factory=list)
+    dropped_header_only_block_count: int = Field(default=0, ge=0)
+
+    @model_validator(mode='after')
+    def validate_counts(self) -> ChunkDiagnostics:
+        if (
+            self.effective_overlap_characters is not None
+            and self.effective_overlap_characters > self.overlap_characters
+        ):
+            raise ValueError(
+                'effective_overlap_characters must not exceed configured overlap_characters'
+            )
+        if self.below_min_chunk_count != len(self.below_min_chunks):
+            raise ValueError('below_min_chunk_count must match below_min_chunks')
+        if self.dropped_header_only_block_count != len(self.dropped_header_only_blocks):
+            raise ValueError(
+                'dropped_header_only_block_count must match dropped_header_only_blocks'
+            )
         return self
 
 
@@ -441,11 +562,12 @@ def _same_chunk_section(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
 
 
 def _structure_boundary_key(locator: SourceLocator) -> tuple[str, int | None]:
+    part_prefix = f'part:{locator.part_path}:' if locator.part_path is not None else ''
     if locator.table_index is not None:
-        return 'table', locator.table_index
+        return f'{part_prefix}table', locator.table_index
     if locator.kind == 'code_block':
-        return 'code', locator.block_start
-    return 'prose', None
+        return f'{part_prefix}code', locator.block_start
+    return f'{part_prefix}prose', None
 
 
 def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlock]:
@@ -708,11 +830,347 @@ _CHUNK_BOUNDARY_PROFILES: dict[str, tuple[tuple[re.Pattern[str], ...], int]] = {
 _RECURSIVE_SPLIT_SEPARATORS = _CHUNK_BOUNDARY_PROFILES[CHUNKING_STRATEGY_VERSION][0]
 
 
+def effective_chunk_overlap(overlap_characters: int, max_characters: int) -> int:
+    """Return the profile-level effective overlap target under a hard maximum.
+
+    Overlap is capped at one third of the usable character budget so a full
+    core can keep at least twice as many new characters as repeated ones
+    (``overlap <= core // 2``). Section prefixes, synthetic table headers, and
+    short source fragments may reduce a chunk's measured overlap further.
+    """
+    if overlap_characters <= 0 or max_characters <= 1:
+        return 0
+    return min(overlap_characters, (max_characters - 1) // 3)
+
+
 def _chunk_boundary_profile(version: str) -> tuple[tuple[re.Pattern[str], ...], int]:
     profile = _CHUNK_BOUNDARY_PROFILES.get(version)
     if profile is None:
         raise ValueError(f'unsupported chunking_strategy_version: {version!r}')
     return profile
+
+
+_GRAPHEME_CLUSTER = regex.compile(r'\X')
+
+
+def _is_emoji_modifier(character: str) -> bool:
+    return 0x1F3FB <= ord(character) <= 0x1F3FF
+
+
+def _is_prepend_character(character: str) -> bool:
+    code = ord(character)
+    if 0x0600 <= code <= 0x0605 or code == 0x06DD or code == 0x070F:
+        return True
+    if 0x0890 <= code <= 0x0891 or code == 0x08E2:
+        return True
+    if code in {0x110BD, 0x110CD, 0x1193F, 0x11941, 0x11A3A, 0x11D46, 0x11F02}:
+        return True
+    return 0x11A84 <= code <= 0x11A89
+
+
+def _is_grapheme_extend(character: str) -> bool:
+    if _is_prepend_character(character):
+        return False
+    if _is_emoji_modifier(character):
+        return True
+    code = ord(character)
+    if (
+        0xFE00 <= code <= 0xFE0F
+        or 0xE0100 <= code <= 0xE01EF
+        or 0xE0020 <= code <= 0xE007F
+        or code in {0x0E33, 0x0EB3}
+    ):
+        return True
+    return unicodedata.category(character) in {'Mn', 'Me', 'Mc', 'Cf'}
+
+
+def _grapheme_boundaries(text: str) -> list[int]:
+    """Return sorted code-point offsets that start/end extended grapheme clusters.
+
+    Boundaries come from the Unicode extended-grapheme-cluster rules (UAX #29)
+    implemented by the ``regex`` engine. Matches are streamed with ``finditer``
+    and only their end offsets are retained, so long inputs do not keep
+    per-cluster match objects or substrings alive.
+    """
+    if not text:
+        return [0]
+    boundaries = [0]
+    boundaries.extend(match.end() for match in _GRAPHEME_CLUSTER.finditer(text))
+    return boundaries
+
+
+def _is_cjk_character(character: str) -> bool:
+    code = ord(character)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3040 <= code <= 0x30FF
+        or 0x31F0 <= code <= 0x31FF
+        or 0x1100 <= code <= 0x11FF
+        or 0x3130 <= code <= 0x318F
+        or 0xAC00 <= code <= 0xD7AF
+        or 0x20000 <= code <= 0x2FA1F
+    )
+
+
+def _grapheme_word_class(cluster: str) -> str:
+    for character in cluster:
+        if (
+            _is_grapheme_extend(character)
+            or character == '\u200d'
+            or _is_prepend_character(character)
+        ):
+            continue
+        if character.isspace() or unicodedata.category(character) in {
+            'Cc',
+            'Cf',
+            'Zl',
+            'Zp',
+        }:
+            return 'break'
+        if _is_cjk_character(character):
+            return 'cjk'
+        if character in {"'", '’', 'ʼ', '_'} or character.isalnum():
+            return 'word'
+        return 'break'
+    return 'break'
+
+
+def _word_boundary_positions(text: str, boundaries: list[int] | None = None) -> list[int]:
+    """Return cluster-start offsets that are legal word breaks in mixed scripts."""
+    if not text:
+        return [0]
+    cluster_boundaries = boundaries if boundaries is not None else _grapheme_boundaries(text)
+    classes = [
+        _grapheme_word_class(text[start:end])
+        for start, end in zip(cluster_boundaries, cluster_boundaries[1:], strict=False)
+    ]
+    positions = [0]
+    for index in range(1, len(classes)):
+        if not (classes[index - 1] == 'word' and classes[index] == 'word'):
+            positions.append(cluster_boundaries[index])
+    return positions
+
+
+class _StreamingBoundaryIndex:
+    """Expose grapheme and word boundaries one bounded forward window at a time.
+
+    Splitting a long source block only needs the boundaries around the current
+    hard budget, but materializing them eagerly would keep two full per-code-point
+    Python lists (cluster offsets and word starts) for the whole paragraph. This
+    index streams ``\\X`` matches forward instead and retains at most one window of
+    offsets, which callers bound with ``max_characters``.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._matches = _GRAPHEME_CLUSTER.finditer(text)
+        self._cluster_start = 0
+        self._cluster_end = 0
+        self._previous_class: str | None = None
+        self._finished = False
+        self._graphemes: deque[int] = deque()
+        self._words: deque[int] = deque()
+        self._load_next_cluster()
+
+    def _load_next_cluster(self) -> None:
+        match = next(self._matches, None)
+        if match is None:
+            self._finished = True
+            return
+        self._cluster_start = match.start()
+        self._cluster_end = match.end()
+
+    def window(self, start: int, end: int) -> tuple[list[int], list[int]]:
+        """Return cluster ends and word starts in ``(start, end]``.
+
+        Consecutive calls must use non-decreasing ``start`` values, which the
+        depth-first split order guarantees; a call may reuse buffered offsets
+        from an earlier, wider window.
+        """
+        while self._graphemes and self._graphemes[0] <= start:
+            self._graphemes.popleft()
+        while self._words and self._words[0] <= start:
+            self._words.popleft()
+        # Consume the cluster that starts at ``end`` too: the word boundary at
+        # ``end`` depends on the class of the cluster after it. Its end offset
+        # stays buffered for a later window instead of being returned now.
+        while not self._finished and self._cluster_start <= end:
+            cluster_start = self._cluster_start
+            cluster_end = self._cluster_end
+            if cluster_end > start:
+                self._graphemes.append(cluster_end)
+            cluster_class = _grapheme_word_class(self._text[cluster_start:cluster_end])
+            if (
+                self._previous_class is not None
+                and cluster_start > start
+                and not (self._previous_class == 'word' and cluster_class == 'word')
+            ):
+                self._words.append(cluster_start)
+            self._previous_class = cluster_class
+            self._load_next_cluster()
+        return (
+            [position for position in self._graphemes if position <= end],
+            [position for position in self._words if position <= end],
+        )
+
+
+class _GraphemeBoundaryCursor:
+    """Answer forward 'is this source offset a cluster boundary' queries.
+
+    The cursor keeps only the current ``\\X`` match, so validating overlap
+    offsets never materializes every boundary of a long block. Queries are
+    expected to advance with the document; a rewind cannot be answered without
+    rescanning, so it is reported as unsafe and optional overlap is omitted.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._matches = _GRAPHEME_CLUSTER.finditer(text)
+        self._cluster_start = 0
+        self._cluster_end = 0
+        self._finished = False
+        self._load_next_cluster()
+
+    def _load_next_cluster(self) -> None:
+        match = next(self._matches, None)
+        if match is None:
+            self._finished = True
+            return
+        self._cluster_start = match.start()
+        self._cluster_end = match.end()
+
+    def is_boundary(self, offset: int) -> bool:
+        if offset <= 0 or offset >= len(self._text):
+            return True
+        if offset < self._cluster_start:
+            return False
+        while not self._finished and self._cluster_end < offset:
+            self._load_next_cluster()
+        if self._finished:
+            return False
+        return offset == self._cluster_start or offset == self._cluster_end
+
+
+def _snap_grapheme_boundary(position: int, boundaries: list[int], maximum: int) -> int | None:
+    index = bisect_left(boundaries, position)
+    if index >= len(boundaries):
+        return None
+    snapped = boundaries[index]
+    return snapped if snapped <= maximum else None
+
+
+def _snap_back_grapheme_boundary(position: int, boundaries: list[int]) -> int:
+    index = bisect_right(boundaries, position)
+    return boundaries[index - 1] if index else 0
+
+
+def _nearest_boundary(
+    candidates: list[int],
+    desired: int,
+    low: int,
+    high: int,
+) -> int | None:
+    if low > high:
+        return None
+    first = bisect_left(candidates, low)
+    last = bisect_right(candidates, high) - 1
+    if first > last:
+        return None
+    insertion = bisect_left(candidates, desired, first, last + 1)
+    options: list[int] = []
+    if first <= insertion <= last:
+        options.append(candidates[insertion])
+    if first <= insertion - 1 <= last:
+        options.append(candidates[insertion - 1])
+    if not options:
+        return None
+    return min(options, key=lambda candidate: (abs(candidate - desired), candidate))
+
+
+def _first_visible_boundary(content: str, candidates: list[int], start_limit: int) -> int | None:
+    index = bisect_left(candidates, start_limit)
+    while index < len(candidates):
+        position = candidates[index]
+        if position >= len(content):
+            return None
+        if not content[position].isspace():
+            return position
+        index += 1
+    return None
+
+
+def _aligned_suffix_start(content: str, limit: int, *, prefer_words: bool = True) -> int:
+    if limit <= 0 or not content:
+        return len(content)
+    start_limit = max(0, len(content) - limit)
+    boundaries = _grapheme_boundaries(content)
+    if prefer_words:
+        word_positions = _word_boundary_positions(content, boundaries)
+        word_start = _first_visible_boundary(content, word_positions, start_limit)
+        minimum_word_overlap = max(1, limit // 4)
+        if word_start is not None and len(content) - word_start >= minimum_word_overlap:
+            return word_start
+    grapheme_start = _first_visible_boundary(content, boundaries, start_limit)
+    if grapheme_start is not None:
+        return grapheme_start
+    # No visible cluster start inside the optional overlap window. Use any
+    # cluster start that fits, else drop the overlap: never duplicate a partial
+    # cluster just to fill the limit (that could also exceed the reserved budget).
+    index = bisect_left(boundaries, start_limit)
+    if index < len(boundaries) and boundaries[index] < len(content):
+        return boundaries[index]
+    return len(content)
+
+
+def _aligned_prefix_length(text: str, minimum: int, maximum: int) -> int | None:
+    if not text:
+        return 0
+    low = max(1, minimum)
+    high = min(len(text) - 1, maximum)
+    if low > high:
+        return None
+    boundaries = _grapheme_boundaries(text)
+    for candidates in (_word_boundary_positions(text, boundaries), boundaries):
+        index = bisect_left(candidates, low)
+        while index < len(candidates):
+            position = candidates[index]
+            if position > high:
+                break
+            if not text[position].isspace():
+                return position
+            index += 1
+    return _nearest_boundary(boundaries, low, low, high)
+
+
+def _select_span_boundary(
+    candidates: list[int],
+    *,
+    start: int,
+    end: int,
+    minimum_piece: int,
+    preferred_start: int,
+    require_balanced: bool,
+    require_preferred: bool,
+    prefer_largest: bool,
+) -> int | None:
+    """Select a boundary, optionally enforcing the soft length preferences."""
+    window = [candidate for candidate in candidates if candidate > start]
+    if require_balanced:
+        window = [
+            candidate
+            for candidate in window
+            if candidate - start >= minimum_piece and end - candidate >= minimum_piece
+        ]
+    if require_preferred:
+        window = [candidate for candidate in window if candidate >= preferred_start]
+    if not window:
+        return None
+    if prefer_largest:
+        return max(window)
+    midpoint = (start + end) // 2
+    return min(window, key=lambda candidate: (abs(candidate - midpoint), candidate))
 
 
 def _recursive_split_spans(
@@ -722,19 +1180,31 @@ def _recursive_split_spans(
     separators: tuple[re.Pattern[str], ...] = _RECURSIVE_SPLIT_SEPARATORS,
     short_separator_count: int = 3,
 ) -> list[tuple[int, int]]:
-    """Split text by boundary priority until each range fits its character budget."""
+    """Split text by boundary priority until each range fits its character budget.
+
+    The hard character budget always wins over the soft minimum length: when no
+    boundary satisfies the minimum, any grapheme-cluster boundary inside the
+    budget is accepted before falling back to a deterministic code-point cut.
+    """
+    if max_characters < 1:
+        raise ValueError('max_characters must be positive')
     minimum = min(min_characters, max_characters // 2)
+    boundary_index = _StreamingBoundaryIndex(text)
     spans: list[tuple[int, int]] = []
     pending = [(0, len(text))]
     while pending:
         start, end = pending.pop()
         if end - start <= max_characters:
+            grapheme_window, _ = boundary_index.window(start, end)
             for separator in separators[:short_separator_count]:
-                candidates = [
-                    match.end()
-                    for match in separator.finditer(text, start, end)
-                    if start < match.end() < end
-                ]
+                candidates: list[int] = []
+                for match in separator.finditer(text, start, end):
+                    raw_boundary = match.end()
+                    if not (start < raw_boundary < end):
+                        continue
+                    boundary = _snap_grapheme_boundary(raw_boundary, grapheme_window, end - 1)
+                    if boundary is not None and start < boundary < end:
+                        candidates.append(boundary)
                 if end - start > max_characters // 2:
                     minimum_piece = min(max_characters // 4, (end - start) // 4)
                     candidates = [
@@ -752,27 +1222,50 @@ def _recursive_split_spans(
                 spans.append((start, end))
             continue
 
+        hard_end = start + max_characters
         minimum_piece = max(
             minimum,
             min(max_characters // 4, (end - start) // 4),
         )
-        safe_end = min(start + max_characters, end - minimum_piece)
         preferred_start = start + max(1, max_characters // 2)
-        boundary: int | None = None
+        grapheme_window, word_window = boundary_index.window(start, hard_end)
+        separator_windows: list[list[int]] = []
         for separator in separators:
-            candidates = [
-                match.end()
-                for match in separator.finditer(text, start, safe_end)
-                if start < match.end() <= safe_end
-            ]
-            preferred = [candidate for candidate in candidates if candidate >= preferred_start]
-            if preferred:
-                boundary = max(preferred)
+            candidates = []
+            for match in separator.finditer(text, start, hard_end):
+                raw_boundary = match.end()
+                if not (start < raw_boundary <= hard_end):
+                    continue
+                snapped = _snap_grapheme_boundary(raw_boundary, grapheme_window, hard_end)
+                if snapped is not None and start < snapped <= hard_end:
+                    candidates.append(snapped)
+            separator_windows.append(candidates)
+        sources: list[tuple[list[int], bool]] = [
+            (candidates, True) for candidates in separator_windows
+        ]
+        sources.append((word_window, False))
+        sources.append((grapheme_window, False))
+        boundary: int | None = None
+        for require_balanced, require_preferred in ((True, True), (True, False), (False, False)):
+            for candidates, prefer_largest in sources:
+                boundary = _select_span_boundary(
+                    candidates,
+                    start=start,
+                    end=end,
+                    minimum_piece=minimum_piece,
+                    preferred_start=preferred_start,
+                    require_balanced=require_balanced,
+                    require_preferred=require_preferred,
+                    prefer_largest=prefer_largest,
+                )
+                if boundary is not None:
+                    break
+            if boundary is not None:
                 break
-
         if boundary is None:
-            midpoint = (start + end) // 2
-            boundary = min(safe_end, max(start + minimum_piece, midpoint))
+            # One cluster spans the whole hard budget: cut deterministically at
+            # the budget so concatenation and source locators stay exact.
+            boundary = hard_end
         pending.append((boundary, end))
         pending.append((start, boundary))
     return spans
@@ -792,8 +1285,22 @@ def _split_source_block(
         text, max_characters, min_characters, separators, short_separator_count
     ):
         raw_part = text[start:end]
-        leading = len(raw_part) - len(raw_part.lstrip())
+        preserve_indentation = (
+            block.block_type == 'code_block' or block.locator.kind == 'code_block'
+        )
+        leading = 0 if preserve_indentation else len(raw_part) - len(raw_part.lstrip())
         trailing = len(raw_part.rstrip())
+        raw_boundaries = _grapheme_boundaries(raw_part)
+        leading_index = bisect_left(raw_boundaries, leading)
+        if leading_index >= len(raw_boundaries) or raw_boundaries[leading_index] != leading:
+            leading = raw_boundaries[leading_index - 1] if leading_index > 0 else 0
+        trailing_index = bisect_left(raw_boundaries, trailing)
+        if trailing_index >= len(raw_boundaries) or raw_boundaries[trailing_index] != trailing:
+            trailing = (
+                raw_boundaries[trailing_index]
+                if trailing_index < len(raw_boundaries)
+                else len(raw_part)
+            )
         part_start = start + leading
         part_end = start + trailing
         part = raw_part[leading:trailing]
@@ -859,6 +1366,13 @@ def chunk_source_blocks(
     for document_id, document_blocks in documents.items():
         if not document_blocks:
             continue
+        # PDF heading blocks retain pdf_page locator kinds, so heading provenance
+        # comes from either the locator kind or the source block type.
+        heading_block_starts = frozenset(
+            block.locator.block_start
+            for block in document_blocks
+            if block.block_type == 'heading' and block.locator.block_start is not None
+        )
         heading_context_by_block: dict[int, tuple[SourceLocator, ...]] = {}
         active_headings: list[tuple[tuple[str, ...], SourceLocator]] = []
         for block in document_blocks:
@@ -877,6 +1391,118 @@ def chunk_source_blocks(
                     if block_section[: len(path)] == path
                 )
 
+        table_header_blocks: dict[int, DocumentSourceBlock] = {}
+        for block in document_blocks:
+            if (
+                (block.block_type == 'table_row' or block.locator.kind == 'table_row')
+                and block.locator.table_index is not None
+                and block.locator.row_index == 0
+            ):
+                table_header_blocks.setdefault(block.locator.table_index, block)
+
+        blocks_by_start = {
+            block.locator.block_start: block
+            for block in document_blocks
+            if block.locator.block_start is not None
+        }
+        source_grapheme_cursors: dict[int, _GraphemeBoundaryCursor] = {}
+
+        def is_source_grapheme_boundary(
+            offset: int | None,
+            locator: SourceLocator,
+            blocks: dict[int, DocumentSourceBlock] = blocks_by_start,
+            cursors: dict[int, _GraphemeBoundaryCursor] = source_grapheme_cursors,
+        ) -> bool:
+            """Whether a source offset is a complete-cluster boundary.
+
+            Overlap is optional. When an offset falls inside a grapheme that an
+            earlier hard-budget cut split, repeating it as overlap would
+            duplicate a partial cluster, so the caller omits that overlap.
+            """
+            if offset is None or locator.block_start is None:
+                return True
+            block = blocks.get(locator.block_start)
+            if block is None or block.locator.char_start is None:
+                return True
+            cursor = cursors.get(locator.block_start)
+            if cursor is None:
+                cursor = _GraphemeBoundaryCursor(block.text)
+                cursors[locator.block_start] = cursor
+            return cursor.is_boundary(offset - block.locator.char_start)
+
+        def is_source_heading(
+            locator: SourceLocator,
+            heading_starts: frozenset[int] = heading_block_starts,
+        ) -> bool:
+            return locator.kind == 'heading' or locator.block_start in heading_starts
+
+        def matches_table_header(
+            locator: SourceLocator,
+            header_block: DocumentSourceBlock,
+            header_blocks: dict[int, DocumentSourceBlock] = table_header_blocks,
+        ) -> bool:
+            header_locator = header_block.locator
+            if (
+                locator.block_start is not None
+                and header_locator.block_start is not None
+                and locator.block_start == header_locator.block_start
+            ):
+                return True
+            if locator.kind != 'table_row' or locator.table_index is None or locator.row_index != 0:
+                return False
+            candidate = header_blocks.get(locator.table_index)
+            return (
+                candidate is not None
+                and candidate.locator.block_start == header_locator.block_start
+            )
+
+        def is_header_only_group(parts: list[tuple[str, SourceLocator]]) -> bool:
+            return bool(parts) and all(is_source_heading(locator) for _, locator in parts)
+
+        def same_part_boundary(
+            left_parts: list[tuple[str, SourceLocator]],
+            right_parts: list[tuple[str, SourceLocator]],
+        ) -> bool:
+            return {locator.part_path for _, locator in left_parts} == {
+                locator.part_path for _, locator in right_parts
+            }
+
+        def parts_start_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
+            for _, locator in parts:
+                if not is_source_heading(locator):
+                    return _structure_boundary_key(locator)
+            return _structure_boundary_key(parts[0][1]) if parts else ('prose', None)
+
+        def parts_end_structure(parts: list[tuple[str, SourceLocator]]) -> tuple[str, int | None]:
+            for _, locator in reversed(parts):
+                if not is_source_heading(locator):
+                    return _structure_boundary_key(locator)
+            return _structure_boundary_key(parts[-1][1]) if parts else ('prose', None)
+
+        def table_header_cost(
+            block: DocumentSourceBlock,
+            core_budget: int,
+            prefix_cost: int,
+            header_blocks: dict[int, DocumentSourceBlock] = table_header_blocks,
+        ) -> int:
+            table_index = block.locator.table_index
+            if table_index is None or (
+                block.block_type != 'table_row' and block.locator.kind != 'table_row'
+            ):
+                return 0
+            header_block = header_blocks.get(table_index)
+            if header_block is None:
+                return 0
+            if block.locator.row_index == 0 or (
+                block.locator.block_start is not None
+                and block.locator.block_start == header_block.locator.block_start
+            ):
+                return 0
+            cost = len(header_block.text) + 1
+            if core_budget - cost - prefix_cost < 1:
+                return 0
+            return cost
+
         # Keep core windows small enough to prepend an exact suffix from the preceding
         # window. A long section label reduces overlap instead of overflowing the limit.
         groups: list[tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int]] = []
@@ -890,12 +1516,24 @@ def chunk_source_blocks(
             prefix = _section_prefix(section[:1])
             return prefix if len(prefix) + 1 < max_characters else ''
 
+        def leading_heading_omitted(
+            parts: list[tuple[str, SourceLocator]],
+            heading_starts: frozenset[int] = heading_block_starts,
+        ) -> bool:
+            if not parts:
+                return False
+            section = _common_section_path([locator for _, locator in parts])
+            if not section:
+                return False
+            text, locator = parts[0]
+            is_heading = locator.kind == 'heading' or locator.block_start in heading_starts
+            return is_heading and text == section[-1]
+
         def body(parts: list[tuple[str, SourceLocator]]) -> str:
             if not parts:
                 return ''
-            section = _common_section_path([locator for _, locator in parts])
             body_parts = [text for text, _ in parts]
-            if section and body_parts[0] == section[-1]:
+            if leading_heading_omitted(parts):
                 body_parts = body_parts[1:]
             return '\n'.join(body_parts)
 
@@ -919,9 +1557,13 @@ def chunk_source_blocks(
 
             prefix = section_prefix(section)
             prefix_cost = len(prefix) + 1 if prefix else 0
-            effective_overlap = min(overlap_characters, max(0, max_characters - prefix_cost - 2))
+            effective_overlap = effective_chunk_overlap(
+                overlap_characters, max_characters - prefix_cost
+            )
             core_budget = max_characters - effective_overlap - (1 if effective_overlap else 0)
-            fragment_limit = max(1, core_budget - prefix_cost)
+            reserved_header_cost = table_header_cost(block, core_budget, prefix_cost)
+            effective_block_budget = core_budget - reserved_header_cost
+            fragment_limit = max(1, effective_block_budget - prefix_cost)
             fragments = _split_source_block(
                 block,
                 fragment_limit,
@@ -932,7 +1574,7 @@ def chunk_source_blocks(
                 pending_section = section
                 pending_structure = structure
                 pending_overlap = effective_overlap
-                pending_budget = core_budget
+                pending_budget = effective_block_budget
 
             for fragment, locator in fragments:
                 if pending and len(render(pending + [(fragment, locator)])) > pending_budget:
@@ -942,7 +1584,7 @@ def chunk_source_blocks(
                     pending_section = section
                     pending_structure = structure
                     pending_overlap = effective_overlap
-                    pending_budget = core_budget
+                    pending_budget = effective_block_budget
                 pending.append((fragment, locator))
         if pending and pending_section is not None:
             groups.append((pending_section, pending, pending_overlap, pending_budget))
@@ -964,7 +1606,7 @@ def chunk_source_blocks(
                 or previous_budget != budget
                 or _structure_boundary_key(previous_parts[-1][1])
                 != _structure_boundary_key(parts[0][1])
-                or (section and parts[0][0] == section[-1])
+                or leading_heading_omitted(parts)
             ):
                 return False
 
@@ -992,17 +1634,50 @@ def chunk_source_blocks(
                 if needed <= 0 or needed >= len(previous_text):
                     break
                 desired_cut = max(1, len(previous_text) - needed)
-                natural_boundaries = [
-                    match.end()
-                    for separator in separators
-                    for match in separator.finditer(previous_text)
-                    if desired_cut <= match.end() < len(previous_text)
+                previous_boundaries = _grapheme_boundaries(previous_text)
+                previous_words = _word_boundary_positions(previous_text, previous_boundaries)
+                natural_boundaries: list[int] = []
+                for separator in separators:
+                    for match in separator.finditer(previous_text):
+                        raw_boundary = match.end()
+                        if desired_cut <= raw_boundary < len(previous_text):
+                            snapped = _snap_grapheme_boundary(
+                                raw_boundary, previous_boundaries, len(previous_text) - 1
+                            )
+                            if snapped is not None and snapped >= desired_cut:
+                                natural_boundaries.append(snapped)
+                if natural_boundaries:
+                    split_at = min(natural_boundaries)
+                else:
+                    aligned = _nearest_boundary(
+                        previous_words,
+                        desired_cut,
+                        desired_cut,
+                        len(previous_text) - 1,
+                    )
+                    if aligned is None:
+                        aligned = _nearest_boundary(
+                            previous_boundaries,
+                            desired_cut,
+                            desired_cut,
+                            len(previous_text) - 1,
+                        )
+                    if aligned is None:
+                        # Rebalancing is optional: never cut through a cluster.
+                        break
+                    split_at = aligned
+                # Trim complete whitespace clusters without losing code points
+                # when a cluster straddles the whitespace boundary.
+                prefix_end = previous_boundaries[
+                    bisect_left(previous_boundaries, len(previous_text[:split_at].rstrip()))
                 ]
-                split_at = min(natural_boundaries) if natural_boundaries else desired_cut
-                prefix = previous_text[:split_at].rstrip()
                 suffix_raw = previous_text[split_at:]
                 suffix_leading = len(suffix_raw) - len(suffix_raw.lstrip())
-                suffix = suffix_raw[suffix_leading:]
+                suffix_start = _snap_back_grapheme_boundary(
+                    split_at + suffix_leading, previous_boundaries
+                )
+                prefix = previous_text[:prefix_end]
+                suffix = previous_text[suffix_start:]
                 if not prefix or not suffix:
                     break
                 prefix_locator = previous_locator.model_copy(
@@ -1010,7 +1685,7 @@ def chunk_source_blocks(
                 )
                 moved_locator = previous_locator.model_copy(
                     update={
-                        'char_start': previous_locator.char_start + split_at + suffix_leading,
+                        'char_start': previous_locator.char_start + suffix_start,
                     }
                 )
                 candidate_previous = [*previous_parts[:-1], (prefix, prefix_locator)]
@@ -1066,7 +1741,7 @@ def chunk_source_blocks(
                         and _same_chunk_section(section, next_section)
                         and overlap == next_overlap
                         and budget == next_budget
-                        and not (section and next_parts[0][0] == section[-1])
+                        and not leading_heading_omitted(next_parts)
                         and source_offset is not None
                     ):
                         current_length = len(body(parts))
@@ -1076,12 +1751,12 @@ def chunk_source_blocks(
                         next_text, next_locator = next_parts[0]
                         max_transfer = len(body(next_parts)) - min_characters
                         if 0 < needed <= max_transfer and needed < len(next_text):
-                            natural_boundaries = [
-                                match.end()
-                                for match in re.finditer(r'[，、：,:。！？；;]|\s', next_text)
-                                if needed <= match.end() <= max_transfer
-                            ]
-                            transfer = natural_boundaries[0] if natural_boundaries else needed
+                            transfer = _aligned_prefix_length(
+                                next_text, needed, min(max_transfer, len(next_text) - 1)
+                            )
+                        else:
+                            transfer = None
+                        if transfer is not None:
                             moved_locator = next_locator.model_copy(
                                 update={'char_end': source_offset + transfer}
                             )
@@ -1124,18 +1799,124 @@ def chunk_source_blocks(
                         changed = True
                         break
 
+        # Fold orphan heading-only groups into adjacent content in the same top-level
+        # section when the rendered provenance and size still fit. Any genuinely
+        # unplaceable heading material is dropped from chunks and reported separately.
+        # Keep a stable source-order priority with a linked list and candidate heap so
+        # successful merges do not rescan the list or pop from its middle.
+        alive = [True] * len(groups)
+        if groups:
+            previous_index = [index - 1 for index in range(len(groups))]
+            next_index = [index + 1 for index in range(len(groups))]
+            next_index[-1] = -1
+            candidates = [
+                index
+                for index, (_, parts, _, _) in enumerate(groups)
+                if is_header_only_group(parts)
+            ]
+            heapq.heapify(candidates)
+            queued = [False] * len(groups)
+            for index in candidates:
+                queued[index] = True
+
+            while candidates:
+                index = heapq.heappop(candidates)
+                queued[index] = False
+                if not alive[index]:
+                    continue
+                orphan_section, orphan_parts, _overlap, _budget = groups[index]
+                if not is_header_only_group(orphan_parts):
+                    continue
+                next_candidate = next_index[index]
+                if next_candidate != -1:
+                    next_section, next_parts, next_overlap, next_budget = groups[next_candidate]
+                    if (
+                        next_parts
+                        and _same_chunk_section(orphan_section, next_section)
+                        and same_part_boundary(orphan_parts, next_parts)
+                    ):
+                        combined_parts = orphan_parts + next_parts
+                        if len(render(combined_parts)) <= next_budget:
+                            groups[next_candidate] = (
+                                next_section,
+                                combined_parts,
+                                next_overlap,
+                                next_budget,
+                            )
+                            previous = previous_index[index]
+                            previous_index[next_candidate] = previous
+                            if previous != -1:
+                                next_index[previous] = next_candidate
+                            alive[index] = False
+                            for candidate_index in (next_candidate, previous):
+                                if (
+                                    candidate_index != -1
+                                    and alive[candidate_index]
+                                    and not queued[candidate_index]
+                                    and is_header_only_group(groups[candidate_index][1])
+                                ):
+                                    queued[candidate_index] = True
+                                    heapq.heappush(candidates, candidate_index)
+                            continue
+                previous_candidate = previous_index[index]
+                if previous_candidate != -1:
+                    previous_section, previous_parts, previous_overlap, previous_budget = groups[
+                        previous_candidate
+                    ]
+                    if (
+                        previous_parts
+                        and _same_chunk_section(previous_section, orphan_section)
+                        and same_part_boundary(previous_parts, orphan_parts)
+                    ):
+                        combined_parts = previous_parts + orphan_parts
+                        if len(render(combined_parts)) <= previous_budget:
+                            groups[previous_candidate] = (
+                                previous_section,
+                                combined_parts,
+                                previous_overlap,
+                                previous_budget,
+                            )
+                            following = next_index[index]
+                            next_index[previous_candidate] = following
+                            if following != -1:
+                                previous_index[following] = previous_candidate
+                            alive[index] = False
+                            for candidate_index in (previous_candidate, following):
+                                if (
+                                    candidate_index != -1
+                                    and alive[candidate_index]
+                                    and not queued[candidate_index]
+                                    and is_header_only_group(groups[candidate_index][1])
+                                ):
+                                    queued[candidate_index] = True
+                                    heapq.heappush(candidates, candidate_index)
+                            continue
+        groups = [
+            group
+            for index, group in enumerate(groups)
+            if alive[index] and not is_header_only_group(group[1])
+        ]
+
         def overlap_suffix(
-            parts: list[tuple[str, SourceLocator]], limit: int
+            parts: list[tuple[str, SourceLocator]],
+            limit: int,
+            header_block: DocumentSourceBlock | None = None,
         ) -> tuple[str, list[SourceLocator]]:
+            if header_block is not None:
+                parts = [
+                    (text, locator)
+                    for text, locator in parts
+                    if not matches_table_header(locator, header_block)
+                ]
             content = body(parts)
             if limit == 0 or not content:
                 return '', []
-            suffix = content[-limit:]
+            prefer_words = not any(locator.kind == 'code_block' for _, locator in parts)
+            suffix = content[_aligned_suffix_start(content, limit, prefer_words=prefer_words) :]
             remaining = len(suffix)
             selected: list[SourceLocator] = []
             eligible = parts
-            section = _common_section_path([locator for _, locator in parts])
-            if section and eligible and eligible[0][0] == section[-1]:
+            if leading_heading_omitted(parts):
                 eligible = eligible[1:]
             for index in range(len(eligible) - 1, -1, -1):
                 text, locator = eligible[index]
@@ -1151,34 +1932,65 @@ def chunk_source_blocks(
                     remaining -= 1  # Newline between source fragments.
                 if remaining <= 0:
                     break
+            if selected and (
+                not is_source_grapheme_boundary(selected[-1].char_start, selected[-1])
+                or not is_source_grapheme_boundary(eligible[-1][1].char_end, eligible[-1][1])
+            ):
+                # The suffix starts or ends inside a grapheme split by a hard
+                # budget cut; omit the optional overlap rather than duplicate a
+                # partial cluster that the rendered fragment re-segments.
+                return '', []
             return suffix, list(dict.fromkeys(reversed(selected)))
 
         previous_group: tuple[tuple[str, ...], list[tuple[str, SourceLocator]], int, int] | None = (
             None
         )
-        for sequence, (section, parts, overlap, _budget) in enumerate(groups):
+        for sequence, (section, parts, overlap, budget) in enumerate(groups):
             prefix = section_prefix(section)
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
             core_body = body(parts)
+            base_budget = max_characters - overlap - (1 if overlap else 0)
+            reserved_header_cost = base_budget - budget
+            table_header_block: DocumentSourceBlock | None = None
+            if reserved_header_cost > 0:
+                table_indexes = {
+                    locator.table_index
+                    for _, locator in parts
+                    if locator.kind == 'table_row' and locator.table_index is not None
+                }
+                if len(table_indexes) == 1:
+                    candidate_header = table_header_blocks.get(next(iter(table_indexes)))
+                    if (
+                        candidate_header is not None
+                        and reserved_header_cost == len(candidate_header.text) + 1
+                    ):
+                        table_header_block = candidate_header
             if (
                 previous_group is not None
                 and _same_chunk_section(previous_group[0], section)
                 and previous_group[1]
                 and parts
-                and _structure_boundary_key(previous_group[1][-1][1])
-                == _structure_boundary_key(parts[0][1])
+                and parts_end_structure(previous_group[1]) == parts_start_structure(parts)
             ):
                 overlap_limit = min(overlap, len(core_body) // 2)
-                overlap_text, overlap_locators = overlap_suffix(previous_group[1], overlap_limit)
+                overlap_text, overlap_locators = overlap_suffix(
+                    previous_group[1], overlap_limit, table_header_block
+                )
             content = '\n'.join(part for part in (overlap_text, core_body) if part)
+            if table_header_block is not None:
+                content = (
+                    f'{table_header_block.text}\n{content}' if content else table_header_block.text
+                )
             text = f'{prefix}\n{content}' if prefix else content
             if len(text) > max_characters:
                 raise ValueError(
                     f'chunk exceeds max_characters after rendering ({len(text)} > {max_characters})'
                 )
             core_locators = [locator for _, locator in parts]
-            body_locators = overlap_locators + core_locators
+            body_locators = ([table_header_block.locator] if table_header_block else []) + (
+                overlap_locators + core_locators
+            )
             heading_locators = [
                 heading_locator
                 for locator in body_locators
@@ -1221,9 +2033,226 @@ def chunk_source_blocks(
                     ),
                 )
             )
-            previous_group = (section, parts, overlap, _budget)
+            previous_group = (section, parts, overlap, budget)
 
     return chunks
+
+
+def _diagnostic_chunk_structure_key(chunk: DocumentChunk) -> tuple[str, object]:
+    part_paths = tuple(
+        sorted(
+            {
+                locator.part_path
+                for locator in chunk.source_locators
+                if locator.part_path is not None
+            }
+        )
+    )
+    table_indexes = sorted(
+        {
+            locator.table_index
+            for locator in chunk.source_locators
+            if locator.kind == 'table_row' and locator.table_index is not None
+        }
+    )
+    code_starts = sorted(
+        {
+            locator.block_start
+            for locator in chunk.source_locators
+            if locator.kind == 'code_block' and locator.block_start is not None
+        }
+    )
+    if part_paths:
+        if table_indexes:
+            return ('part-table', (part_paths, tuple(table_indexes)))
+        if code_starts:
+            return ('part-code', (part_paths, tuple(code_starts)))
+        return ('part-prose', part_paths)
+    if table_indexes:
+        return ('table', tuple(table_indexes))
+    if code_starts:
+        return ('code', tuple(code_starts))
+    return ('prose', None)
+
+
+def build_chunk_diagnostics(
+    source_blocks: list[DocumentSourceBlock],
+    chunks: list[DocumentChunk],
+    *,
+    min_characters: int,
+    max_characters: int,
+    overlap_characters: int,
+) -> ChunkDiagnostics:
+    """Report observed below-min causes and source heading material missing from chunks."""
+
+    if min_characters < 0:
+        raise ValueError('min_characters must be non-negative')
+    if max_characters < 1:
+        raise ValueError('max_characters must be positive')
+    if overlap_characters < 0:
+        raise ValueError('overlap_characters must be non-negative')
+
+    chunks_by_document: dict[str, list[DocumentChunk]] = {}
+    for chunk in chunks:
+        chunks_by_document.setdefault(chunk.document_id, []).append(chunk)
+    for document_chunks in chunks_by_document.values():
+        document_chunks.sort(key=lambda item: (item.sequence, item.chunk_id))
+
+    blocks_by_document: dict[str, list[DocumentSourceBlock]] = {}
+    for block in sorted(source_blocks, key=lambda item: (item.document_id, item.sequence)):
+        if block.block_type == 'boilerplate':
+            continue
+        blocks_by_document.setdefault(block.document_id, []).append(block)
+
+    block_locator_spans: dict[tuple[str, int], list[tuple[int, int] | None]] = {}
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            if locator.block_start is None:
+                continue
+            spans = block_locator_spans.setdefault((chunk.document_id, locator.block_start), [])
+            if locator.char_start is None or locator.char_end is None:
+                spans.append(None)
+            else:
+                spans.append((locator.char_start, locator.char_end))
+
+    below_min_chunks: list[ChunkBelowMinDiagnostic] = []
+    if min_characters > 0:
+        for document_id in sorted(chunks_by_document):
+            ordered_chunks = chunks_by_document[document_id]
+            structure_keys = [_diagnostic_chunk_structure_key(chunk) for chunk in ordered_chunks]
+            section_counts: dict[tuple[str, ...], int] = {}
+            for chunk in ordered_chunks:
+                section = chunk.section_path[:1]
+                section_counts[section] = section_counts.get(section, 0) + 1
+            for index, chunk in enumerate(ordered_chunks):
+                length = len(chunk.text)
+                if length >= min_characters:
+                    continue
+                section = chunk.section_path[:1]
+                structure = structure_keys[index]
+                neighbor_keys = [
+                    structure_keys[neighbor_index]
+                    for neighbor_index in (index - 1, index + 1)
+                    if 0 <= neighbor_index < len(ordered_chunks)
+                    and ordered_chunks[neighbor_index].section_path[:1] == section
+                ]
+                if neighbor_keys:
+                    if structure in neighbor_keys:
+                        reason: ChunkBelowMinReason = 'max_characters_budget'
+                    else:
+                        reason = 'structure_boundary'
+                elif section_counts[section] > 1:
+                    reason = 'section_boundary'
+                elif len(ordered_chunks) == 1:
+                    reason = 'source_shorter_than_min'
+                else:
+                    reason = 'section_boundary'
+                below_min_chunks.append(
+                    ChunkBelowMinDiagnostic(
+                        document_id=document_id,
+                        sequence=chunk.sequence,
+                        length=length,
+                        min_characters=min_characters,
+                        overlap_characters=chunk.overlap_characters,
+                        reason=reason,
+                    )
+                )
+
+    dropped_header_only_blocks: list[DroppedHeaderOnlyDiagnostic] = []
+    for document_id in sorted(blocks_by_document):
+        document_blocks = blocks_by_document[document_id]
+        document_chunks = chunks_by_document.get(document_id, [])
+        chunk_section_parts = {
+            (chunk.section_path[:1], locator.part_path)
+            for chunk in document_chunks
+            for locator in chunk.source_locators
+        }
+        for block in document_blocks:
+            if block.block_type != 'heading' and block.locator.kind != 'heading':
+                continue
+            block_start = block.locator.block_start
+            if block_start is None:
+                continue
+            block_end = (
+                block.locator.block_end if block.locator.block_end is not None else block_start
+            )
+            spans = block_locator_spans.get((document_id, block_start), [])
+            if any(span is None for span in spans):
+                continue
+            text_length = len(block.text)
+            origin = block.locator.char_start if block.locator.char_start is not None else 0
+            intervals: list[tuple[int, int]] = []
+            for span in spans:
+                if span is None:
+                    continue
+                relative_start = max(0, span[0] - origin)
+                relative_end = min(text_length, span[1] - origin)
+                if relative_start < relative_end:
+                    intervals.append((relative_start, relative_end))
+            intervals.sort()
+            merged_intervals: list[tuple[int, int]] = []
+            for interval_start, interval_end in intervals:
+                if merged_intervals and interval_start <= merged_intervals[-1][1]:
+                    merged_start, merged_end = merged_intervals[-1]
+                    merged_intervals[-1] = (merged_start, max(merged_end, interval_end))
+                else:
+                    merged_intervals.append((interval_start, interval_end))
+            gaps: list[tuple[int, int]] = []
+            cursor = 0
+            for interval_start, interval_end in merged_intervals:
+                if cursor < interval_start:
+                    gaps.append((cursor, interval_start))
+                cursor = max(cursor, interval_end)
+            if cursor < text_length:
+                gaps.append((cursor, text_length))
+            heading_section = (block.section_path or block.locator.section_path)[:1]
+            drop_reason: DroppedHeaderOnlyReason = (
+                'size_limit'
+                if (heading_section, block.locator.part_path) in chunk_section_parts
+                else 'no_adjacent_content'
+            )
+            for run_start, run_end in gaps:
+                fragment = block.text[run_start:run_end]
+                if not fragment.strip():
+                    continue
+                char_start = origin + run_start if block.locator.char_start is not None else None
+                char_end = origin + run_end if block.locator.char_start is not None else None
+                dropped_header_only_blocks.append(
+                    DroppedHeaderOnlyDiagnostic(
+                        document_id=document_id,
+                        sequence=block.sequence,
+                        block_start=block_start,
+                        block_end=block_end,
+                        kind=block.locator.kind,
+                        char_start=char_start,
+                        char_end=char_end,
+                        page_start=block.locator.page_start,
+                        page_end=block.locator.page_end,
+                        length=len(fragment),
+                        reason=drop_reason,
+                    )
+                )
+
+    dropped_header_only_blocks.sort(
+        key=lambda item: (
+            item.document_id,
+            item.sequence,
+            item.char_start if item.char_start is not None else -1,
+            item.char_end if item.char_end is not None else -1,
+        )
+    )
+
+    return ChunkDiagnostics(
+        min_characters=min_characters,
+        max_characters=max_characters,
+        overlap_characters=overlap_characters,
+        effective_overlap_characters=effective_chunk_overlap(overlap_characters, max_characters),
+        chunk_count=len(chunks),
+        below_min_chunks=below_min_chunks,
+        below_min_chunk_count=len(below_min_chunks),
+        dropped_header_only_blocks=dropped_header_only_blocks,
+        dropped_header_only_block_count=len(dropped_header_only_blocks),
+    )
 
 
 def chunk_pages(

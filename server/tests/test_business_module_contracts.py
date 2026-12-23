@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,6 +18,7 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -31,18 +33,30 @@ PURE_BUSINESS_MODULES = (
     'document_integrity',
     'repository',
     'models',
+    'request_limits',
     'identity',
     'exports',
+    'export_limits',
     'generation',
     'graph_corrections',
     'graph_extraction_profiles',
     'graph_ingestion',
+    'ingestion_diagnostics',
     'graph_resolution',
     'graph_review',
     'provenance',
     'retrieval',
     'embedding',
     'page_enrichment',
+    'page_enrichment_work',
+    'owned_work',
+    'provider_config',
+    'model_admission',
+    'retention',
+    'source_deletion',
+    'sample_returns',
+    'sample_revision',
+    'sample_regeneration',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',
@@ -52,6 +66,7 @@ HTTP_ROUTER_MODULES = (
     'graph_service.business.jobs_router',
     'graph_service.business.router',
     'graph_service.business.source_policy',
+    'graph_service.business.source_deletion_router',
 )
 
 JOB_RESPONSE_FIELDS = {
@@ -66,6 +81,7 @@ JOB_RESPONSE_FIELDS = {
     'result',
     'cancellation_requested',
     'page_numbers',
+    'updated_at',
 }
 JOB_EVENT_FIELDS = {
     'event_id',
@@ -91,7 +107,6 @@ INTERNAL_JOB_RESPONSE_FIELDS = {
     'lease_expires_at',
     'available_at',
     'created_at',
-    'updated_at',
 }
 INTERNAL_JOB_EVENT_FIELDS = INTERNAL_JOB_RESPONSE_FIELDS - {'attempt'}
 USER_PASSWORD = 'contract-test-password-123'
@@ -492,6 +507,9 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
         response_properties['page_numbers'],
         {'type': 'array', 'items': {'type': 'integer'}},
     )
+    # The record version is public so clients can order responses by the
+    # server state they observed, not by their own request order.
+    assert _nullable(response_properties['updated_at'], {'type': 'string', 'format': 'date-time'})
 
     event_properties = job_event['properties']
     assert event_properties['event_id']['type'] == 'integer'
@@ -535,6 +553,133 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
         'array',
         {'$ref': '#/components/schemas/JobEvent'},
     )
+
+
+def test_document_registration_openapi_documents_multipart_and_legacy_query_metadata() -> None:
+    schema = app.openapi()
+    operation = schema['paths']['/api/v1/documents']['post']
+    multipart = operation['requestBody']['content']['multipart/form-data']['schema']
+    assert multipart == {'$ref': '#/components/schemas/DocumentRegistrationForm'}
+
+    form = schema['components']['schemas']['DocumentRegistrationForm']
+    properties = form['properties']
+    assert properties['file'] == {
+        'type': 'string',
+        'format': 'binary',
+        'contentMediaType': 'application/octet-stream',
+        'title': 'File',
+    }
+    assert form['required'] == ['file']
+
+    metadata_fields = (
+        'corpus_id',
+        'group_id',
+        'authorization_note',
+        'usage_note',
+        'title',
+        'author',
+        'source_url',
+        'chunk_min_characters',
+        'chunk_max_characters',
+        'chunk_overlap_characters',
+        'chunking_strategy_version',
+    )
+    for name in metadata_fields:
+        parameter = _parameter(operation, name, 'query')
+        assert parameter['required'] is False, name
+        assert name in properties, name
+        query_option = next(
+            option for option in parameter['schema']['anyOf'] if option.get('type') != 'null'
+        )
+        form_option = next(
+            option for option in properties[name]['anyOf'] if option.get('type') != 'null'
+        )
+        assert form_option == query_option, name
+
+
+def test_document_formats_openapi_exposes_the_upload_limit() -> None:
+    schema = app.openapi()
+    response = schema['paths']['/api/v1/documents/formats']['get']['responses']['200']
+    assert response['content']['application/json']['schema'] == {
+        '$ref': '#/components/schemas/DocumentFormatsResponse'
+    }
+    formats = schema['components']['schemas']['DocumentFormatsResponse']
+    assert set(formats['properties']) == {'extensions', 'max_file_bytes'}
+    assert formats['properties']['extensions']['type'] == 'array'
+    assert formats['properties']['max_file_bytes']['type'] == 'integer'
+    assert set(formats['required']) == {'extensions', 'max_file_bytes'}
+
+
+def test_document_openapi_preserves_source_locator_contract() -> None:
+    schemas = app.openapi()['components']['schemas']
+    locator = schemas['SourceLocator']
+    properties = locator['properties']
+
+    assert locator['type'] == 'object'
+    assert locator.get('required') == ['kind']
+    assert set(properties) == {
+        'kind',
+        'block_start',
+        'block_end',
+        'char_start',
+        'char_end',
+        'page_start',
+        'page_end',
+        'section_path',
+        'table_index',
+        'row_index',
+        'enrichment_model_ids',
+        'part_path',
+        'part_role',
+    }
+    assert properties['kind']['type'] == 'string'
+    assert properties['kind']['enum'] == [
+        'pdf_page',
+        'paragraph',
+        'heading',
+        'list_item',
+        'table_row',
+        'code_block',
+        'text_block',
+    ]
+    for field, minimum in (
+        ('block_start', 0),
+        ('block_end', 0),
+        ('char_start', 0),
+        ('char_end', 0),
+        ('table_index', 0),
+        ('row_index', 0),
+        ('page_start', 1),
+        ('page_end', 1),
+    ):
+        options = properties[field]['anyOf']
+        assert {'type': 'null'} in options
+        integer_option = next(option for option in options if option.get('type') == 'integer')
+        assert integer_option['minimum'] == minimum
+    for field in ('section_path', 'enrichment_model_ids'):
+        assert properties[field]['type'] == 'array'
+        assert properties[field]['items'] == {'type': 'string'}
+        assert properties[field]['default'] == []
+    part_path_options = properties['part_path']['anyOf']
+    assert {'type': 'null'} in part_path_options
+    part_path_string = next(
+        option for option in part_path_options if option.get('type') == 'string'
+    )
+    assert part_path_string['minLength'] == 1
+    assert part_path_string['maxLength'] == 200
+    part_role_options = properties['part_role']['anyOf']
+    assert {'type': 'null'} in part_role_options
+    part_role_string = next(
+        option for option in part_role_options if option.get('type') == 'string'
+    )
+    assert part_role_string['enum'] == ['header', 'footer', 'footnote', 'endnote']
+
+    assert schemas['DocumentSourceBlock']['properties']['locator'] == {
+        '$ref': '#/components/schemas/SourceLocator'
+    }
+    assert schemas['DocumentChunk']['properties']['source_locators']['items'] == {
+        '$ref': '#/components/schemas/SourceLocator'
+    }
 
 
 @pytest.mark.asyncio
@@ -592,6 +737,9 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     response = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}', headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()
+    final_record = queue.get(job.job_id)
+    updated_at = body.pop('updated_at')
+    assert datetime.fromisoformat(updated_at.replace('Z', '+00:00')) == final_record.updated_at
     assert body == {
         'job_id': str(job.job_id),
         'job_type': 'dataset_generation',
@@ -670,6 +818,8 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     assert terminal_cancel.status_code == 200
     assert terminal_cancel.json()['status'] == 'succeeded'
     assert terminal_cancel.json()['cancellation_requested'] is False
+    # The cancel projection exposes the same record version as get.
+    assert terminal_cancel.json()['updated_at'] == updated_at
     events_after = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     assert events_after.json() == events_before.json()
 
@@ -771,7 +921,9 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     queue.fail(failed_claim.job_id, _token(failed_claim), 'invalid source', retryable=False)
     failed_response = await jobs_api.client.get(f'/api/v1/jobs/{failed.job_id}', headers=headers)
     assert failed_response.json()['status'] == 'failed'
-    assert failed_response.json()['error'] == 'invalid source'
+    # Uncatalogued stored text is never published; the row itself is unchanged.
+    assert failed_response.json()['error'] == JOB_PUBLIC_UNVERIFIED_ERROR
+    assert queue.get(failed.job_id).error == 'invalid source'
     failed_cancel = await jobs_api.client.post(
         f'/api/v1/jobs/{failed.job_id}/cancel', headers=headers
     )
@@ -830,7 +982,7 @@ async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApi
 
     preparer = jobs_api.auth['preparer']
     listed = await jobs_api.client.get('/api/v1/jobs', headers=preparer)
-    assert listed.status_code == 200
+    assert listed.status_code == 200, listed.text
     assert [item['job_id'] for item in listed.json()] == [str(visible.job_id)]
     _assert_absent(listed.text, private_markers)
 

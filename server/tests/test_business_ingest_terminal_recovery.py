@@ -14,8 +14,13 @@ from business_core.documents import DocumentChunk, PageContent, SourceLocator
 from fastapi import HTTPException
 
 from graph_service.business import worker as worker_module
-from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.jobs import Job, JobStatus, SQLiteJobQueue
+from graph_service.business.document_store import (
+    INGESTION_CANCELLED_ERROR,
+    DocumentStore,
+    StoredDocument,
+)
+from graph_service.business.jobs import Job, JobCancelledError, JobStatus, SQLiteJobQueue
+from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
 
@@ -213,7 +218,7 @@ def test_failed_owner_reconciliation_redacts_credentials_and_is_idempotent(tmp_p
         stored = store.get(original.document_id)
         assert stored is not None
         assert stored.ingest_status == 'failed'
-        assert stored.ingest_error == 'provider failed with [redacted]'
+        assert stored.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
         assert SECRET not in stored.ingest_error
         assert stored.ingest_job_id is None
         assert stored.ingest_lease_token is None
@@ -224,7 +229,7 @@ def test_failed_owner_reconciliation_redacts_credentials_and_is_idempotent(tmp_p
         stored_after_replay = store.get(original.document_id)
         assert stored_after_replay is not None
         assert stored_after_replay.ingest_status == 'failed'
-        assert stored_after_replay.ingest_error == 'provider failed with [redacted]'
+        assert stored_after_replay.ingest_error == JOB_PUBLIC_UNVERIFIED_ERROR
 
 
 @pytest.mark.asyncio
@@ -238,7 +243,9 @@ async def test_reconcile_preserves_actual_graph_failure_reason(tmp_path, monkeyp
             max_attempts=1,
         )
         graph = SimpleNamespace(clients=None, close=AsyncMock())
-        monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+        monkeypatch.setattr(
+            worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+        )
 
         async def fail_after_claim(document_id, repository, *args, **kwargs):
             claimed = repository.claim_ingestion(
@@ -596,7 +603,7 @@ async def test_snapshot_rejection_does_not_modify_document_or_bypass_reconciliat
         )
         graph_calls = {'created': 0}
 
-        def create_graph(_settings):
+        def create_graph(_settings, **_kwargs):
             graph_calls['created'] += 1
             return SimpleNamespace(clients=None, close=AsyncMock())
 
@@ -616,3 +623,186 @@ async def test_snapshot_rejection_does_not_modify_document_or_bypass_reconciliat
         assert stored.ingest_error is None
         assert stored.ingest_job_id is None
         assert stored.ingest_lease_token is None
+
+
+def _insert_malformed_terminal_job(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str,
+    payload: str,
+    updated_at: str = '2000-01-01T00:00:00.000000+00:00',
+) -> None:
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+        'created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            job_id,
+            'document_ingest',
+            payload,
+            'malformed-hash',
+            'failed',
+            0,
+            1,
+            0,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            updated_at,
+            updated_at,
+            updated_at,
+        ),
+    )
+    queue._connection.commit()
+
+
+def test_reconcile_isolates_malformed_rows_while_preserving_lease_and_cancellation(
+    tmp_path, caplog
+):
+    caplog.set_level('WARNING')
+    secret = 'terminal-malformed-secret'
+    with _open_business_db(tmp_path) as (store, queue, _, worker):
+        failed_document = _document('document-1')
+        cancelled_document = _document('document-2')
+        store.save(failed_document)
+        store.save(cancelled_document)
+        failed_job, _ = _claim_document_for_job(
+            store,
+            queue,
+            document_id=failed_document.document_id,
+            lease_seconds=5,
+        )
+        assert queue.claim_next('reconciler', now=START + timedelta(seconds=6)) is None
+
+        cancelled_job = queue.enqueue(
+            'document_ingest',
+            _ingest_payload(cancelled_document.document_id),
+            max_attempts=1,
+            now=START + timedelta(seconds=7),
+        )
+        cancelled_claim = queue.claim_next('cancellation-worker', now=START + timedelta(seconds=7))
+        assert cancelled_claim is not None
+        assert cancelled_claim.job_id == cancelled_job.job_id
+        assert cancelled_claim.lease_token is not None
+        assert (
+            store.claim_ingestion(
+                cancelled_document.document_id,
+                allow_unresolved_pages=False,
+                job_id=str(cancelled_job.job_id),
+                lease_token=cancelled_claim.lease_token,
+            )
+            is not None
+        )
+        queue.request_cancel(cancelled_job.job_id, now=START + timedelta(seconds=8))
+        with pytest.raises(JobCancelledError):
+            queue.renew_lease(
+                cancelled_job.job_id,
+                cancelled_claim.lease_token,
+                now=START + timedelta(seconds=9),
+            )
+        assert queue.get(cancelled_job.job_id).status is JobStatus.CANCELLED
+
+        _insert_malformed_terminal_job(
+            queue,
+            job_id='11111111-1111-1111-1111-111111111111',
+            payload=f'{{"secret":"{secret}"',
+        )
+        _insert_malformed_terminal_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload=f'{{"secret":"{secret}"}}',
+        )
+
+        worker._reconcile_terminal_jobs()
+
+        stored_failed = store.get(failed_document.document_id)
+        assert stored_failed is not None
+        assert stored_failed.ingest_status == 'failed'
+        assert stored_failed.ingest_error == 'worker lease expired after the final attempt'
+        assert stored_failed.ingest_job_id is None
+        assert stored_failed.ingest_lease_token is None
+        assert stored_failed.chunks == failed_document.chunks
+        assert queue.get(failed_job.job_id).domain_reconciled is True
+
+        stored_cancelled = store.get(cancelled_document.document_id)
+        assert stored_cancelled is not None
+        assert stored_cancelled.ingest_status == 'failed'
+        assert stored_cancelled.ingest_error == INGESTION_CANCELLED_ERROR
+        assert stored_cancelled.ingest_job_id is None
+        assert stored_cancelled.ingest_lease_token is None
+        assert stored_cancelled.chunks == cancelled_document.chunks
+        assert queue.get(cancelled_job.job_id).domain_reconciled is True
+
+        malformed = queue._connection.execute(
+            'SELECT domain_reconciled FROM business_jobs '
+            "WHERE job_id = '11111111-1111-1111-1111-111111111111' OR job_id LIKE '%secret%'"
+        ).fetchall()
+        assert len(malformed) == 2
+        assert all(row['domain_reconciled'] == 0 for row in malformed)
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_worker_still_dispatches_while_malformed_terminal_job_persists(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'dispatch-malformed-secret'
+    with _open_business_db(tmp_path) as (store, queue, _, worker):
+        document = _document('document-3')
+        store.save(document)
+        _insert_malformed_terminal_job(
+            queue,
+            job_id='11111111-1111-1111-1111-111111111111',
+            payload=f'{{"secret":"{secret}"',
+        )
+        skipped_submission = queue.enqueue(
+            'document_ingest',
+            {
+                **_ingest_payload(document.document_id),
+                'source_snapshot_sha256': '0' * 64,
+            },
+            max_attempts=1,
+        )
+
+        assert await worker.run_once() is True
+
+        failed = queue.get(skipped_submission.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.domain_reconciled is True
+        stored = store.get(document.document_id)
+        assert stored is not None
+        assert stored.ingest_status == 'not_started'
+        malformed = queue._connection.execute(
+            'SELECT domain_reconciled FROM business_jobs WHERE job_id = ?',
+            ('11111111-1111-1111-1111-111111111111',),
+        ).fetchone()
+        assert malformed is not None
+        assert malformed['domain_reconciled'] == 0
+        assert secret not in caplog.text
+
+        assert await worker.run_once() is False
+        malformed_after = queue._connection.execute(
+            'SELECT domain_reconciled FROM business_jobs WHERE job_id = ?',
+            ('11111111-1111-1111-1111-111111111111',),
+        ).fetchone()
+        assert malformed_after is not None
+        assert malformed_after['domain_reconciled'] == 0
+        assert (
+            len(
+                [
+                    record
+                    for record in caplog.records
+                    if 'skipping malformed unreconciled terminal job row' in record.getMessage()
+                ]
+            )
+            == 1
+        )
