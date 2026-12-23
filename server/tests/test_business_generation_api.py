@@ -6637,8 +6637,7 @@ async def test_generation_policy_refill_targets_uncovered_units_with_actual_stag
         if stage == 'generating_questions'
     ]
     assert len(question_progress) == 2
-    # The refill reports its completed provider call without claiming a new
-    # completed goal or a higher rounded percentage for the worker watchdog.
+    # The refill adds a completed call without advancing the goal count.
     assert question_progress[1][1] is not None
     assert question_progress[1][1]['completed_goals'] == 1
     assert question_progress[1][1]['question_generation_calls'] == 2
@@ -6885,6 +6884,40 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     assert sample.provenance.generation_stages['question'].prompt_version == 'question.v1'
     assert sample.provenance.prompt_version.startswith('question.v1;')
     assert result.coverage_iteration is None
+
+
+@pytest.mark.asyncio
+async def test_generation_one_pass_advances_progress_even_for_empty_replies(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    llm_call, _ = _scripted_llm(['[]', '[]'])
+    progress_events: list[tuple[str, int, dict[str, Any] | None]] = []
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        on_progress=lambda stage, progress, detail: progress_events.append(
+            (stage, progress, detail)
+        ),
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'question_count': 2, 'coverage_goals': ['目标甲', '目标乙']}
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert result.stop_reason == 'no_usable_questions'
+    assert [
+        (progress, detail['completed_goals'])
+        for stage, progress, detail in progress_events
+        if stage == 'generating_questions' and detail is not None
+    ] == [(22, 1), (34, 2)]
 
 
 @pytest.mark.asyncio

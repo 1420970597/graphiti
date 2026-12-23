@@ -2215,12 +2215,9 @@ class GenerationService:
                 historical parser, near-duplicate transitions, and admitted
                 prefix memory are preserved.
 
-                A reported refill always follows a completed provider call.
-                ``completed_goals`` only counts goals with an admitted
-                question, so refills leave the worker watchdog's completed
-                unit and rounded percentage unchanged; its idle deadline still
-                bounds provider lulls, while rounds and attempts bound the
-                refills themselves.
+                The percentage tracks goals with a completed first call. The
+                worker counts completed provider calls so refills at the
+                same percentage still advance the idle deadline.
                 """
 
                 nonlocal candidate_attempt_count
@@ -2294,9 +2291,7 @@ class GenerationService:
                         *(item.question for item in queued),
                     ]
                     pending_questions[goal].extend(queued)
-                completed_goals = sum(
-                    1 for goal_questions_ in goal_questions.values() if goal_questions_
-                )
+                completed_goals = sum(count > 0 for count in question_call_counts.values())
                 self._progress(
                     'generating_questions',
                     min(
