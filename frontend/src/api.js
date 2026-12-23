@@ -678,6 +678,18 @@ export const usersApi = {
   },
 }
 
+export const systemSettingsApi = {
+  get() {
+    return request('/system-settings')
+  },
+  update(values) {
+    return request('/system-settings', {
+      method: 'PATCH',
+      body: JSON.stringify(values),
+    })
+  },
+}
+
 export const documentsApi = {
   formats() {
     return request('/documents/formats')

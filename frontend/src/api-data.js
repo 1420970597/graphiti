@@ -180,6 +180,28 @@ export function normalizeSessionList(value) {
     .filter((session) => session.session_id)
 }
 
+// Runtime policy values are display-only here. A missing or dirty boolean is
+// shown as the safe default (off) rather than coerced from a string, and the
+// override stays null when the deployment default, not a saved value, applies.
+export function normalizeSystemSettings(value) {
+  const source = isRecord(value) ? value : {}
+  return {
+    scenario_review_separation: source.scenario_review_separation === true,
+    scenario_review_separation_override:
+      typeof source.scenario_review_separation_override === 'boolean'
+        ? source.scenario_review_separation_override
+        : null,
+    scenario_review_separation_updated_at:
+      typeof source.scenario_review_separation_updated_at === 'string'
+        ? source.scenario_review_separation_updated_at
+        : '',
+    scenario_review_separation_updated_by:
+      typeof source.scenario_review_separation_updated_by === 'string'
+        ? source.scenario_review_separation_updated_by
+        : '',
+  }
+}
+
 export function readUserScopeField(value, existing) {
   const text = String(value ?? '')
   // Single-line inputs strip CR/LF. Preserve the original array when the

@@ -15,7 +15,7 @@ import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
-import { accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi } from './api.js'
+import { accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, systemSettingsApi, usersApi } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
@@ -25,7 +25,7 @@ import { isRelationCorrectionStale, relationCorrectionState, selectGraphRelation
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 
 import { deriveGraphScopeOptions, formatGraphSearchError, graphFilterOptionsFromResult, graphRelationMutationId, graphSearchFilterDraft, graphSearchSnapshotKey, isCurrentGraphSearchRequest, normalizeGraphRelation, normalizeGraphSearchFilters, normalizeGraphSearchResult, selectGraphScope, withGraphSearchFilters } from './graph-search-state.js'
-import { documentSourceFormatLabel, isVerifiedSessionIdentity, normalizeIdentity, normalizeRecordList, normalizeRoleList, normalizeSample, normalizeSampleList, normalizeSessionList, normalizeUserList, readUserScopeField } from './api-data.js'
+import { documentSourceFormatLabel, isVerifiedSessionIdentity, normalizeIdentity, normalizeRecordList, normalizeRoleList, normalizeSample, normalizeSampleList, normalizeSessionList, normalizeSystemSettings, normalizeUserList, readUserScopeField } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { createLazyPageLoader, resolveLazyPageView } from './page-loading.js'
 import { newUserDialogRoles, userRoleValidationError } from './user-role-state.js'
@@ -1176,6 +1176,11 @@ export function AppContent({ sessionEpoch }) {
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
   const [userError, setUserError] = useState('')
+  const [systemSettings, setSystemSettings] = useState(null)
+  const [systemSettingsState, setSystemSettingsState] = useState({ loading: false, error: '' })
+  const [systemSettingsSaving, setSystemSettingsSaving] = useState(false)
+  const [systemSettingsError, setSystemSettingsError] = useState('')
+  const [systemSettingsSuccess, setSystemSettingsSuccess] = useState('')
   const [sessions, setSessions] = useState([])
   const [sessionsState, setSessionsState] = useState({ loading: false, error: '' })
   const [sessionAction, setSessionAction] = useState('')
@@ -1834,6 +1839,27 @@ export function AppContent({ sessionEpoch }) {
   }, [page, tokenPresent, identity])
 
   useEffect(() => {
+    if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
+      setSystemSettings(null)
+      setSystemSettingsState({ loading: false, error: '' })
+      return undefined
+    }
+    let active = true
+    setSystemSettingsError('')
+    setSystemSettingsSuccess('')
+    setSystemSettingsState({ loading: true, error: '' })
+    systemSettingsApi.get().then((result) => {
+      if (active) {
+        setSystemSettings(normalizeSystemSettings(result))
+        setSystemSettingsState({ loading: false, error: '' })
+      }
+    }).catch((error) => {
+      if (active) setSystemSettingsState({ loading: false, error: error.message })
+    })
+    return () => { active = false }
+  }, [page, tokenPresent, identity])
+
+  useEffect(() => {
     if (!shouldLoadAccountSessions({ page, tokenPresent })) {
       invalidateRequest(sessionsRequest.current)
       setSessions([])
@@ -1958,6 +1984,52 @@ export function AppContent({ sessionEpoch }) {
     }).catch((error) => {
       if (sessionEpoch.current === epoch) setUsersState({ loading: false, error: error.message })
     })
+  }
+
+  function reloadSystemSettings() {
+    if (resolveSettingsAccess(identity) !== 'granted') {
+      setSystemSettings(null)
+      return
+    }
+    const epoch = sessionEpoch.current
+    setSystemSettingsError('')
+    setSystemSettingsSuccess('')
+    setSystemSettingsState({ loading: true, error: '' })
+    systemSettingsApi.get().then((result) => {
+      if (sessionEpoch.current !== epoch) return
+      setSystemSettings(normalizeSystemSettings(result))
+      setSystemSettingsState({ loading: false, error: '' })
+    }).catch((error) => {
+      if (sessionEpoch.current === epoch) {
+        setSystemSettingsState({ loading: false, error: error.message })
+      }
+    })
+  }
+
+  async function saveScenarioReviewSeparation(enabled) {
+    if (resolveSettingsAccess(identity) !== 'granted') {
+      setSystemSettingsError('当前账号无权修改系统设置。')
+      return
+    }
+    const epoch = sessionEpoch.current
+    setSystemSettingsSaving(true)
+    setSystemSettingsError('')
+    setSystemSettingsSuccess('')
+    try {
+      const result = await systemSettingsApi.update({ scenario_review_separation: enabled })
+      if (sessionEpoch.current !== epoch) return
+      setSystemSettings(normalizeSystemSettings(result))
+      setSystemSettingsSuccess(
+        enabled
+          ? '已开启四眼原则：提交者不能再审核自己的场景模板版本。'
+          : '已关闭四眼原则：同一账号可以提交并审核自己的场景模板版本。'
+      )
+    } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setSystemSettingsError(error.message)
+    } finally {
+      if (sessionEpoch.current === epoch) setSystemSettingsSaving(false)
+    }
   }
 
   function reloadSessions() {
@@ -4342,6 +4414,11 @@ export function AppContent({ sessionEpoch }) {
     setUserDialog(null)
     setUserSaving(false)
     setUserError('')
+    setSystemSettings(null)
+    setSystemSettingsState({ loading: false, error: '' })
+    setSystemSettingsSaving(false)
+    setSystemSettingsError('')
+    setSystemSettingsSuccess('')
     setSessions([])
     setSessionsState({ loading: false, error: '' })
     setSessionAction('')
@@ -4588,6 +4665,35 @@ export function AppContent({ sessionEpoch }) {
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
         </DataTable>
       </section>
+      <section className="panel page-panel">
+        <div className="panel-heading"><div><h2>场景审核四眼原则</h2><p className="secondary-text">控制场景模板版本能否由提交人自己审核。默认关闭，保存后立即对新的审核决定生效。</p></div><IconButton icon={<RefreshCw size={15} />} aria-label="刷新四眼原则设置" title="刷新四眼原则设置" variant="secondary" onClick={reloadSystemSettings} /></div>
+        {systemSettingsState.error && <div className="graph-feedback"><Callout variant="danger" title="设置读取失败" description={systemSettingsState.error} /></div>}
+        {systemSettingsState.loading && <div className="loading-state" role="status">正在读取四眼原则设置…</div>}
+        {!systemSettingsState.loading && !systemSettingsState.error && systemSettings && <>
+          <Callout
+            variant={systemSettings.scenario_review_separation ? 'success' : 'warning'}
+            title={systemSettings.scenario_review_separation ? '四眼原则已开启' : '当前未开启四眼原则'}
+            description={systemSettings.scenario_review_separation
+              ? '提交者不能批准或拒绝自己提交的同一场景模板版本；其他具备审核权限的账号仍可正常审核。'
+              : '同一账号可以提交并审核自己的场景模板版本，审核环节可被单人绕过。仅在确有职责分离要求时开启。'}
+          />
+          <label className="checkbox-row" htmlFor="scenario-review-separation">
+            <input
+              id="scenario-review-separation"
+              type="checkbox"
+              checked={systemSettings.scenario_review_separation}
+              disabled={systemSettingsSaving}
+              onChange={(event) => saveScenarioReviewSeparation(event.target.checked)}
+            />
+            开启四眼原则：提交者不能审核自己的版本
+          </label>
+          {systemSettingsSaving && <div className="loading-state" role="status">正在保存四眼原则设置…</div>}
+          {systemSettings.scenario_review_separation_updated_at && <p className="secondary-text">最近保存：{formatDisplayDateTime(systemSettings.scenario_review_separation_updated_at)}{systemSettings.scenario_review_separation_updated_by ? ` · ${systemSettings.scenario_review_separation_updated_by}` : ''}</p>}
+          {systemSettings.scenario_review_separation_override === null && <p className="secondary-text">尚未保存过界面设置，当前值来自部署默认配置。</p>}
+          {systemSettingsError && <Callout variant="danger" title="保存失败" description={systemSettingsError} />}
+          {systemSettingsSuccess && <Callout variant="success" title="已保存" description={systemSettingsSuccess} />}
+        </>}
+      </section>
       {userDialog && <Modal title={userDialog.user_id ? `编辑用户 · ${userDialog.username}` : '创建用户'} onClose={() => setUserDialog(null)} closeDisabled={userSaving}>
         <form className="form-grid" onSubmit={saveUser}>
           <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
@@ -4662,7 +4768,7 @@ export function AppContent({ sessionEpoch }) {
         </section>
         <section className="manual-section">
           <h2>账户与范围</h2>
-          <ul><li>系统管理员在系统设置中创建用户并分配角色。非管理员账户必须配置语料范围和图谱范围。</li></ul>
+          <ul><li>系统管理员在系统设置中创建用户并分配角色。非管理员账户必须配置语料范围和图谱范围。</li><li>系统管理员可在系统设置中开启四眼原则：开启后，提交场景模板版本的账号不能审核自己的同一版本。该开关默认关闭。</li></ul>
         </section>
         <section className="manual-section">
           <h2>边界与限制</h2>

@@ -49,6 +49,7 @@ from graph_service.business.source_deletion_router import (
 from graph_service.business.source_deletion_router import router as source_deletion_router
 from graph_service.business.source_policy import ensure_source_policy_schema
 from graph_service.business.source_policy import router as source_policy_router
+from graph_service.business.system_settings_router import router as system_settings_router
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti
 
@@ -123,6 +124,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.include_router(auth_router)
+app.include_router(system_settings_router)
 app.include_router(business_router)
 app.include_router(documents_router)
 app.include_router(generation_router)
