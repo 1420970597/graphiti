@@ -4,6 +4,7 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import { createHookHarness, findElement } from './helpers/hook-harness.js'
 
 let vite
 let ScenarioRowActions
@@ -406,4 +407,53 @@ test('logout reset clears pending deactivate confirmation state', () => {
   const resetBody = mainSource.slice(resetStart, resetEnd)
   assert.match(resetBody, /setScenarioDeactivateTarget\(null\)/)
   assert.match(resetBody, /scenarioDeactivateInFlight\.current = false/)
+})
+
+test('instantiate entry follows the exact API roles and published phase', () => {
+  const published = scenarioFixture({ status: 'published' })
+
+  const managerOnly = renderActions({ scenario: published, canManageScenarios: true })
+  assert.equal(findButton(managerOnly, '实例化'), null, 'management capability alone grants no entry')
+
+  const preparer = renderActions({
+    scenario: published,
+    canManageScenarios: false,
+    canReviewScenarios: false,
+    canInstantiateScenarios: true,
+  })
+  const instantiate = findButton(preparer, '实例化')
+  assert.ok(instantiate)
+  assert.match(instantiate, /openui-button-base-primary/)
+  assert.equal(isDisabled(instantiate), false)
+
+  const draft = renderActions({
+    scenario: scenarioFixture({ status: 'draft' }),
+    canInstantiateScenarios: true,
+  })
+  assert.equal(findButton(draft, '实例化'), null, 'only published versions can be instantiated')
+
+  assert.deepEqual(
+    scenarioPrimaryAction(published, { canInstantiateScenarios: true }),
+    { key: 'instantiate', label: '实例化', loadingLabel: '' },
+  )
+  assert.equal(scenarioPrimaryAction(published, { canManageScenarios: true }), null)
+})
+
+test('instantiate primary action passes the published scenario to its row handler', () => {
+  const published = scenarioFixture({ status: 'published' })
+  const calls = []
+  const harness = createHookHarness(ScenarioRowActions, {
+    scenario: published,
+    canManageScenarios: false,
+    canReviewScenarios: false,
+    canInstantiateScenarios: true,
+    onInstantiate: (scenario) => calls.push(scenario),
+  })
+  const button = findElement(harness.tree, (element) => (
+    element.props?.children === '实例化' && typeof element.props?.onClick === 'function'
+  ))
+  assert.ok(button)
+  button.props.onClick()
+  assert.deepEqual(calls, [published])
+  harness.unmount()
 })
