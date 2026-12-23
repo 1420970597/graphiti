@@ -15,7 +15,7 @@ import {
   splitProbedPage,
 } from '../src/pagination.js'
 import { preserveReviewSampleSelection } from '../src/review-sample-selection.js'
-import { mergeReviewTokens, pruneBatchReviewSelection } from '../src/batch-review.js'
+import { mergeReviewTokens, pruneBatchReviewSelection, upsertSampleRows } from '../src/batch-review.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -225,6 +225,10 @@ function createSamplePageHarness() {
     'setBatchReviewSelection',
     'mergeReviewTokens',
     'pruneBatchReviewSelection',
+    'upsertSampleRows',
+    'batchReviewRun',
+    'reviewWindowRef',
+    'setReviewWindow',
     `${body}\nreturn loadSamplePage`,
   )(
     sessionEpoch,
@@ -251,6 +255,10 @@ function createSamplePageHarness() {
     (value) => { state.batchSelection = typeof value === 'function' ? value(state.batchSelection) : value },
     mergeReviewTokens,
     pruneBatchReviewSelection,
+    upsertSampleRows,
+    { current: null },
+    { current: { key: '', ready: false } },
+    () => {},
   )
   return {
     loadSamplePage: (options) => build()(options),

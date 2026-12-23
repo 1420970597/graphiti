@@ -31,6 +31,31 @@ export function mergeReviewTokens(current, pageTokens, { append = false } = {}) 
   return Object.assign(merged, incoming)
 }
 
+function sampleRowId(row) {
+  return typeof row?.sample_id === 'string' ? row.sample_id : ''
+}
+
+// Offset pages can overlap when rows change between requests. Merge by sample
+// id so a row appears once, at its first position, with the newest payload.
+export function upsertSampleRows(current, incoming) {
+  const rows = []
+  const indexById = new Map()
+  const sources = [
+    ...(Array.isArray(current) ? current : []),
+    ...(Array.isArray(incoming) ? incoming : []),
+  ]
+  for (const row of sources) {
+    const sampleId = sampleRowId(row)
+    if (sampleId && indexById.has(sampleId)) {
+      rows[indexById.get(sampleId)] = row
+      continue
+    }
+    if (sampleId) indexById.set(sampleId, rows.length)
+    rows.push(row)
+  }
+  return rows
+}
+
 export function isBatchReviewEligible(sample, tokens) {
   const sampleId = typeof sample?.sample_id === 'string' ? sample.sample_id : ''
   return Boolean(
@@ -81,17 +106,21 @@ export function toggleBatchReviewSelection(
 }
 
 // Resolve the selection against the current visible window, preserving the
-// queue order so the serial loop matches what the reviewer sees.
+// queue order so the serial loop matches what the reviewer sees. Duplicate row
+// ids collapse to one target: the bound is on writes, not rendered checkboxes.
 export function batchReviewTargets(selection, samples, tokens) {
   const rows = Array.isArray(samples) ? samples : []
   const targets = []
+  const seen = new Set()
   for (let index = 0; index < rows.length; index += 1) {
     const sample = rows[index]
     const sampleId = sample?.sample_id
+    if (typeof sampleId !== 'string' || !sampleId || seen.has(sampleId)) continue
     if (!(selection instanceof Map) || !selection.has(sampleId)) continue
     if (!isBatchReviewEligible(sample, tokens)) continue
     const token = selection.get(sampleId)
     if (tokens[sampleId] !== token) continue
+    seen.add(sampleId)
     targets.push({ sampleId, token, index })
   }
   return targets

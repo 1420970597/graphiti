@@ -12,11 +12,13 @@ import {
 } from './helpers/hook-harness.js'
 import {
   MAX_BATCH_REVIEW_SELECTION,
+  batchReviewTargets,
   classifyBatchReviewError,
   mergeReviewTokens,
   pruneBatchReviewSelection,
   summarizeBatchReviewOutcomes,
   toggleBatchReviewSelection,
+  upsertSampleRows,
 } from '../src/batch-review.js'
 
 let vite
@@ -193,13 +195,13 @@ async function renderApp(t, { roles = ['reviewer'] } = {}) {
   return harness
 }
 
-async function openReview(harness, { samples, tokens }) {
+async function openReview(harness, { samples, tokens, nextOffset = null }) {
   samplesApi.page = async () => ({
     items: samples,
     total: samples.length,
     limit: 50,
     offset: 0,
-    next_offset: null,
+    next_offset: nextOffset,
     review_tokens: tokens,
   })
   navigate(harness, '审核与评分')
@@ -240,6 +242,24 @@ function selectSample(harness, sampleId) {
   ))
   assert.ok(checkbox, `checkbox for ${sampleId} should render`)
   checkbox.props.onChange({ target: { checked: true } })
+}
+
+function reviewSearchInput(harness) {
+  const input = findElement(currentPage(harness), (element) => (
+    element.props?.['aria-label'] === '搜索样本' && typeof element.props?.onChange === 'function'
+  ))
+  assert.ok(input, 'review search input should render')
+  return input
+}
+
+function sampleRowButton(harness, sampleId) {
+  const button = findElement(currentPageOrNull(harness), (element) => (
+    element.type === 'button'
+    && element.props?.['aria-pressed'] !== undefined
+    && textOf(element).includes(sampleId)
+  ))
+  assert.ok(button, `queue row button for ${sampleId} should render`)
+  return button
 }
 
 async function submitBatch(harness, label) {
@@ -284,6 +304,271 @@ test('pure selection helpers stay bounded and drop changed content', () => {
     ),
     { completed: 1, refused: 1, unauthorized: 0, unknown: 1, remaining: 2, total: 5 },
   )
+})
+
+test('overlapping pages upsert by id and duplicate rows produce one write each', () => {
+  // A row that appears on two offset pages keeps its first position but the
+  // newest payload, so a review never acts on a stale duplicate.
+  const merged = upsertSampleRows(
+    [sampleRecord('sample-a'), sampleRecord('sample-b')],
+    [sampleRecord('sample-b', 'approved'), sampleRecord('sample-c')],
+  )
+  assert.deepEqual(merged.map((sample) => [sample.sample_id, sample.status]), [
+    ['sample-a', 'needs_review'],
+    ['sample-b', 'approved'],
+    ['sample-c', 'needs_review'],
+  ])
+  assert.deepEqual(
+    upsertSampleRows([], [sampleRecord('sample-a'), sampleRecord('sample-a'), sampleRecord('sample-b')])
+      .map((sample) => sample.sample_id),
+    ['sample-a', 'sample-b'],
+  )
+
+  // The selection bound is a bound on writes: repeated row ids for one checked
+  // sample still produce exactly one target.
+  const rows = Array.from(
+    { length: MAX_BATCH_REVIEW_SELECTION },
+    (_, index) => sampleRecord(`sample-${index}`),
+  )
+  rows.push(sampleRecord('sample-0'))
+  const tokens = Object.fromEntries(
+    rows.map((sample) => [sample.sample_id, `token-${sample.sample_id}`]),
+  )
+  const selection = new Map(
+    rows.map((sample) => [sample.sample_id, tokens[sample.sample_id]]),
+  )
+  assert.equal(selection.size, MAX_BATCH_REVIEW_SELECTION)
+  assert.equal(batchReviewTargets(selection, rows, tokens).length, MAX_BATCH_REVIEW_SELECTION)
+})
+
+test('stale rows cannot be selected or submitted while the next window loads', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a'), sampleRecord('sample-b')]
+  const tokens = { 'sample-a': 'token-a', 'sample-b': 'token-b' }
+  await openReview(harness, { samples, tokens })
+  selectSample(harness, 'sample-a')
+  // Capture the old render's submit handler: its closure still has the
+  // selection, but the shared window ref has already been invalidated.
+  const staleSubmit = buttonWithText(harness, '批量批准所选')
+  assert.ok(staleSubmit)
+  let writes = 0
+  samplesApi.review = async (sampleId) => {
+    writes += 1
+    return sampleRecord(sampleId, 'approved')
+  }
+  const pending = deferred()
+  samplesApi.page = () => pending.promise
+  reviewSearchInput(harness).props.onChange({ target: { value: 'narrowed' } })
+  // The debounce has not started the read yet, but the old rows are invalid.
+  assert.ok(sampleCheckboxes(harness).every((checkbox) => checkbox.props.disabled))
+  staleSubmit.props.onClick()
+  await flushPromises()
+  assert.equal(writes, 0, 'a stale window never becomes a write')
+  harness.flushEffects()
+  await flushPromises()
+  pending.resolve({
+    items: [sampleRecord('sample-a')],
+    total: 1,
+    review_tokens: { 'sample-a': 'token-a' },
+  })
+  await flushPromises()
+  assert.equal(sampleCheckboxes(harness)[0].props.disabled, false)
+  assert.match(batchCountText(harness), /已选择 0 \/ 20/)
+})
+
+test('a failed refresh closes the batch window before a stale submit runs', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a')]
+  const tokens = { 'sample-a': 'token-a' }
+  await openReview(harness, { samples, tokens })
+  selectSample(harness, 'sample-a')
+  const staleSubmit = buttonWithText(harness, '批量批准所选')
+  assert.ok(staleSubmit)
+  let writes = 0
+  samplesApi.review = async (sampleId) => {
+    writes += 1
+    return sampleRecord(sampleId, 'approved')
+  }
+  samplesApi.page = async () => { throw new Error('synthetic page failure') }
+  reviewSearchInput(harness).props.onChange({ target: { value: 'broken' } })
+  harness.flushEffects()
+  await flushPromises()
+  staleSubmit.props.onClick()
+  await flushPromises()
+  assert.equal(writes, 0)
+  assert.ok(findElement(currentPage(harness), (element) => (
+    element.props?.title === '读取审核队列失败'
+  )))
+})
+
+test('a filter change stops unsent writes but keeps the sent outcome and remainder', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a'), sampleRecord('sample-b')]
+  const tokens = Object.fromEntries(
+    samples.map((sample) => [sample.sample_id, `token-${sample.sample_id}`]),
+  )
+  await openReview(harness, { samples, tokens, nextOffset: 50 })
+  const loadMore = buttonWithText(harness, '加载更多样本')
+  assert.ok(loadMore)
+
+  const calls = []
+  samplesApi.review = (sampleId) => {
+    const request = deferred()
+    calls.push({ sampleId, request })
+    return request.promise
+  }
+  const pageCalls = []
+  const loadedPage = samplesApi.page
+  samplesApi.page = async (parameters = {}) => {
+    pageCalls.push(parameters)
+    if (parameters.search === 'narrowed') {
+      return {
+        items: [sampleRecord('sample-d')],
+        total: 1,
+        review_tokens: { 'sample-d': 'token-d' },
+      }
+    }
+    return loadedPage(parameters)
+  }
+
+  selectSample(harness, 'sample-a')
+  selectSample(harness, 'sample-b')
+  await submitBatch(harness, '批量批准所选')
+  assert.equal(calls.length, 1)
+
+  // Pagination/append is fenced while the batch owns the queue window.
+  const appendsBefore = pageCalls.length
+  loadMore.props.onClick()
+  await flushPromises()
+  assert.equal(pageCalls.length, appendsBefore)
+
+  // A new filter cancels unsent writes but not the one already in flight.
+  reviewSearchInput(harness).props.onChange({ target: { value: 'narrowed' } })
+  harness.flushEffects()
+  await flushPromises()
+  calls[0].request.resolve(sampleRecord('sample-a', 'approved'))
+  await flushPromises()
+
+  assert.equal(calls.length, 1, 'the cancelled batch sends no further write')
+  const summary = findElement(currentPage(harness), (element) => (
+    typeof element.props?.description === 'string'
+    && element.props.description.includes('已完成 1 条')
+  ))
+  assert.ok(summary, 'the settled write is still reported')
+  assert.match(summary.props.description, /剩余 1 条未提交/)
+})
+
+test('batch rejection sends the shared reason and batch approval does not', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a')]
+  const tokens = { 'sample-a': 'token-a' }
+  await openReview(harness, { samples, tokens })
+  const calls = []
+  samplesApi.review = async (sampleId, values) => {
+    calls.push({ sampleId, values })
+    return sampleRecord(sampleId, values.status)
+  }
+  const reasonInput = findElement(currentPage(harness), (element) => (
+    typeof element.props?.onChange === 'function'
+    && String(element.props?.placeholder ?? '').includes('拒绝原因')
+  ))
+  assert.ok(reasonInput)
+  reasonInput.props.onChange({ target: { value: '证据不足' } })
+
+  selectSample(harness, 'sample-a')
+  await submitBatch(harness, '批量批准所选')
+  assert.deepEqual(calls[0].values, { status: 'approved' })
+
+  selectSample(harness, 'sample-a')
+  await submitBatch(harness, '批量拒绝所选')
+  assert.deepEqual(calls[1].values, { status: 'rejected', reason: '证据不足' })
+
+  // The stored reason is shown for the rejection only.
+  const outcome = findAllElements(currentPage(harness), (element) => (
+    element.type === 'li' && Array.isArray(element.props?.children)
+  )).map((element) => textOf(element))
+  assert.ok(outcome.some((label) => label.includes('sample-a') && label.includes('拒绝原因：证据不足')))
+})
+
+test('navigating away stops unsent writes and keeps the settled outcome', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a'), sampleRecord('sample-b')]
+  const tokens = Object.fromEntries(
+    samples.map((sample) => [sample.sample_id, `token-${sample.sample_id}`]),
+  )
+  await openReview(harness, { samples, tokens })
+  const calls = []
+  samplesApi.review = (sampleId) => {
+    const request = deferred()
+    calls.push({ sampleId, request })
+    return request.promise
+  }
+  selectSample(harness, 'sample-a')
+  selectSample(harness, 'sample-b')
+  await submitBatch(harness, '批量批准所选')
+  assert.equal(calls.length, 1)
+
+  navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  calls[0].request.resolve(sampleRecord('sample-a', 'approved'))
+  await flushPromises()
+  assert.equal(calls.length, 1, 'navigation cancels the next unsent write')
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  await flushPromises()
+  const summary = findElement(currentPage(harness), (element) => (
+    typeof element.props?.description === 'string'
+    && element.props.description.includes('已完成 1 条')
+  ))
+  assert.ok(summary, 'the settled write survives the navigation')
+  assert.match(summary.props.description, /剩余 1 条未提交/)
+})
+
+test('the open detail is reconciled from the live selection after a batch', async (t) => {
+  const harness = await renderApp(t)
+  const samples = [sampleRecord('sample-a'), sampleRecord('sample-b')]
+  const tokens = Object.fromEntries(
+    samples.map((sample) => [sample.sample_id, `token-${sample.sample_id}`]),
+  )
+  await openReview(harness, { samples, tokens })
+  const detailReads = []
+  samplesApi.get = async (sampleId) => {
+    detailReads.push(sampleId)
+    return sampleRecord(sampleId)
+  }
+  sampleRowButton(harness, 'sample-a').props.onClick()
+  harness.flushEffects()
+  await flushPromises()
+  assert.deepEqual(detailReads, ['sample-a'])
+
+  const calls = []
+  samplesApi.review = (sampleId) => {
+    const request = deferred()
+    calls.push({ sampleId, request })
+    return request.promise
+  }
+  selectSample(harness, 'sample-a')
+  selectSample(harness, 'sample-b')
+  await submitBatch(harness, '批量批准所选')
+  assert.equal(calls.length, 1)
+
+  // Move the open detail to b while a's write is still pending.
+  sampleRowButton(harness, 'sample-b').props.onClick()
+  harness.flushEffects()
+  await flushPromises()
+  assert.deepEqual(detailReads, ['sample-a', 'sample-b'])
+
+  calls[0].request.resolve(sampleRecord('sample-a', 'approved'))
+  await flushPromises()
+  assert.equal(calls.length, 2)
+  calls[1].request.resolve(sampleRecord('sample-b', 'approved'))
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  // Only the detail that is open now is reloaded, not the batch-start closure.
+  assert.deepEqual(detailReads, ['sample-a', 'sample-b', 'sample-b'])
 })
 
 test('the review queue only offers explicit checks for batchable rows', async (t) => {

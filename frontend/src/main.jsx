@@ -95,6 +95,7 @@ import {
   pruneBatchReviewSelection,
   summarizeBatchReviewOutcomes,
   toggleBatchReviewSelection,
+  upsertSampleRows,
 } from './batch-review.js'
 import {
   INGESTION_STAGE_LABELS,
@@ -404,7 +405,8 @@ export function buildSampleReviewUpdate({ status, reason, chosen, rejected, comp
   }
   const values = { status }
   if (!chosen && !rejected) {
-    if (trimmedReason) values.reason = trimmedReason
+    // A non-DPO approval keeps no reason: the server ignores one here, so
+    // sending it would imply an audit record that is never stored.
     return values
   }
   const chosenId = typeof chosen === 'string' ? chosen.trim() : ''
@@ -1307,12 +1309,17 @@ export function AppContent({ sessionEpoch }) {
   const [reviewError, setReviewError] = useState('')
   const [reviewReason, setReviewReason] = useState('')
   // Bounded batch review: the page envelope's revision tokens, the explicit
-  // selection captured with those tokens, and one synchronous run fence.
+  // selection captured with those tokens, and one synchronous run owner.
   const [reviewTokens, setReviewTokens] = useState({})
   const [batchReviewSelection, setBatchReviewSelection] = useState(() => new Map())
   const [batchReviewReason, setBatchReviewReason] = useState('')
   const [batchReviewState, setBatchReviewState] = useState(createEmptyBatchReviewState)
   const batchReviewRun = useRef(null)
+  // The loaded window the visible rows and tokens belong to. A filter, search
+  // or page read in progress never authorizes a write from older rows.
+  const [reviewWindow, setReviewWindow] = useState({ key: '', ready: false })
+  const reviewWindowRef = useRef({ key: '', ready: false })
+  const selectedSampleIdRef = useRef('')
   const [preferenceSelection, setPreferenceSelection] = useState(createEmptyPreferenceSelection)
   const [candidateInputs, setCandidateInputs] = useState([
     { completion_id: 'candidate-a', answer: '', think: '' },
@@ -1373,6 +1380,9 @@ export function AppContent({ sessionEpoch }) {
   }, [documents, documentPageItems, identity])
 
   generationResultRef.current = generationResult
+  // Read the live detail selection when a batch settles; a value captured when
+  // the batch started may already point at a different open sample.
+  selectedSampleIdRef.current = selectedSampleId
   jobSessionCallbacks.current = {
     onTerminal: handleTerminalJob,
     onGenerationJob: restoreGenerationResult,
@@ -1672,11 +1682,13 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (page !== 'review' || !tokenPresent) return undefined
-    // A filter, search or page switch starts a new window: a selection and any
-    // in-flight batch captured from the old window must not be submitted here.
-    batchReviewRun.current = null
+    // A filter, search or page switch starts a new window. Stop unsent batch
+    // writes, but keep the run owner until its in-flight write settles so the
+    // sent outcome and remaining count can still be reported.
+    if (batchReviewRun.current) batchReviewRun.current.cancelled = true
     setBatchReviewSelection(new Map())
-    setBatchReviewState(createEmptyBatchReviewState())
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
     // A filter or search switch starts a new window; an old next offset must
     // not be appended to the new query while its first page is in flight.
     setSamplePage({ offset: 0, nextOffset: null, total: null })
@@ -1686,15 +1698,44 @@ export function AppContent({ sessionEpoch }) {
     return () => {
       window.clearTimeout(timer)
       invalidateRequest(sampleListRequest.current)
+      // Leaving the page is a navigation in the same session: stop unsent
+      // writes, but let the in-flight one settle and report its outcome.
+      if (batchReviewRun.current) batchReviewRun.current.cancelled = true
+      reviewWindowRef.current = { key: '', ready: false }
     }
   }, [page, sampleFilter, sampleSearch, tokenPresent])
 
+  function currentReviewWindowKey() {
+    return pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+  }
+
+  // Synchronous gate for checkbox and submit handlers. React state can lag a
+  // debounce or an in-flight read by a render, so handlers consult this ref
+  // instead of the last rendered list.
+  function batchReviewWindowAcceptsInput() {
+    const window = reviewWindowRef.current
+    return Boolean(
+      pageRef.current === 'review'
+      && window.ready
+      && window.key === currentReviewWindowKey()
+    )
+  }
+
+  function invalidateReviewWindow() {
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
+  }
+
   async function loadSamplePage({ append = false, refreshCount = null } = {}) {
+    // Pagination is fenced while a batch owns the queue window: its targets
+    // and tokens were captured from the page the reviewer selected.
+    if (append && batchReviewRun.current) return null
     const epoch = sessionEpoch.current
     const status = sampleFilter
     const search = sampleSearch.trim()
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
     const key = pageRequestKey({ filter: status, search, offset })
+    const windowKey = pageRequestKey({ filter: status, search, offset: 0 })
     const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key })
     if (!request) return null
     const isCurrent = () => isCurrentRequest(
@@ -1702,6 +1743,7 @@ export function AppContent({ sessionEpoch }) {
       request,
       { sessionEpoch: sessionEpoch.current, key },
     )
+    reviewWindowRef.current = { key: windowKey, ready: false }
     setSampleState({ loading: true, error: '' })
     try {
       const result = await samplesApi.page({
@@ -1712,7 +1754,9 @@ export function AppContent({ sessionEpoch }) {
       })
       if (!isCurrent()) return null
       const items = normalizeSampleList(result?.items)
-      const merged = append ? [...reviewSamples, ...items] : items
+      // Offset pages can overlap; upsert by id so a row is rendered once with
+      // the newest payload instead of appearing twice.
+      const merged = upsertSampleRows(append ? reviewSamples : [], items)
       // Tokens belong to the rows this page actually rendered. A selection
       // survives a reload only while the row stays visible with the same
       // content revision, so changed content is always re-confirmed.
@@ -1730,10 +1774,14 @@ export function AppContent({ sessionEpoch }) {
         total: typeof result?.total === 'number' ? result.total : null,
       })
       setSelectedSampleId((current) => preserveReviewSampleSelection(merged, current))
+      reviewWindowRef.current = { key: windowKey, ready: true }
+      setReviewWindow({ key: windowKey, ready: true })
       setSampleState({ loading: false, error: '' })
       return result
     } catch (error) {
       if (isCurrent()) {
+        reviewWindowRef.current = { key: windowKey, ready: false }
+        setReviewWindow({ key: windowKey, ready: false })
         setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
       }
       return null
@@ -1741,6 +1789,16 @@ export function AppContent({ sessionEpoch }) {
   }
 
   const visibleReviewSamples = reviewSamples
+  // Render-side mirror of the synchronous gate. Rows from an older filter or
+  // a failed page read are never offered for checkbox selection.
+  const batchReviewWindowReady = Boolean(
+    page === 'review'
+    && tokenPresent
+    && !sampleState.loading
+    && !sampleState.error
+    && reviewWindow.ready
+    && reviewWindow.key === pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+  )
 
   useEffect(() => {
     if (page !== 'review' || sampleState.loading) return
@@ -3634,15 +3692,22 @@ export function AppContent({ sessionEpoch }) {
   }
 
   function resetBatchReviewSelection() {
-    batchReviewRun.current = null
+    // Never drop the run owner while a write is in flight: the loop keeps the
+    // owner until that call settles, then reports its outcome and remainder.
+    if (batchReviewRun.current) {
+      batchReviewRun.current.cancelled = true
+      setBatchReviewSelection(new Map())
+      return
+    }
     setBatchReviewSelection(new Map())
     setBatchReviewState(createEmptyBatchReviewState())
   }
 
   async function submitBatchReview(action) {
-    // Synchronous fence: a second click in the same tick must never start a
-    // second serial loop over the same rows.
-    if (batchReviewRun.current) return
+    // Synchronous fences: a second click in the same tick must never start a
+    // second serial loop, and rows from an unloaded or superseded window must
+    // never become writes.
+    if (batchReviewRun.current || !batchReviewWindowAcceptsInput()) return
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     if (!capabilities.sampleReview) {
       setBatchReviewState((current) => ({ ...current, error: '当前账号无样本审核权限。' }))
@@ -3657,22 +3722,26 @@ export function AppContent({ sessionEpoch }) {
     }
     const actionLabel = action === 'approved' ? '批量批准' : '批量拒绝'
     if (!window.confirm(`${actionLabel} ${targets.length} 条样本？每条样本独立提交并记录审计；失败、无权限或结果未知的条目不会自动重试。`)) return
-    const run = { epoch: sessionEpoch.current, page: pageRef.current }
+    const run = {
+      epoch: sessionEpoch.current,
+      page: pageRef.current,
+      cancelled: false,
+      suppressPublish: false,
+      outcomes: [],
+    }
     batchReviewRun.current = run
     setBatchReviewState({ running: true, action, error: '', outcomes: [], summary: null })
-    const isCurrentRun = () => (
-      batchReviewRun.current === run
-      && isCurrentSessionEpoch(run.epoch, sessionEpoch.current)
-      && pageRef.current === 'review'
-      && pageRef.current === run.page
-    )
+    const sameEpoch = () => isCurrentSessionEpoch(run.epoch, sessionEpoch.current)
+    // A rejection is the only review that stores a reason; a batch approval
+    // never sets a DPO pair, so the server would ignore one.
     const values = action === 'rejected'
       ? { status: 'rejected', reason }
-      : { status: 'approved', ...(reason ? { reason } : {}) }
-    const outcomes = []
+      : { status: 'approved' }
     let remaining = 0
     for (let index = 0; index < targets.length; index += 1) {
-      if (!isCurrentRun()) {
+      // The owner can be dropped by a workspace reset while a call is in
+      // flight; a cancelled window must never start the next write either.
+      if (batchReviewRun.current !== run || run.cancelled || !sameEpoch()) {
         remaining = targets.length - index
         break
       }
@@ -3683,46 +3752,75 @@ export function AppContent({ sessionEpoch }) {
         await samplesApi.review(target.sampleId, values, {
           ifMatch: `"${target.token}"`,
         })
-        if (!isCurrentRun()) {
+        if (!sameEpoch()) {
+          run.suppressPublish = true
           remaining = targets.length - index - 1
           break
         }
-        outcomes.push({ sampleId: target.sampleId, result: 'completed', message: '' })
+        run.outcomes.push({
+          sampleId: target.sampleId,
+          result: 'completed',
+          message: '',
+          ...(action === 'rejected' ? { reason } : {}),
+        })
       } catch (error) {
         const outcome = classifyBatchReviewError(error)
-        outcomes.push({
+        if (!sameEpoch()) {
+          run.suppressPublish = true
+          remaining = targets.length - index - 1
+          break
+        }
+        run.outcomes.push({
           sampleId: target.sampleId,
           result: outcome,
           message: error?.message ?? '',
         })
-        if (!isCurrentRun()) {
+        // A lost session stops the loop: no result may be published and no
+        // further write may be sent. An unknown write outcome also stops,
+        // because a retry could duplicate a committed review.
+        if (outcome === 'unauthorized') {
+          run.suppressPublish = true
           remaining = targets.length - index - 1
           break
         }
-        // A lost session or an unknown write outcome stops the loop: further
-        // writes could duplicate a committed review or fail the same way.
-        if (outcome === 'unauthorized' || outcome === 'unknown') {
+        if (outcome === 'unknown') {
           remaining = targets.length - index - 1
           break
         }
       }
+      if (run.cancelled) {
+        remaining = targets.length - index - 1
+        break
+      }
     }
-    // A late completion from a replaced workspace must not publish its
-    // summary, clear a newer selection or reload the newer list.
-    if (!isCurrentRun()) return
-    batchReviewRun.current = null
+    // The in-flight write has settled; release the owner exactly once. A
+    // workspace reset (logout) may already have dropped it: then this run is
+    // abandoned and must not publish anything.
+    const ownsOperation = batchReviewRun.current === run
+    if (ownsOperation) batchReviewRun.current = null
+    // A new epoch (logout, 401, login) owns a fresh workspace: this run must
+    // not publish results, clear its selection or reload its list.
+    if (!ownsOperation || !sameEpoch() || run.suppressPublish) return
     setBatchReviewSelection(new Map())
     setBatchReviewState({
       running: false,
       action,
       error: '',
-      outcomes,
-      summary: summarizeBatchReviewOutcomes(outcomes, remaining),
+      outcomes: run.outcomes,
+      summary: summarizeBatchReviewOutcomes(run.outcomes, remaining),
     })
-    if (selectedSampleId && outcomes.some((outcome) => outcome.sampleId === selectedSampleId)) {
+    // Reconcile the detail that is open now, not the one captured at start.
+    const liveSelectedSampleId = selectedSampleIdRef.current
+    if (
+      pageRef.current === 'review'
+      && liveSelectedSampleId
+      && run.outcomes.some((outcome) => outcome.sampleId === liveSelectedSampleId)
+    ) {
       setSampleDetailReload((current) => current + 1)
     }
-    await reloadSamples()
+    // A cancelled run must not reload the window it started from: the filter
+    // or navigation already owns a newer one. It still reports what was sent.
+    if (!run.cancelled && pageRef.current === 'review') await reloadSamples()
   }
 
   function clearExportPreflight() {
@@ -4222,6 +4320,8 @@ export function AppContent({ sessionEpoch }) {
     setBatchReviewSelection(new Map())
     setBatchReviewReason('')
     setBatchReviewState(createEmptyBatchReviewState())
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
     setPreferenceSelection(createEmptyPreferenceSelection())
     setCandidateInputs([
       { completion_id: 'candidate-a', answer: '', think: '' },
@@ -5010,19 +5110,19 @@ export function AppContent({ sessionEpoch }) {
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
       <div className="review-workspace">
       <section className="panel page-panel review-queue">
-        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { resetBatchReviewSelection(); setSampleSearch(event.target.value) }} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
+        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleSearch(event.target.value) }} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
         {capabilities.sampleReview && <section className="batch-review-bar" aria-label="批量审核">
           <div className="batch-review-heading"><strong>批量审核</strong><span className="secondary-text" aria-live="polite">已选择 {batchSelectionCount} / {MAX_BATCH_REVIEW_SELECTION} 条（仅限当前可见的待审核样本）</span></div>
-          <Field label="批量审核原因（拒绝时必填）"><TextArea value={batchReviewReason} onChange={(event) => setBatchReviewReason(event.target.value)} rows={2} maxLength={2000} placeholder="共享的审核原因；批准时可选，拒绝时必填" /></Field>
+          <Field label="批量拒绝原因（仅拒绝时记录，拒绝必填）"><TextArea value={batchReviewReason} onChange={(event) => setBatchReviewReason(event.target.value)} rows={2} maxLength={2000} placeholder="共享的拒绝原因；批量批准不使用并记录此原因" /></Field>
           <div className="batch-review-actions">
-            <Button variant="primary" size="small" disabled={!batchSelectionCount || batchReviewState.running} onClick={() => submitBatchReview('approved')} iconLeft={<Check size={15} />}>{batchReviewState.running && batchReviewState.action === 'approved' ? '批量提交中…' : '批量批准所选'}</Button>
-            <Button variant="secondary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewReason.trim()} onClick={() => submitBatchReview('rejected')} iconLeft={<X size={15} />}>{batchReviewState.running && batchReviewState.action === 'rejected' ? '批量提交中…' : '批量拒绝所选'}</Button>
+            <Button variant="primary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady} onClick={() => submitBatchReview('approved')} iconLeft={<Check size={15} />}>{batchReviewState.running && batchReviewState.action === 'approved' ? '批量提交中…' : '批量批准所选'}</Button>
+            <Button variant="secondary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady || !batchReviewReason.trim()} onClick={() => submitBatchReview('rejected')} iconLeft={<X size={15} />}>{batchReviewState.running && batchReviewState.action === 'rejected' ? '批量提交中…' : '批量拒绝所选'}</Button>
             <Button variant="tertiary" size="small" disabled={!batchSelectionCount || batchReviewState.running} onClick={resetBatchReviewSelection}>清除选择</Button>
           </div>
           {batchReviewState.error && <Callout variant="danger" title="批量审核未开始" description={batchReviewState.error} />}
           {batchReviewState.summary && <Callout variant={batchReviewState.summary.unknown || batchReviewState.summary.unauthorized ? 'warning' : 'info'} title="批量审核结果" description={formatBatchReviewSummary(batchReviewState.summary)} />}
-          {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.message && <span className="secondary-text">{outcome.message}</span>}</li>)}</ul>}
+          {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.result === 'completed' && outcome.reason && <span className="secondary-text">拒绝原因：{outcome.reason}</span>}{outcome.message && <span className="secondary-text">{outcome.message}</span>}</li>)}</ul>}
         </section>}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
@@ -5031,14 +5131,18 @@ export function AppContent({ sessionEpoch }) {
             const selectable = Boolean(sample.sample_id)
             const batchEligible = capabilities.sampleReview && isBatchReviewEligible(sample, reviewTokens)
             const batchChecked = batchEligible && batchReviewSelection.has(sample.sample_id)
+            const batchSelectable = batchEligible && batchReviewWindowReady && !batchReviewState.running && (batchChecked || !batchAtLimit)
             return <div className="review-queue-row" key={sample.sample_id || `sample-${sampleIndex}`}>
-              {capabilities.sampleReview && <label className="review-batch-checkbox" title={batchEligible ? '选择此样本进行批量审核' : '只有无偏好对且带内容修订令牌的待审核样本可批量审核'}>
+              {capabilities.sampleReview && <label className="review-batch-checkbox" title={batchSelectable ? '选择此样本进行批量审核' : '只有成功加载的当前窗口中的待审核样本可批量审核'}>
                 <input
                   type="checkbox"
                   checked={batchChecked}
-                  disabled={!batchEligible || batchReviewState.running || (!batchChecked && batchAtLimit)}
+                  disabled={!batchSelectable}
                   aria-label={`选择样本 ${sample.sample_id || sampleIndex + 1} 进行批量审核`}
-                  onChange={() => setBatchReviewSelection((current) => toggleBatchReviewSelection(current, sample.sample_id, reviewTokens[sample.sample_id]))}
+                  onChange={() => {
+                    if (!batchReviewWindowAcceptsInput() || batchReviewRun.current) return
+                    setBatchReviewSelection((current) => toggleBatchReviewSelection(current, sample.sample_id, reviewTokens[sample.sample_id]))
+                  }}
                 />
               </label>}
               <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
@@ -5051,7 +5155,7 @@ export function AppContent({ sessionEpoch }) {
         </div>
         <div className="table-footer">
           <span>{pageRangeLabel({ offset: 0, itemCount: reviewSamples.length, total: samplePage.total })}</span>
-          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading}>{sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
+          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading || batchReviewState.running}>{batchReviewState.running ? '批量审核中…' : sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
         </div>
       </section>
       {selectedSampleId && <section className="panel review-detail-panel">
@@ -5092,9 +5196,9 @@ export function AppContent({ sessionEpoch }) {
             {!capabilities.teacherScoring && <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>当前账号仅可查看评分结果。</p></div></div>{scoreList || <p className="muted-copy">尚无教师评分。</p>}</section>}
             {capabilities.sampleReview ? <section className="review-subpanel"><div className="panel-heading"><div><h3>人工审核</h3><p>只允许人工明确更新样本状态。</p></div></div>
               {candidateOptions.length >= 2 ? <div className="form-two-col"><DropdownField label="DPO chosen 候选" value={preferenceSelection.chosen || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, chosen: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /><DropdownField label="DPO rejected 候选" value={preferenceSelection.rejected || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, rejected: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /></div> : <p className="secondary-text">至少需要两个已评分候选才能设置 DPO 偏好对。</p>}
-              <Field label="审核原因（拒绝或设置 DPO 偏好对时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="记录证据不足、格式不符、偏好选择理由或其他审核原因" /></Field>
+              <Field label="审核原因（拒绝或设置 DPO 偏好对时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="拒绝或设置 DPO 偏好对时保存；普通批准不记录原因" /></Field>
               {preferenceProblem && <p className="error-note">{preferenceProblem}</p>}
-              {selectedSample.review_reason && <div className="secondary-text">上次审核原因：{selectedSample.review_reason}</div>}
+              {selectedSample.review_reason && <div className="secondary-text">{selectedSample.status === 'rejected' ? '拒绝原因' : '上次拒绝原因'}：{selectedSample.review_reason}</div>}
               {reviewError && <Callout variant="danger" title="审核状态未更新" description={reviewError} />}
               <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved' || Boolean(preferenceProblem)} onClick={() => submitSampleReview('approved')} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected' || !reviewReason.trim()} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
             </section> : capabilities.teacherScoring && <p className="secondary-text">当前账号仅可进行教师评分，不能审核样本。</p>}

@@ -4077,17 +4077,39 @@ async def test_review_if_match_requires_current_strong_revision_and_keeps_audit_
     approve_url = f'/api/v1/samples/{to_approve.sample_id}/review'
     reject_url = f'/api/v1/samples/{to_reject.sample_id}/review'
 
-    # A bare digest is not a valid entity tag, and a weak tag never satisfies
-    # If-Match, so both are refused without touching the row.
-    for header in (tokens[to_approve.sample_id], f'W/"{tokens[to_approve.sample_id]}"'):
+    # A bare digest is not a valid entity tag; a weak tag, the wildcard, a tag
+    # list (even one containing the matching tag), a single opaque tag that
+    # merely contains a wildcard/comma, and a malformed tag all fail closed.
+    token = tokens[to_approve.sample_id]
+    audit_before = repository._connection.execute(
+        'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?',
+        (to_approve.sample_id,),
+    ).fetchone()[0]
+    for header in (
+        token,
+        f'W/"{token}"',
+        '*',
+        f'"{token}", "other-revision"',
+        f'"{token}", *',
+        f'"*{token},mismatch"',
+        f'"{token}',
+        '',
+    ):
         response = await client.patch(
             approve_url,
             headers={'If-Match': header},
             json={'status': 'approved'},
         )
-        assert response.status_code == 412
+        assert response.status_code == 412, header
         assert response.json() == {'detail': DATASET_SAMPLE_STALE_REVIEW_DETAIL}
     assert samples.get(to_approve.sample_id).status is DatasetStatus.NEEDS_REVIEW
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?',
+            (to_approve.sample_id,),
+        ).fetchone()[0]
+        == audit_before
+    )
 
     # The same content revision still permits a different operation; the token
     # guards content, not the chosen transition.

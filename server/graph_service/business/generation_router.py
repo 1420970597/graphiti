@@ -1526,26 +1526,65 @@ def _batch_review_tokens(items: list[DatasetSample]) -> dict[str, str]:
     }
 
 
-def _require_sample_review_precondition(sample: DatasetSample, if_match: str | None) -> None:
-    """Reject a stale strong If-Match precondition with a fixed 412 response.
+def _if_match_entity_tags(value: str) -> list[str] | None:
+    """Split an ``If-Match`` field into entity tags without breaking quoted tags.
 
-    ``If-Match`` is a comma-separated list of entity tags. Only a strong tag
-    that equals the current content revision (or ``*`` for an existing row)
-    satisfies the precondition; weak and malformed tags never do. The normal
-    repository CAS on ``updated_at`` still guards the write after this check.
+    A comma is legal inside an opaque tag, so splitting the raw field on commas
+    would turn one quoted tag into a list (and could make a fragment look like
+    the ``*`` wildcard). This scanner follows the RFC 9110 list grammar and
+    returns ``None`` for a malformed field instead of guessing.
+    """
+
+    tags: list[str] = []
+    index = 0
+    length = len(value)
+    while index < length:
+        while index < length and value[index] in ' \t':
+            index += 1
+        if index >= length:
+            return None
+        start = index
+        if value.startswith('W/', index):
+            index += 2
+        if index >= length or value[index] != '"':
+            return None
+        index += 1
+        while index < length and value[index] != '"':
+            code = ord(value[index])
+            # etagc = %x21 / %x23-7E / obs-text
+            if not (code == 0x21 or 0x23 <= code <= 0x7E or 0x80 <= code <= 0xFF):
+                return None
+            index += 1
+        if index >= length:
+            return None
+        index += 1
+        tags.append(value[start:index])
+        while index < length and value[index] in ' \t':
+            index += 1
+        if index >= length:
+            return tags
+        if value[index] != ',':
+            return None
+        index += 1
+    return None
+
+
+def _require_sample_review_precondition(sample: DatasetSample, if_match: str | None) -> None:
+    """Reject anything but this feature's exact strong revision with a fixed 412.
+
+    Omitted ``If-Match`` keeps the legacy behavior. When present, only one
+    strong entity tag that exactly equals the quoted content revision emitted
+    by the sample page satisfies it: ``*``, tag lists, weak tags, and malformed
+    fields all fail. The normal repository CAS on ``updated_at`` still guards
+    the write after this check.
     """
 
     if if_match is None:
         return
     revision = _sample_review_token(sample)
-    for raw_tag in if_match.split(','):
-        tag = raw_tag.strip()
-        if tag == '*':
-            return
-        if tag.startswith('W/'):
-            continue
-        if len(tag) >= 2 and tag.startswith('"') and tag.endswith('"') and tag[1:-1] == revision:
-            return
+    tags = _if_match_entity_tags(if_match)
+    if tags == [f'"{revision}"']:
+        return
     raise HTTPException(status_code=412, detail=DATASET_SAMPLE_STALE_REVIEW_DETAIL)
 
 
