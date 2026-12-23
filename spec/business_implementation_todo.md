@@ -217,7 +217,7 @@ UI 设计系统和各业务页面贯穿阶段 1-8。页面开发依赖对应的 
 - [x] 8.3 导出前校验来源完整性、状态、必填字段、schema 和样本间关联。服务端只读 approved 样本并校验证据和格式必填字段；导出筛选维度与外部读取器验证仍待扩展。
 - [x] 8.4 生成 manifest，记录导出格式/schema 版本、样本数、来源/场景版本、筛选条件、代码版本、校验结果和文件哈希。已有持久化 manifest 记录样本 ID、来源文档/语料/图谱范围、场景快照/模板版本、筛选条件、代码版本、校验结果和文件哈希；正式导出强制要求非空且非 `unknown` 的 `BUSINESS_CODE_VERSION`，开发 Compose 注入 `development`，部署环境仍须显式传入真实发布版本（见 [业务部署基线](business_deployment.md)）。
 - [ ] 8.5 实现导出权限控制、操作审计、文件访问有效期和撤销/删除流程。已有授权范围隔离的历史/重复下载、7 天到期拒绝、管理员撤销、追加式审计事件、应用启动及每小时定时清理到期/撤销归档，以及文档级来源禁用即时撤销和清空归档内容；到期归档重试分配新导出 ID，撤销归档不可复活，已撤销等价请求重放被拒绝，重新启用不恢复旧导出。修订依赖文档（`correction_document_ids`）在生成时固定入样本元数据；样本读取/审核检查依赖可见性/范围，预检/正式导出/manifest 核对同范围/完成/语料归属/授权与固定字段，禁用任一依赖文档拒绝导出并撤销清空相关归档，还原清除依赖后可允许旧无固定依赖样本（删除固定字段/损坏依赖被拒绝）；归档下载只按 manifest 可见范围、禁用来源（含依赖文档）、撤销/到期和文件哈希校验，不重跑样本证据/复核/修订依赖校验。对应测试见 `server/tests/test_business_corrected_evidence.py` 等；下载有效期配置、外部对象存储生命周期和完整删除 UI 尚未实现。
-- [x] 8.6 实现 Alpaca JSON/JSONL 导出，映射 `instruction`、`input`、`output` 并支持 think 策略；当前 schema 版本为 `alpaca.single-turn.v3`，导出元数据与证据保留来源声明字段。
+- [x] 8.6 实现 Alpaca JSON/JSONL 导出，映射 `instruction`、`input`、`output` 并支持 think 策略；当前 schema 版本为 `alpaca.single-turn.v3`，导出元数据与证据保留来源声明字段；instruction 默认沿用样本值（空值保持为空，不注入语言相关默认），可通过导出请求显式覆盖。
 - [x] 8.7 实现 ShareGPT 单轮导出，映射 system/user/assistant 角色并记录 schema 版本；当前 schema 版本为 `sharegpt.single-turn.v3`。
 - [x] 8.8 实现 GRPO Parquet 导出，保存 prompt、候选 completions、奖励、rubric、证据引用及版本信息；当前 schema 版本为 `grpo.parquet.v8`，类型化来源 locator 保留 DOCX 辅助部件的 `part_path`/`part_role`，读取器校验元数据版本、rubric/奖励维度、生成阶段与类型化来源 locator，并继续读取历史 `grpo.parquet.v7` 产物（无部件列，旧字段保持省略）。
 - [x] 8.9 实现 DPO 导出，保存 prompt、chosen、rejected、已评分候选 ID 和人工选择来源；当前 schema 版本为 `dpo.preference.v3`，读取器要求同题不同候选 ID 及偏好审核人/时间/理由和教师评分元数据。

@@ -92,7 +92,10 @@ registration completed on the server.
 - **Single-turn datasets:** versioned scenario templates and immutable snapshots feed single-turn question, optional
   `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
   Alpaca/ShareGPT/GRPO/DPO exports plus LLaMA-Factory SFT/DPO ZIP packages (`llamafactory.sft.zip.v2`,
-  `llamafactory.dpo.zip.v2`). LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
+  `llamafactory.dpo.zip.v2`). Alpaca and LLaMA-Factory SFT keep each sample's instruction and never
+  inject a language-specific default: an unset instruction stays empty (the reader accepts that while
+  `input` carries the task), and an export request can set one explicit instruction override that is
+  recorded in the manifest. LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
   documented custom-dataset column mappings; each JSONL record keeps the documented export metadata allowlist in a
   `metadata_json` string column that is not a training field and is absent after official preprocessing. Stored
   samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think

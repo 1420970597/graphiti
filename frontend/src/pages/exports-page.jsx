@@ -2,6 +2,7 @@ import React from 'react'
 import { Button } from '@openuidev/react-ui/Button'
 import { Callout } from '@openuidev/react-ui/Callout'
 import { IconButton } from '@openuidev/react-ui/IconButton'
+import { Input } from '@openuidev/react-ui/Input'
 import { TableCell, TableRow } from '@openuidev/react-ui/Table'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
@@ -26,6 +27,7 @@ export default function renderExportsPage(app) {
     exportHistory,
     exportHistoryPage,
     exportHistoryState,
+    exportInstruction,
     exportPreview,
     exportPreviewState,
     exportRevokeError,
@@ -52,6 +54,7 @@ export default function renderExportsPage(app) {
     setExportCoverageUnits,
     setExportFormat,
     setExportGraphScopes,
+    setExportInstruction,
     setExportRevokeReason,
     setExportRevokeTarget,
     setExportSampleIds,
@@ -125,6 +128,15 @@ export default function renderExportsPage(app) {
             <label className="checkbox-row"><input type="checkbox" checked={includeThink} onChange={(event) => changeExportFilter(setIncludeThink, event.target.checked)} />{includeThink ? '在支持的格式中包含 think 字段（取消勾选将跳过 think 步骤）' : '跳过 think 步骤：不导出 think 字段（仅影响支持的格式）'}</label>
           </div>
         </div>
+        {['alpaca', 'llamafactory_sft'].includes(exportFormat) && <div className="form-two-col">
+          <Field label="Alpaca instruction（可选）">
+            <Input value={exportInstruction} onChange={(event) => changeExportFilter(setExportInstruction, event.target.value)} maxLength={5000} placeholder="留空则不注入 instruction；填写后覆盖每条记录的 instruction" />
+          </Field>
+          <div className="checkbox-field">
+            <span className="field-label">instruction 策略</span>
+            <p className="secondary-text">默认使用样本自身的 instruction，空值保持为空，不按语言注入默认文本。此处的值会覆盖本次导出所有记录的 instruction，并写入导出 manifest。</p>
+          </div>
+        </div>}
         {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
         {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
         {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
