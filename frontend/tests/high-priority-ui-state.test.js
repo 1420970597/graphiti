@@ -85,6 +85,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     exportPreview: false,
     exportDownload: false,
     exportRevoke: false,
+    deletionRequest: false,
     systemSettings: false,
   })
 
@@ -107,6 +108,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.graphReview, false)
     assert.equal(capabilities.graphProfileWrites, false)
     assert.equal(capabilities.exportRevoke, false)
+    assert.equal(capabilities.deletionRequest, false)
     assert.equal(capabilities.systemSettings, false)
   }
 
@@ -117,6 +119,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.exportPreview, true)
     assert.equal(capabilities.exportDownload, true)
     assert.equal(capabilities.exportRevoke, true)
+    assert.equal(capabilities.deletionRequest, true)
     assert.equal(capabilities.sampleReview, true)
     assert.equal(capabilities.graphReview, true)
     assert.equal(capabilities.graphProfileWrites, true)

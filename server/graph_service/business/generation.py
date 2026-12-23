@@ -493,6 +493,26 @@ class CoverageUnit(BaseModel):
     evidence_ref_sha256: str
 
 
+class RelationTypeCoverage(BaseModel):
+    relation_type: str
+    candidate_unit_ids: list[str] = Field(default_factory=list)
+    covered_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_unit_ids: list[str] = Field(default_factory=list)
+    candidate_unit_count: int = Field(default=0, ge=0)
+    covered_unit_count: int = Field(default=0, ge=0)
+    uncovered_unit_count: int = Field(default=0, ge=0)
+
+
+class SourceCoverage(BaseModel):
+    document_id: str
+    candidate_unit_ids: list[str] = Field(default_factory=list)
+    covered_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_unit_ids: list[str] = Field(default_factory=list)
+    candidate_unit_count: int = Field(default=0, ge=0)
+    covered_unit_count: int = Field(default=0, ge=0)
+    uncovered_unit_count: int = Field(default=0, ge=0)
+
+
 class GenerationResult(BaseModel):
     task_id: str
     sample_ids: list[str]
@@ -509,6 +529,8 @@ class GenerationResult(BaseModel):
     candidate_coverage_units: list[CoverageUnit] = Field(default_factory=list)
     covered_coverage_unit_ids: list[str] = Field(default_factory=list)
     uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    relation_type_coverage: list[RelationTypeCoverage] = Field(default_factory=list)
+    source_coverage: list[SourceCoverage] = Field(default_factory=list)
     coverage_scope: str = 'configured_goal_retrieval_results'
     coverage_exhaustive: Literal[False] = False
     coverage_iteration: CoverageIterationPolicy | None = None
@@ -2128,6 +2150,12 @@ class GenerationService:
                     set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
                 )
                 uncovered_unit_ids = sorted(set(candidate_units_by_id).difference(covered_unit_ids))
+                relation_type_coverage, source_coverage = _coverage_dimension_inventories(
+                    goals,
+                    goal_evidence,
+                    candidate_units_by_id,
+                    set(covered_unit_ids),
+                )
                 candidate_units = [
                     candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
                 ]
@@ -2167,6 +2195,11 @@ class GenerationService:
                         'limited to verified edges returned by configured-goal retrieval, and '
                         'covered units require edge evidence on a persisted sample. '
                         f'{iteration_note}'
+                        'Relation-type and source inventories are derived only from these '
+                        'candidate units (verified edge relation names and primary verified '
+                        'document IDs), bounded by the configured-goal candidate set; units '
+                        'without those identities are omitted, and neither inventory is '
+                        'exhaustive. '
                         f'Relationship units: {len(covered_unit_ids)}/'
                         f'{len(candidate_units)} covered. '
                         f'Stop reason: {stop_reason}. '
@@ -2186,7 +2219,8 @@ class GenerationService:
                         f'{error} {summary} '
                         f'Stop reason: {stop_reason}. '
                         'This report covers configured goals only and does not assert '
-                        'exhaustive graph coverage.'
+                        'exhaustive graph coverage. Relation-type and source inventories are '
+                        'limited to configured-goal candidate units and are not exhaustive.'
                     )
                 return GenerationResult(
                     task_id=task_id,
@@ -2204,6 +2238,8 @@ class GenerationService:
                     candidate_coverage_units=candidate_units,
                     covered_coverage_unit_ids=covered_unit_ids,
                     uncovered_coverage_unit_ids=uncovered_unit_ids,
+                    relation_type_coverage=relation_type_coverage,
+                    source_coverage=source_coverage,
                     coverage_scope='configured_goal_retrieval_results',
                     coverage_exhaustive=False,
                     coverage_iteration=request.coverage_iteration,
@@ -3152,7 +3188,7 @@ def _iter_json_text(
                         True,
                     )
                 )
-            elif isinstance(item, (list, tuple)):
+            elif isinstance(item, list | tuple):
                 if not item:
                     yield '[]'
                     continue
@@ -3658,6 +3694,77 @@ def _coverage_units(graph_scope: str, evidence: list[EvidenceRef]) -> list[Cover
             evidence_ref_sha256=_evidence_digest([reference]),
         )
     return [units[unit_id] for unit_id in sorted(units)]
+
+
+def _coverage_dimension_inventories(
+    goals: list[str],
+    goal_evidence: dict[str, list[EvidenceRef]],
+    candidate_units_by_id: dict[str, CoverageUnit],
+    covered_unit_ids: set[str],
+) -> tuple[list[RelationTypeCoverage], list[SourceCoverage]]:
+    """Summarize only the existing authorized configured-goal candidate units.
+
+    Relation types come from verified edge ``relation_name`` values and sources
+    come from the primary verified ``document_id`` already present on candidate
+    evidence. Missing identities are omitted rather than inferred, and both
+    inventories are bounded by the existing candidate unit set.
+    """
+
+    metadata: dict[str, tuple[str | None, str | None]] = {}
+    for goal in goals:
+        for reference in goal_evidence[goal]:
+            if reference.kind != 'graph_edge':
+                continue
+            unit_id = f'graph_edge:{reference.source_id}'
+            if unit_id not in candidate_units_by_id:
+                continue
+            metadata[unit_id] = (reference.relation_name, reference.document_id)
+
+    relation_buckets: dict[str, set[str]] = {}
+    source_buckets: dict[str, set[str]] = {}
+    for unit_id in sorted(candidate_units_by_id):
+        relation_name, document_id = metadata.get(unit_id, (None, None))
+        if isinstance(relation_name, str) and relation_name.strip():
+            relation_buckets.setdefault(relation_name, set()).add(unit_id)
+        if isinstance(document_id, str) and document_id.strip():
+            source_buckets.setdefault(document_id, set()).add(unit_id)
+
+    def build_entries(
+        buckets: dict[str, set[str]],
+    ) -> list[tuple[str, list[str], list[str], list[str]]]:
+        entries: list[tuple[str, list[str], list[str], list[str]]] = []
+        for key in sorted(buckets):
+            candidate_ids = sorted(buckets[key])
+            covered_ids = sorted(set(candidate_ids).intersection(covered_unit_ids))
+            uncovered_ids = sorted(set(candidate_ids).difference(covered_unit_ids))
+            entries.append((key, candidate_ids, covered_ids, uncovered_ids))
+        return entries
+
+    relation_type_coverage = [
+        RelationTypeCoverage(
+            relation_type=key,
+            candidate_unit_ids=candidate_ids,
+            covered_unit_ids=covered_ids,
+            uncovered_unit_ids=uncovered_ids,
+            candidate_unit_count=len(candidate_ids),
+            covered_unit_count=len(covered_ids),
+            uncovered_unit_count=len(uncovered_ids),
+        )
+        for key, candidate_ids, covered_ids, uncovered_ids in build_entries(relation_buckets)
+    ]
+    source_coverage = [
+        SourceCoverage(
+            document_id=key,
+            candidate_unit_ids=candidate_ids,
+            covered_unit_ids=covered_ids,
+            uncovered_unit_ids=uncovered_ids,
+            candidate_unit_count=len(candidate_ids),
+            covered_unit_count=len(covered_ids),
+            uncovered_unit_count=len(uncovered_ids),
+        )
+        for key, candidate_ids, covered_ids, uncovered_ids in build_entries(source_buckets)
+    ]
+    return relation_type_coverage, source_coverage
 
 
 def _parse_question_entries(response: str) -> list[Any]:

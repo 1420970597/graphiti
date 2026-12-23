@@ -27,6 +27,7 @@ import {
   registerSessionExpiryHandler, samplesApi, scenariosApi, usersApi,
 } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
+import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
 import { GraphNeighborhood } from './GraphNeighborhood.jsx'
 import { GraphResolutionDetails, canViewGraphResolution } from './GraphResolutionDetails.jsx'
@@ -371,6 +372,7 @@ export function getWorkspaceCapabilities(roles = []) {
     exportPreview: documentWrites,
     exportDownload: documentWrites,
     exportRevoke: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
+    deletionRequest: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
     systemSettings: includesAnyRole(safeRoles, SYSTEM_SETTINGS_ROLES),
   }
 }
@@ -5149,6 +5151,7 @@ export function AppContent({ sessionEpoch }) {
             onLoadPageImage={documentsApi.pageImage}
             canWrite={capabilities.documentWrites}
             canManageExportPolicy={capabilities.exportRevoke}
+            canManageDeletionRequest={capabilities.deletionRequest}
             onExportPolicySaved={() => {
               exportPreviewRequest.current += 1
               setExportPreview(null)
@@ -6580,6 +6583,7 @@ export function DocumentDetailView({
   onLoadPageImage,
   canWrite = false,
   canManageExportPolicy = false,
+  canManageDeletionRequest = false,
   onExportPolicySaved,
 }) {
   const [selectedPageNumbers, setSelectedPageNumbers] = useState([])
@@ -6960,6 +6964,11 @@ export function DocumentDetailView({
       document={document}
       canManage={canManageExportPolicy}
       onPolicyChange={onExportPolicySaved}
+    />
+    <DocumentDeletionRequest
+      documentId={document.document_id}
+      document={document}
+      canManage={canManageDeletionRequest}
     />
     <Tabs className="document-detail-tabs" defaultValue={isPdf ? 'pages' : 'sources'}>
       <TabsList aria-label="文档详情视图">
