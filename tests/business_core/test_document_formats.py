@@ -1583,6 +1583,46 @@ def test_docx_nested_tables_keep_content_and_table_identity() -> None:
     assert 'Inner A' not in parsed.source_blocks[0].text
 
 
+def test_docx_deeply_nested_tables_keep_identity_without_recursion() -> None:
+    depth = 3000
+    nested = f'<w:tbl><w:tr>{_docx_table_row(("Deepest cell",))}</w:tr></w:tbl>'
+    for _ in range(depth):
+        nested = f'<w:tbl><w:tr><w:tc>{nested}</w:tc></w:tr></w:tbl>'
+
+    parsed = parse_text_document('source.docx', _docx_with_body(nested), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [('Deepest cell', depth, 0)]
+
+
+def test_docx_deeply_nested_cell_wrappers_keep_content_without_recursion() -> None:
+    depth = 1500
+    paragraph = (
+        '<w:p>'
+        + '<w:customXml>' * depth
+        + '<w:r><w:t>Wrapped text</w:t></w:r>'
+        + '</w:customXml>' * depth
+        + '</w:p>'
+    )
+    nested = f'<w:tbl><w:tr>{_docx_table_row(("Nested", "Cell"))}</w:tr></w:tbl>'
+    cell_content = paragraph + nested
+    for _ in range(depth):
+        cell_content = f'<w:customXml>{cell_content}</w:customXml>'
+    body_xml = f'<w:tbl><w:tr><w:tc>{cell_content}</w:tc></w:tr></w:tbl>'
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [
+        ('Wrapped text', 0, 0),
+        ('Nested | Cell', 1, 0),
+    ]
+
+
 def test_docx_table_headers_require_word_header_marker() -> None:
     marked = (
         '<w:tbl>'

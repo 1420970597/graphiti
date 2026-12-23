@@ -12,7 +12,7 @@ import tempfile
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
@@ -1534,6 +1534,23 @@ def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Elemen
         raise DocumentParseError(f'DOCX {description} XML is invalid') from error
 
 
+def _iter_docx_elements(root: ElementTree.Element) -> Iterator[ElementTree.Element]:
+    """Yield ``root`` and its descendants in document order without recursion.
+
+    ``ElementTree.Element.iter`` delegates through nested generators, so a
+    deeply nested but size-valid package part can exhaust the interpreter
+    recursion limit. An explicit stack keeps traversal depth independent of the
+    Python call stack.
+    """
+
+    pending = [root]
+    while pending:
+        element = pending.pop()
+        yield element
+        children = list(element)
+        pending.extend(children[::-1])
+
+
 def _reject_docx_alt_chunk(root: ElementTree.Element, *, description: str) -> None:
     """Fail loudly instead of silently dropping embedded altChunk content.
 
@@ -1544,7 +1561,7 @@ def _reject_docx_alt_chunk(root: ElementTree.Element, *, description: str) -> No
     """
 
     alt_chunk_tag = f'{{{_W_NS}}}altChunk'
-    if any(element.tag == alt_chunk_tag for element in root.iter()):
+    if any(element.tag == alt_chunk_tag for element in _iter_docx_elements(root)):
         raise DocumentParseError(
             f'DOCX {description} contains embedded altChunk content, which is not '
             'supported; convert or merge the embedded content into native '
@@ -1707,6 +1724,27 @@ def _append_docx_blocks(
     return table_index
 
 
+class _DocxTableFrame:
+    """Iteration state for one open table while nested tables are walked."""
+
+    __slots__ = (
+        'header_cells',
+        'nested_index',
+        'nested_tables',
+        'row_index',
+        'rows',
+        'table_index',
+    )
+
+    def __init__(self, table: ElementTree.Element, table_index: int) -> None:
+        self.table_index = table_index
+        self.rows = table.findall('w:tr', _NS)
+        self.row_index = 0
+        self.header_cells: list[str] = []
+        self.nested_tables: list[ElementTree.Element] = []
+        self.nested_index = 0
+
+
 def _append_docx_table(
     table: ElementTree.Element,
     *,
@@ -1717,19 +1755,33 @@ def _append_docx_table(
     part_path: str | None,
     part_role: _DocxPartRole | None,
 ) -> int:
-    """Emit table rows in document order and recurse into nested tables.
+    """Emit table rows in document order while walking nested tables iteratively.
 
     A nested table gets its own global ``table_index`` and is emitted right
     after the row that contains it, so its cells are neither flattened into the
     parent cell text nor confused with the parent table. Only rows Word marks
     with ``w:trPr/w:tblHeader`` supply column labels for later rows; an
-    unmarked first row stays plain data.
+    unmarked first row stays plain data. An explicit frame stack preserves that
+    order without tying depth to the Python call stack, since table nesting is
+    attacker-controlled and package size alone does not bound it.
     """
 
-    current_table_index = table_index
+    frames = [_DocxTableFrame(table, table_index)]
     table_index += 1
-    header_cells: list[str] = []
-    for row_index, row in enumerate(table.findall('w:tr', _NS)):
+    while frames:
+        frame = frames[-1]
+        if frame.nested_index < len(frame.nested_tables):
+            nested_table = frame.nested_tables[frame.nested_index]
+            frame.nested_index += 1
+            frames.append(_DocxTableFrame(nested_table, table_index))
+            table_index += 1
+            continue
+        if frame.row_index >= len(frame.rows):
+            frames.pop()
+            continue
+        row = frame.rows[frame.row_index]
+        row_index = frame.row_index
+        frame.row_index += 1
         cells: list[str] = []
         nested_tables: list[ElementTree.Element] = []
         for cell in row.findall('w:tc', _NS):
@@ -1737,14 +1789,14 @@ def _append_docx_table(
             cells.append(cell_text)
             nested_tables.extend(cell_tables)
         is_header = _docx_row_is_header(row)
-        if is_header and not header_cells:
-            header_cells = list(cells)
+        if is_header and not frame.header_cells:
+            frame.header_cells = list(cells)
         if is_header:
             value = ' | '.join(cells)
-        elif header_cells:
+        elif frame.header_cells:
             value = ' | '.join(
-                f'{header_cells[index]}: {cell}'
-                if index < len(header_cells) and header_cells[index]
+                f'{frame.header_cells[index]}: {cell}'
+                if index < len(frame.header_cells) and frame.header_cells[index]
                 else cell
                 for index, cell in enumerate(cells)
             )
@@ -1761,22 +1813,14 @@ def _append_docx_table(
                     char_start=0,
                     char_end=len(value),
                     section_path=heading_outline.section_path(),
-                    table_index=current_table_index,
+                    table_index=frame.table_index,
                     row_index=row_index,
                     part_path=part_path,
                     part_role=part_role,
                 )
             )
-        for nested_table in nested_tables:
-            table_index = _append_docx_table(
-                nested_table,
-                document_id=document_id,
-                blocks=blocks,
-                table_index=table_index,
-                heading_outline=heading_outline,
-                part_path=part_path,
-                part_role=part_role,
-            )
+        frame.nested_tables = nested_tables
+        frame.nested_index = 0
     return table_index
 
 
@@ -1828,7 +1872,7 @@ def _append_docx_auxiliary_part(
 
 def _docx_paragraph_text(element: ElementTree.Element) -> str:
     parts: list[str] = []
-    for child in element.iter():
+    for child in _iter_docx_elements(element):
         if child.tag == f'{{{_W_NS}}}t':
             parts.append(child.text or '')
         elif child.tag == f'{{{_W_NS}}}tab':
@@ -1843,15 +1887,17 @@ def _docx_cell_parts(
 ) -> tuple[list[ElementTree.Element], list[ElementTree.Element]]:
     paragraphs: list[ElementTree.Element] = []
     tables: list[ElementTree.Element] = []
-    for child in element:
+    pending = list(element)
+    pending.reverse()
+    while pending:
+        child = pending.pop()
         if child.tag == f'{{{_W_NS}}}p':
             paragraphs.append(child)
         elif child.tag == f'{{{_W_NS}}}tbl':
             tables.append(child)
         else:
-            child_paragraphs, child_tables = _docx_cell_parts(child)
-            paragraphs.extend(child_paragraphs)
-            tables.extend(child_tables)
+            children = list(child)
+            pending.extend(children[::-1])
     return paragraphs, tables
 
 
