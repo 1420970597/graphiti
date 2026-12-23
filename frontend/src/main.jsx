@@ -4937,7 +4937,7 @@ export function AppContent({ sessionEpoch }) {
             <div><dt>GRPO</dt><dd>Parquet，保存问题、候选回答、评分标准、教师评分及来源版本信息。</dd></div>
             <div><dt>DPO</dt><dd>JSONL，使用 prompt、chosen 和 rejected 字段，偏好答案来自同一问题及场景版本。</dd></div>
             <div><dt>LLaMA-Factory SFT</dt><dd>当前版本 llamafactory.sft.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；映射 instruction/input/output 为 prompt/query/response。instruction 与 Alpaca 一致（默认空、可覆盖），在官方默认 SFT 模板中作为 user 轮内容，SFT 记录没有 system 列。metadata_json 仅用于追溯，不映射到训练字段，think 遵循导出选项。</dd></div>
-            <div><dt>LLaMA-Factory DPO</dt><dd>当前版本 llamafactory.dpo.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射。与 SFT 不同，样本 instruction 进入 system 列（未设置时为空字符串），prompt 列是问题与场景内容，chosen/rejected 是偏好答案。metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
+            <div><dt>LLaMA-Factory DPO</dt><dd>当前版本 llamafactory.dpo.zip.v2。ZIP，包含 data.jsonl（每行一条 JSON 记录）和 dataset_info.json；使用 ranking: true 与 prompt/chosen/rejected/system 列映射。与 SFT 不同，样本 instruction 进入 system 列（未设置或仅空白时为空字符串，读取时归一为无 system），prompt 列是问题与场景内容，chosen/rejected 是偏好答案。metadata_json 仅用于追溯，不映射到训练字段。</dd></div>
             <div><dt>LLaMA-Factory 仅训练列副本</dt><dd>导出页对 SFT/DPO 提供显式可选项，默认关闭。开启后下载的 ZIP 仅移除 metadata_json 列，训练字段和 dataset_info.json 保持不变；它仍是派生副本而非规范包，项目读取器仍要求 metadata_json。服务端始终生成、校验并保留含 metadata_json 的规范包，导出历史与 manifest 指向该规范包，副本的 schema、来源哈希与文件哈希记录在 manifest 校验信息中。移除 metadata_json 不等于脱敏训练文本。</dd></div>
             <div><dt>LLaMA-Factory 历史 v1</dt><dd>旧版 llamafactory.sft.zip.v1 与 llamafactory.dpo.zip.v1 使用 data.json（JSON 数组）和 dataset_info.json，仍可由项目读取器回读；metadata 含混合或嵌套结构时不保证兼容外部 LLaMA-Factory。</dd></div>
           </dl>

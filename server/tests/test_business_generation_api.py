@@ -5210,7 +5210,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
         ('alpaca', False, False, 'alpaca.single-turn.v4'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v4'),
         ('grpo', True, False, 'grpo.parquet.v8'),
-        ('dpo', False, True, 'dpo.preference.v4'),
+        ('dpo', False, True, 'dpo.preference.v5'),
         ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
         ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
     ],
@@ -5918,7 +5918,7 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
                     },
                 }
             },
-            'dpo.preference.v4',
+            'dpo.preference.v5',
         ),
     )
     history = (await client.get('/api/v1/datasets/exports')).json()

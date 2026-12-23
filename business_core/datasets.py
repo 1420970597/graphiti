@@ -1027,11 +1027,16 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         system = record.get('system')
         if system is not None and not isinstance(system, str):
             raise DatasetValidationError(f'{context} system must be a string or null')
-        if record['chosen'] == record['rejected']:
-            raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
             record, schema_versions=DpoExporter.readable_schema_versions, index=index
         )
+        if isinstance(system, str) and not system.strip():
+            if metadata['schema_version'] in DpoExporter.legacy_schema_versions:
+                record['system'] = None
+            else:
+                raise DatasetValidationError(f'{context} system must not be blank')
+        if record['chosen'] == record['rejected']:
+            raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         _validate_jsonl_metadata(
             metadata,
             context=context,
@@ -1955,9 +1960,10 @@ def _render_dpo_fields(
     rejected: CandidateCompletion,
     include_think: bool,
 ) -> dict[str, str | None]:
-    system = sample.instruction or None
-    if system is not None:
-        _require_marker_free(system, context=sample.sample_id, field='instruction')
+    # ShareGPT omits a blank system turn. DPO keeps the field nullable, so a
+    # blank instruction (empty or whitespace-only) becomes null instead of an
+    # empty system string that a trainer would inject as a real turn.
+    system = _instruction_text(sample) or None
     return {
         'prompt': _join_input(sample),
         'chosen': _render_candidate(chosen, include_think, context=sample.sample_id),
@@ -2450,8 +2456,10 @@ class GrpoExporter:
 
 
 class DpoExporter:
-    schema_version = 'dpo.preference.v4'
-    legacy_schema_versions = ('dpo.preference.v3',)
+    schema_version = 'dpo.preference.v5'
+    # v3/v4 allowed blank system strings. They remain readable and normalize
+    # that old no-system value to null; v5 rejects it at the trust boundary.
+    legacy_schema_versions = ('dpo.preference.v4', 'dpo.preference.v3')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
@@ -2856,6 +2864,9 @@ def _reconstruct_llamafactory_v2_records(
             field: record[field] for field in training_fields if field != 'system'
         }
         if dpo:
+            # LLaMA-Factory keeps a string column, so '' is its no-system
+            # sentinel. Normalize only that exact value; the DPO reader
+            # rejects other blank system values as invalid.
             system = record['system']
             semantic['system'] = None if system == '' else system
         semantic['metadata'] = metadata
