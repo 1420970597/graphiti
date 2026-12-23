@@ -16,43 +16,52 @@ version, never mixed within one block snapshot:
 | DOC (antiword) | `antiword-utf8-structure-v1` | Document-relative offsets into the antiword UTF-8 output; `decoded_source[char_start:char_end] == block.text`. |
 | HTML/HTM | `html-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 | DOCX | `docx-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
-| Markdown | `markdown-structure-v3` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
+| Markdown | `markdown-structure-v4` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 
-Markdown v2 and v3 block text removes heading markers and line endings, labels
-table cells with column headers, and drops code fences, so raw document offsets
-cannot address normalized block text. Markdown v1 (`markdown-structure-v1`) used
-document-relative line spans that included markup, fences and line endings.
-Stored v1 documents keep that parser version and are not silently reinterpreted;
-re-parsing produces current block-local locators. Markdown v3
-(`markdown-structure-v3`) keeps the v2 block-local offset contract and changes
-only table extraction semantics, so stored v2 manifests and source-block
-snapshots remain valid as recorded and are not rewritten.
+Markdown v2 and later block text removes heading markers and line endings,
+labels table cells with column headers, and drops code fences, so raw document
+offsets cannot address normalized block text. Markdown v1
+(`markdown-structure-v1`) used document-relative line spans that included
+markup, fences and line endings. Stored v1 documents keep that parser version
+and are not silently reinterpreted; re-parsing produces current block-local
+locators. Markdown v3 (`markdown-structure-v3`) keeps the v2 block-local offset
+contract and changes only table extraction semantics, so stored v2 manifests
+and source-block snapshots remain valid as recorded and are not rewritten.
+Markdown v4 (`markdown-structure-v4`) keeps the v3 block-local offset contract
+and changes only extraction semantics, so stored v1/v2/v3 manifests and
+source-block snapshots remain valid as recorded and are not rewritten.
 
-Markdown v2/v3 table parsing emits the header row with `row_index=0` and numbers
-data rows sequentially from `1`, matching HTML and DOCX; the delimiter row is not
-emitted. Single-column tables, short delimiter cells (`-`, `--`, and optional
-alignment colons) and escaped pipes (`\|`) within cells are supported, with
-escaped pipes rendered as literal cell text. Pipes inside matched inline code
-spans (single or multiple backticks) are not cell delimiters, and code span
+Markdown v2 and later table parsing emits the header row with `row_index=0` and
+numbers data rows sequentially from `1`, matching HTML and DOCX; the delimiter
+row is not emitted. Single-column tables, short delimiter cells (`-`, `--`, and
+optional alignment colons) and escaped pipes (`\|`) within cells are supported,
+with escaped pipes rendered as literal cell text. Pipes inside matched inline
+code spans (single or multiple backticks) are not cell delimiters, and code span
 content is kept literal. Ragged rows keep column alignment: a row shorter than
 the header is padded with labeled empty cells (`Header:`), and a cell beyond the
 header width is emitted as `column N: value` (one-based) instead of an unlabeled
 cell. These table fixes preserve the Markdown block-local offset contract but
 change extraction semantics, so the parser version is `markdown-structure-v3`
-for newly parsed documents. Parser version identifies extraction semantics, not
-only locator offset shape. Stored manifests and source-block snapshots keep
-their recorded parser version (`markdown-structure-v1` or `-v2`) and are not
-rewritten; historical v2 snapshots remain readable and re-parsing produces v3.
+or later for newly parsed documents. Parser version identifies extraction
+semantics, not only locator offset shape. Stored manifests and source-block
+snapshots keep their recorded parser version (`markdown-structure-v1`, `-v2`
+or `-v3`) and are not rewritten; historical v2 snapshots remain readable and
+re-parsing produces v4.
 
-Markdown v2/v3 also normalizes Setext headings, block-quote markers, link display
-text, image alt text and list continuation paragraphs, and only treats trailing
-`#` runs as ATX heading closers when preceded by whitespace (so headings such as
-`# C#` keep the literal trailing hash). Fenced code remains literal, inline code
-spans and HTML tags are not rewritten, and table escaping semantics are
-unchanged. These fidelity fixes also preserve the Markdown block-local offset
-contract. Stored manifests and source-block snapshots keep their recorded
-parser version and are not rewritten; newly parsed or re-parsed Markdown
-documents use the current `markdown-structure-v3`.
+Markdown v2 and later also normalizes Setext headings, block-quote markers,
+link display text, image alt text and list continuation paragraphs, and only
+treats trailing `#` runs as ATX heading closers when preceded by whitespace (so
+headings such as `# C#` keep the literal trailing hash). Fenced code remains
+literal and table escaping semantics are unchanged. Markdown v4 additionally
+turns leading YAML frontmatter into metadata paragraph blocks (one per
+non-empty line, outside the heading outline), resolves full, collapsed,
+shortcut and image reference links from their definitions, renders footnote
+references and definitions as `[label]` text, and removes embedded HTML tags,
+comments and script/style bodies while keeping their text content. Inline code
+spans are not rewritten. These fidelity fixes also preserve the Markdown
+block-local offset contract. Stored manifests and source-block snapshots keep
+their recorded parser version and are not rewritten; newly parsed or
+re-parsed Markdown documents use the current `markdown-structure-v4`.
 
 Document position for normalized formats remains explicit through `sequence`,
 `block_start`/`block_end`, `section_path`, `table_index` and `row_index`. No page

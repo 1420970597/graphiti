@@ -32,6 +32,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .auth-verification-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .auth-verification-error .openui-callout { max-width: min(100%, 520px); }
 .app-shell { min-height: 100vh; }
+.skip-link { position: fixed; z-index: 10; top: 10px; left: 10px; padding: 8px 12px; border-radius: 5px; background: var(--teal); color: #fff; font-size: 12px; font-weight: 600; transform: translateY(calc(-100% - 14px)); transition: transform .14s ease; }
+.skip-link:focus { outline: 2px solid #fff; outline-offset: 2px; transform: translateY(0); }
 .sidebar { position: fixed; z-index: 3; inset: 0 auto 0 0; display: flex; width: 236px; flex-direction: column; padding: 19px 13px 12px; border-right: 1px solid var(--line); background: #fff; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 1px 9px 19px; }
 .brand-mark { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 8px; background: #116e65; color: #fff; font-size: 17px; font-weight: 700; }
