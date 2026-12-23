@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -433,6 +434,17 @@ class BusinessJobWorker:
         self.health_tracker = WorkerHeartbeatTracker(
             f'{self.worker_id}-{slot + 1}' for slot in range(self.concurrency)
         )
+        self.stop_requested = asyncio.Event()
+
+    def request_stop(self) -> None:
+        """Stop claiming new jobs; in-flight jobs keep running until they finish."""
+        if self.stop_requested.is_set():
+            return
+        logger.info(
+            'worker %s received a stop request; no new jobs will be claimed',
+            self.worker_id,
+        )
+        self.stop_requested.set()
 
     async def _sleep_with_heartbeat(self, worker_id: str | None, duration: float) -> None:
         if duration <= 0:
@@ -441,10 +453,16 @@ class BusinessJobWorker:
         deadline = loop.time() + duration
         while True:
             self.health_tracker.record_heartbeat(worker_id)
+            if self.stop_requested.is_set():
+                return
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return
-            await asyncio.sleep(min(remaining, WORKER_HEARTBEAT_INTERVAL_SECONDS))
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self.stop_requested.wait(),
+                    timeout=min(remaining, WORKER_HEARTBEAT_INTERVAL_SECONDS),
+                )
 
     @staticmethod
     def _token(job: Job) -> str:
@@ -504,9 +522,11 @@ class BusinessJobWorker:
     async def _run_slot(self, slot: int) -> None:
         worker_id = f'{self.worker_id}-{slot + 1}'
         consecutive_queue_errors = 0
-        while True:
+        while not self.stop_requested.is_set():
             self.health_tracker.record_heartbeat(worker_id)
             await self._reserve_dispatch_capacity(worker_id)
+            if self.stop_requested.is_set():
+                break
             try:
                 processed = await self.run_once(worker_id=worker_id)
             except sqlite3.OperationalError as error:
@@ -1530,6 +1550,13 @@ async def main() -> None:
             settings=settings,
             user_store=get_business_user_store(),
         )
+        loop = asyncio.get_running_loop()
+        try:
+            # Docker sends SIGTERM on stop; keep the default SIGINT behavior so an
+            # interactive Ctrl+C still cancels immediately.
+            loop.add_signal_handler(signal.SIGTERM, worker.request_stop)
+        except NotImplementedError:
+            logger.warning('SIGTERM graceful shutdown is not supported on this platform')
         async with await _start_worker_health_server(worker, settings):
             await worker.run_forever()
     finally:

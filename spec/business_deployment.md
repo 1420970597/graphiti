@@ -386,6 +386,15 @@ compose() {
 - 批量导入/目录导入 CLI、文档删除 API、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
 - 生产级全栈备份恢复、跨模块统一迁移协调器或故障切换流程；本节新增的运维步骤尚未在目标环境执行，文档完成不等于操作验收或业务签字。
 
+## 停机与排空
+
+四个长期运行服务都显式设置 `stop_grace_period`，不再依赖 Docker 默认的 10 秒后 SIGKILL：`business-api` 120 秒、`business-worker` 120 秒、`web` 30 秒、`neo4j` 120 秒。`docker compose stop/down` 按依赖逆序停止服务，每个服务在自己的时限内处理停止信号（默认 SIGTERM；`web` 镜像声明了 `STOPSIGNAL SIGQUIT`），超时才被强制杀死，因此一次停机的等待时间是有界的。`tests/business_core/test_business_compose_config.py` 断言这些值以及所有业务服务都有该配置；调整时限时必须同步更新测试和本节说明。
+
+- `business-api`：uvicorn 收到 SIGTERM 后停止接受新连接并等待在途请求。大文件上传解析、教师评分和导出等同步请求可能较慢，120 秒是尽力而为的上限；uvicorn 未设置 `timeout_graceful_shutdown`，因此 Docker 的时限就是最终边界。超时强杀时 SQLite 写事务保持原子，客户端会收到断连并需重试。
+- `business-worker`：worker 收到 SIGTERM 后设置停止事件，不再认领新任务，正在执行的任务继续运行，并由每 60 秒续租的 180 秒租约保持归属。120 秒内完成的任务正常写入终态；未完成的任务在 SIGKILL 后由租约到期（最多 180 秒）被其他 worker 重新认领，不会永久卡住。交互式 SIGINT（Ctrl+C）仍立即取消。
+- `web`：镜像声明的 `STOPSIGNAL SIGQUIT` 让 nginx 优雅关闭，完成在途静态或代理响应后再退出；30 秒是有界上限。
+- `neo4j`：镜像以 tini 转发停止信号；120 秒用于正常关闭存储和 checkpoint，避免默认 10 秒强杀造成非正常关闭。
+
 ## 尚未完成的运行与发布工作
 
 - 将用户与会话存储从单节点 SQLite 迁移到受支持的关系数据库，并补充 MFA、凭据恢复和多设备会话管理流程。当前登录限速为单节点持久实现，尚未完成多副本策略验证。
