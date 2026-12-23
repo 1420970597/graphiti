@@ -909,13 +909,12 @@ def _validate_teacher_scoring_metadata(
 
 
 def _require_schema_metadata(
-    record: dict[str, Any], *, schema_version: str, index: int
+    record: dict[str, Any], *, schema_versions: tuple[str, ...], index: int
 ) -> dict[str, Any]:
     metadata = record.get('metadata')
-    if not isinstance(metadata, dict) or metadata.get('schema_version') != schema_version:
-        raise DatasetValidationError(
-            f'record {index} metadata.schema_version must be {schema_version}'
-        )
+    if not isinstance(metadata, dict) or metadata.get('schema_version') not in schema_versions:
+        expected = ' or '.join(schema_versions)
+        raise DatasetValidationError(f'record {index} metadata.schema_version must be {expected}')
     return metadata
 
 
@@ -941,7 +940,7 @@ def read_alpaca_jsonl(
         if not record['output'].strip():
             raise DatasetValidationError(f'Alpaca record {index} output must not be empty')
         metadata = _require_schema_metadata(
-            record, schema_version=SftAlpacaExporter.schema_version, index=index
+            record, schema_versions=SftAlpacaExporter.readable_schema_versions, index=index
         )
         _validate_jsonl_metadata(
             metadata,
@@ -989,7 +988,7 @@ def read_sharegpt_jsonl(
                 f'ShareGPT record {index} turns must be {expected}, got {actual}'
             )
         metadata = _require_schema_metadata(
-            record, schema_version=SftShareGptExporter.schema_version, index=index
+            record, schema_versions=SftShareGptExporter.readable_schema_versions, index=index
         )
         _validate_jsonl_metadata(
             metadata,
@@ -1031,7 +1030,7 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
-            record, schema_version=DpoExporter.schema_version, index=index
+            record, schema_versions=DpoExporter.readable_schema_versions, index=index
         )
         _validate_jsonl_metadata(
             metadata,
@@ -1797,6 +1796,19 @@ def _checked_samples(
     return checked
 
 
+def _canonical_jsonl_text(record: Mapping[str, Any], *, context: str) -> str:
+    """Serialize one JSONL export record with recursively sorted object keys.
+
+    Object key order depends only on how a record's mappings were assembled, so
+    two semantically equivalent records can otherwise render different bytes and
+    different manifest hashes. ``sort_keys`` recurses into nested objects while
+    list order is preserved. ``_strict_json_dumps`` validates coerced non-string
+    keys before sorting, so mixed key types cannot make the sort itself raise.
+    """
+
+    return _strict_json_dumps(record, context=context, ensure_ascii=False, sort_keys=True)
+
+
 def iter_jsonl_export_records(
     exporter: Any,
     samples: Iterable[DatasetSample],
@@ -1826,9 +1838,7 @@ def iter_jsonl_export_records(
             options['instruction'] = instruction
         records = exporter.to_records([sample], **options)
         for record in records:
-            yield _strict_json_dumps(
-                record, context=f'{exporter.__name__} export', ensure_ascii=False
-            )
+            yield _canonical_jsonl_text(record, context=f'{exporter.__name__} export')
 
 
 # Canonical think boundary contract for the dataset writers.
@@ -2033,7 +2043,12 @@ def training_content_projection(
 
 
 class SftAlpacaExporter:
-    schema_version = 'alpaca.single-turn.v3'
+    schema_version = 'alpaca.single-turn.v4'
+    # v3 wrote object keys in insertion order, so the same semantics could
+    # render different bytes. v4 canonicalizes object key order; the v3
+    # artifacts already persisted and packaged stay readable.
+    legacy_schema_versions = ('alpaca.single-turn.v3',)
+    readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
     def to_records(
@@ -2061,13 +2076,15 @@ class SftAlpacaExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            _strict_json_dumps(record, context='Alpaca export', ensure_ascii=False)
+            _canonical_jsonl_text(record, context='Alpaca export')
             for record in cls.to_records(samples, **kwargs)
         )
 
 
 class SftShareGptExporter:
-    schema_version = 'sharegpt.single-turn.v3'
+    schema_version = 'sharegpt.single-turn.v4'
+    legacy_schema_versions = ('sharegpt.single-turn.v3',)
+    readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
     def to_records(
@@ -2094,7 +2111,7 @@ class SftShareGptExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            _strict_json_dumps(record, context='ShareGPT export', ensure_ascii=False)
+            _canonical_jsonl_text(record, context='ShareGPT export')
             for record in cls.to_records(samples, **kwargs)
         )
 
@@ -2433,7 +2450,9 @@ class GrpoExporter:
 
 
 class DpoExporter:
-    schema_version = 'dpo.preference.v3'
+    schema_version = 'dpo.preference.v4'
+    legacy_schema_versions = ('dpo.preference.v3',)
+    readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
     def to_records(
@@ -2471,7 +2490,7 @@ class DpoExporter:
     @classmethod
     def to_jsonl(cls, samples: Iterable[DatasetSample], **kwargs: Any) -> str:
         return '\n'.join(
-            _strict_json_dumps(record, context='DPO export', ensure_ascii=False)
+            _canonical_jsonl_text(record, context='DPO export')
             for record in cls.to_records(samples, **kwargs)
         )
 

@@ -1211,7 +1211,7 @@ async def test_markdown_upload_applies_fidelity_rules_and_preserves_source_bytes
     assert summary['file_sha256'] == sha256_bytes(source)
     document = document_store.get(summary['document_id'])
     assert document is not None
-    assert document.parser_version == 'markdown-structure-v2'
+    assert document.parser_version == 'markdown-structure-v3'
     assert (document_store.storage_path / document.storage_key).read_bytes() == source
 
     detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')
@@ -1257,7 +1257,7 @@ async def test_markdown_upload_scopes_blockquote_headings_and_fences(client, doc
     assert summary['file_sha256'] == sha256_bytes(source)
     document = document_store.get(summary['document_id'])
     assert document is not None
-    assert document.parser_version == 'markdown-structure-v2'
+    assert document.parser_version == 'markdown-structure-v3'
     assert (document_store.storage_path / document.storage_key).read_bytes() == source
 
     detail = await client.get(f'/api/v1/documents/{summary["document_id"]}')

@@ -583,7 +583,7 @@ node_a -> node_b
         'table_row',
         'code_block',
     ]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     relation_heading = parsed.source_blocks[1]
     assert relation_heading.section_path == ('Chapter One', 'Relations')
     assert parsed.source_blocks[2].section_path == ('Chapter One', 'Relations')
@@ -1288,6 +1288,107 @@ def test_markdown_escaped_pipes_stay_inside_table_cells() -> None:
     )
 
 
+def test_markdown_ragged_table_rows_keep_column_alignment() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit | Role | Status |
+| --- | --- | --- |
+| Alpha | Screening |
+| Beta | Escort | Ready | Extra |
+| Gamma |  | Standby |
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role | Status',
+        'Unit: Alpha | Role: Screening | Status:',
+        'Unit: Beta | Role: Escort | Status: Ready | column 4: Extra',
+        'Unit: Gamma | Role: | Status: Standby',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0, 0]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_code_span_pipes_stay_inside_table_cells() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Expression | Note |
+| --- | --- |
+| `a | b` | single span |
+| ``x ` | y`` | double span |
+| `tail |` | trailing pipe |
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Expression | Note',
+        'Expression: `a | b` | Note: single span',
+        'Expression: ``x ` | y`` | Note: double span',
+        'Expression: `tail |` | Note: trailing pipe',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_escaped_and_code_span_pipes_keep_cell_content() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit | Role |
+| --- | --- |
+| Alpha | left \\| right |
+| Beta | `x | y` |
+| Gamma | `escaped \\| pipe` |
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role',
+        'Unit: Alpha | Role: left | right',
+        'Unit: Beta | Role: `x | y`',
+        'Unit: Gamma | Role: `escaped \\| pipe`',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+
+
+def test_markdown_ordinary_pipes_still_delimit_cells() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Pair | Note
+--- | ---
+`x | y` | code span
+A | B
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Pair | Note',
+        'Pair: `x | y` | Note: code span',
+        'Pair: A | Note: B',
+    ]
+
+
 def test_markdown_non_table_pipes_and_code_fences_stay_isolated() -> None:
     parsed = parse_text_document(
         'source.md',
@@ -1417,7 +1518,7 @@ def test_markdown_chunk_locators_recover_normalized_text_and_heading_context() -
     )
     parsed = parse_text_document('book.md', source.encode(), document_id='book')
 
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
@@ -1977,7 +2078,7 @@ def test_markdown_fidelity_blocks_preserve_chunk_locator_contract() -> None:
     parsed = parse_text_document('book.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     blocks = list(parsed.source_blocks)
     assert all(
         block.locator.section_path == block.section_path
@@ -2168,7 +2269,7 @@ def test_markdown_inline_unfinished_markup_stays_literal_with_later_links() -> N
     parsed = parse_text_document('source.md', source, document_id='book')
 
     assert source == original
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     assert [block.block_type for block in parsed.source_blocks] == [
         'heading',
         'paragraph',
@@ -2207,7 +2308,7 @@ def test_markdown_inline_benign_prose_skips_inline_lookaheads(monkeypatch) -> No
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(text)
@@ -2220,7 +2321,7 @@ def test_markdown_inline_prose_around_valid_link_preserves_text_and_locator() ->
 
     expected = f'{prose}See Guide for details.'
     assert [block.text for block in parsed.source_blocks] == [expected]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
     block = parsed.source_blocks[0]
     assert block.locator.char_start == 0
     assert block.locator.char_end == len(expected)
@@ -2235,7 +2336,7 @@ def test_markdown_inline_budget_exhaustion_preserves_literal_markup(monkeypatch)
     parsed = parse_text_document('source.md', (text + '\n').encode(), document_id='book')
 
     assert [block.text for block in parsed.source_blocks] == [text]
-    assert parsed.parser_version == 'markdown-structure-v2'
+    assert parsed.parser_version == 'markdown-structure-v3'
 
 
 def test_html_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:

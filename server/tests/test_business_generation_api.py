@@ -5199,7 +5199,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     assert approved.status_code == 200
     assert sft_export.status_code == 200
     assert b'<think>' in sft_export.content
-    assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v3'
+    assert sft_export.headers['x-dataset-schema-version'] == 'alpaca.single-turn.v4'
     assert b'conversations' in sharegpt_export.content
 
 
@@ -5207,10 +5207,10 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
 @pytest.mark.parametrize(
     ('format_name', 'with_grpo', 'with_dpo', 'schema_version'),
     [
-        ('alpaca', False, False, 'alpaca.single-turn.v3'),
-        ('sharegpt', False, False, 'sharegpt.single-turn.v3'),
+        ('alpaca', False, False, 'alpaca.single-turn.v4'),
+        ('sharegpt', False, False, 'sharegpt.single-turn.v4'),
         ('grpo', True, False, 'grpo.parquet.v8'),
-        ('dpo', False, True, 'dpo.preference.v3'),
+        ('dpo', False, True, 'dpo.preference.v4'),
         ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
         ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
     ],
@@ -5709,7 +5709,7 @@ async def test_export_manifest_history_repeat_download_and_scope_filtering(
     assert history.status_code == 200
     assert manifest['export_id'] == export_id
     assert manifest['format'] == 'alpaca'
-    assert manifest['schema_version'] == 'alpaca.single-turn.v3'
+    assert manifest['schema_version'] == 'alpaca.single-turn.v4'
     assert manifest['sample_count'] == 1
     assert manifest['filters']['task_id'] == str(task.task_id)
     assert manifest['graph_scopes'] == ['books-graph']
@@ -5901,7 +5901,7 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
                     },
                 }
             },
-            'alpaca.single-turn.v3',
+            'alpaca.single-turn.v4',
         ),
         (
             dpo_export,
@@ -5918,7 +5918,7 @@ async def test_llamafactory_exports_are_named_zip_packages_with_manifest_history
                     },
                 }
             },
-            'dpo.preference.v3',
+            'dpo.preference.v4',
         ),
     )
     history = (await client.get('/api/v1/datasets/exports')).json()

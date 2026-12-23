@@ -676,7 +676,7 @@ async def test_business_cross_process_acceptance() -> None:
             assert exported.status_code == 200, exported.text
             export_id = exported.headers['X-Dataset-Export-ID']
             schema_version = exported.headers['X-Dataset-Schema-Version']
-            assert schema_version == 'alpaca.single-turn.v3'
+            assert schema_version == 'alpaca.single-turn.v4'
 
             manifests = await client.get(f'{API}/datasets/exports', headers=headers['prep'])
             assert manifests.status_code == 200, manifests.text
@@ -718,7 +718,7 @@ async def test_business_cross_process_acceptance() -> None:
             assert metadata['scenario_version'] == '1'
             assert metadata['status'] == 'approved'
             assert metadata['include_think'] is True
-            assert metadata['schema_version'] == 'alpaca.single-turn.v3'
+            assert metadata['schema_version'] == 'alpaca.single-turn.v4'
             assert metadata['review_reason'] == approved_sample['review_reason']
             assert metadata['evidence_refs'] == approved_sample['evidence']
             assert metadata['coverage_units'] == approved_sample['coverage_units']
