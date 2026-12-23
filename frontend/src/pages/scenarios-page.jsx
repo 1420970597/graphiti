@@ -7,7 +7,7 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import { Check, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { normalizeRoleList } from '../api-data.js'
 import { formatDisplayDateTime } from '../date-format.js'
-import { SCENARIO_SEARCH_MAX_LENGTH } from '../input-limits.js'
+import { SCENARIO_SEARCH_MAX_LENGTH, nativeMaxLength } from '../input-limits.js'
 import { DEFAULT_PAGE_SIZE, pageRangeLabel, previousPageOffset } from '../pagination.js'
 import { canInstantiateScenario } from '../scenario-instance-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from '../ScenarioInstanceFields.jsx'
@@ -94,7 +94,7 @@ export default function renderScenariosPage(app) {
       <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
       <section className="panel page-panel">
         <div className="toolbar">
-          <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => updateScenarioSearch(event.target.value)} maxLength={SCENARIO_SEARCH_MAX_LENGTH} /></div>
+          <div className="search-control"><Search size={16} /><Input aria-label="搜索场景模板" placeholder="搜索场景名称或说明" value={scenarioSearch} onChange={(event) => updateScenarioSearch(event.target.value)} maxLength={nativeMaxLength(SCENARIO_SEARCH_MAX_LENGTH)} /></div>
           <Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadScenarios}>刷新</Button>
         </div>
         {scenarioState.error && <Callout variant="danger" title="读取场景失败" description={scenarioState.error} />}

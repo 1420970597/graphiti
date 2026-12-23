@@ -49,7 +49,7 @@ import { DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES, formatDocumentFileSize, isSupportedD
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
 
 import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, validateScenarioName } from './scenario-editor-state.js'
-import { CANDIDATE_ID_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, LOGIN_USERNAME_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, rubricHint, rubricLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
+import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_SEARCH_MAX_LENGTH, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
 
 import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
@@ -611,7 +611,15 @@ export function validateDocumentUploadScopes(metadata = {}) {
   const groupId = String(metadata?.group_id ?? '').trim()
   const errors = {}
   if (!corpusId) errors.corpus_id = DOCUMENT_CORPUS_ID_REQUIRED_ERROR
+  else {
+    const error = textLimitError(corpusId, { label: '语料库 ID', max: GRAPH_SCOPE_MAX_LENGTH })
+    if (error) errors.corpus_id = error
+  }
   if (!groupId) errors.group_id = DOCUMENT_GRAPH_SCOPE_ID_REQUIRED_ERROR
+  else {
+    const error = textLimitError(groupId, { label: '图谱范围 ID', max: GRAPH_SCOPE_MAX_LENGTH })
+    if (error) errors.group_id = error
+  }
   return errors
 }
 
@@ -1666,6 +1674,11 @@ export function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     const status = sampleFilter
     const search = sampleSearch.trim()
+    const searchError = textLimitError(search, { label: '搜索词', max: SAMPLE_SEARCH_MAX_LENGTH })
+    if (searchError) {
+      setSampleState({ loading: false, error: searchError })
+      return null
+    }
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
     const key = pageRequestKey({ filter: status, search, offset })
     const windowKey = pageRequestKey({ filter: status, search, offset: 0 })
@@ -1917,6 +1930,12 @@ export function AppContent({ sessionEpoch }) {
   function reloadDocuments(offset = documentPage.offset) {
     const corpus = documentCorpus.trim()
     const search = documentSearch.trim()
+    const limitError = textLimitError(corpus, { label: '语料范围', max: GRAPH_SCOPE_MAX_LENGTH })
+      || textLimitError(search, { label: '搜索词', max: DOCUMENT_SEARCH_MAX_LENGTH })
+    if (limitError) {
+      setDocumentState({ loading: false, error: limitError })
+      return
+    }
     const key = pageRequestKey({ filter: corpus, search, offset })
     const request = beginRequest(documentListRequest.current, {
       sessionEpoch: sessionEpoch.current,
@@ -2130,6 +2149,13 @@ export function AppContent({ sessionEpoch }) {
     const confirmPassword = String(formData.get('confirm_password') ?? '')
     if (newPassword !== confirmPassword) {
       setPasswordState({ saving: false, error: '两次输入的新密码不一致。', success: '' })
+      return
+    }
+    const limitError = textLimitError(currentPassword, { label: '当前密码', min: 1, max: PASSWORD_MAX_LENGTH })
+      || textLimitError(newPassword, { label: '新密码', min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH })
+      || textLimitError(confirmPassword, { label: '确认新密码', min: 1, max: PASSWORD_MAX_LENGTH })
+    if (limitError) {
+      setPasswordState({ saving: false, error: limitError, success: '' })
       return
     }
     const operation = beginDialogOperation(passwordOperation.current, sessionEpoch.current)
@@ -2459,8 +2485,16 @@ export function AppContent({ sessionEpoch }) {
     clearGraphSearchState()
     const scope = graphScope.trim()
     const query = graphQuery.trim()
-    if (!scope || query.length < 2) {
+    if (!scope || unicodeLength(query) < 2) {
       setGraphState({ loading: false, error: '请填写图谱范围和至少 2 个字符的检索主题。' })
+      return
+    }
+    const limitError = textLimitError(scope, { label: '图谱范围', max: GRAPH_SCOPE_MAX_LENGTH })
+      || textLimitError(query, { label: '检索主题', max: GRAPH_SEARCH_QUERY_MAX_LENGTH })
+      || textLimitError(graphEntityFilter, { label: '实体筛选', max: GRAPH_FILTER_MAX_LENGTH })
+      || textLimitError(graphRelationTypeFilter, { label: '关系类型筛选', max: GRAPH_FILTER_MAX_LENGTH })
+    if (limitError) {
+      setGraphState({ loading: false, error: limitError })
       return
     }
     graphScopeManual.current = true
@@ -2541,6 +2575,12 @@ export function AppContent({ sessionEpoch }) {
       setExtractionProfileErrorForScope('', '')
       return
     }
+    const scopeError = textLimitError(scope, { label: '图谱范围', max: GRAPH_SCOPE_MAX_LENGTH })
+    if (scopeError) {
+      extractionProfileRequest.current += 1
+      setExtractionProfileState({ scope, loading: false, error: scopeError })
+      return
+    }
     if (extractionProfileScope.current.trim() !== scope) return
     const requestId = ++extractionProfileRequest.current
     const session = sessionEpoch.current
@@ -2587,6 +2627,11 @@ export function AppContent({ sessionEpoch }) {
   async function createExtractionProfile(event) {
     event.preventDefault()
     const scope = graphScope.trim()
+    const scopeError = textLimitError(scope, { label: '图谱范围', max: GRAPH_SCOPE_MAX_LENGTH })
+    if (scopeError) {
+      setExtractionProfileErrorForScope(scope, scopeError)
+      return
+    }
     const canWrite = getWorkspaceCapabilities(identity?.roles ?? []).graphProfileWrites
     const session = sessionEpoch.current
     const requestId = ++extractionProfileSaveRequest.current
@@ -2794,6 +2839,11 @@ export function AppContent({ sessionEpoch }) {
     isCancelled = () => false,
     markLoading = true,
   } = {}) {
+    const queryError = textLimitError(query, { label: '搜索词', max: SCENARIO_SEARCH_MAX_LENGTH })
+    if (queryError) {
+      setScenarioState({ loading: false, error: queryError })
+      return null
+    }
     const epoch = sessionEpoch.current
     const key = pageRequestKey({ filter: query, offset })
     const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key })
@@ -3565,6 +3615,11 @@ export function AppContent({ sessionEpoch }) {
       setGenerationError('选择已发布场景、填写图谱范围，并将问题数量设为 1 至 50。')
       return
     }
+    const graphScopeError = textLimitError(graphScope, { label: '图谱范围 ID', max: GRAPH_SCOPE_MAX_LENGTH })
+    if (graphScopeError) {
+      setGenerationError(graphScopeError)
+      return
+    }
     const includeThinkValue = generationIncludeThink
     const requiredThinkFieldsMissing = !thinkTemplate || !thinkTemplateVersion
     if (
@@ -3748,8 +3803,9 @@ export function AppContent({ sessionEpoch }) {
       setScoreError('需要 2 至 20 个候选项，且每项都要有唯一 ID 和答案。')
       return
     }
-    if (candidates.some((candidate) => unicodeLength(candidate.completion_id) > CANDIDATE_ID_MAX_LENGTH)) {
-      setScoreError(`候选 ID 最多 ${CANDIDATE_ID_MAX_LENGTH} 字符。`)
+    const candidateLimitError = scoringCandidatesLimitError(candidates)
+    if (candidateLimitError) {
+      setScoreError(candidateLimitError)
       return
     }
     const rubricError = rubricLimitError({
@@ -4231,6 +4287,12 @@ export function AppContent({ sessionEpoch }) {
     const formData = new FormData(event.currentTarget)
     const username = String(formData.get('username') ?? '').trim()
     const password = String(formData.get('password') ?? '')
+    const limitError = textLimitError(username, { label: '用户名', min: 1, max: USERNAME_MAX_LENGTH })
+      || textLimitError(password, { label: '密码', min: 1, max: PASSWORD_MAX_LENGTH })
+    if (limitError) {
+      setLoginError(limitError)
+      return
+    }
     const epoch = ++sessionEpoch.current
     setLoginSaving(true)
     setLoginError('')
@@ -4291,6 +4353,17 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const password = String(formData.get('password') ?? '')
+    const username = String(formData.get('username') ?? '').trim()
+    const limitError = (!editingUserId
+      ? textLimitError(username, { label: '用户名', min: USERNAME_MIN_LENGTH, max: USERNAME_MAX_LENGTH })
+      : '')
+      || (password
+        ? textLimitError(password, { label: '密码', min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH })
+        : '')
+    if (limitError) {
+      setUserError(limitError)
+      return
+    }
     const existingCorpusIds = editingUserId ? userDialog.corpus_ids : undefined
     const existingGraphScopes = editingUserId ? userDialog.graph_scopes : undefined
     const corpusIds = readUserScopeField(formData.get('corpus_ids'), existingCorpusIds)
@@ -4319,7 +4392,7 @@ export function AppContent({ sessionEpoch }) {
       } else {
         await usersApi.create({
           ...payload,
-          username: String(formData.get('username') ?? '').trim(),
+          username,
           password,
         })
       }
@@ -4666,9 +4739,9 @@ export function AppContent({ sessionEpoch }) {
       <section className="panel page-panel">
         <div className="panel-heading"><div><h2>修改密码</h2><p className="secondary-text">需要验证当前密码。修改成功后，本会话保留，其他会话立即失效。</p></div></div>
         <form className="form-grid" onSubmit={changeOwnPassword}>
-          <Field label="当前密码"><Input name="current_password" type="password" autoComplete="current-password" required maxLength={PASSWORD_MAX_LENGTH} /></Field>
-          <Field label="新密码" hint={`至少 ${PASSWORD_MIN_LENGTH} 个字符，最多 ${PASSWORD_MAX_LENGTH} 个字符。`}><Input name="new_password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={PASSWORD_MAX_LENGTH} required /></Field>
-          <Field label="确认新密码"><Input name="confirm_password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={PASSWORD_MAX_LENGTH} required /></Field>
+          <Field label="当前密码"><Input name="current_password" type="password" autoComplete="current-password" required maxLength={nativeMaxLength(PASSWORD_MAX_LENGTH)} /></Field>
+          <Field label="新密码" hint={`至少 ${PASSWORD_MIN_LENGTH} 个字符，最多 ${PASSWORD_MAX_LENGTH} 个字符。`}><Input name="new_password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={nativeMaxLength(PASSWORD_MAX_LENGTH)} required /></Field>
+          <Field label="确认新密码"><Input name="confirm_password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={nativeMaxLength(PASSWORD_MAX_LENGTH)} required /></Field>
           {passwordState.error && <Callout variant="danger" title="修改失败" description={passwordState.error} />}
           {passwordState.success && <Callout variant="success" title="已更新" description={passwordState.success} />}
           <div className="modal-actions"><Button variant="primary" type="submit" disabled={passwordState.saving}>{passwordState.saving ? '正在更新…' : '更新密码'}</Button></div>
@@ -4738,11 +4811,11 @@ export function AppContent({ sessionEpoch }) {
       </section>
       {userDialog && <Modal title={userDialog.user_id ? `编辑用户 · ${userDialog.username}` : '创建用户'} onClose={() => setUserDialog(null)} closeDisabled={userSaving}>
         <form className="form-grid" onSubmit={saveUser}>
-          <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
-          <Field label={userDialog.user_id ? '重设密码（可留空）' : '初始密码'} hint={`至少 ${PASSWORD_MIN_LENGTH} 个字符，最多 ${PASSWORD_MAX_LENGTH} 个字符。`}><Input name="password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={PASSWORD_MAX_LENGTH} required={!userDialog.user_id} /></Field>
+          <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={USERNAME_MIN_LENGTH} maxLength={nativeMaxLength(USERNAME_MAX_LENGTH)} readOnly={Boolean(userDialog.user_id)} /></Field>
+          <Field label={userDialog.user_id ? '重设密码（可留空）' : '初始密码'} hint={`至少 ${PASSWORD_MIN_LENGTH} 个字符，最多 ${PASSWORD_MAX_LENGTH} 个字符。`}><Input name="password" type="password" autoComplete="new-password" minLength={PASSWORD_MIN_LENGTH} maxLength={nativeMaxLength(PASSWORD_MAX_LENGTH)} required={!userDialog.user_id} /></Field>
           <fieldset className="role-field"><legend>角色</legend><div className="user-role-grid">{USER_ROLES.map(([value, label]) => <label className="checkbox-row" key={value}><input type="checkbox" name="roles" value={value} defaultChecked={normalizeRoleList(userDialog.roles).includes(value)} />{label}</label>)}</div></fieldset>
-          <Field label="语料范围 ID" hint={userScopeHint()}><Input name="corpus_ids" defaultValue={userDialog.corpus_ids?.join(', ') ?? ''} maxLength={USER_SCOPE_INPUT_MAX_LENGTH} placeholder="多个 ID 用逗号分隔" /></Field>
-          <Field label="图谱范围 ID" hint={userScopeHint()}><Input name="graph_scopes" defaultValue={userDialog.graph_scopes?.join(', ') ?? ''} maxLength={USER_SCOPE_INPUT_MAX_LENGTH} placeholder="多个 ID 用逗号分隔" /></Field>
+          <Field label="语料范围 ID" hint={userScopeHint()}><Input name="corpus_ids" defaultValue={userDialog.corpus_ids?.join(', ') ?? ''} maxLength={nativeMaxLength(USER_SCOPE_INPUT_MAX_LENGTH)} placeholder="多个 ID 用逗号分隔" /></Field>
+          <Field label="图谱范围 ID" hint={userScopeHint()}><Input name="graph_scopes" defaultValue={userDialog.graph_scopes?.join(', ') ?? ''} maxLength={nativeMaxLength(USER_SCOPE_INPUT_MAX_LENGTH)} placeholder="多个 ID 用逗号分隔" /></Field>
           {userError && <Callout variant="danger" title="保存失败" description={userError} />}
           <div className="modal-actions"><Button variant="secondary" type="button" disabled={userSaving} onClick={() => setUserDialog(null)}>取消</Button><Button variant="primary" type="submit" disabled={userSaving}>{userSaving ? '保存中…' : '保存'}</Button></div>
         </form>
@@ -5287,7 +5360,7 @@ export function AppContent({ sessionEpoch }) {
           </div>
         )}
         {loginOpen && <Modal title="登录" onClose={() => { if (tokenPresent) setLoginOpen(false) }} closeDisabled={!tokenPresent}>
-          <form className="form-grid" onSubmit={login}><Field label="用户名"><Input ref={loginUsernameInput} name="username" autoComplete="username" autoFocus required maxLength={LOGIN_USERNAME_MAX_LENGTH} /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required maxLength={PASSWORD_MAX_LENGTH} /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
+          <form className="form-grid" onSubmit={login}><Field label="用户名"><Input ref={loginUsernameInput} name="username" autoComplete="username" autoFocus required maxLength={nativeMaxLength(USERNAME_MAX_LENGTH)} /></Field><Field label="密码"><Input name="password" type="password" autoComplete="current-password" required maxLength={nativeMaxLength(PASSWORD_MAX_LENGTH)} /></Field>{loginError && <Callout variant="danger" title="登录失败" description={loginError} />}<div className="modal-actions">{tokenPresent && <Button variant="secondary" type="button" onClick={() => setLoginOpen(false)}>取消</Button>}<Button variant="primary" type="submit" disabled={loginSaving}>{loginSaving ? '登录中…' : '登录'}</Button></div></form>
         </Modal>}
       </div>
     )
@@ -5383,7 +5456,7 @@ export function ExtractionProfilePanel({
       <Button variant="secondary" size="small" iconLeft={<RefreshCw size={14} />} onClick={onReload} disabled={extractionProfileState.loading || extractionProfileSaving}>刷新</Button>
     </div>
     <form className="form-grid" onSubmit={onSubmit}>
-      <Field label="图谱范围"><Input value={graphScope} onChange={(event) => onGraphScopeChange?.(event.target.value)} required maxLength={200} /></Field>
+      <Field label="图谱范围"><Input value={graphScope} onChange={(event) => onGraphScopeChange?.(event.target.value)} required maxLength={nativeMaxLength(GRAPH_SCOPE_MAX_LENGTH)} /></Field>
       {extractionProfileMeta && <section className="extraction-profile-summary" aria-label="抽取配置摘要">
         <div className="extraction-profile-summary-heading">
           <h3>当前配置摘要</h3>
@@ -5417,7 +5490,7 @@ export function ExtractionProfilePanel({
             <Field label="关系类型 JSON 数组" hint={profileJsonHints.edges}><TextArea value={draft.edges} onChange={(event) => updateDraft('edges', event.target.value)} rows={11} spellCheck="false" placeholder={'[{"name":"AFFILIATED_WITH","description":"...","properties":[{"name":"role","type":"string","description":"..."}]}]'} readOnly={!canSubmit} /></Field>
           </div>
           <Field label="端点关系映射 JSON 数组" hint={profileJsonHints.edgeTypeMap}><TextArea value={draft.edgeTypeMap} onChange={(event) => updateDraft('edgeTypeMap', event.target.value)} rows={7} spellCheck="false" placeholder={'[{"source_type":"Person","target_type":"Organization","edge_types":["AFFILIATED_WITH"]}]'} readOnly={!canSubmit} /></Field>
-          <Field label="抽取指令" hint={`最多 ${EXTRACTION_INSTRUCTIONS_MAX_LENGTH} 字符，当前 ${unicodeLength(draft.instructions)} 字符。`}><TextArea value={draft.instructions} onChange={(event) => updateDraft('instructions', event.target.value)} rows={4} maxLength={EXTRACTION_INSTRUCTIONS_MAX_LENGTH} readOnly={!canSubmit} /></Field>
+          <Field label="抽取指令" hint={`最多 ${EXTRACTION_INSTRUCTIONS_MAX_LENGTH} 字符，当前 ${unicodeLength(draft.instructions)} 字符。`}><TextArea value={draft.instructions} onChange={(event) => updateDraft('instructions', event.target.value)} rows={4} maxLength={nativeMaxLength(EXTRACTION_INSTRUCTIONS_MAX_LENGTH)} readOnly={!canSubmit} /></Field>
         </div>
       </details>
       <div className="form-submit-row">
@@ -5506,7 +5579,7 @@ export function DocumentRegistrationScopeFields({
         ref={corpusIdInputRef}
         name="corpus_id"
         required
-        maxLength={200}
+        maxLength={nativeMaxLength(GRAPH_SCOPE_MAX_LENGTH)}
         placeholder="必填，例如 team-handbooks"
         onChange={onCorpusIdChange}
         onInvalid={onScopeInvalid}
@@ -5517,7 +5590,7 @@ export function DocumentRegistrationScopeFields({
         ref={graphScopeIdInputRef}
         name="group_id"
         required
-        maxLength={200}
+        maxLength={nativeMaxLength(GRAPH_SCOPE_MAX_LENGTH)}
         placeholder="必填，例如 team-knowledge"
         onChange={onGraphScopeIdChange}
         onInvalid={onScopeInvalid}

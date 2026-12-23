@@ -16,6 +16,7 @@ import {
 } from '../src/pagination.js'
 import { preserveReviewSampleSelection } from '../src/review-sample-selection.js'
 import { mergeReviewTokens, pruneBatchReviewSelection, upsertSampleRows } from '../src/batch-review.js'
+import { DOCUMENT_SEARCH_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, textLimitError } from '../src/input-limits.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -89,6 +90,9 @@ function createDocumentPageHarness() {
     'setDocumentPage',
     'setDocumentPageItems',
     'setDocuments',
+    'textLimitError',
+    'GRAPH_SCOPE_MAX_LENGTH',
+    'DOCUMENT_SEARCH_MAX_LENGTH',
     `${body}\nreturn reloadDocuments`,
   )(
     state.documentPage,
@@ -108,6 +112,9 @@ function createDocumentPageHarness() {
     (value) => { state.documentPage = value },
     (value) => { state.documentPageItems = value },
     (value) => { state.documents = value },
+    textLimitError,
+    GRAPH_SCOPE_MAX_LENGTH,
+    DOCUMENT_SEARCH_MAX_LENGTH,
   )
   return {
     reloadDocuments: (offset) => build()(offset),
@@ -229,6 +236,8 @@ function createSamplePageHarness() {
     'batchReviewRun',
     'reviewWindowRef',
     'setReviewWindow',
+    'textLimitError',
+    'SAMPLE_SEARCH_MAX_LENGTH',
     `${body}\nreturn loadSamplePage`,
   )(
     sessionEpoch,
@@ -259,6 +268,8 @@ function createSamplePageHarness() {
     { current: null },
     { current: { key: '', ready: false } },
     () => {},
+    textLimitError,
+    SAMPLE_SEARCH_MAX_LENGTH,
   )
   return {
     loadSamplePage: (options) => build()(options),

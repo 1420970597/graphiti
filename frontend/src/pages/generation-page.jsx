@@ -12,7 +12,7 @@ import { resolveGenerationDiagnostic } from '../generation-diagnostics.js'
 import { describeGenerationAttemptCount, describeGenerationCandidateQuestionCount, describeGenerationCoverageSummary, describeGenerationCoverageTableEmpty, describeGenerationFailureReason, describeGenerationGoalUnitCoverage, describeGenerationInstantiation, describeGenerationIterationPolicy, describeGenerationMetric, describeGenerationStopReason, describeGenerationStoredSampleCount, describeGenerationUncoveredGoals, generationThinkTemplateControlProps } from '../generation-results-state.js'
 import { GenerationFailureDiagnostics } from '../GenerationFailureDiagnostics.jsx'
 import { isActiveJob } from '../job-session-state.js'
-import { COVERAGE_GOALS_MAX_BYTES, COVERAGE_GOALS_TEXTAREA_MAX_LENGTH, COVERAGE_GOAL_MAX_ENTRIES, COVERAGE_GOAL_MAX_LENGTH } from '../input-limits.js'
+import { COVERAGE_GOALS_MAX_BYTES, COVERAGE_GOALS_TEXTAREA_MAX_LENGTH, COVERAGE_GOAL_MAX_ENTRIES, COVERAGE_GOAL_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, nativeMaxLength } from '../input-limits.js'
 import { pageRangeLabel } from '../pagination.js'
 import { syncScenarioInstanceFormState, updateScenarioInstanceFormDraft } from '../scenario-instance-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from '../ScenarioInstanceFields.jsx'
@@ -104,7 +104,7 @@ export default function renderGenerationPage(app) {
           {capabilities.documentWrites && templatePanelState === 'ready' && <form className="form-grid" onSubmit={createGenerationTask}>
             <div className="form-two-col">
               <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
-              <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={200} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
+              <Field label="图谱范围 ID"><Input name="graph_scope" required maxLength={nativeMaxLength(GRAPH_SCOPE_MAX_LENGTH)} defaultValue="public-books" placeholder="必须与已入图文档的 graph scope 一致" /></Field>
             </div>
             <ScenarioInstanceFields
               template={selectedGenerationTemplate}

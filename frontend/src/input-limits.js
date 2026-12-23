@@ -11,7 +11,11 @@
 // - server/graph_service/business/documents_router.py (document search)
 // - server/graph_service/business/generation_router.py (sample search)
 
-export const LOGIN_USERNAME_MAX_LENGTH = 64
+// Mirrors identity.USERNAME_MIN_LENGTH/USERNAME_MAX_LENGTH, which validate_new_username
+// applies after NFKC normalization and stripping. The server accepts non-ASCII names
+// (only control, format, surrogate, private-use and unassigned code points are refused).
+export const USERNAME_MIN_LENGTH = 3
+export const USERNAME_MAX_LENGTH = 64
 export const PASSWORD_MIN_LENGTH = 12
 export const PASSWORD_MAX_LENGTH = 1024
 
@@ -25,9 +29,11 @@ export const USER_SCOPE_INPUT_MAX_LENGTH = USER_SCOPE_MAX_ENTRIES * USER_SCOPE_E
 export const COVERAGE_GOAL_MAX_ENTRIES = 30
 export const COVERAGE_GOAL_MAX_LENGTH = 2_000
 export const COVERAGE_GOALS_MAX_BYTES = 64 * 1024
-// Every UTF-8 character is at least one byte, so more characters than the byte
-// cap can never be accepted. maxlength counts UTF-16 units, which is never
-// below the UTF-8 byte count, so this cap never blocks a valid input.
+// Every character is at least one UTF-8 byte, so text with more UTF-16 code
+// units than the byte cap can never be accepted. Native maxlength counts UTF-16
+// code units, and a string never has more UTF-16 code units than UTF-8 bytes
+// (an astral character is 2 units but 4 bytes), so this cap never blocks a
+// value the byte check would accept.
 export const COVERAGE_GOALS_TEXTAREA_MAX_LENGTH = COVERAGE_GOALS_MAX_BYTES
 
 export const RUBRIC_VERSION_MAX_LENGTH = 100
@@ -81,6 +87,36 @@ export function utf8ByteLength(value) {
     else bytes += 4
   }
   return bytes
+}
+
+// Native maxlength/minlength count UTF-16 code units while Pydantic counts
+// Unicode code points: an astral character such as an emoji is one code point
+// but two UTF-16 code units. A native bound of twice the server limit therefore
+// never rejects a value the server accepts; textLimitError stays authoritative
+// for the real code-point limit.
+export function nativeMaxLength(codePointLimit) {
+  return codePointLimit * 2
+}
+
+export function textLimitError(value, { label, min = 0, max = 0 } = {}) {
+  const length = unicodeLength(value)
+  // Keep a space between a Latin-ending label and the Chinese sentence.
+  const name = /[0-9A-Za-z]$/.test(label ?? '') ? `${label} ` : label
+  if (min > 0 && length < min) return `${name}至少 ${min} 个字符，当前 ${length} 个字符。`
+  if (max > 0 && length > max) return `${name}最多 ${max} 个字符，当前 ${length} 个字符。`
+  return ''
+}
+
+export function scoringCandidatesLimitError(candidates = []) {
+  const entries = Array.isArray(candidates) ? candidates : []
+  for (const [index, candidate] of entries.entries()) {
+    const prefix = `候选 ${index + 1}`
+    const error = textLimitError(candidate?.completion_id, { label: `${prefix} ID`, max: CANDIDATE_ID_MAX_LENGTH })
+      || textLimitError(candidate?.answer, { label: `${prefix} 答案`, max: CANDIDATE_ANSWER_MAX_LENGTH })
+      || textLimitError(candidate?.think, { label: `${prefix} think`, max: CANDIDATE_ANSWER_MAX_LENGTH })
+    if (error) return error
+  }
+  return ''
 }
 
 function jsonScalarByteLength(value) {
