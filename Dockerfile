@@ -2,7 +2,7 @@
 FROM python:3.12-slim
 
 # Inherit build arguments for labels
-ARG GRAPHITI_VERSION
+ARG GRAPHITI_VERSION=""
 ARG BUILD_DATE
 ARG VCS_REF
 
@@ -109,9 +109,8 @@ ENV PYTHONUNBUFFERED=1 \
 # Switch to non-root user
 USER app
 
-# Set port
-ENV PORT=8000
-EXPOSE $PORT
+# The server listens on 8000; override at runtime with `uvicorn --port`.
+EXPOSE 8000
 
 # Use uv run with --no-sync to avoid re-syncing on startup
 CMD ["uv", "run", "--no-sync", "uvicorn", "graph_service.main:app", "--host", "0.0.0.0", "--port", "8000"]

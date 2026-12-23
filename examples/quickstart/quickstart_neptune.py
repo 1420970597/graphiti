@@ -74,9 +74,10 @@ async def main():
     graphiti = Graphiti(graph_driver=driver)
 
     try:
-        # Initialize the graph database with graphiti's indices. This only needs to be done once.
-        await driver.delete_aoss_indices()
-        await driver.graph_ops.clear_data(driver)
+        # Initialize the graph database with Graphiti's indices. This is
+        # non-destructive: it only creates missing indices and never deletes
+        # existing ones or clears graph data. Episodes are written to the
+        # dedicated 'quickstart' group, so other groups are left untouched.
         await graphiti.build_indices_and_constraints()
 
         #################################################
