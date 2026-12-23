@@ -12,10 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
-from tests.test_fixtures import tool_result_error, tool_result_text
+from tests.test_fixtures import (
+    mcp_server_stdio_params,
+    tool_result_error,
+    tool_result_text,
+)
 
 
 @dataclass
@@ -54,16 +58,14 @@ class GraphitiTestClient:
 
     async def __aenter__(self):
         """Initialize MCP client session."""
-        server_params = StdioServerParameters(
-            command='uv',
-            args=['run', '../main.py', '--transport', 'stdio'],
+        server_params = mcp_server_stdio_params(
             env={
                 'NEO4J_URI': os.environ.get('NEO4J_URI', 'bolt://localhost:7687'),
                 'NEO4J_USER': os.environ.get('NEO4J_USER', 'neo4j'),
                 'NEO4J_PASSWORD': os.environ.get('NEO4J_PASSWORD', 'graphiti'),
                 'OPENAI_API_KEY': os.environ.get('OPENAI_API_KEY', 'test_key_for_mock'),
                 'FALKORDB_URI': os.environ.get('FALKORDB_URI', 'redis://localhost:6379'),
-            },
+            }
         )
 
         self.client_context = stdio_client(server_params)

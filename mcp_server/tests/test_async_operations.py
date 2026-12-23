@@ -57,9 +57,18 @@ class TestAsyncQueueManagement:
                 f'Expected at least 5 episodes, got {len(processed_episodes)}'
             )
 
-            # Verify sequential processing (timestamps should be ordered)
+            # get_episodes returns the newest episode first. The episodes have
+            # distinguishable names, so the page must list them in reverse
+            # insertion order even when two created_at values collide.
+            names = [ep.get('name') for ep in processed_episodes]
+            expected_newest_first = [f'Sequential Test {i}' for i in reversed(range(5))]
+            assert names[:5] == expected_newest_first, (
+                f'Expected newest-first order {expected_newest_first}, got {names}'
+            )
             timestamps = [ep.get('created_at') for ep in processed_episodes]
-            assert timestamps == sorted(timestamps), 'Episodes not processed in order'
+            assert timestamps == sorted(timestamps, reverse=True), (
+                f'Episodes not returned newest first: {timestamps}'
+            )
 
     @pytest.mark.asyncio
     async def test_concurrent_group_processing(self):

@@ -8,14 +8,29 @@ import os
 import random
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-import pytest
 from faker import Faker
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 fake = Faker()
+
+# Entry point and configuration root shared by every MCP stdio test client.
+# Pinning the subprocess cwd here keeps `pytest` from mcp_server and the
+# bundled runner from mcp_server/tests on the same main.py and config.yaml.
+MCP_SERVER_ROOT = Path(__file__).resolve().parent.parent
+
+
+def mcp_server_stdio_params(env: dict[str, Any] | None = None) -> StdioServerParameters:
+    """Build stdio parameters that launch mcp_server/main.py from its own root."""
+    return StdioServerParameters(
+        command='uv',
+        args=['run', 'main.py', '--transport', 'stdio'],
+        env=env,
+        cwd=str(MCP_SERVER_ROOT),
+    )
 
 
 def tool_result_text(result: Any) -> str:
@@ -215,9 +230,7 @@ async def graphiti_test_client(
     if use_mock_llm:
         env['USE_MOCK_LLM'] = 'true'
 
-    server_params = StdioServerParameters(
-        command='uv', args=['run', 'main.py', '--transport', 'stdio'], env=env
-    )
+    server_params = mcp_server_stdio_params(env=env)
 
     async with stdio_client(server_params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
@@ -269,10 +282,3 @@ class PerformanceBenchmark:
             lines.append(f'  Max: {stats["max"]:.3f}s')
 
         return '\n'.join(lines)
-
-
-# Pytest fixtures
-@pytest.fixture
-def performance_benchmark():
-    """Provide performance benchmark tracker."""
-    return PerformanceBenchmark()
