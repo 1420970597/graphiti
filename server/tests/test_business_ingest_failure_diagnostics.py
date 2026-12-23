@@ -32,8 +32,10 @@ from graph_service.business.document_store import (
     DocumentStore,
     StoredDocument,
 )
+from graph_service.business.documents_router import ingestion_http_exception
 from graph_service.business.graph_ingestion import _with_ingestion_phase
 from graph_service.business.ingestion_diagnostics import (
+    _DIAGNOSTIC_CATALOG,
     INGEST_GRAPH_STATE_AMBIGUOUS,
     INGEST_MODEL_RATE_LIMITED,
     INGEST_MODEL_RESPONSE_INVALID,
@@ -47,6 +49,7 @@ from graph_service.business.ingestion_diagnostics import (
     make_ingestion_diagnostic,
     retry_after_headers,
 )
+from graph_service.business.ingestion_work import IngestionWorkError
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
@@ -801,6 +804,31 @@ def test_retry_after_headers_requires_wrapped_429_and_validates_bounds() -> None
     assert retry_after_headers(huge) == {'Retry-After': '60'}
     assert retry_after_headers(invalid) is None
     assert retry_after_headers(non_429) is None
+
+
+def test_http_adapter_maps_ingestion_diagnostics_to_the_fixed_public_errors() -> None:
+    for code, (
+        _stage,
+        _retryable,
+        expected_status,
+        _summary,
+        _guidance,
+    ) in _DIAGNOSTIC_CATALOG.items():
+        diagnostic = make_ingestion_diagnostic(
+            code,
+            document_id='doc-1',
+            chunk_id='chunk-1',
+        )
+        carrier = IngestionWorkError(diagnostic, retry_after_headers={'Retry-After': '12'})
+
+        # The worker-facing carrier carries no HTTP status; only the adapter maps it.
+        assert not hasattr(carrier, 'status_code')
+
+        adapted = ingestion_http_exception(carrier)
+
+        assert adapted.status_code == expected_status
+        assert adapted.detail == diagnostic.public_message()
+        assert adapted.headers == {'Retry-After': '12'}
 
 
 @pytest.mark.asyncio

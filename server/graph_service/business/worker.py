@@ -32,11 +32,6 @@ from graph_service.business.document_store import (
     INGESTION_CANCELLED_ERROR,
     DocumentStore,
 )
-from graph_service.business.documents_router import (
-    IngestionWorkError,
-    get_document_store,
-    ingest_document_work,
-)
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
@@ -68,6 +63,7 @@ from graph_service.business.ingestion_diagnostics import (
     IngestionDiagnostic,
     make_ingestion_diagnostic,
 )
+from graph_service.business.ingestion_work import IngestionWorkError, ingest_document_work
 from graph_service.business.job_authorization import (
     JobAuthorization,
     JobAuthorizationError,
@@ -90,6 +86,7 @@ from graph_service.business.public_errors import (
     public_job_error_message,
 )
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.storage import get_document_store
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
@@ -259,6 +256,8 @@ def _retry_delay_seconds(
     headers: Any = None
     if isinstance(error, httpx.HTTPStatusError):
         headers = error.response.headers
+    elif isinstance(error, IngestionWorkError):
+        headers = error.retry_after_headers
     elif isinstance(error, HTTPException):
         headers = error.headers
     retry_after = _header_value(headers, 'Retry-After')

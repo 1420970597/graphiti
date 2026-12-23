@@ -25,7 +25,7 @@ from graph_service.business.document_store import (
     StoredDocument,
     page_needs_enrichment,
 )
-from graph_service.business.documents_router import _summary
+from graph_service.business.ingestion_work import _summary
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.business.page_enrichment_work import enrich_document_pages_work

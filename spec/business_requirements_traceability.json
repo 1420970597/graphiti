@@ -443,7 +443,7 @@
         "server/tests/test_business_traceability.py",
         "server/tests/test_business_module_contracts.py"
       ],
-      "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose 与 AST 校验；缺私有表/跨模块连接/锁/SQL 禁止、worker/router 解耦与混合模块拆分、跨模块事务/outbox、jobs 外契约与版本协商测试，及正式环境部署/镜像/恢复演练。"
+      "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose 与 AST 校验；缺私有表/跨模块连接/锁/SQL 禁止、worker 的通用 HTTPException 分类依赖与混合模块拆分、跨模块事务/outbox、jobs 外契约与版本协商测试，及正式环境部署/镜像/恢复演练。"
     },
     {
       "id": "AC-01",
