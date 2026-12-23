@@ -81,6 +81,8 @@ import {
 } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { newUserDialogRoles, userRoleValidationError } from './user-role-state.js'
+import { AccountIdentityScopes, UserAccountIdentity } from './UserScopeDisplay.jsx'
+import { describeScopeAssignment } from './user-scope-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import {
   beginDialogOperation,
@@ -5670,8 +5672,7 @@ export function AppContent({ sessionEpoch }) {
         <dl className="account-identity">
           <div><dt>用户名</dt><dd>{identity?.subject || '未知'}</dd></div>
           <div><dt>角色</dt><dd>{roleLabels || '未分配'}</dd></div>
-          <div><dt>语料范围</dt><dd>{identity?.corpus_ids?.join(' · ') || '未分配'}</dd></div>
-          <div><dt>图谱范围</dt><dd>{identity?.graph_scopes?.join(' · ') || '未分配'}</dd></div>
+          <AccountIdentityScopes identity={identity} />
         </dl>
       </section>
       <section className="panel page-panel">
@@ -5727,10 +5728,10 @@ export function AppContent({ sessionEpoch }) {
         <DataTable headers={['账户', '角色', '语料范围', '图谱范围', '状态', '操作']}>
           {usersState.loading && <EmptyRow colSpan={6}>正在读取用户…</EmptyRow>}
           {!usersState.loading && users.map((user, userIndex) => <TableRow key={user.user_id || user.username || `user-${userIndex}`}>
-            <TableCell><strong>{user.username || '未命名账户'}</strong><div className="secondary-text">{user.user_id || '未提供账户 ID'}</div></TableCell>
+            <TableCell><UserAccountIdentity user={user} /></TableCell>
             <TableCell>{normalizeRoleList(user.roles).map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ') || '未分配'}</TableCell>
-            <TableCell>{user.corpus_ids?.join(' · ') || '未分配'}</TableCell>
-            <TableCell>{user.graph_scopes?.join(' · ') || '未分配'}</TableCell>
+            <TableCell>{describeScopeAssignment(user.roles, user.corpus_ids)}</TableCell>
+            <TableCell>{describeScopeAssignment(user.roles, user.graph_scopes)}</TableCell>
             <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
             <TableCell className="row-actions">
               <Button variant="secondary" size="small" disabled={userSaving || !user.mutationSafe} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => openUserForm(user)}>编辑</Button>
