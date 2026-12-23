@@ -11,24 +11,46 @@ This example demonstrates the basic functionality of Graphiti, including:
 
 ## Prerequisites
 
-- Python 3.9+  
+- Python 3.11+
+- [uv](https://docs.astral.sh/uv/) when running from a checkout
 - OpenAI API key (set as `OPENAI_API_KEY` environment variable)  
 - **For Neo4j**:
   - Neo4j Desktop installed and running  
   - A local DBMS created and started in Neo4j Desktop  
 - **For FalkorDB**:
   - FalkorDB server running (see [FalkorDB documentation](https://docs.falkordb.com) for setup)
-- **For Amazon Neptune**:
-  - Amazon server running (see [Amazon Neptune documentation](https://aws.amazon.com/neptune/developer-resources/) for setup)
 
+The Neptune script in some versions, including v1.0.1, clears graph data and deletes OpenSearch
+Serverless indices on startup. Check the script from your exact version before using it. Use a
+disposable graph and a separate disposable collection for examples that perform that cleanup.
 
 ## Setup Instructions
 
-1. Install the required dependencies:
+1. Install Graphiti.
+
+   To run these examples against this checkout, install it from the repository root with the
+   locked dependencies and the extras the examples import:
 
 ```bash
-pip install graphiti-core
+cd /path/to/graphiti  # the root of this checkout
+uv sync --frozen --extra falkordb
 ```
+
+   `--frozen` uses the versions from `uv.lock`. Neo4j is a core dependency. The `falkordb`
+   extra is required for `quickstart_falkordb.py`.
+
+   To use the latest stable release from PyPI instead, install the package and use the examples
+   from the release that matches it:
+
+```bash
+pip install "graphiti-core[falkordb]"
+```
+
+   The examples in this checkout track the current repository version, which may not match the
+   installed release. Check the installed version with
+   `python -c "import importlib.metadata as m; print(m.version('graphiti-core'))"`, then use
+   `examples/quickstart` from the matching `v<version>` tag (for `graphiti-core` 1.0.1, the
+   [`v1.0.1` examples](https://github.com/getzep/graphiti/tree/v1.0.1/examples/quickstart)).
 
 2. Set up environment variables:
 
@@ -42,32 +64,42 @@ export NEO4J_USER=neo4j
 export NEO4J_PASSWORD=password
 
 # Optional FalkorDB connection parameters (defaults shown)
-export FALKORDB_URI=falkor://localhost:6379
-
-# Optional Amazon Neptune connection parameters
-NEPTUNE_HOST=your_neptune_host
-NEPTUNE_PORT=your_port_or_8182
-AOSS_HOST=your_aoss_host
-AOSS_PORT=your_port_or_443
+export FALKORDB_HOST=localhost
+export FALKORDB_PORT=6379
+# Set FALKORDB_USERNAME and FALKORDB_PASSWORD if your server requires them.
 
 # To use a different database, modify the driver constructor in the script
 ```
 
-TIP: For Amazon Neptune host string please use the following formats
-* For Neptune Database: `neptune-db://<cluster endpoint>`
-* For Neptune Analytics: `neptune-graph://<graph identifier>`
-
-3. Run the example:
+3. Run the example from the repository root:
 
 ```bash
-python quickstart_neo4j.py
+uv run --frozen python examples/quickstart/quickstart_neo4j.py
 
 # For FalkorDB
-python quickstart_falkordb.py
-
-# For Amazon Neptune
-python quickstart_neptune.py
+uv run --frozen python examples/quickstart/quickstart_falkordb.py
 ```
+
+   If you installed the stable package, change into that release's `examples/quickstart`
+   directory and run the script directly instead:
+
+```bash
+cd examples/quickstart
+python quickstart_neo4j.py
+```
+
+## Data Safety and Reruns
+
+The quickstart examples are non-destructive: they never clear graph data or delete existing
+indices. The Neptune quickstart only creates missing OpenSearch indices, writes its episodes to
+the dedicated `quickstart` group, and restricts its searches to that group, so graph data in
+other groups of the same database is neither read nor modified.
+
+Rerunning the Neptune quickstart is safe but not idempotent: each run appends new episodes, may
+create or merge entities in the `quickstart` group, and rebuilds that group's communities. If
+you intentionally want a clean slate, clear the group yourself with the Graphiti maintenance
+API (`clear_data(driver, group_ids=['quickstart'])`) or your database tooling; the example has
+no reset flag.
 
 ## What This Example Demonstrates
 

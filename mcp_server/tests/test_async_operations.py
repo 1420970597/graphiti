@@ -12,9 +12,12 @@ from typing import cast
 
 import pytest
 from mcp.types import TextContent
-from test_fixtures import (
+
+from tests.test_fixtures import (
     TestDataGenerator,
     graphiti_test_client,
+    tool_result_error,
+    tool_result_payload,
 )
 
 
@@ -26,7 +29,6 @@ class TestAsyncQueueManagement:
         """Verify episodes are processed sequentially within a group."""
         async with graphiti_test_client() as (session, group_id):
             # Add multiple episodes quickly
-            episodes = []
             for i in range(5):
                 result = await session.call_tool(
                     'add_memory',
@@ -36,10 +38,9 @@ class TestAsyncQueueManagement:
                         'source': 'text',
                         'source_description': 'sequential test',
                         'group_id': group_id,
-                        'reference_id': f'seq_{i}',  # Add reference for tracking
                     },
                 )
-                episodes.append(result)
+                assert tool_result_error(result) is None
 
             # Wait for processing
             await asyncio.sleep(10)  # Allow time for sequential processing
@@ -56,9 +57,18 @@ class TestAsyncQueueManagement:
                 f'Expected at least 5 episodes, got {len(processed_episodes)}'
             )
 
-            # Verify sequential processing (timestamps should be ordered)
+            # get_episodes returns the newest episode first. The episodes have
+            # distinguishable names, so the page must list them in reverse
+            # insertion order even when two created_at values collide.
+            names = [ep.get('name') for ep in processed_episodes]
+            expected_newest_first = [f'Sequential Test {i}' for i in reversed(range(5))]
+            assert names[:5] == expected_newest_first, (
+                f'Expected newest-first order {expected_newest_first}, got {names}'
+            )
             timestamps = [ep.get('created_at') for ep in processed_episodes]
-            assert timestamps == sorted(timestamps), 'Episodes not processed in order'
+            assert timestamps == sorted(timestamps, reverse=True), (
+                f'Episodes not returned newest first: {timestamps}'
+            )
 
     @pytest.mark.asyncio
     async def test_concurrent_group_processing(self):
@@ -87,8 +97,10 @@ class TestAsyncQueueManagement:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             execution_time = time.time() - start_time
 
-            # Verify all succeeded
-            failures = [r for r in results if isinstance(r, Exception)]
+            # Verify all succeeded: exceptions and tool error envelopes both fail.
+            failures = [
+                r for r in results if isinstance(r, Exception) or tool_result_error(r) is not None
+            ]
             assert not failures, f'Concurrent operations failed: {failures}'
 
             # Check that execution was actually concurrent (should be faster than sequential)
@@ -117,8 +129,10 @@ class TestAsyncQueueManagement:
             # Execute with gathering to catch any failures
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            # Count successful queuing
-            successful = sum(1 for r in results if not isinstance(r, Exception))
+            # Count successful queuing (a tool error envelope is not a success)
+            successful = sum(
+                1 for r in results if not isinstance(r, Exception) and tool_result_error(r) is None
+            )
 
             # Should handle overflow gracefully
             assert successful > 0, 'No episodes were queued successfully'
@@ -180,8 +194,10 @@ class TestConcurrentOperations:
             results = await asyncio.gather(*search_tasks, return_exceptions=True)
             search_time = time.time() - start_time
 
-            # Verify all searches completed
-            failures = [r for r in results if isinstance(r, Exception)]
+            # Verify all searches completed: exceptions and tool error envelopes both fail.
+            failures = [
+                r for r in results if isinstance(r, Exception) or tool_result_error(r) is not None
+            ]
             assert not failures, f'Search operations failed: {failures}'
 
             # Verify concurrent execution efficiency
@@ -236,9 +252,10 @@ class TestConcurrentOperations:
             # Execute all concurrently
             results = await asyncio.gather(*operations, return_exceptions=True)
 
-            # Check results
+            # Check results: exceptions and tool error envelopes both fail.
             for i, result in enumerate(results):
                 assert not isinstance(result, Exception), f'Operation {i} failed: {result}'
+                assert tool_result_error(result) is None, f'Operation {i} failed: {result}'
 
 
 class TestAsyncErrorHandling:
@@ -268,7 +285,8 @@ class TestAsyncErrorHandling:
 
             # Verify server is still responsive after timeout
             status_result = await session.call_tool('get_status', {})
-            assert status_result is not None, 'Server unresponsive after timeout'
+            assert tool_result_error(status_result) is None
+            assert tool_result_payload(status_result)['status'] == 'ok'
 
     @pytest.mark.asyncio
     async def test_cancellation_handling(self):
@@ -298,25 +316,20 @@ class TestAsyncErrorHandling:
 
             # Server should still be operational
             result = await session.call_tool('get_status', {})
-            assert result is not None
+            assert tool_result_error(result) is None
+            assert tool_result_payload(result)['status'] == 'ok'
 
     @pytest.mark.asyncio
-    async def test_exception_propagation(self):
-        """Test that exceptions are properly propagated in async context."""
+    async def test_invalid_tool_arguments(self):
+        """Invalid arguments return a protocol error and leave the server available."""
         async with graphiti_test_client() as (session, group_id):
-            # Call with invalid arguments
-            with pytest.raises(ValueError):
-                await session.call_tool(
-                    'add_memory',
-                    {
-                        # Missing required fields
-                        'group_id': group_id,
-                    },
-                )
+            result = await session.call_tool('add_memory', {'group_id': group_id})
+            assert result.is_error
 
             # Server should remain operational
             status = await session.call_tool('get_status', {})
-            assert status is not None
+            assert tool_result_error(status) is None
+            assert tool_result_payload(status)['status'] == 'ok'
 
 
 class TestAsyncPerformance:
@@ -348,8 +361,10 @@ class TestAsyncPerformance:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             total_time = time.time() - start_time
 
-            # Calculate metrics
-            successful = sum(1 for r in results if not isinstance(r, Exception))
+            # Calculate metrics (a tool error envelope is not a success)
+            successful = sum(
+                1 for r in results if not isinstance(r, Exception) and tool_result_error(r) is None
+            )
             throughput = successful / total_time
 
             performance_benchmark.record('async_throughput', throughput)

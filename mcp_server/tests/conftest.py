@@ -19,3 +19,11 @@ from config.schema import GraphitiConfig  # noqa: E402
 def config():
     """Provide a default GraphitiConfig for tests."""
     return GraphitiConfig()
+
+
+@pytest.fixture
+def performance_benchmark():
+    """Provide a performance benchmark tracker shared by test modules."""
+    from tests.test_fixtures import PerformanceBenchmark
+
+    return PerformanceBenchmark()

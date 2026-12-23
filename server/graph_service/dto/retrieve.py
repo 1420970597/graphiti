@@ -3,10 +3,11 @@ from datetime import UTC, datetime
 from pydantic import BaseModel, Field, field_serializer
 
 from graph_service.dto.common import Message
+from graph_service.dto.group_id import GroupId
 
 
 class SearchQuery(BaseModel):
-    group_ids: list[str] = Field(
+    group_ids: list[GroupId] = Field(
         ..., min_length=1, description='The group ids for the memories to search'
     )
     query: str
@@ -37,10 +38,10 @@ class SearchResults(BaseModel):
 
 
 class GetMemoryRequest(BaseModel):
-    group_id: str = Field(..., description='The group id of the memory to get')
+    group_id: GroupId
     max_facts: int = Field(default=10, description='The maximum number of facts to retrieve')
     center_node_uuid: str | None = Field(
-        ..., description='The uuid of the node to center the retrieval on'
+        default=None, description='The uuid of the node to center the retrieval on'
     )
     messages: list[Message] = Field(
         ..., description='The messages to build the retrieval query from '
