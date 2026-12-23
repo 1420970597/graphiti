@@ -605,9 +605,11 @@ def test_sample_persistence_guard_keeps_legacy_evidence_without_document(busines
     service._sample_persistence_guard(GRAPH_SCOPE, [sample])()
 
 
-def _real_document_store(tmp_path, *, chunk_count: int = 2) -> tuple[DocumentStore, Any]:
+def _real_document_store(
+    tmp_path, database_path: str, *, chunk_count: int
+) -> tuple[DocumentStore, Any]:
     """Write a real stored PDF document matching the fake generation sources."""
-    store = DocumentStore(str(tmp_path / 'documents.db'), str(tmp_path / 'document-files'))
+    store = DocumentStore(database_path, str(tmp_path / 'document-files'))
     chunks = []
     for sequence in range(chunk_count):
         text = CHUNK_TEXT if sequence == 0 else f'{CHUNK_TEXT} part {sequence}'
@@ -705,7 +707,7 @@ async def _unused_llm(_: str) -> str:
 
 def test_sample_persistence_reads_each_referenced_document_once(business_state, tmp_path):
     state = business_state
-    store, document = _real_document_store(tmp_path, chunk_count=2)
+    store, document = _real_document_store(tmp_path, state.repository.database_path, chunk_count=2)
     try:
         sample = _evidence_sample(
             state, [_episode_reference(document, chunk) for chunk in document.chunks]
@@ -736,34 +738,39 @@ def test_sample_persistence_reads_each_referenced_document_once(business_state, 
     assert state.queue.get(state.job.job_id).result is not None
 
 
-def test_sample_persistence_rejects_stored_pdf_locator_drift_without_result(
-    business_state, tmp_path
+@pytest.mark.parametrize('drift', ['locators', 'format'])
+def test_sample_persistence_rejects_stored_pdf_drift_without_result(
+    business_state, tmp_path, drift
 ):
     state = business_state
-    store, document = _real_document_store(tmp_path, chunk_count=1)
+    store, document = _real_document_store(tmp_path, state.repository.database_path, chunk_count=1)
     try:
         chunk = document.chunks[0]
-        reference = _episode_reference(document, chunk).model_copy(update={'source_locators': ()})
+        reference = _episode_reference(document, chunk)
+        if drift == 'locators':
+            reference = reference.model_copy(update={'source_locators': ()})
+            _rewrite_stored_chunks(
+                store,
+                [
+                    chunk.model_copy(
+                        update={
+                            'source_locators': (
+                                SourceLocator(
+                                    kind='pdf_page',
+                                    block_start=1,
+                                    block_end=1,
+                                    page_start=8,
+                                    page_end=8,
+                                ),
+                            )
+                        }
+                    )
+                ],
+                document_id='book-1',
+            )
+        else:
+            store.update(document.model_copy(update={'source_format': 'docx'}))
         sample = _evidence_sample(state, [reference])
-        _rewrite_stored_chunks(
-            store,
-            [
-                chunk.model_copy(
-                    update={
-                        'source_locators': (
-                            SourceLocator(
-                                kind='pdf_page',
-                                block_start=1,
-                                block_end=1,
-                                page_start=8,
-                                page_end=8,
-                            ),
-                        )
-                    }
-                )
-            ],
-            document_id='book-1',
-        )
         service = _service(state, document_store=store, llm_call=_unused_llm)
         before_persist = service._sample_persistence_guard(GRAPH_SCOPE, [sample])
         with pytest.raises(ValueError, match='sample source evidence is no longer valid'):

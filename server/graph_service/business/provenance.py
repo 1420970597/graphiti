@@ -276,7 +276,7 @@ def verified_stored_episode_reference_for_document(
             or (reference.source_locators and reference.source_locators != chunk.source_locators)
         ):
             return False
-    elif not strict_locators and (
+    elif (
         reference.page_start is not None
         or reference.page_end is not None
         or reference.source_locators != chunk.source_locators
