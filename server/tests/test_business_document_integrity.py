@@ -364,6 +364,18 @@ def test_validate_document_source_rejects_page_locator_with_oversized_range() ->
         validate_document_source(document)
 
 
+def test_validate_document_source_rejects_page_locator_char_end_past_page_text() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page', page_start=1, page_end=1, char_start=0, char_end=len(page.text) + 1
+    )
+    chunk = _chunk(page.text, locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
 def test_validate_document_source_rejects_block_locator_with_oversized_range() -> None:
     block = _block()
     locator = SourceLocator(kind='paragraph', block_start=0, block_end=10**12)

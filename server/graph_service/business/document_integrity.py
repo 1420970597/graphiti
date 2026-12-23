@@ -315,6 +315,8 @@ def _validate_page_locator_fragment(
     for page in ordered_pages:
         candidates.extend(_page_text_candidates(page))
     for candidate in candidates:
+        if char_end > len(candidate):
+            continue
         recovered = candidate[char_start:char_end]
         if recovered.strip() and recovered in chunk_text:
             return
