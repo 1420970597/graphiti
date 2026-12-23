@@ -80,6 +80,7 @@ import {
   readUserScopeField,
 } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
+import { newUserDialogRoles, userRoleValidationError } from './user-role-state.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import {
   beginDialogOperation,
@@ -4331,7 +4332,7 @@ export function AppContent({ sessionEpoch }) {
       graph_scopes: Array.isArray(user.graph_scopes) ? user.graph_scopes : null,
     } : {
       username: '',
-      roles: ['data_preparer'],
+      roles: newUserDialogRoles(),
       corpus_ids: null,
       graph_scopes: null,
     })
@@ -4351,8 +4352,9 @@ export function AppContent({ sessionEpoch }) {
     }
     const formData = new FormData(event.currentTarget)
     const roles = formData.getAll('roles').map(String)
-    if (!roles.length) {
-      setUserError('请选择至少一个角色。')
+    const roleError = userRoleValidationError(roles)
+    if (roleError) {
+      setUserError(roleError)
       return
     }
     const password = String(formData.get('password') ?? '')
