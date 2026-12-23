@@ -682,9 +682,9 @@ def test_default_strategy_versions_uses_document_constants() -> None:
     baseline, candidate = comparison.default_strategy_versions()
 
     assert baseline == documents.CHUNKING_STRATEGY_VERSION
-    assert baseline == 'recursive-boundaries-v2'
+    assert baseline == 'recursive-boundaries-v3'
     assert candidate == documents.SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION
-    assert candidate == 'recursive-sentence-first-v1'
+    assert candidate == 'recursive-sentence-first-v2'
     assert candidate != baseline
 
 
@@ -779,6 +779,29 @@ def test_chunk_difference_summary_uses_structural_multiset_signatures() -> None:
     assert duplicates['baseline_only_chunk_count'] == 1
     assert duplicates['candidate_only_chunk_count'] == 0
     assert duplicates['different_chunk_count'] == 1
+
+
+def test_core_body_length_strips_the_rendered_prefix_for_overlong_ancestors() -> None:
+    section_path = ('A' * 260, 'B' * 40)
+    block = _block('Operation details. ' * 60, section_path=section_path)
+    chunks = chunk_source_blocks(
+        [block],
+        scope=CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus'),
+        parser_version=PARSER_VERSION,
+        max_characters=256,
+        overlap_characters=32,
+        chunking_strategy_version=STRATEGY,
+    )
+
+    prefix = documents.rendered_section_prefix(section_path, 256, STRATEGY)
+    assert prefix == 'B' * 40
+    assert chunks
+    for chunk in chunks:
+        assert chunk.text.split('\n', 1)[0] == prefix
+        assert not chunk.text.startswith(f'{" / ".join(section_path)}\n')
+        assert comparison._core_body_length(chunk, 256) == (
+            len(chunk.text) - len(prefix) - 1 - chunk.overlap_characters - 1
+        )
 
 
 def test_boundary_punctuation_matches_definitions_and_qualifying_pairs() -> None:

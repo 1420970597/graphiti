@@ -441,7 +441,7 @@ async def test_registration_default_and_sentence_first_produce_different_chunks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'invalid_version',
-    [LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v3', 'unknown-strategy'],
+    [LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v4', 'unknown-strategy'],
 )
 async def test_registration_rejects_invalid_strategy(client, invalid_version):
     response = await _upload_text(client, chunking_strategy_version=invalid_version)
@@ -452,7 +452,7 @@ async def test_registration_rejects_invalid_strategy(client, invalid_version):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'invalid_version',
-    [None, LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v3', 'unknown-strategy'],
+    [None, LEGACY_CHUNKING_STRATEGY_VERSION, 'recursive-boundaries-v4', 'unknown-strategy'],
 )
 async def test_preview_and_adopt_reject_invalid_or_explicit_null_strategy(client, invalid_version):
     uploaded = await _upload_text(client)
