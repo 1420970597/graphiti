@@ -4,10 +4,17 @@ import hashlib
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
-from business_core.documents import EvidenceRef, SourceLocator
+from business_core.documents import (
+    CHUNKING_STRATEGY_VERSION,
+    DocumentChunk,
+    DocumentManifest,
+    EvidenceRef,
+    SourceLocator,
+)
 from test_business_corrected_evidence import (
     CORRECTED_SOURCE,
     CORRECTION_DOCUMENT_IDS_KEY,
@@ -21,21 +28,28 @@ from test_business_corrected_evidence import (
     _save_source_correction,
 )
 from test_business_generation_api import (
+    CHUNK_ID,
+    CHUNK_TEXT,
+    FILE_HASH,
     SOURCE_NODE_UUID,
     FakeDocumentStore,
     FakeGraphiti,
     create_snapshot_and_task,
     generation_request,
 )
+from test_business_provenance import _rewrite_stored_chunks
 
+from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.generation import (
     DatasetSampleRepository,
     GenerationRequest,
     GenerationService,
+    _graph_edge_matches_source,
 )
 from graph_service.business.graph_corrections import save_correction
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.models import TaskStatus
+from graph_service.business.provenance import EVIDENCE_DECLARATION_FIELDS
 from graph_service.business.repository import BusinessRepository
 
 SECOND_CORRECTED_SOURCE = 'entity-delta'
@@ -589,3 +603,231 @@ def test_sample_persistence_guard_keeps_legacy_evidence_without_document(busines
     )
 
     service._sample_persistence_guard(GRAPH_SCOPE, [sample])()
+
+
+def _real_document_store(tmp_path, *, chunk_count: int = 2) -> tuple[DocumentStore, Any]:
+    """Write a real stored PDF document matching the fake generation sources."""
+    store = DocumentStore(str(tmp_path / 'documents.db'), str(tmp_path / 'document-files'))
+    chunks = []
+    for sequence in range(chunk_count):
+        text = CHUNK_TEXT if sequence == 0 else f'{CHUNK_TEXT} part {sequence}'
+        chunks.append(
+            DocumentChunk(
+                chunk_id=CHUNK_ID if sequence == 0 else f'books:book-1:{sequence}',
+                document_id='book-1',
+                corpus_id='books',
+                group_id=GRAPH_SCOPE,
+                text=text,
+                page_start=8,
+                page_end=8,
+                source_locators=(
+                    SourceLocator(
+                        kind='pdf_page', block_start=0, block_end=0, page_start=8, page_end=8
+                    ),
+                ),
+                sequence=sequence,
+                text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                parser_version='test-parser-v1',
+                chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+            )
+        )
+    manifest = DocumentManifest(
+        document_id='book-1',
+        file_name='public-book.pdf',
+        file_sha256=FILE_HASH,
+        title='Public book',
+        parser_version='test-parser-v1',
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+        page_count=8,
+        status='parsed',
+    )
+    store.save(
+        StoredDocument(
+            **manifest.model_dump(),
+            corpus_id='books',
+            group_id=GRAPH_SCOPE,
+            storage_key='public-book.pdf',
+            pages=[],
+            chunks=chunks,
+            ingest_status='completed',
+        )
+    )
+    document = store.get('book-1')
+    assert document is not None
+    return store, document
+
+
+def _episode_reference(document: Any, chunk: Any) -> EvidenceRef:
+    return EvidenceRef(
+        kind='episode',
+        source_id=str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}')),
+        document_id=document.document_id,
+        source_title=document.title or document.file_name,
+        page_start=chunk.page_start,
+        page_end=chunk.page_end,
+        source_locators=chunk.source_locators,
+        excerpt=chunk.text[:10_000],
+        file_sha256=document.file_sha256,
+        chunk_id=chunk.chunk_id,
+        chunk_sha256=chunk.text_sha256,
+        parser_version=chunk.parser_version,
+        chunking_strategy_version=chunk.chunking_strategy_version,
+        enrichment_model_ids=chunk.enrichment_model_ids,
+    )
+
+
+def _evidence_sample(state: SimpleNamespace, evidence: list[EvidenceRef]) -> DatasetSample:
+    return DatasetSample(
+        sample_id='evidence-sample',
+        task_id=str(state.task.task_id),
+        scenario_id=str(state.snapshot.scenario_id),
+        scenario_version=str(state.snapshot.snapshot_version),
+        question='What does the registered evidence describe?',
+        answer='Registered evidence answer.',
+        evidence=evidence,
+        status=DatasetStatus.NEEDS_REVIEW,
+        provenance=GenerationProvenance(
+            graph_version='evidence-graph-v1',
+            scenario_snapshot_id=(
+                f'{state.snapshot.scenario_id}:{state.snapshot.snapshot_version}'
+            ),
+            model_id='test-model',
+            prompt_version='question.v1',
+            generator_version='generator-v1',
+            schema_version='dataset.sample.v2',
+        ),
+    )
+
+
+async def _unused_llm(_: str) -> str:
+    raise AssertionError('persistence guard must not call the model')
+
+
+def test_sample_persistence_reads_each_referenced_document_once(business_state, tmp_path):
+    state = business_state
+    store, document = _real_document_store(tmp_path, chunk_count=2)
+    try:
+        sample = _evidence_sample(
+            state, [_episode_reference(document, chunk) for chunk in document.chunks]
+        )
+        observed: list[tuple[str, bool]] = []
+        original_get = store.get
+
+        def counting_get(document_id: str) -> Any | None:
+            observed.append((document_id, state.repository._connection.in_transaction))
+            return original_get(document_id)
+
+        store.get = counting_get
+        service = _service(state, document_store=store, llm_call=_unused_llm)
+        before_persist = service._sample_persistence_guard(GRAPH_SCOPE, [sample])
+        state.samples.create_many(
+            [sample],
+            job_id=str(state.job.job_id),
+            lease_token=state.job.lease_token,
+            result={'task_id': str(state.task.task_id), 'sample_ids': [sample.sample_id]},
+            before_persist=before_persist,
+        )
+    finally:
+        store.close()
+
+    assert observed == [('book-1', True)]
+    assert state.repository._connection.in_transaction is False
+    assert len(state.samples.list(task_id=str(state.task.task_id))) == 1
+    assert state.queue.get(state.job.job_id).result is not None
+
+
+def test_sample_persistence_rejects_stored_pdf_locator_drift_without_result(
+    business_state, tmp_path
+):
+    state = business_state
+    store, document = _real_document_store(tmp_path, chunk_count=1)
+    try:
+        chunk = document.chunks[0]
+        reference = _episode_reference(document, chunk).model_copy(update={'source_locators': ()})
+        sample = _evidence_sample(state, [reference])
+        _rewrite_stored_chunks(
+            store,
+            [
+                chunk.model_copy(
+                    update={
+                        'source_locators': (
+                            SourceLocator(
+                                kind='pdf_page',
+                                block_start=1,
+                                block_end=1,
+                                page_start=8,
+                                page_end=8,
+                            ),
+                        )
+                    }
+                )
+            ],
+            document_id='book-1',
+        )
+        service = _service(state, document_store=store, llm_call=_unused_llm)
+        before_persist = service._sample_persistence_guard(GRAPH_SCOPE, [sample])
+        with pytest.raises(ValueError, match='sample source evidence is no longer valid'):
+            state.samples.create_many(
+                [sample],
+                job_id=str(state.job.job_id),
+                lease_token=state.job.lease_token,
+                result={'task_id': str(state.task.task_id), 'sample_ids': [sample.sample_id]},
+                before_persist=before_persist,
+            )
+    finally:
+        store.close()
+
+    assert state.samples.list(task_id=str(state.task.task_id)) == []
+    assert state.queue.get(state.job.job_id).result is None
+    assert state.repository._connection.in_transaction is False
+
+
+def test_graph_edge_source_matching_includes_every_copied_declaration():
+    source = EvidenceRef(
+        kind='episode',
+        source_id='episode-1',
+        document_id='book-1',
+        source_title='Public book',
+        author='Example Author',
+        source_url='https://sources.example/book',
+        authorization_note='Authorized for offline training.',
+        usage_note='Evaluation and training use only.',
+        page_start=8,
+        page_end=8,
+        source_locators=(
+            SourceLocator(kind='pdf_page', block_start=0, block_end=0, page_start=8, page_end=8),
+        ),
+        excerpt='Registered evidence.',
+        file_sha256=FILE_HASH,
+        chunk_id=CHUNK_ID,
+        chunk_sha256=hashlib.sha256(b'Registered evidence.').hexdigest(),
+        parser_version='test-parser-v1',
+        chunking_strategy_version=CHUNKING_STRATEGY_VERSION,
+    )
+    edge = EvidenceRef(
+        kind='graph_edge',
+        source_id='edge-1',
+        document_id=source.document_id,
+        source_title=source.source_title,
+        author=source.author,
+        source_url=source.source_url,
+        authorization_note=source.authorization_note,
+        usage_note=source.usage_note,
+        page_start=source.page_start,
+        page_end=source.page_end,
+        source_locators=source.source_locators,
+        excerpt='Relation fact.',
+        file_sha256=source.file_sha256,
+        chunk_id=source.chunk_id,
+        chunk_sha256=source.chunk_sha256,
+        parser_version=source.parser_version,
+        chunking_strategy_version=source.chunking_strategy_version,
+        enrichment_model_ids=source.enrichment_model_ids,
+        episode_source_ids=(source.source_id,),
+    )
+
+    assert _graph_edge_matches_source(edge, source)
+    for field in EVIDENCE_DECLARATION_FIELDS:
+        assert not _graph_edge_matches_source(
+            edge.model_copy(update={field: 'Drifted value.'}), source
+        )

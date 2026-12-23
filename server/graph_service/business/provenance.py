@@ -56,25 +56,25 @@ def _matches_document_declarations(reference: EvidenceRef, document: Any) -> boo
     )
 
 
-def _verified_document_chunk(
-    document_store: Any,
+def _registered_document_matches(
+    document: Any,
     *,
     document_id: str,
-    chunk_id: str,
     graph_scope: str,
     allowed_corpus_ids: set[str] | None,
-) -> tuple[Any, Any] | None:
-    """Return the uniquely matched, integrity-checked chunk for a scoped document."""
-    document = document_store.get(document_id)
-    if (
-        document is None
-        or document.document_id != document_id
-        or document.group_id != graph_scope
-        or document.ingest_status != 'completed'
-        or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
-    ):
-        return None
+) -> bool:
+    """Whether a loaded document is the registered, completed document for a scope."""
+    return (
+        document is not None
+        and document.document_id == document_id
+        and document.group_id == graph_scope
+        and document.ingest_status == 'completed'
+        and (allowed_corpus_ids is None or document.corpus_id in allowed_corpus_ids)
+    )
 
+
+def _registered_chunk(document: Any, *, chunk_id: str, graph_scope: str) -> Any | None:
+    """Return the uniquely matched, integrity-checked chunk from a loaded document."""
     matches = [item for item in document.chunks if item.chunk_id == chunk_id]
     if len(matches) != 1:
         return None
@@ -93,6 +93,29 @@ def _verified_document_chunk(
     except UnicodeEncodeError:
         return None
     if text_digest != getattr(chunk, 'text_sha256', None):
+        return None
+    return chunk
+
+
+def _verified_document_chunk(
+    document_store: Any,
+    *,
+    document_id: str,
+    chunk_id: str,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None,
+) -> tuple[Any, Any] | None:
+    """Return the uniquely matched, integrity-checked chunk for a scoped document."""
+    document = document_store.get(document_id)
+    if not _registered_document_matches(
+        document,
+        document_id=document_id,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed_corpus_ids,
+    ):
+        return None
+    chunk = _registered_chunk(document, chunk_id=chunk_id, graph_scope=graph_scope)
+    if chunk is None:
         return None
     return document, chunk
 
@@ -182,39 +205,78 @@ def verified_stored_episode_reference(
     document_store: Any,
     graph_scope: str,
     allowed_corpus_ids: set[str] | None = None,
+    strict_locators: bool = False,
 ) -> bool:
-    """Validate a persisted episode reference against its current registered chunk."""
+    """Validate a persisted episode reference against its current registered chunk.
+
+    ``strict_locators`` opts writer-side checks into exact comparison with the
+    current chunk page coordinates and source locators. The default preserves the
+    legacy read contract for stored references, which accepts empty PDF locator
+    lists and does not compare page coordinates for non-PDF references.
+    """
     if (
         reference.kind not in {'episode', 'document_chunk'}
         or reference.document_id is None
         or reference.chunk_id is None
     ):
         return False
-    verified = _verified_document_chunk(
-        document_store,
-        document_id=reference.document_id,
-        chunk_id=reference.chunk_id,
+    document = document_store.get(reference.document_id)
+    return verified_stored_episode_reference_for_document(
+        reference,
+        document,
         graph_scope=graph_scope,
         allowed_corpus_ids=allowed_corpus_ids,
+        strict_locators=strict_locators,
     )
-    if verified is None:
+
+
+def verified_stored_episode_reference_for_document(
+    reference: EvidenceRef,
+    document: Any,
+    *,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None = None,
+    strict_locators: bool = False,
+) -> bool:
+    """Validate a persisted episode reference against an already loaded document snapshot."""
+    if (
+        reference.kind not in {'episode', 'document_chunk'}
+        or reference.document_id is None
+        or reference.chunk_id is None
+        or not _registered_document_matches(
+            document,
+            document_id=reference.document_id,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        )
+    ):
         return False
-    document, chunk = verified
+    chunk = _registered_chunk(document, chunk_id=reference.chunk_id, graph_scope=graph_scope)
+    if chunk is None:
+        return False
 
     expected_episode_id = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     expected_source_id = expected_episode_id if reference.kind == 'episode' else chunk.chunk_id
+    if strict_locators and (
+        reference.page_start != chunk.page_start
+        or reference.page_end != chunk.page_end
+        or reference.source_locators != chunk.source_locators
+    ):
+        return False
     if document.source_format == 'pdf':
         if (
             reference.page_start is None
             or reference.page_end is None
             or reference.page_end > document.page_count
-            or reference.page_start != chunk.page_start
-            or reference.page_end != chunk.page_end
         ):
             return False
-        if reference.source_locators and reference.source_locators != chunk.source_locators:
+        if not strict_locators and (
+            reference.page_start != chunk.page_start
+            or reference.page_end != chunk.page_end
+            or (reference.source_locators and reference.source_locators != chunk.source_locators)
+        ):
             return False
-    elif (
+    elif not strict_locators and (
         reference.page_start is not None
         or reference.page_end is not None
         or reference.source_locators != chunk.source_locators

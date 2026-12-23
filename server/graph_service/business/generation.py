@@ -59,8 +59,9 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
 from graph_service.business.provenance import (
+    EVIDENCE_DECLARATION_FIELDS,
     verified_episode_reference,
-    verified_stored_episode_reference,
+    verified_stored_episode_reference_for_document,
 )
 from graph_service.business.provider_config import PROVIDER_CONFIG_FINGERPRINT_KEY
 from graph_service.business.repository import BusinessRepository
@@ -96,6 +97,7 @@ _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 _GRAPH_EDGE_SOURCE_FIELDS = (
     'document_id',
     'source_title',
+    *EVIDENCE_DECLARATION_FIELDS,
     'page_start',
     'page_end',
     'source_locators',
@@ -1862,52 +1864,58 @@ class GenerationService:
                             f'relation {edge_id} no longer has a current supporting review'
                         )
             if self.document_store is not None:
-                source_document_ids = {
-                    reference.document_id
-                    for sample in samples
-                    for reference in sample.evidence
-                    if reference.document_id is not None
-                }
-                for document_id in sorted(source_document_ids):
-                    document = self.document_store.get(document_id)
-                    if (
-                        document is None
-                        or getattr(document, 'group_id', None) != graph_scope
-                        or getattr(document, 'ingest_status', None) != 'completed'
-                        or not getattr(document, 'corpus_id', None)
-                        or (
-                            self.allowed_corpus_ids is not None
-                            and document.corpus_id not in self.allowed_corpus_ids
-                        )
-                    ):
-                        raise ValueError(
-                            'sample source document is no longer valid for generation scope'
-                        )
-                validated_references: set[EvidenceRef] = set()
+                references_by_document: dict[str, list[EvidenceRef]] = {}
                 for sample in samples:
-                    source_references: dict[str, EvidenceRef] = {}
-                    graph_edges: list[EvidenceRef] = []
                     for reference in sample.evidence:
-                        if reference.kind == 'scenario_field' or reference.document_id is None:
+                        if reference.document_id is not None:
+                            references_by_document.setdefault(reference.document_id, []).append(
+                                reference
+                            )
+                validated_references: set[EvidenceRef] = set()
+                for document_id in sorted(references_by_document):
+                    document = self.document_store.get(document_id)
+                    try:
+                        if (
+                            document is None
+                            or getattr(document, 'group_id', None) != graph_scope
+                            or getattr(document, 'ingest_status', None) != 'completed'
+                            or not getattr(document, 'corpus_id', None)
+                            or (
+                                self.allowed_corpus_ids is not None
+                                and document.corpus_id not in self.allowed_corpus_ids
+                            )
+                        ):
+                            raise ValueError(
+                                'sample source document is no longer valid for generation scope'
+                            )
+                        for reference in references_by_document[document_id]:
+                            if (
+                                reference.kind not in {'episode', 'document_chunk'}
+                                or reference in validated_references
+                            ):
+                                continue
+                            if not verified_stored_episode_reference_for_document(
+                                reference,
+                                document,
+                                graph_scope=graph_scope,
+                                allowed_corpus_ids=self.allowed_corpus_ids,
+                                strict_locators=True,
+                            ):
+                                raise ValueError(
+                                    'sample source evidence is no longer valid for generation scope'
+                                )
+                            validated_references.add(reference)
+                    finally:
+                        document = None
+                for sample in samples:
+                    source_references = {
+                        reference.source_id: reference
+                        for reference in sample.evidence
+                        if reference.kind == 'episode' and reference in validated_references
+                    }
+                    for edge in sample.evidence:
+                        if edge.kind != 'graph_edge' or edge.document_id is None:
                             continue
-                        if reference.kind in {'episode', 'document_chunk'}:
-                            if reference not in validated_references:
-                                if not verified_stored_episode_reference(
-                                    reference,
-                                    document_store=self.document_store,
-                                    graph_scope=graph_scope,
-                                    allowed_corpus_ids=self.allowed_corpus_ids,
-                                ):
-                                    raise ValueError(
-                                        'sample source evidence is no longer valid for '
-                                        'generation scope'
-                                    )
-                                validated_references.add(reference)
-                            if reference.kind == 'episode':
-                                source_references[reference.source_id] = reference
-                        elif reference.kind == 'graph_edge':
-                            graph_edges.append(reference)
-                    for edge in graph_edges:
                         linked_sources = [
                             source_references.get(source_id)
                             for source_id in edge.episode_source_ids
