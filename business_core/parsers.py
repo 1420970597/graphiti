@@ -718,6 +718,51 @@ def _has_visual_content(page: object) -> bool:
     )
 
 
+def _pdf_annotation_texts(page: object) -> tuple[tuple[float, float, str], ...]:
+    """Return text annotations as positioned page entries.
+
+    Sticky notes, free text and review comments live outside the page content
+    stream, so plain text extraction never sees them. Each annotation stays a
+    separate entry at its page position instead of being merged into page text.
+    """
+
+    annots = getattr(page, 'annots', None)
+    if annots is None:
+        return ()
+    entries: list[tuple[float, float, str]] = []
+    seen: set[tuple[str, int, int]] = set()
+    try:
+        for annotation in annots():
+            try:
+                annotation_type = getattr(annotation, 'type', None)
+                type_name = str(annotation_type[1]) if annotation_type else ''
+                # A popup only displays another annotation's note; keeping both
+                # would duplicate the same text.
+                if type_name == 'Popup':
+                    continue
+                info = getattr(annotation, 'info', None) or {}
+                text = str(info.get('content') or '').strip()
+                if not text:
+                    continue
+                rect = annotation.rect
+                y0, x0 = float(rect.y0), float(rect.x0)
+            except MemoryError:
+                raise
+            except Exception:
+                continue
+            key = (text, round(y0), round(x0))
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((y0, x0, text))
+    except MemoryError:
+        raise
+    except Exception:
+        # A broken annotation collection must not discard the page's text.
+        pass
+    return tuple(entries)
+
+
 def _extract_pdf_layout(
     page: object, fallback_text: str
 ) -> tuple[tuple[str, ...], tuple[PdfLayoutItem, ...]]:
@@ -788,6 +833,19 @@ def _extract_pdf_layout(
                     ),
                 )
             )
+
+    # Annotations are part of the page's readable content but not of its text
+    # stream, so they join the layout as independent text items. Text already
+    # extracted from the page wins over an identical annotation payload (a free
+    # text annotation can be rendered both ways).
+    known_text = {re.sub(r'\s+', ' ', text).strip() for _, _, text in text_blocks}
+    for y0, x0, annotation_text in _pdf_annotation_texts(page):
+        normalized = re.sub(r'\s+', ' ', annotation_text).strip()
+        if not normalized or normalized in known_text:
+            continue
+        known_text.add(normalized)
+        text_blocks.append((y0, x0, annotation_text))
+        layout.append((y0, x0, PdfLayoutItem(kind='text', text=annotation_text)))
 
     if not layout:
         return _text_only_layout(fallback_text)
