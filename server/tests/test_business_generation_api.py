@@ -5597,6 +5597,64 @@ async def test_export_supports_sample_scenario_coverage_and_corpus_filters(clien
 
 
 @pytest.mark.asyncio
+async def test_export_alpaca_instruction_defaults_empty_and_accepts_explicit_override(
+    client, app_state
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'instruction': ''}
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    default_export = await client.post(
+        '/api/v1/datasets/export', json={'format': 'alpaca', 'task_id': str(task.task_id)}
+    )
+
+    assert default_export.status_code == 200, default_export.text
+    assert json.loads(default_export.content)['instruction'] == ''
+    default_manifest = (await client.get('/api/v1/datasets/exports')).json()[0]
+    assert 'instruction' not in default_manifest['filters']
+
+    override = 'Answer in English using only the supplied evidence.'
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id), 'instruction': override},
+    )
+    overridden = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'task_id': str(task.task_id), 'instruction': override},
+    )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['eligible_sample_count'] == 1
+    assert overridden.status_code == 200, overridden.text
+    assert json.loads(overridden.content)['instruction'] == override
+    manifests = (await client.get('/api/v1/datasets/exports')).json()
+    overridden_manifest = next(
+        manifest for manifest in manifests if manifest['filters'].get('instruction') == override
+    )
+    assert overridden_manifest['filters']['instruction'] == override
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {'format': 'sharegpt', 'instruction': 'Not an Alpaca export.'},
+        {'format': 'alpaca', 'instruction': '   '},
+        {'format': 'alpaca', 'instruction': 'x' * 5_001},
+    ],
+    ids=['unsupported-format', 'blank', 'too-long'],
+)
+async def test_export_rejects_invalid_instruction_overrides(client, payload):
+    response = await client.post('/api/v1/datasets/export/preview', json=payload)
+
+    assert response.status_code == 422
+    assert response.json()['detail']
+
+
+@pytest.mark.asyncio
 async def test_export_manifest_history_repeat_download_and_scope_filtering(
     client, app_state, api_app
 ):

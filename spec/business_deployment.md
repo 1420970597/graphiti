@@ -65,6 +65,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `BUSINESS_AUDIT_READ_SAMPLE_RATE`（0.0-1.0，默认 1.0）由 `business-api` 读取。默认完整请求审计；仅在运维显式调低时，已认证、成功（<400）、安全方法且精确命中非敏感元数据白名单（当前只有 `GET /api/v1/documents/formats`）的请求级审计才可能被采样跳过；写操作、失败读取、登录/会话、事务内审计与白名单外读取永不采样，设置读取失败时回退完整审计。
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION`（默认 `false`）是四眼原则的部署默认值。系统管理员可在系统设置的“场景审核四眼原则”开关中保存运行时值；已保存值优先于该环境变量，未保存过时沿用环境默认值。开启后，场景模板版本的提交人不能审核自己提交的同一版本（批准和拒绝都会被拒绝并返回可操作的错误），其他具备审核权限的账户仍按现有状态机审核；提交人身份取自服务端会话关联的稳定用户 ID，而不是客户端字段或用户名。设置变更写入审计记录。发布、停用、复制和任务快照行为不变。升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人，重新送审后可继续正常审核；已发布的历史模板不受影响。
 - `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` 同时转发给 `business-api` 与 `business-worker`，限制 Neo4j 全文索引每次查询返回的候选命中数。留空（默认）不设索引级上限，保留精确的过滤后召回与排序；设置为 1–2,147,483,646 的整数可约束热词查询，但过滤器会淘汰高分候选，过小的上限可能隐藏本应返回的结果。建议至少取所服务的最大搜索 limit 的两倍；语义、基准与无效值告警见 `docs/neo4j-fulltext-candidate-limit.md`。
+- `BUSINESS_NEO4J_HEAP_SIZE`（默认 `2G`）、`BUSINESS_NEO4J_PAGE_CACHE_SIZE`（默认 `512M`）、`BUSINESS_NEO4J_GC_LOG_MAX_SIZE`（默认 `20M`）与 `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER`（默认 `5`）只由 `neo4j` 服务读取，分别映射到 JVM heap 初始/最大值、page cache 和 GC 日志轮转。内存默认值对应 4 GiB 限额的官方建议；覆盖时保持 heap + page cache 不超过 3G，并重建 `neo4j` 服务。日志保留与卷的运维契约见“运行身份、持久卷属主与资源上限”。
 - `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
 - `BUSINESS_WEB_PORT`（默认 8080）仅改变宿主机到 web 容器 8080 监听端口的映射；`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
 
@@ -88,7 +89,7 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 
 新部署统一使用显式独立项目 `-p graphiti-business` 与上述仓库外受保护 env 文件。已有部署升级必须沿用其现有项目名和卷，不能盲目换名、重建或删卷，也不能与开发或参考栈共用项目名；旧部署若仍与开发或参考栈同名，应先备份并规划隔离迁移，不要直接切换项目名或删除数据卷。
 
-前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源（真实客户端地址的可信传递见“外层 TLS 代理与真实客户端地址”）；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中。
+前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源（真实客户端地址的可信传递见“外层 TLS 代理与真实客户端地址”）；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中，Neo4j 运行日志保存在独立的 `neo4j_logs` 卷中。
 
 部署环境必须把 `BUSINESS_CODE_VERSION` 设置为本次实际发布版本或源码提交修订号，不要保留示例中的空值或填写 `unknown`。生产 `business-api` 与 `business-worker` 共享 `graphiti-business-backend:local` 镜像引用以及相同的显式 `build` 契约（仓库根目录 context、`server/Dockerfile.business`、相同的 `VCS_REF` 构建参数）。Compose 将部署环境中的 `VCS_REF` 仅作为构建参数传入；`Dockerfile.business` 将其写入镜像内置 `ENV VCS_REF` 以及 OCI 标签 `org.opencontainers.image.revision`。该标签只反映构建时提供的修订字符串，不是对镜像内源码或构建来源的已验证证明。运行时非空且非 `unknown` 的 `BUSINESS_CODE_VERSION` 优先；只有其未设置或为空时，应用才回退读取镜像内置的 `VCS_REF`（Compose 不把 `VCS_REF` 注入运行时环境）。缺失、空值或 `unknown` 不会阻止 API/worker 启动，导出预览（`POST /api/v1/datasets/export/preview`）仍可返回结果并在 `warnings` 中提示 `production code version must be explicitly configured and cannot be unknown`；但正式导出（`POST /api/v1/datasets/export`）会以 HTTP 422 拒绝，不会生成 manifest 或下载文件。只有设置为非空且非 `unknown` 的实际版本后，manifest 才会记录该代码版本并允许正式导出。开发 Compose 默认注入 `development` 仅用于本地开发，不能作为生产版本。
 
@@ -152,7 +153,7 @@ compose up -d --wait
 
 使用用户指定的 bind mount 时，把宿主目录（例如 `/srv/graphiti-data`）挂到 `/data`，停服后检查并修复该目录：`stat -c '%u:%g %n' /srv/graphiti-data`，必要时 `sudo chown -R 10001:10001 /srv/graphiti-data`。不要对共享目录、家目录或不属于本部署的路径执行递归 chown。备份恢复后同样先检查归档解出的属主（tar 可能保留旧数字 UID 或 root），再在启动前修复。
 
-Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：固定镜像的 entrypoint 以 root 启动、准备 `/data` 和 `/logs`，再切换到 uid `7474` 运行 JVM。恢复后只需确认该卷可写；不要把 `neo4j_data` 改成 `10001`。
+Neo4j 使用独立的 `neo4j_data` 卷保存数据库，并使用独立的 `neo4j_logs` 卷保存运行日志；两者都不能套用 10001 的属主修复：固定镜像的 entrypoint 以 root 启动、准备 `/data` 和 `/logs`，再切换到 uid `7474` 运行 JVM。恢复后只需确认对应卷可写；不要把 `neo4j_data` 改成 `10001`。`neo4j_logs` 只含运行日志，不是业务数据，默认不纳入业务备份。
 
 不在容器启动时自动执行 `chown -R`：API/worker 以非 root 运行且 `cap_drop: ALL`、根文件系统只读，本就没有 chown 权限；自动修复还会掩盖错误的挂载或恢复流程，拖慢启动，并可能递归改变 bind mount 中宿主文件的属主。属主修复必须是部署方的显式离线操作。
 
@@ -185,7 +186,9 @@ docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false \
 
 生产 Compose 为 `business-api`、`business-worker`、`web` 和 `neo4j` 设置 pids cgroup 上限（分别为 512、1024、256、2048）和 json-file 日志轮转（每文件 10 MiB、保留 3 个，即每容器最多约 30 MiB）。pids 值是在实测或配置上限之上的余量：API 是单个 uvicorn 进程加请求线程池和有界 PDF 解析线程；worker 允许 16 个并发任务，另有页增强和 ONNX 嵌入线程；Neo4j JVM 观测为 66 个线程，2048 为查询和网络线程池留出约 30 倍余量。pids cgroup 同时统计线程，不能按“进程数”设置得过小。Compose 会把服务级 `pids_limit` 归一化到 `deploy.resources.limits.pids`，同一服务同时设置两者且值不同会被拒绝，因此这里只使用 `deploy` 形式。
 
-日志轮转只约束 Docker 的 json-file 驱动（stdout/stderr）。容器内应用自己写出的日志文件（例如 Neo4j 的 `/logs`）不受此限制，也不会被轮转；它们不属于 `business_data`/`neo4j_data` 的业务数据备份范围。`web`、`business-api` 和 `business-worker` 的根文件系统只读，其 `/tmp` 为有界 tmpfs；Neo4j 不在此范围。
+Neo4j 容器的 cgroup 内存上限保持 4 GiB，并显式设置 JVM 内存：heap 初始值与最大值默认均为 `2G`，page cache 默认 `512M`。该组合来自固定镜像内的 `neo4j-admin server memory-recommendation --memory=4g`，即 2G heap、512M page cache，另留约 1.5 GiB 给 JVM 元空间、代码缓存、线程栈、直接缓冲、Lucene/Netty native 内存和操作系统。`BUSINESS_NEO4J_HEAP_SIZE` 与 `BUSINESS_NEO4J_PAGE_CACHE_SIZE` 可覆盖这两个值；覆盖时必须保持 heap + page cache 不超过 3G（至少给非 heap 部分留 1 GiB），需要更多内存时先提高 Compose 的 4G 上限并重新评估 pids/宿主机容量。修改后必须重建 `neo4j` 服务；不要把宿主机空闲内存当作容器 cgroup 内的可借用余量。
+
+日志轮转只约束 Docker 的 json-file 驱动（stdout/stderr）。Neo4j 在容器内 `/logs` 写出的 debug、http、query、security、neo4j 与 gc 日志由独立的 log4j appender 约束：固定镜像默认每文件 20 MiB，debug/query/security/neo4j.log 各保留 7 个历史文件，http.log 保留 5 个，GC 日志由 `BUSINESS_NEO4J_GC_LOG_MAX_SIZE`（默认 `20M`）和 `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER`（默认 `5`）控制；按默认值估算稳态上限约 880 MiB，而不是无界增长。`/logs` 挂载到独立的 `neo4j_logs` 命名卷，容器重建后仍保留，便于排障、归档和按策略清理；它不是业务数据，不纳入 `business_data`/`neo4j_data` 的业务备份范围，`docker compose down -v` 会删除它。部署方应按自己的保留策略归档或清理，例如确认策略后执行 `compose exec -T neo4j sh -c 'find /logs -type f -name "*.log.*" -mtime +14 -delete'`（该模式只匹配轮转文件，不删除当前活动日志）。Neo4j 查询日志可能含查询文本和参数，读取、归档或转发时按敏感运行信息处理。`web`、`business-api` 和 `business-worker` 的根文件系统只读，其 `/tmp` 为有界 tmpfs；Neo4j 不在此范围。
 
 Neo4j 保留原有的 `no-new-privileges`，并新增有界日志和 pids 上限，但没有加入 `cap_drop: ALL` 或 `read_only: true`。固定镜像的 entrypoint 以 root 启动，递归准备 `/data`、`/logs` 和 `NEO4J_HOME`，再通过 `su-exec` 切换为 uid `7474`；`cap_drop: ALL` 会移除其启动所需的 CHOWN、SETUID、SETGID 等能力，`read_only` 还需要为 `/logs`、运行目录和 `/tmp` 提供可写挂载并验证重启。未在隔离 smoke 中证实前，这些调整可能让数据库目录不可写或以错误身份运行，因此不采用。后续若要继续硬化，应在独立 Compose 项目、匿名数据卷、合成凭据、无宿主机端口和 `GRAPHITI_TELEMETRY_ENABLED=false` 下启动 Neo4j，验证健康检查、写入、重启和恢复后再修改。
 
@@ -353,7 +356,7 @@ compose() {
       print(error.code, error.read().decode())
   PY
   ```
-- 日志：`compose logs --no-color --tail 100 business-api business-worker web neo4j`，或 `compose logs --no-color --since 10m -f business-worker`。四个服务的 stdout/stderr 使用 Docker json-file 轮转（每文件 10 MiB、保留 3 个，约 30 MiB/容器）；Neo4j 容器内 `/logs` 文件不受该轮转也不在 `business_data`/`neo4j_data` 备份范围。容器日志可能包含文档/图谱范围 ID、任务 ID、错误类型/HTTP 状态和入图错误码；读取或转发日志时按敏感运行信息处理，不要把 env、完整 `docker inspect` 输出或带凭据的请求日志贴入工单。
+- 日志：`compose logs --no-color --tail 100 business-api business-worker web neo4j`，或 `compose logs --no-color --since 10m -f business-worker`。四个服务的 stdout/stderr 使用 Docker json-file 轮转（每文件 10 MiB、保留 3 个，约 30 MiB/容器）；Neo4j 容器内 `/logs` 位于 `neo4j_logs` 卷，按镜像 log4j 配置和 GC 轮转设置有界保留（见“运行身份、持久卷属主与资源上限”），不纳入 `business_data`/`neo4j_data` 的业务备份，`docker compose down -v` 会删除该卷。需要保留排障证据时先归档再清理，例如 `compose exec -T neo4j sh -c 'find /logs -type f -name "*.log.*" -mtime +14 -delete'` 只删除轮转文件。容器日志可能包含文档/图谱范围 ID、任务 ID、错误类型/HTTP 状态和入图错误码；Neo4j 查询日志还可能含查询文本与参数。读取或转发日志时按敏感运行信息处理，不要把 env、完整 `docker inspect` 输出或带凭据的请求日志贴入工单。
 - 常见故障定位：
   - `business-api` 反复重启/`/readyz` 不通过：先看 `compose logs business-api`。空用户数据库缺少 bootstrap、只设置一项 bootstrap、已公开的 `replace-with-...` 占位凭据、SQLite 文件或卷属主不可写、Neo4j 未就绪或凭据与现有卷不匹配、schema 初始化异常都可能在启动阶段失败；按“首位管理员（bootstrap）”或“运行身份、持久卷属主与资源上限”处理，不要在写入时改属主。`/readyz` 的 `checks.sqlite` 为 `unavailable` 时检查 `/data` 卷及日志；`checks.neo4j` 为 `unavailable` 时检查 Neo4j 健康/日志和 `NEO4J_PASSWORD`（占位值也会保持不可用）；`checks.llm`/`checks.embedding` 为 `unavailable` 时核对 `LLM_*`/`EMBEDDING_*` 是否仍为模板占位值或缺少密钥与端点。
   - `business-worker` 不健康或任务不推进：worker 依赖 API 与 Neo4j 健康，且 `/readyz` 要求全部槽位心跳；查看 `compose logs business-worker`、`compose ps` 和 `GET /api/v1/jobs/queue-depth` 的 `expired_running_leases`/`unreconciled_terminal`/最老等待时长。重启 worker 后过期租约可被重新领取（受最大尝试次数限制），终态失败不会自动重提；不要通过手工编辑 SQLite 伪造租约或状态。
@@ -370,7 +373,7 @@ compose() {
     graphiti-recovery-drill /opt/server-venv/bin/python scripts/business_recovery_drill.py
   ```
   对应回归可运行 `docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false graphiti-recovery-drill /opt/server-venv/bin/python -m pytest server/tests/test_business_recovery_drill.py -q`；脚本支持 `--keep` 和 `--json-out`（输出路径需可写）。该演练不等于生产备份恢复验收：不覆盖 Neo4j `neo4j_data` 配对恢复、真实语料/卷属主、归档加密与异地保留、目标环境密钥注入、多副本或业务签字。
-- 现有文件级快照：仓库提供的 `business_data` 停止写者 tar 归档流程见“运行身份、持久卷属主与资源上限”的升级步骤（先核对 API/worker 挂载同一命名卷、停止两个写者、`.partial` 写入并校验后改名）。该步骤只备份 `business_data` 中的 SQLite、文档和持久状态文件，不备份 env 文件/密钥或 `neo4j_data`；仓库没有生产整栈恢复脚本，也没有 SQLite+文档+Neo4j 配对恢复/校验流程。恢复备份或迁移卷前仍须离线核对属主；Neo4j 数据卷需按独立 Neo4j 运维流程备份/恢复（未在目标环境验证），不要套用 `10001` 属主修复或把演练脚本直接用于生产卷。
+- 现有文件级快照：仓库提供的 `business_data` 停止写者 tar 归档流程见“运行身份、持久卷属主与资源上限”的升级步骤（先核对 API/worker 挂载同一命名卷、停止两个写者、`.partial` 写入并校验后改名）。该步骤只备份 `business_data` 中的 SQLite、文档和持久状态文件，不备份 env 文件/密钥或 `neo4j_data`；`neo4j_logs` 也不在默认备份范围，仅在确有排障或审计需要时单独归档。仓库没有生产整栈恢复脚本，也没有 SQLite+文档+Neo4j 配对恢复/校验流程。恢复备份或迁移卷前仍须离线核对属主；Neo4j 数据卷需按独立 Neo4j 运维流程备份/恢复（未在目标环境验证），不要套用 `10001` 属主修复或把演练脚本直接用于生产卷。
 - 保留与归档 CLI：`python -m graph_service.business.retention` 提供 `plan`（只读、报告预计归档/清理，不创建或迁移数据库）、`run`（按显式截止时间和有界批次归档并清理过期/撤销会话、已对账终态任务旧事件、已归档导出 manifest）、`archive-audit`（只读复制有界审计前缀，不清理审计）、`read` 和 `restore --archive-id`。归档目录由 `BUSINESS_RETENTION_ARCHIVE_PATH` 指定，默认 `/data/business-retention-archive`，必须在持久卷并纳入备份，否则已清理数据无法恢复；不由服务自动调度。建议在低峰先检查再执行：
   ```sh
   compose exec -T business-api python -m graph_service.business.retention plan
@@ -385,6 +388,15 @@ compose() {
 - 指标导出、告警路由、阈值配置、集中式日志、SLO/SLA 和多副本高可用；当前只有容器健康探针、有界日志和队列深度接口。
 - 批量导入/目录导入 CLI、文档删除 API、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
 - 生产级全栈备份恢复、跨模块统一迁移协调器或故障切换流程；本节新增的运维步骤尚未在目标环境执行，文档完成不等于操作验收或业务签字。
+
+## 停机与排空
+
+四个长期运行服务都显式设置 `stop_grace_period`，不再依赖 Docker 默认的 10 秒后 SIGKILL：`business-api` 120 秒、`business-worker` 120 秒、`web` 30 秒、`neo4j` 120 秒。`docker compose stop/down` 按依赖逆序停止服务，每个服务在自己的时限内处理停止信号（默认 SIGTERM；`web` 镜像声明了 `STOPSIGNAL SIGQUIT`），超时才被强制杀死，因此一次停机的等待时间是有界的。`tests/business_core/test_business_compose_config.py` 断言这些值以及所有业务服务都有该配置；调整时限时必须同步更新测试和本节说明。
+
+- `business-api`：uvicorn 收到 SIGTERM 后停止接受新连接并等待在途请求。大文件上传解析、教师评分和导出等同步请求可能较慢，120 秒是尽力而为的上限；uvicorn 未设置 `timeout_graceful_shutdown`，因此 Docker 的时限就是最终边界。超时强杀时 SQLite 写事务保持原子，客户端会收到断连并需重试。
+- `business-worker`：worker 收到 SIGTERM 后设置停止事件，不再认领新任务，正在执行的任务继续运行，并由每 60 秒续租的 180 秒租约保持归属。120 秒内完成的任务正常写入终态；未完成的任务在 SIGKILL 后由租约到期（最多 180 秒）被其他 worker 重新认领，不会永久卡住。交互式 SIGINT（Ctrl+C）仍立即取消。
+- `web`：镜像声明的 `STOPSIGNAL SIGQUIT` 让 nginx 优雅关闭，完成在途静态或代理响应后再退出；30 秒是有界上限。
+- `neo4j`：镜像以 tini 转发停止信号；120 秒用于正常关闭存储和 checkpoint，避免默认 10 秒强杀造成非正常关闭。
 
 ## 尚未完成的运行与发布工作
 

@@ -142,17 +142,36 @@ count_config "$work/business.json" 1 '"pids": 1024'
 count_config "$work/business.json" 1 '"pids": 256'
 count_config "$work/business.json" 1 '"pids": 2048'
 
+# Neo4j memory defaults follow the vendor recommendation for the 4G cgroup,
+# and /logs persists on its own named volume with explicit GC rotation.
+count_config "$work/business.json" 1 '"NEO4J_server_memory_heap_initial__size": "2G"'
+count_config "$work/business.json" 1 '"NEO4J_server_memory_heap_max__size": "2G"'
+count_config "$work/business.json" 1 '"NEO4J_server_memory_pagecache_size": "512M"'
+count_config "$work/business.json" 1 '"NEO4J_server_logs_gc_rotation_size": "20M"'
+count_config "$work/business.json" 1 '"NEO4J_server_logs_gc_rotation_keep__number": "5"'
+count_config "$work/business.json" 1 '"source": "neo4j_logs"'
+count_config "$work/business.json" 1 '"target": "/logs"'
+
 # Shell environment overrides --env-file and is inserted without dotenv expansion.
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   LLM_API_KEY='shell$value # x' \
   NEO4J_PASSWORD='shell$$value # y' \
   GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=2500 \
   BUSINESS_AUDIT_READ_SAMPLE_RATE=0 \
+  BUSINESS_NEO4J_HEAP_SIZE=1536M \
+  BUSINESS_NEO4J_PAGE_CACHE_SIZE=768M \
+  BUSINESS_NEO4J_GC_LOG_MAX_SIZE=10M \
+  BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER=3 \
   docker compose -p graphiti-business-shell-check --env-file "$work/business.env" \
     -f docker-compose.business.yml config --format json > "$work/shell.json"
 count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
 count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
 count_config "$work/shell.json" 2 '"GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT": "2500"'
+count_config "$work/shell.json" 1 '"NEO4J_server_memory_heap_initial__size": "1536M"'
+count_config "$work/shell.json" 1 '"NEO4J_server_memory_heap_max__size": "1536M"'
+count_config "$work/shell.json" 1 '"NEO4J_server_memory_pagecache_size": "768M"'
+count_config "$work/shell.json" 1 '"NEO4J_server_logs_gc_rotation_size": "10M"'
+count_config "$work/shell.json" 1 '"NEO4J_server_logs_gc_rotation_keep__number": "3"'
 # An explicit 0 skips eligible read audits on the API's allowlisted endpoint.
 # The unset default above keeps full audit coverage.
 count_config "$work/shell.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "0"'
@@ -170,6 +189,10 @@ grep -q '^BUSINESS_GRAPH_INGESTION_WINDOW=4$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_STATE_PATH=$' .env.business.example
 grep -q '^BUSINESS_TRUSTED_PROXIES_FILE=$' .env.business.example
 grep -q '^NEO4J_PASSWORD=$' .env.business.example
+grep -q '^BUSINESS_NEO4J_HEAP_SIZE=2G$' .env.business.example
+grep -q '^BUSINESS_NEO4J_PAGE_CACHE_SIZE=512M$' .env.business.example
+grep -q '^BUSINESS_NEO4J_GC_LOG_MAX_SIZE=20M$' .env.business.example
+grep -q '^BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER=5$' .env.business.example
 grep -q '^GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_USERNAME=$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_PASSWORD=$' .env.business.example
@@ -180,8 +203,10 @@ if env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   printf 'the unedited .env.business.example must not configure the business stack\n' >&2
   exit 1
 fi
-expected_diagnostic='required variable LLM_API_KEY is missing a value: provide LLM_API_KEY through the deployment secret manager'
-if ! grep -F -q -- "$expected_diagnostic" "$work/example.stderr"; then
+# The unedited example is missing both required secrets. Compose iterates a Go
+# map, so either one may be reported first; accept either fixed diagnostic.
+if ! grep -F -q -- 'required variable LLM_API_KEY is missing a value: provide LLM_API_KEY through the deployment secret manager' "$work/example.stderr" \
+  && ! grep -F -q -- 'required variable NEO4J_PASSWORD is missing a value: provide NEO4J_PASSWORD through the deployment secret manager' "$work/example.stderr"; then
   cat "$work/example.stderr" >&2
   printf 'unexpected diagnostic for the unedited .env.business.example\n' >&2
   exit 1

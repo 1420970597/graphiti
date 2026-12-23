@@ -956,7 +956,10 @@ _JSONL_EXPORTERS = {
 
 def _ensure_unique_training_content(samples: list[DatasetSample], request: ExportRequest) -> None:
     duplicates = duplicate_training_content_groups(
-        samples, format_name=request.format, include_think=request.include_think
+        samples,
+        format_name=request.format,
+        include_think=request.include_think,
+        instruction=request.instruction,
     )
     if duplicates:
         raise DatasetValidationError(duplicate_training_content_message(duplicates))
@@ -967,7 +970,7 @@ def _serialize_export_samples(
 ) -> bytes:
     if request.format == 'alpaca':
         content: str | bytes = SftAlpacaExporter.to_jsonl(
-            samples, include_think=request.include_think
+            samples, include_think=request.include_think, instruction=request.instruction
         )
     elif request.format == 'sharegpt':
         content = SftShareGptExporter.to_jsonl(samples, include_think=request.include_think)
@@ -976,7 +979,9 @@ def _serialize_export_samples(
             samples, include_think=request.include_think, max_bytes=max_bytes
         )
     elif request.format == 'llamafactory_sft':
-        content = LlamaFactorySftExporter.to_zip_bytes(samples, include_think=request.include_think)
+        content = LlamaFactorySftExporter.to_zip_bytes(
+            samples, include_think=request.include_think, instruction=request.instruction
+        )
     elif request.format == 'llamafactory_dpo':
         content = LlamaFactoryDpoExporter.to_zip_bytes(samples, include_think=request.include_think)
     else:
@@ -1007,7 +1012,12 @@ def _serialize_export_samples_bounded(
     if exporter is not None:
         buffer = bytearray()
         for index, record in enumerate(
-            iter_jsonl_export_records(exporter, samples, include_think=request.include_think)
+            iter_jsonl_export_records(
+                exporter,
+                samples,
+                include_think=request.include_think,
+                instruction=request.instruction,
+            )
         ):
             encoded = record.encode('utf-8')
             required = len(encoded) + (1 if index else 0)
@@ -1370,7 +1380,10 @@ async def preview_dataset_export(
             )
     duplicated_sample_ids: set[str] = set()
     for digest, duplicate_ids in duplicate_training_content_groups(
-        eligible_samples, format_name=request.format, include_think=request.include_think
+        eligible_samples,
+        format_name=request.format,
+        include_think=request.include_think,
+        instruction=request.instruction,
     ):
         first_sample_id = duplicate_ids[0]
         for sample_id in duplicate_ids[1:]:
@@ -2651,23 +2664,26 @@ async def export_dataset(
             status_code=422, detail='export source provenance bindings could not be verified'
         )
     file_name = f'dataset.{extension}'
+    export_filters = {
+        'task_id': request.task_id,
+        'format': request.format,
+        'include_think': request.include_think,
+        'status': DatasetStatus.APPROVED.value,
+        'sample_ids': request.sample_ids,
+        'scenario_id': str(request.scenario_id) if request.scenario_id else None,
+        'scenario_snapshot_version': request.scenario_snapshot_version,
+        'coverage_units': request.coverage_units,
+        'corpus_ids': request.corpus_ids,
+        'graph_scopes': request.graph_scopes,
+    }
+    if request.instruction is not None:
+        export_filters['instruction'] = request.instruction
     manifest = new_export_manifest(
         actor=principal.subject,
         format=request.format,
         schema_version=schema_version,
         sample_ids=[sample.sample_id for sample in export_samples],
-        filters={
-            'task_id': request.task_id,
-            'format': request.format,
-            'include_think': request.include_think,
-            'status': DatasetStatus.APPROVED.value,
-            'sample_ids': request.sample_ids,
-            'scenario_id': str(request.scenario_id) if request.scenario_id else None,
-            'scenario_snapshot_version': request.scenario_snapshot_version,
-            'coverage_units': request.coverage_units,
-            'corpus_ids': request.corpus_ids,
-            'graph_scopes': request.graph_scopes,
-        },
+        filters=export_filters,
         graph_scopes={
             scope
             for sample in export_samples

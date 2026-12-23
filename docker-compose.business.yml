@@ -71,6 +71,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
     logging: *bounded-logging
+    # uvicorn drains in-flight requests after SIGTERM; large uploads, parsing,
+    # scoring and export requests can be slow, so allow up to two minutes before
+    # Docker escalates to SIGKILL. SQLite writes stay transactional either way.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -140,6 +144,10 @@ services:
     command: ["python", "-m", "graph_service.business.worker"]
     restart: unless-stopped
     logging: *bounded-logging
+    # SIGTERM stops new claims; running jobs keep their 180s lease (renewed every
+    # 60s) and get two minutes to finish. After SIGKILL, lease expiry lets a peer
+    # reclaim the job instead of leaving it stuck.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -178,6 +186,9 @@ services:
         condition: service_healthy
     restart: unless-stopped
     logging: *bounded-logging
+    # The image declares STOPSIGNAL SIGQUIT, so nginx drains in-flight
+    # static/proxy responses gracefully; 30s bounds that wait.
+    stop_grace_period: 30s
     read_only: true
     volumes:
       # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
@@ -212,14 +223,32 @@ services:
       NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
       NEO4J_server_default__listen__address: 0.0.0.0
       NEO4J_server_bolt_listen__address: 0.0.0.0:7687
+      # Keep the JVM inside the 4G cgroup below. Defaults follow
+      # `neo4j-admin server memory-recommendation --memory=4g`: 2G heap,
+      # 512M page cache, and the rest for JVM native memory and the OS.
+      # Overrides must keep heap + page cache within the same budget; see
+      # spec/business_deployment.md.
+      NEO4J_server_memory_heap_initial__size: ${BUSINESS_NEO4J_HEAP_SIZE:-2G}
+      NEO4J_server_memory_heap_max__size: ${BUSINESS_NEO4J_HEAP_SIZE:-2G}
+      NEO4J_server_memory_pagecache_size: ${BUSINESS_NEO4J_PAGE_CACHE_SIZE:-512M}
+      # GC logs share the persisted neo4j_logs volume. The image log4j config
+      # bounds the other appenders; these two settings bound the JVM GC log.
+      NEO4J_server_logs_gc_rotation_size: ${BUSINESS_NEO4J_GC_LOG_MAX_SIZE:-20M}
+      NEO4J_server_logs_gc_rotation_keep__number: ${BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER:-5}
     volumes:
       - neo4j_data:/data
+      # /logs holds operational logs (debug, http, query, security, neo4j,
+      # gc), not business data. A named volume keeps them across container
+      # recreation and lets operators prune or archive them deliberately.
+      - neo4j_logs:/logs
     restart: unless-stopped
     # The pinned image starts as root, prepares /data and /logs, then drops to
     # uid 7474 via su-exec, so cap_drop/read_only are not applied without an
     # isolated startup smoke. The JVM used 66 threads when observed; 2048 leaves
     # wide headroom for query and network pools.
     logging: *bounded-logging
+    # Clean store shutdown and checkpointing before Docker escalates to SIGKILL.
+    stop_grace_period: 120s
     healthcheck:
       test:
         - CMD-SHELL
@@ -263,3 +292,6 @@ networks:
 volumes:
   business_data:
   neo4j_data:
+  # Operational Neo4j logs only: separate from business data, bounded by the
+  # image log4j configuration, and excluded from the business backup set.
+  neo4j_logs:

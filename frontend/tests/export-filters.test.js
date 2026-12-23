@@ -104,6 +104,32 @@ test('maps every export control to the server request without adding a status ov
   assert.equal(makeExportScenarioSnapshotKey('scenario:compound', '7'), scenarioSnapshotKey)
 })
 
+test('adds an instruction override only for Alpaca-family formats and non-empty text', () => {
+  const base = {
+    includeThink: true, taskId: '', sampleIds: [], scenarioSnapshotKey: '',
+    coverageUnits: [], corpusIds: [],
+  }
+  assert.equal(
+    buildDatasetExportRequest({ ...base, format: 'alpaca', instruction: '  统一指令。  ' }).instruction,
+    '统一指令。',
+  )
+  assert.equal(
+    buildDatasetExportRequest({ ...base, format: 'llamafactory_sft', instruction: 'x' }).instruction,
+    'x',
+  )
+  for (const format of ['sharegpt', 'grpo', 'dpo', 'llamafactory_dpo']) {
+    assert.equal(
+      'instruction' in buildDatasetExportRequest({ ...base, format, instruction: 'x' }),
+      false,
+      format,
+    )
+  }
+  assert.equal(
+    'instruction' in buildDatasetExportRequest({ ...base, format: 'alpaca', instruction: '   ' }),
+    false,
+  )
+})
+
 test('counts only approved samples that match all filters including evidence corpus', () => {
   const request = {
     format: 'alpaca',
