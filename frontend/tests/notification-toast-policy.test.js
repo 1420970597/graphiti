@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -35,7 +36,7 @@ after(async () => {
   await vite?.close()
 })
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const exportPolicySource = readFileSync(new URL('../src/DocumentExportPolicy.jsx', import.meta.url), 'utf8')
 const endpointCorrectionSource = readFileSync(new URL('../src/GraphEndpointCorrection.jsx', import.meta.url), 'utf8')
 

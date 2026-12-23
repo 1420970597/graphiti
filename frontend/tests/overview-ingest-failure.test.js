@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -10,7 +11,7 @@ let getWorkspaceCapabilities
 let OverviewRecentDocuments
 let overviewIngestFailureHint
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
 
 before(async () => {

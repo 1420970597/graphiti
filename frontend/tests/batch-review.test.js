@@ -23,6 +23,7 @@ import {
 
 let vite
 let AppContent
+let preloadWorkspacePage
 let authApi
 let documentsApi
 let jobsApi
@@ -76,7 +77,7 @@ before(async () => {
     server: { middlewareMode: true, watch: null, hmr: false },
     ssr: { noExternal: ['@openuidev/react-ui'] },
   })
-  ;({ AppContent } = await vite.ssrLoadModule('/src/main.jsx'))
+  ;({ AppContent, preloadWorkspacePage } = await vite.ssrLoadModule('/src/main.jsx'))
   ;({ authApi, documentsApi, jobsApi, samplesApi } = await vite.ssrLoadModule('/src/api.js'))
   realReview = samplesApi.review
 })
@@ -133,11 +134,12 @@ function currentPageOrNull(harness) {
   return host ? host.props.renderPage() : null
 }
 
-function navigate(harness, label) {
+async function navigate(harness, label) {
   const link = findElement(harness.tree, (element) => (
     element.props?.['aria-label'] === label && typeof element.props?.onClick === 'function'
   ))
   assert.ok(link, `navigation link ${label} should render`)
+  if (label === '审核与评分') await preloadWorkspacePage('review')
   link.props.onClick({ preventDefault() {} })
 }
 
@@ -204,7 +206,7 @@ async function openReview(harness, { samples, tokens, nextOffset = null }) {
     next_offset: nextOffset,
     review_tokens: tokens,
   })
-  navigate(harness, '审核与评分')
+  await navigate(harness, '审核与评分')
   harness.flushEffects()
   await flushPromises()
 }
@@ -508,14 +510,14 @@ test('navigating away stops unsent writes and keeps the settled outcome', async 
   await submitBatch(harness, '批量批准所选')
   assert.equal(calls.length, 1)
 
-  navigate(harness, '帮助手册')
+  await navigate(harness, '帮助手册')
   harness.flushEffects()
   await flushPromises()
   calls[0].request.resolve(sampleRecord('sample-a', 'approved'))
   await flushPromises()
   assert.equal(calls.length, 1, 'navigation cancels the next unsent write')
 
-  navigate(harness, '审核与评分')
+  await navigate(harness, '审核与评分')
   harness.flushEffects()
   await flushPromises()
   const summary = findElement(currentPage(harness), (element) => (
@@ -803,7 +805,7 @@ test('a late batch response after logout cannot touch the newer workspace', asyn
     currentTarget: { entries: [['username', 'next-user'], ['password', 'next-pass']] },
   })
   await flushPromises()
-  navigate(harness, '审核与评分')
+  await navigate(harness, '审核与评分')
   harness.flushEffects()
   await flushPromises()
 

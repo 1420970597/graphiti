@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -10,7 +11,7 @@ import {
   settleRequest,
 } from '../src/request-state.js'
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 
 function flowBody(startMarker, endMarker) {
   const start = mainSource.indexOf(startMarker)
