@@ -299,6 +299,33 @@ def test_page_enrichment_keeps_ocr_label_nested_in_selectable_measurement() -> N
     assert 'Height 120 cm.' in page.text
 
 
+@pytest.mark.parametrize(
+    ('selectable', 'ocr'),
+    [
+        ('12', 'Height 12.5 cm.'),
+        ('Height 12.5 cm.', '12'),
+        ('Height 12.5 cm.', '5 cm.'),
+        ('The stated depth is 12', '12.5 cm on the scale.'),
+        ('12', 'Distance 12,500 km.'),
+        ('Temperature -12 °C.', '12 °C.'),
+        ('12', 'Humidity 12%.'),
+        ('i', 'İ'),
+    ],
+)
+def test_page_enrichment_preserves_numeric_and_unicode_boundaries(
+    selectable: str,
+    ocr: str,
+) -> None:
+    page = _enrich_page(
+        extracted_text=selectable,
+        ocr_text=ocr,
+        image_description='',
+        has_embedded_images=False,
+    )
+
+    assert page.text == f'{selectable}\n{ocr}'
+
+
 def test_page_enrichment_dedupes_ocr_contained_at_word_boundary() -> None:
     page = _enrich_page(
         extracted_text='Diameter 12 mm at the rim.',
