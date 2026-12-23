@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import TypedDict
 
 from fastapi import APIRouter, HTTPException, status
 from graphiti_core.errors import NodeNotFoundError
@@ -42,13 +43,18 @@ async def get_episodes(group_id: str, last_n: int, graphiti: ZepGraphitiDep):
     return episodes
 
 
+class _CenterSearchOptions(TypedDict, total=False):
+    center_node_uuid: str
+    reranker: str
+
+
 @router.post('/get-memory', status_code=status.HTTP_200_OK)
 async def get_memory(
     request: GetMemoryRequest,
     graphiti: ZepGraphitiDep,
 ):
     combined_query = compose_query_from_messages(request.messages)
-    search_options: dict[str, str] = {}
+    search_options: _CenterSearchOptions = {}
     center_node_uuid = request.center_node_uuid
     if center_node_uuid is not None:
         if not center_node_uuid.strip():
