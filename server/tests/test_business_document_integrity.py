@@ -79,6 +79,7 @@ def _chunk(
     chunk_id: str | None = None,
     page_start: int | None = None,
     page_end: int | None = None,
+    parser_version: str = 'parser-v1',
 ) -> DocumentChunk:
     return DocumentChunk(
         chunk_id=chunk_id or f'corpus:document:{sequence}',
@@ -91,7 +92,7 @@ def _chunk(
         source_locators=locators,
         sequence=sequence,
         text_sha256=sha256_bytes(text.encode()),
-        parser_version='parser-v1',
+        parser_version=parser_version,
         chunking_strategy_version='recursive-boundaries-v2',
     )
 
@@ -473,6 +474,27 @@ def test_validate_document_source_accepts_legacy_multi_block_locator_without_par
     document = _document(source_blocks=(first, second), chunks=(chunk,))
 
     assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_keeps_stored_markdown_v2_snapshots_compatible() -> None:
+    block = _block('Historical markdown table row.', sequence=0)
+    locator = SourceLocator(
+        kind='paragraph',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(block.text),
+    )
+    chunk = _chunk(block.text, locators=(locator,), parser_version='markdown-structure-v2')
+    document = _document(
+        source_blocks=(block,),
+        chunks=(chunk,),
+        parser_version='markdown-structure-v2',
+    )
+
+    snapshot = validate_document_source(document)
+    assert snapshot is not None and len(snapshot) == 64
+    assert validate_document_source(document, expected_source_snapshot_sha256=snapshot) == snapshot
 
 
 @pytest.mark.parametrize(
