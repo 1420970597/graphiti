@@ -101,4 +101,9 @@ configured graph (`FALKORDB_DATABASE`). Use `DELETE /group/{group_id}` to delete
 | `POST /clear` | No group parameter; clears the whole Neo4j database or the configured FalkorDB graph |
 | `DELETE /group/{group_id}` | `group_id` in the path |
 
+Every `group_id`, including each item of `group_ids`, must be 1-256 characters long and contain
+only ASCII letters, digits, underscores, or hyphens. Invalid values are rejected with
+`422 Unprocessable Entity` before the graph is touched or, for `POST /messages`, before any
+message is queued.
+
 The search routes return facts from the `edges` field of Graphiti search results.

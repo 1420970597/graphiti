@@ -5,6 +5,7 @@ from fastapi import APIRouter, status
 from graph_service.dto import (
     GetMemoryRequest,
     GetMemoryResponse,
+    GroupId,
     Message,
     SearchQuery,
     SearchResults,
@@ -28,13 +29,13 @@ async def search(query: SearchQuery, graphiti: ZepGraphitiDep):
 
 
 @router.get('/entity-edge/{uuid}', status_code=status.HTTP_200_OK)
-async def get_entity_edge(uuid: str, group_id: str, graphiti: ZepGraphitiDep):
+async def get_entity_edge(uuid: str, group_id: GroupId, graphiti: ZepGraphitiDep):
     entity_edge = await graphiti.get_entity_edge(uuid, group_id)
     return get_fact_result_from_edge(entity_edge)
 
 
 @router.get('/episodes/{group_id}', status_code=status.HTTP_200_OK)
-async def get_episodes(group_id: str, last_n: int, graphiti: ZepGraphitiDep):
+async def get_episodes(group_id: GroupId, last_n: int, graphiti: ZepGraphitiDep):
     episodes = await graphiti.retrieve_episodes(
         group_ids=[group_id], last_n=last_n, reference_time=datetime.now(UTC)
     )
