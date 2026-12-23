@@ -14,13 +14,13 @@ from httpx import ASGITransport, AsyncClient
 
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
+from graph_service.business.storage import get_document_store
 from graph_service.business_app import app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +42,7 @@ PURE_BUSINESS_MODULES = (
     'graph_extraction_profiles',
     'graph_ingestion',
     'ingestion_diagnostics',
+    'ingestion_work',
     'graph_resolution',
     'graph_review',
     'provenance',
@@ -213,6 +214,42 @@ def _format_violations(violations: list[ImportReference]) -> str:
     return '\n'.join(lines)
 
 
+IMPORT_GRAPH_ROOTS = (
+    (SERVER_ROOT / 'graph_service', SERVER_ROOT),
+    (ROOT / 'business_core', ROOT),
+)
+
+
+def _module_import_graph() -> dict[str, set[str]]:
+    graph: dict[str, set[str]] = {}
+    for package_root, import_root in IMPORT_GRAPH_ROOTS:
+        for path in _module_python_files(package_root):
+            parts, _ = _module_name_parts(path, import_root)
+            name = '.'.join(parts)
+            graph.setdefault(name, set()).update(
+                _canonical_module_name(reference.module)
+                for reference in _iter_imports(path, import_root)
+            )
+    return graph
+
+
+def _transitive_imports(graph: dict[str, set[str]], start: str) -> set[str]:
+    reachable = {start}
+    pending = [start]
+    while pending:
+        module = pending.pop()
+        for imported in graph.get(module, ()):
+            target = imported
+            # Import entries can name a symbol (``module.Class``); follow the
+            # longest prefix that is an actual module in the scanned tree.
+            while target and target not in graph:
+                target = target.rpartition('.')[0]
+            if target and target not in reachable:
+                reachable.add(target)
+                pending.append(target)
+    return reachable
+
+
 def test_dependency_scans_require_existing_nonempty_module_trees(tmp_path: Path) -> None:
     missing = tmp_path / 'missing'
     with pytest.raises(AssertionError, match='missing module directory'):
@@ -299,6 +336,35 @@ def test_import_scanner_catches_fully_qualified_server_router_imports(tmp_path: 
 
     assert (1, 'server.graph_service.business.jobs_router') in located
     assert (2, 'server.graph_service.business.jobs_router') in located
+
+
+@pytest.mark.parametrize(
+    'module',
+    ['graph_service.business.ingestion_work', 'graph_service.business.worker'],
+)
+def test_worker_and_ingestion_work_do_not_transitively_import_documents_router(
+    module: str,
+) -> None:
+    reachable = _transitive_imports(_module_import_graph(), module)
+
+    assert 'graph_service.business.documents_router' not in reachable, (
+        f'{module} transitively imports graph_service.business.documents_router'
+    )
+
+
+def test_transitive_import_scan_follows_intermediate_and_symbol_imports() -> None:
+    graph = {
+        'app.entry': {'app.worker.run_once', 'external.package'},
+        'app.worker': {'app.storage'},
+        'app.storage': {'app.router.DocumentStoreDep'},
+        'app.router': set(),
+    }
+
+    assert _transitive_imports(graph, 'app.entry') >= {
+        'app.worker',
+        'app.storage',
+        'app.router',
+    }
 
 
 @dataclass

@@ -25,10 +25,10 @@ from business_core.documents import (
     chunk_pages,
     sha256_bytes,
 )
-from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
+from graph_service.business import ingestion_work as ingestion_work_module
 from graph_service.business import page_enrichment_work as page_enrichment_work_module
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -38,13 +38,17 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import (
-    DocumentIngestionResult,
     get_document_store,
     get_model_call_admission,
-    ingest_document_work,
 )
 from graph_service.business.graph_extraction_profiles import DEFAULT_GRAPH_EXTRACTION_PROFILE_HASH
 from graph_service.business.graph_ingestion import validate_graph_embedding_dimension
+from graph_service.business.ingestion_diagnostics import INGEST_CHUNK_FAILED
+from graph_service.business.ingestion_work import (
+    DocumentIngestionResult,
+    IngestionWorkError,
+    ingest_document_work,
+)
 from graph_service.business.jobs import (
     JobCancelledError,
     LeaseLostError,
@@ -3144,10 +3148,10 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
         return None
 
     monkeypatch.setattr(
-        documents_router_module, 'validate_graph_embedding_dimension', validate_dimension
+        ingestion_work_module, 'validate_graph_embedding_dimension', validate_dimension
     )
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'get_settings',
         lambda: SimpleNamespace(
             embedding_model_id='test-embedding',
@@ -3204,7 +3208,7 @@ async def test_stale_ingestion_worker_does_not_mark_document_failed(
     async def ingest_chunk(*_, **__):
         return None
 
-    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
+    monkeypatch.setattr(ingestion_work_module, 'ingest_document_chunk', ingest_chunk)
     progress_events = []
     recovered = await ingest_document_work(
         document_id,
@@ -3245,12 +3249,12 @@ async def test_document_ingest_progress_and_result_include_chunk_provenance_coun
     )
     document_id = uploaded.json()['document_id']
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'validate_graph_embedding_dimension',
         lambda *_args, **_kwargs: asyncio.sleep(0),
     )
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'get_settings',
         lambda: SimpleNamespace(
             embedding_model_id='test-embedding',
@@ -3262,7 +3266,7 @@ async def test_document_ingest_progress_and_result_include_chunk_provenance_coun
     async def ingest_chunk(*_args, **_kwargs):
         return ('episode-id', 2, 3)
 
-    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', ingest_chunk)
+    monkeypatch.setattr(ingestion_work_module, 'ingest_document_chunk', ingest_chunk)
     progress_events = []
     result = await ingest_document_work(
         document_id,
@@ -3317,12 +3321,12 @@ async def test_document_ingest_failure_progress_identifies_source_pages(
     )
     document_id = uploaded.json()['document_id']
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'validate_graph_embedding_dimension',
         lambda *_args, **_kwargs: asyncio.sleep(0),
     )
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'get_settings',
         lambda: SimpleNamespace(
             embedding_model_id='test-embedding',
@@ -3334,9 +3338,9 @@ async def test_document_ingest_failure_progress_identifies_source_pages(
     async def fail_chunk(*_args, **_kwargs):
         raise RuntimeError('provider failure')
 
-    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', fail_chunk)
+    monkeypatch.setattr(ingestion_work_module, 'ingest_document_chunk', fail_chunk)
     progress_events = []
-    with pytest.raises(HTTPException) as error:
+    with pytest.raises(IngestionWorkError) as error:
         await ingest_document_work(
             document_id,
             document_store,
@@ -3345,7 +3349,9 @@ async def test_document_ingest_failure_progress_identifies_source_pages(
             on_progress=lambda stage, value, detail: progress_events.append((stage, value, detail)),
         )
 
-    assert error.value.status_code == 502
+    diagnostic = error.value.ingestion_diagnostic
+    assert diagnostic.code == INGEST_CHUNK_FAILED
+    assert diagnostic.retryable is True
     failed = progress_events[-1]
     assert failed[0] == 'ingestion_chunk_failed'
     assert failed[2]['chunk_status'] == 'failed'
@@ -3392,7 +3398,7 @@ async def test_ingestion_claim_uses_latest_chunks_and_fences_page_writes(
 
     monkeypatch.setattr(document_store, 'get', return_stale_once)
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'get_settings',
         lambda: SimpleNamespace(
             embedding_model_id='test-embedding',
@@ -3405,7 +3411,7 @@ async def test_ingestion_claim_uses_latest_chunks_and_fences_page_writes(
         return None
 
     monkeypatch.setattr(
-        documents_router_module, 'validate_graph_embedding_dimension', validate_dimension
+        ingestion_work_module, 'validate_graph_embedding_dimension', validate_dimension
     )
     captured_chunks = []
     ingestion_started = asyncio.Event()
@@ -3417,7 +3423,7 @@ async def test_ingestion_claim_uses_latest_chunks_and_fences_page_writes(
         await release_ingestion.wait()
         return None
 
-    monkeypatch.setattr(documents_router_module, 'ingest_document_chunk', capture_chunk)
+    monkeypatch.setattr(ingestion_work_module, 'ingest_document_chunk', capture_chunk)
     ingestion = asyncio.create_task(
         ingest_document_work(
             document_id,

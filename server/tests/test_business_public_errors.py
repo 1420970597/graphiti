@@ -180,7 +180,7 @@ def test_catalog_diagnostic_messages_round_trip_with_maximum_metadata():
     from graph_service.business.ingestion_diagnostics import _DIAGNOSTIC_CATALOG
 
     assert _DIAGNOSTIC_CATALOG
-    for code, (stage, retryable, _status, summary, guidance) in _DIAGNOSTIC_CATALOG.items():
+    for code, (stage, retryable, summary, guidance) in _DIAGNOSTIC_CATALOG.items():
         message = IngestionDiagnostic(
             code=code,
             stage=stage,

@@ -80,14 +80,6 @@ _PUBLIC_DIAGNOSTIC_MESSAGE = re.compile(
 )
 
 
-def _catalog_values(code: str) -> tuple[str, bool, str, str] | None:
-    entry = _DIAGNOSTIC_CATALOG.get(code)
-    if entry is None:
-        return None
-    stage, retryable, _status, summary, guidance = entry
-    return stage, retryable, summary, guidance
-
-
 def _public_page_range(page_start: object, page_end: object) -> tuple[int | None, int | None]:
     if (
         isinstance(page_start, int)
@@ -122,7 +114,7 @@ class IngestionDiagnostic(BaseModel):
     page_end: int | None = None
 
     def event_detail(self) -> dict[str, Any] | None:
-        values = _catalog_values(self.code)
+        values = _DIAGNOSTIC_CATALOG.get(self.code)
         if values is None:
             return None
         stage, retryable, summary, guidance = values
@@ -140,7 +132,7 @@ class IngestionDiagnostic(BaseModel):
         }
 
     def public_message(self) -> str:
-        values = _catalog_values(self.code)
+        values = _DIAGNOSTIC_CATALOG.get(self.code)
         if values is None:
             return PUBLIC_DIAGNOSTIC_FALLBACK
         stage, retryable, summary, guidance = values
@@ -164,180 +156,155 @@ class IngestionDiagnostic(BaseModel):
         return message[:1000]
 
 
-# code: (stage, retryable, http_status, summary, guidance)
-_DIAGNOSTIC_CATALOG: dict[str, tuple[str, bool, int, str, str]] = {
+# code: (stage, retryable, summary, guidance)
+_DIAGNOSTIC_CATALOG: dict[str, tuple[str, bool, str, str]] = {
     INGEST_DOCUMENT_NOT_FOUND: (
         STAGE_PREFLIGHT,
         False,
-        404,
         'The document could not be found for ingestion.',
         'Refresh the document list and submit a new ingestion job for an existing document.',
     ),
     INGEST_DOCUMENT_SCOPE_MISMATCH: (
         STAGE_PREFLIGHT,
         False,
-        409,
         'The ingestion job does not match the document or its scope.',
         'Refresh the document and submit a new ingestion job with the current corpus and graph scope.',
     ),
     INGEST_DOCUMENT_IN_PROGRESS: (
         STAGE_PREFLIGHT,
         False,
-        409,
         'Document ingestion is already in progress.',
         'Wait for the active ingestion job to finish or cancel it before resubmitting.',
     ),
     INGEST_DOCUMENT_NOT_READY: (
         STAGE_PREFLIGHT,
         False,
-        409,
         'The document does not meet ingestion preconditions.',
         'Resolve missing structure, page review, or chunk configuration issues, then submit ingestion again.',
     ),
     INGEST_NO_CHUNKS: (
         STAGE_PREFLIGHT,
         False,
-        422,
         'The document has no extractable text chunks.',
         'Parse the document to produce text chunks, then submit ingestion again.',
     ),
     INGEST_SOURCE_INTEGRITY_FAILED: (
         STAGE_SOURCE_VALIDATION,
         False,
-        409,
         'Stored document failed source integrity validation.',
         'Re-parse or re-upload the document, verify its pages and chunks, then submit ingestion again.',
     ),
     INGEST_SOURCE_SNAPSHOT_MISMATCH: (
         STAGE_SOURCE_VALIDATION,
         False,
-        409,
         'Document source snapshot changed after this job was queued; create a new ingestion job.',
         'Submit a new ingestion job so it pins the current document source snapshot.',
     ),
     INGEST_SOURCE_SNAPSHOT_INVALID: (
         STAGE_SOURCE_VALIDATION,
         False,
-        409,
         'Document ingestion source snapshot is invalid; create a new ingestion job.',
         'Submit a new ingestion job with a valid current source snapshot.',
     ),
     INGEST_EMBEDDING_CONFIG_CHANGED: (
         STAGE_CONFIGURATION,
         False,
-        409,
         'Embedding configuration changed after this job was queued; create a new ingestion job.',
         'Restore the original embedding configuration or submit a new ingestion job with the current configuration.',
     ),
     INGEST_EMBEDDING_PROFILE_CONFLICT: (
         STAGE_CONFIGURATION,
         False,
-        409,
         'The graph scope is pinned to a different embedding model or dimension.',
         'Use a new graph scope or rebuild the existing graph to change its embedding configuration.',
     ),
     INGEST_VECTOR_DIMENSION_MISMATCH: (
         STAGE_CONFIGURATION,
         False,
-        409,
         'The graph scope contains vectors with an incompatible dimension.',
         'Use a new graph scope or rebuild the existing graph with the configured embedding model.',
     ),
     INGEST_EXTRACTION_PROFILE_INVALID: (
         STAGE_CONFIGURATION,
         False,
-        409,
         'The graph extraction profile is invalid or changed for this job.',
         'Create a new ingestion job for the pinned graph extraction profile, or restore the original profile.',
     ),
     INGEST_PROVENANCE_CONFLICT: (
         STAGE_PROVENANCE,
         False,
-        409,
         'Existing graph facts have different content, provenance, or scope.',
         'Use a new graph scope or explicitly supersede or retire the existing graph facts before re-ingesting this chunk.',
     ),
     INGEST_GRAPH_STATE_AMBIGUOUS: (
         STAGE_GRAPH_VERIFICATION,
         False,
-        409,
         'A previous graph write could not be verified, so extraction was not repeated.',
         'Inspect the graph scope and existing episode facts, then resolve the state or use a new graph scope before retrying.',
     ),
     INGEST_MODEL_REFUSED: (
         STAGE_EXTRACTION,
         False,
-        422,
         'The configured model refused to process the document chunk.',
         'Review the chunk and model safety settings, or use a different model, then resubmit.',
     ),
     INGEST_MODEL_RESPONSE_INVALID: (
         STAGE_VALIDATION,
         False,
-        422,
         'The model response did not match the required extraction structure.',
         'Verify the configured model supports JSON structured output and the extraction schema, adjust the model or graph extraction profile, then resubmit.',
     ),
     INGEST_MODEL_RESPONSE_NOT_JSON: (
         STAGE_VALIDATION,
         False,
-        422,
         'The model did not return valid JSON for the extraction request.',
         'Verify the configured model supports JSON output for the extraction prompt, or use a compatible model, then resubmit.',
     ),
     INGEST_VALIDATION_FAILED: (
         STAGE_VALIDATION,
         False,
-        422,
         'The ingestion input or model output failed validation.',
         'Check the extraction profile, model output format, and document metadata, then submit a new ingestion job.',
     ),
     INGEST_MODEL_EMPTY_RESPONSE: (
         STAGE_EXTRACTION,
         True,
-        503,
         'The configured model returned an empty response.',
         'The task retries automatically with backoff; if the failure persists, check model availability and output token limits before resubmitting.',
     ),
     INGEST_MODEL_RATE_LIMITED: (
         STAGE_EXTRACTION,
         True,
-        429,
         'The model provider rate-limited the request.',
         'The task retries automatically with backoff; if the limit persists, check provider quota before resubmitting.',
     ),
     INGEST_MODEL_AUTH_FAILED: (
         STAGE_EXTRACTION,
         False,
-        422,
         'The model provider rejected the configured credentials.',
         'Verify the model API key, endpoint, and model access permissions, then resubmit.',
     ),
     INGEST_MODEL_REQUEST_REJECTED: (
         STAGE_EXTRACTION,
         False,
-        422,
         'The model provider rejected the request.',
         'Verify the configured model ID, request limits, and structured output settings, then resubmit.',
     ),
     INGEST_MODEL_UNAVAILABLE: (
         STAGE_EXTRACTION,
         True,
-        502,
         'The model provider is temporarily unavailable.',
         'The task retries automatically with backoff; if the outage persists, check the model service before resubmitting.',
     ),
     INGEST_GRAPH_WRITE_FAILED: (
         STAGE_GRAPH_WRITE,
         True,
-        502,
         'Writing extraction results to the graph failed.',
         'The task retries automatically; if the graph service remains unavailable, check graph connectivity before resubmitting.',
     ),
     INGEST_CHUNK_FAILED: (
         STAGE_CHUNK_INGESTION,
         True,
-        502,
         'Ingestion failed while processing a document chunk.',
         'The task retries automatically; if the failure persists, inspect worker logs for this job and verify the model and graph services.',
     ),
@@ -352,7 +319,7 @@ def make_ingestion_diagnostic(
     page_start: int | None = None,
     page_end: int | None = None,
 ) -> IngestionDiagnostic:
-    stage, retryable, _status, summary, guidance = _DIAGNOSTIC_CATALOG[code]
+    stage, retryable, summary, guidance = _DIAGNOSTIC_CATALOG[code]
     safe_page_start = page_start if _is_positive_int(page_start) else None
     safe_page_end = page_end if _is_positive_int(page_end) else None
     if safe_page_start is None or safe_page_end is None or safe_page_end < safe_page_start:
@@ -369,14 +336,6 @@ def make_ingestion_diagnostic(
         page_start=safe_page_start,
         page_end=safe_page_end,
     )
-
-
-def ingestion_http_status(diagnostic: IngestionDiagnostic) -> int:
-    status_code = _DIAGNOSTIC_CATALOG.get(
-        diagnostic.code,
-        (diagnostic.stage, diagnostic.retryable, 502 if diagnostic.retryable else 422, '', ''),
-    )[2]
-    return status_code
 
 
 _MAX_RETRY_AFTER_SECONDS = 60.0
@@ -577,7 +536,7 @@ def public_diagnostic_message(message: str) -> str | None:
     if match is None:
         return None
     code = match.group('code')
-    values = _catalog_values(code)
+    values = _DIAGNOSTIC_CATALOG.get(code)
     if values is None:
         return None
     stage, retryable, summary, guidance = values

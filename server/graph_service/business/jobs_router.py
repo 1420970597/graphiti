@@ -116,7 +116,7 @@ def validate_idempotency_key_header(idempotency_key: str | None) -> None:
 
 
 def _get_document_store():
-    from graph_service.business.documents_router import get_document_store
+    from graph_service.business.storage import get_document_store
 
     return get_document_store()
 

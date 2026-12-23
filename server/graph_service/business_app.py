@@ -21,7 +21,6 @@ from graph_service.business.auth_router import (
 from graph_service.business.auth_router import (
     router as auth_router,
 )
-from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
@@ -39,6 +38,7 @@ from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_policy import ensure_source_policy_schema
 from graph_service.business.source_policy import router as source_policy_router
+from graph_service.business.storage import get_document_store
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti
 
