@@ -2144,6 +2144,18 @@ class GrpoExporter:
         nullable DOCX part columns to the typed locator struct.
         """
 
+        artifact_limit = GRPO_MAX_ARTIFACT_BYTES if max_bytes is None else max_bytes
+        if artifact_limit < 1:
+            raise ValueError('max_bytes must be positive')
+        # Validate and render the rows before requiring the optional dependency,
+        # so invalid input (for example an empty export) reports its own error
+        # even when pyarrow is not installed.
+        rows = cls.to_rows(
+            samples,
+            include_think=include_think,
+            require_approved=require_approved,
+            max_rendered_bytes=max_rendered_bytes,
+        )
         try:
             import pyarrow as pa  # pyright: ignore[reportMissingImports]
             import pyarrow.parquet as parquet  # pyright: ignore[reportMissingImports]
@@ -2152,15 +2164,6 @@ class GrpoExporter:
                 'GRPO Parquet export requires the optional pyarrow dependency'
             ) from exc
 
-        artifact_limit = GRPO_MAX_ARTIFACT_BYTES if max_bytes is None else max_bytes
-        if artifact_limit < 1:
-            raise ValueError('max_bytes must be positive')
-        rows = cls.to_rows(
-            samples,
-            include_think=include_think,
-            require_approved=require_approved,
-            max_rendered_bytes=max_rendered_bytes,
-        )
         schema = cls.arrow_schema(pa)
         table = pa.Table.from_pylist(rows, schema=schema)
         sink = _BoundedByteSink(artifact_limit)
