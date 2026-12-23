@@ -81,6 +81,7 @@ import {
 } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { newUserDialogRoles, userRoleValidationError } from './user-role-state.js'
+import { compactUserId, describeUserScope } from './user-account-display.js'
 import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import {
   beginDialogOperation,
@@ -1160,6 +1161,36 @@ export function DocumentListRow({
     <TableCell className="row-actions">
       <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => onOpenDetails(document.document_id)}>查看详情</Button>
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
+    </TableCell>
+  </TableRow>
+}
+
+export function SystemUserRow({
+  user,
+  identity,
+  userSaving = false,
+  onEdit,
+  onToggleActive,
+}) {
+  const roles = normalizeRoleList(user.roles)
+  const userId = typeof user.user_id === 'string' ? user.user_id.trim() : ''
+  const mutationTitle = user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'
+  return <TableRow>
+    <TableCell>
+      <strong>{user.username || '未命名账户'}</strong>
+      <div className="secondary-text user-id-line">
+        {userId
+          ? <span className="user-id-compact" title={userId}>{compactUserId(userId)}</span>
+          : '未提供账户 ID'}
+      </div>
+    </TableCell>
+    <TableCell>{roles.map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ') || '未分配'}</TableCell>
+    <TableCell>{describeUserScope(user.corpus_ids, roles)}</TableCell>
+    <TableCell>{describeUserScope(user.graph_scopes, roles)}</TableCell>
+    <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
+    <TableCell className="row-actions">
+      <Button variant="secondary" size="small" disabled={userSaving || !user.mutationSafe} title={mutationTitle} onClick={() => onEdit(user)}>编辑</Button>
+      <Button variant="tertiary" size="small" disabled={userSaving || !user.mutationSafe || (user.username === identity?.subject && user.is_active)} title={mutationTitle} onClick={() => onToggleActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
     </TableCell>
   </TableRow>
 }
@@ -5726,23 +5757,21 @@ export function AppContent({ sessionEpoch }) {
         {usersState.error && <div className="graph-feedback"><Callout variant="danger" title="用户读取失败" description={usersState.error} /></div>}
         <DataTable headers={['账户', '角色', '语料范围', '图谱范围', '状态', '操作']}>
           {usersState.loading && <EmptyRow colSpan={6}>正在读取用户…</EmptyRow>}
-          {!usersState.loading && users.map((user, userIndex) => <TableRow key={user.user_id || user.username || `user-${userIndex}`}>
-            <TableCell><strong>{user.username || '未命名账户'}</strong><div className="secondary-text">{user.user_id || '未提供账户 ID'}</div></TableCell>
-            <TableCell>{normalizeRoleList(user.roles).map((role) => USER_ROLES.find(([value]) => value === role)?.[1] ?? role).join(' · ') || '未分配'}</TableCell>
-            <TableCell>{user.corpus_ids?.join(' · ') || '未分配'}</TableCell>
-            <TableCell>{user.graph_scopes?.join(' · ') || '未分配'}</TableCell>
-            <TableCell><Tag size="sm" variant={user.is_active ? 'success' : 'neutral'} text={user.is_active ? '启用' : '停用'} /></TableCell>
-            <TableCell className="row-actions">
-              <Button variant="secondary" size="small" disabled={userSaving || !user.mutationSafe} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => openUserForm(user)}>编辑</Button>
-              <Button variant="tertiary" size="small" disabled={userSaving || !user.mutationSafe || (user.username === identity?.subject && user.is_active)} title={user.mutationSafe ? undefined : '账户记录字段不完整，只能查看'} onClick={() => toggleUserActive(user)}>{user.is_active ? '停用' : '启用'}</Button>
-            </TableCell>
-          </TableRow>)}
+          {!usersState.loading && users.map((user, userIndex) => <SystemUserRow
+            key={user.user_id || user.username || `user-${userIndex}`}
+            user={user}
+            identity={identity}
+            userSaving={userSaving}
+            onEdit={openUserForm}
+            onToggleActive={toggleUserActive}
+          />)}
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
         </DataTable>
       </section>
       {userDialog && <Modal title={userDialog.user_id ? `编辑用户 · ${userDialog.username}` : '创建用户'} onClose={() => setUserDialog(null)} closeDisabled={userSaving}>
         <form className="form-grid" onSubmit={saveUser}>
           <Field label="用户名"><Input name="username" defaultValue={userDialog.username} required minLength={3} maxLength={64} readOnly={Boolean(userDialog.user_id)} /></Field>
+          {userDialog.user_id && <Field label="用户 ID"><Input value={userDialog.user_id} readOnly onFocus={(event) => event.currentTarget.select()} /></Field>}
           <Field label={userDialog.user_id ? '重设密码（可留空）' : '初始密码'}><Input name="password" type="password" autoComplete="new-password" minLength={12} required={!userDialog.user_id} /></Field>
           <fieldset className="role-field"><legend>角色</legend><div className="user-role-grid">{USER_ROLES.map(([value, label]) => <label className="checkbox-row" key={value}><input type="checkbox" name="roles" value={value} defaultChecked={normalizeRoleList(userDialog.roles).includes(value)} />{label}</label>)}</div></fieldset>
           <Field label="语料范围 ID"><Input name="corpus_ids" defaultValue={userDialog.corpus_ids?.join(', ') ?? ''} placeholder="多个 ID 用逗号分隔" /></Field>
