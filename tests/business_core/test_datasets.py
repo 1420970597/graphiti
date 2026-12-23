@@ -3482,9 +3482,7 @@ def test_llamafactory_v2_reader_accepts_legacy_inner_metadata_schema(dpo: bool) 
     raw_records[0]['metadata_json'] = json.dumps(
         metadata, ensure_ascii=False, sort_keys=True, separators=(',', ':')
     )
-    legacy_zip = _llamafactory_v2_zip(
-        raw_records, json.loads(payloads['dataset_info.json'])
-    )
+    legacy_zip = _llamafactory_v2_zip(raw_records, json.loads(payloads['dataset_info.json']))
 
     assert reader(legacy_zip)[0]['metadata']['schema_version'] == legacy_version
 
@@ -3874,9 +3872,10 @@ def test_jsonl_export_bytes_are_stable_for_equivalent_object_key_orders(
     assert content == reordered_content
     # The export manifest hashes the artifact bytes, so equal bytes mean the
     # manifest file_sha256 and its request identity are stable as well.
-    assert hashlib.sha256(content.encode('utf-8')).hexdigest() == hashlib.sha256(
-        reordered_content.encode('utf-8')
-    ).hexdigest()
+    assert (
+        hashlib.sha256(content.encode('utf-8')).hexdigest()
+        == hashlib.sha256(reordered_content.encode('utf-8')).hexdigest()
+    )
     # Every object key is rendered in sorted order; lists keep their order.
     line = content.split('\n')[0]
     assert line == json.dumps(json.loads(line), ensure_ascii=False, sort_keys=True)
