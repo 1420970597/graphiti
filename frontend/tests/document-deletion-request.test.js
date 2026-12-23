@@ -50,9 +50,10 @@ function view({
   documentStatus = 'parsed',
   ingestStatus = 'completed',
   snapshot = SNAPSHOT,
+  documentId = 'doc-1',
 } = {}) {
   return {
-    document_id: 'doc-1',
+    document_id: documentId,
     document_status: documentStatus,
     ingest_status: ingestStatus,
     current_source_snapshot_sha256: snapshot,
@@ -73,6 +74,31 @@ function pendingRequest(overrides = {}) {
 
 function flushPromises() {
   return new Promise((resolve) => setImmediate(resolve))
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function reasonInput(harness) {
+  return findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  )
+}
+
+function submitForm(harness) {
+  return findElement(harness.tree, (element) => element.type === 'form')
+}
+
+function submitButton(harness) {
+  return findElement(harness.tree, (element) => element.props?.type === 'submit')
 }
 
 test('validates the bounded reason and the immutable source version', () => {
@@ -601,5 +627,265 @@ test('only a successful empty read reports that no request exists', async () => 
   )
   assert.ok(failure)
   assert.match(failure.props.description, /read failed/)
+  harness.unmount()
+})
+
+test('an explicit same-content detail refresh re-reads intake state and keeps the draft', async () => {
+  const loads = []
+  const api = {
+    getDeletionRequest(documentId) {
+      loads.push(documentId)
+      return Promise.resolve(view())
+    },
+    createDeletionRequest: async () => {
+      throw new Error('not used')
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  assert.equal(loads.length, 1)
+  reasonInput(harness).props.onChange({ target: { value: 'Draft survives an unchanged refresh' } })
+
+  // The parent fetched the document again and the content is byte-identical.
+  harness.update({ documentId: 'doc-1', document: { ...DOCUMENT }, canManage: true, api })
+  await flushPromises()
+  assert.equal(loads.length, 2)
+  assert.equal(reasonInput(harness)?.props.value, 'Draft survives an unchanged refresh')
+  harness.unmount()
+})
+
+test('a stale-source 409 keeps submission disabled until the document detail is refreshed', async () => {
+  const loads = []
+  const creates = []
+  const snapshotA = 'a'.repeat(64)
+  const snapshotB = 'b'.repeat(64)
+  const api = {
+    getDeletionRequest() {
+      loads.push(loads.length)
+      return Promise.resolve(view({ snapshot: loads.length === 1 ? snapshotA : snapshotB }))
+    },
+    createDeletionRequest(documentId, payload) {
+      creates.push(payload)
+      const error = new Error(
+        'document source changed; reload the document before requesting deletion',
+      )
+      error.status = 409
+      return Promise.reject(error)
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  reasonInput(harness).props.onChange({ target: { value: 'Rights holder request' } })
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  // The intake GET returned the new digest, but the summary on screen still
+  // comes from the old document detail.
+  assert.equal(loads.length, 2)
+  assert.equal(submitButton(harness)?.props.disabled, true)
+  assert.doesNotMatch(textOf(harness.tree), /2 页 · 1 个结构块 · 3 个片段/)
+  assert.match(textOf(harness.tree), /文档详情已过期/)
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '来源版本已更新'))
+  // The form cannot send the new digest with the stale summary.
+  submitForm(harness)?.props.onSubmit({ preventDefault() {} })
+  assert.equal(creates.length, 1)
+
+  const refreshedDocument = {
+    ...DOCUMENT,
+    pages: [...DOCUMENT.pages, { page_number: 3, text: 'New page after OCR' }],
+  }
+  harness.update({ documentId: 'doc-1', document: refreshedDocument, canManage: true, api })
+  await flushPromises()
+  assert.match(textOf(harness.tree), /3 页 · 1 个结构块 · 3 个片段/)
+  assert.equal(submitButton(harness)?.props.disabled, false)
+  // The failed feedback stays visible across the refresh reload.
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '删除请求未登记'))
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+  assert.equal(creates.length, 2)
+  assert.equal(creates[1].source_snapshot_sha256, snapshotB)
+  harness.unmount()
+})
+
+test('a same-document refresh settles an in-flight POST without duplicates or an unowned receipt', async () => {
+  const loads = []
+  const creates = []
+  let resolveCreate
+  const api = {
+    getDeletionRequest() {
+      const call = deferred()
+      loads.push(call)
+      return call.promise
+    },
+    createDeletionRequest(documentId, payload) {
+      creates.push(payload)
+      return new Promise((resolve) => { resolveCreate = resolve })
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  loads[0].resolve(view())
+  await flushPromises()
+  reasonInput(harness).props.onChange({ target: { value: 'Rights holder request' } })
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+  assert.equal(creates.length, 1)
+
+  // A same-document detail refresh arrives while the POST is unsettled.
+  harness.update({
+    documentId: 'doc-1',
+    document: { ...DOCUMENT, chunks: [{ sequence: 0, text_sha256: 'b'.repeat(64) }] },
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  assert.equal(loads.length, 2)
+  // The refresh read is pending: unknown state, no form, no empty claim.
+  assert.equal(submitForm(harness), null)
+  assert.equal(findElement(harness.tree, (element) => element.props?.text === '尚无请求'), null)
+  assert.ok(findElement(harness.tree, (element) => element.props?.text === '正在读取'))
+
+  loads[1].resolve(view())
+  await flushPromises()
+  // The old mutation still owns the in-flight slot: no duplicate submit.
+  assert.equal(submitButton(harness)?.props.disabled, true)
+  submitForm(harness)?.props.onSubmit({ preventDefault() {} })
+  assert.equal(creates.length, 1)
+
+  resolveCreate({
+    request_id: 'request-late',
+    document_id: 'doc-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    requested_by_user_id: 'user-1',
+    source_snapshot_sha256: SNAPSHOT,
+    page_count: 2,
+    source_block_count: 1,
+    chunk_count: 3,
+    downstream_impact: 'unassessed',
+  })
+  await flushPromises()
+  // Settlement reconciles from a fresh read instead of publishing the receipt.
+  assert.equal(loads.length, 3)
+  assert.doesNotMatch(textOf(harness.tree), /已登记待审核请求/)
+  loads[2].resolve(view({ request: pendingRequest({ request_id: 'reconciled-request' }) }))
+  await flushPromises()
+  assert.match(textOf(harness.tree), /reconciled-request/)
+  assert.doesNotMatch(textOf(harness.tree), /request-late/)
+  harness.unmount()
+})
+
+test('a late POST for a signed-out panel is discarded without a reconcile read', async () => {
+  const loads = []
+  let resolveCreate
+  const api = {
+    getDeletionRequest() {
+      const call = deferred()
+      loads.push(call)
+      return call.promise
+    },
+    createDeletionRequest() {
+      return new Promise((resolve) => { resolveCreate = resolve })
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  loads[0].resolve(view())
+  await flushPromises()
+  reasonInput(harness).props.onChange({ target: { value: 'Rights holder request' } })
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+
+  harness.update({ documentId: '', document: undefined, canManage: true, api })
+  await flushPromises()
+  resolveCreate({
+    request_id: 'request-signed-out',
+    document_id: 'doc-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    requested_by_user_id: 'user-1',
+    source_snapshot_sha256: SNAPSHOT,
+    page_count: 2,
+    source_block_count: 1,
+    chunk_count: 3,
+    downstream_impact: 'unassessed',
+  })
+  await flushPromises()
+  assert.doesNotMatch(textOf(harness.tree), /已登记待审核请求/)
+  assert.doesNotMatch(textOf(harness.tree), /request-signed-out/)
+  assert.equal(loads.length, 1)
+  harness.unmount()
+})
+
+test('a late POST for a previous document is discarded without a reconcile read', async () => {
+  const loads = []
+  let resolveCreate
+  const api = {
+    getDeletionRequest() {
+      const call = deferred()
+      loads.push(call)
+      return call.promise
+    },
+    createDeletionRequest() {
+      return new Promise((resolve) => { resolveCreate = resolve })
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  loads[0].resolve(view())
+  await flushPromises()
+  reasonInput(harness).props.onChange({ target: { value: 'Rights holder request' } })
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+
+  harness.update({
+    documentId: 'doc-2',
+    document: { ...DOCUMENT, document_id: 'doc-2' },
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  assert.equal(loads.length, 2)
+  resolveCreate({
+    request_id: 'request-other-document',
+    document_id: 'doc-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    requested_by_user_id: 'user-1',
+    source_snapshot_sha256: SNAPSHOT,
+    page_count: 2,
+    source_block_count: 1,
+    chunk_count: 3,
+    downstream_impact: 'unassessed',
+  })
+  await flushPromises()
+  assert.doesNotMatch(textOf(harness.tree), /已登记待审核请求/)
+  assert.doesNotMatch(textOf(harness.tree), /request-other-document/)
+  // No reconcile read for the previous document's mutation.
+  assert.equal(loads.length, 2)
+  loads[1].resolve(view({ documentId: 'doc-2', documentStatus: 'current-document-2' }))
+  await flushPromises()
+  assert.match(textOf(harness.tree), /current-document-2/)
   harness.unmount()
 })

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 from uuid import uuid4
 
@@ -301,6 +302,64 @@ _REQUEST_COLUMNS_SQL = (
 )
 
 
+def _read_persisted_document_snapshot(
+    connection: sqlite3.Connection, document_id: str, *, include_request: bool
+) -> DocumentDeletionSnapshot | None:
+    """Read, validate and snapshot one persisted row in the caller's transaction.
+
+    The caller holds the repository lock and an open transaction, so the
+    document row and (when requested) its pending request come from one SQLite
+    snapshot. A shared database without the document table simply has no such
+    document; malformed or inconsistent rows raise the fixed conflict error
+    without echoing stored content.
+    """
+
+    if not _table_exists(connection, 'business_documents'):
+        return None
+    has_request_columns = include_request and _table_exists(connection)
+    if has_request_columns:
+        row = connection.execute(
+            f'SELECT {_DOCUMENT_COLUMNS_SQL}, {_REQUEST_COLUMNS_SQL} '
+            'FROM business_documents d '
+            f'LEFT JOIN {DOCUMENT_DELETION_REQUEST_TABLE} r '
+            "ON r.document_id = d.document_id AND r.status = 'pending' "
+            'WHERE d.document_id = ?',
+            (document_id,),
+        ).fetchone()
+    else:
+        row = connection.execute(
+            f'SELECT {_DOCUMENT_COLUMNS_SQL} FROM business_documents d WHERE d.document_id = ?',
+            (document_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        document = StoredDocument.model_validate_json(row['stored_payload'])
+    except ValueError as error:
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
+    if (
+        document.document_id != row['stored_document_id']
+        or document.corpus_id != row['stored_corpus_id']
+        or document.group_id != row['stored_group_id']
+        or document.file_sha256 != row['stored_file_sha256']
+    ):
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR)
+    try:
+        snapshot = current_source_snapshot(document, document_id=document_id)
+    except DocumentIntegrityError as error:
+        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
+    request = (
+        _request_status_from_row(row, document, current_source_snapshot_sha256=snapshot)
+        if has_request_columns and row['request_id'] is not None
+        else None
+    )
+    return DocumentDeletionSnapshot(
+        document=document,
+        current_source_snapshot_sha256=snapshot,
+        request=request,
+    )
+
+
 def read_document_deletion_view(
     repository: BusinessRepository, document_id: str
 ) -> DocumentDeletionSnapshot | None:
@@ -323,60 +382,16 @@ def read_document_deletion_view(
         if started_transaction:
             connection.execute('BEGIN')
         try:
-            if not _table_exists(connection, 'business_documents'):
-                row = None
-            elif _table_exists(connection):
-                row = connection.execute(
-                    f'SELECT {_DOCUMENT_COLUMNS_SQL}, {_REQUEST_COLUMNS_SQL} '
-                    'FROM business_documents d '
-                    f'LEFT JOIN {DOCUMENT_DELETION_REQUEST_TABLE} r '
-                    "ON r.document_id = d.document_id AND r.status = 'pending' "
-                    'WHERE d.document_id = ?',
-                    (document_id,),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    f'SELECT {_DOCUMENT_COLUMNS_SQL}, NULL AS request_id '
-                    'FROM business_documents d WHERE d.document_id = ?',
-                    (document_id,),
-                ).fetchone()
+            persisted = _read_persisted_document_snapshot(
+                connection, document_id, include_request=True
+            )
             if started_transaction:
                 connection.commit()
         except BaseException:
             if started_transaction and connection.in_transaction:
                 connection.rollback()
             raise
-    if row is None:
-        return None
-    try:
-        document = StoredDocument.model_validate_json(row['stored_payload'])
-    except ValueError as error:
-        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
-    if (
-        document.document_id != row['stored_document_id']
-        or document.corpus_id != row['stored_corpus_id']
-        or document.group_id != row['stored_group_id']
-        or document.file_sha256 != row['stored_file_sha256']
-    ):
-        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR)
-    try:
-        snapshot = current_source_snapshot(document, document_id=document_id)
-    except DocumentIntegrityError as error:
-        raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
-    request = (
-        None
-        if row['request_id'] is None
-        else _request_status_from_row(
-            row,
-            document,
-            current_source_snapshot_sha256=snapshot,
-        )
-    )
-    return DocumentDeletionSnapshot(
-        document=document,
-        current_source_snapshot_sha256=snapshot,
-        request=request,
-    )
+    return persisted
 
 
 def create_document_deletion_request(
@@ -387,15 +402,20 @@ def create_document_deletion_request(
     reason: str,
     requested_by: str,
     requested_by_user_id: str,
+    authorize: Callable[[StoredDocument], None] | None = None,
 ) -> tuple[DocumentDeletionRequestReceipt, bool]:
     """Record one pending intake request, returning ``(receipt, created)``.
 
     The persisted document identity, payload scope, current source snapshot,
     pending-request lookup and the append-only audit entry are all checked or
     written inside one ``BEGIN IMMEDIATE`` transaction on the repository
-    connection.  A failure while writing the audit entry rolls the whole
-    transaction back.  The caller's free-text reason is kept only on the
-    request row (for future review), never in the audit details or logs.
+    connection.  ``authorize`` runs inside that transaction on the validated
+    persisted document, before any stale/duplicate decision or write, so scope
+    checks share the same row and snapshot as the mutation; any exception rolls
+    the whole transaction back.  A failure while writing the audit entry rolls
+    the whole transaction back as well.  The caller's free-text reason is kept
+    only on the request row (for future review), never in the audit details or
+    logs.
     """
 
     if not isinstance(document_id, str) or not document_id:
@@ -418,28 +438,15 @@ def create_document_deletion_request(
         connection.execute('BEGIN IMMEDIATE')
         try:
             _create_schema(connection)
-            row = connection.execute(
-                'SELECT document_id, corpus_id, group_id, file_sha256, payload '
-                'FROM business_documents WHERE document_id = ?',
-                (document_id,),
-            ).fetchone()
-            if row is None:
+            persisted = _read_persisted_document_snapshot(
+                connection, document_id, include_request=False
+            )
+            if persisted is None:
                 raise DocumentDeletionNotFoundError(DELETION_DOCUMENT_NOT_FOUND_ERROR)
-            try:
-                document = StoredDocument.model_validate_json(row['payload'])
-            except ValueError as error:
-                raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
-            if (
-                document.document_id != row['document_id']
-                or document.corpus_id != row['corpus_id']
-                or document.group_id != row['group_id']
-                or document.file_sha256 != row['file_sha256']
-            ):
-                raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR)
-            try:
-                snapshot = current_source_snapshot(document, document_id=document_id)
-            except DocumentIntegrityError as error:
-                raise DocumentDeletionConflictError(DELETION_DOCUMENT_CONFLICT_ERROR) from error
+            document = persisted.document
+            if authorize is not None:
+                authorize(document)
+            snapshot = persisted.current_source_snapshot_sha256
             if snapshot != expected_source_snapshot_sha256:
                 raise DocumentDeletionSourceStaleError(STALE_DOCUMENT_SOURCE_ERROR)
 

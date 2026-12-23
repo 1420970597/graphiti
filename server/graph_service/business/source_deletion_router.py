@@ -24,7 +24,6 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import StoredDocument
-from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.source_deletion import (
     DELETION_REQUEST_MAX_REASON_LENGTH,
@@ -33,6 +32,7 @@ from graph_service.business.source_deletion import (
     DocumentDeletionNotFoundError,
     DocumentDeletionRequestReceipt,
     DocumentDeletionRequestView,
+    DocumentDeletionSnapshot,
     DocumentDeletionSourceStaleError,
     create_document_deletion_request,
     read_document_deletion_view,
@@ -41,6 +41,7 @@ from graph_service.business.source_deletion import (
 DELETION_REQUEST_ROLES = ('data_admin', 'system_admin')
 DELETION_REQUEST_PATH_PATTERN = re.compile(r'^/api/v1/documents/[^/]+/deletion-request$')
 INVALID_DELETION_REQUEST_DETAIL = 'invalid deletion request'
+DELETION_DOCUMENT_NOT_FOUND_DETAIL = 'document not found'
 
 
 def is_document_deletion_request_path(path: str) -> bool:
@@ -81,15 +82,31 @@ router = APIRouter(
 )
 
 
-def _require_document_scope(
-    document_id: str, document_store: DocumentStoreDep, principal: BusinessPrincipalDep
-) -> StoredDocument:
-    document = document_store.get(document_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail='document not found')
+def _require_document_scope(document: StoredDocument, principal: BusinessPrincipal) -> None:
+    """The one corpus/graph scope check shared by the read and intake paths."""
+
     require_corpus_scope(principal, document.corpus_id)
     require_graph_scope(principal, document.group_id)
-    return document
+
+
+def _read_persisted_document(
+    document_id: str, repository: BusinessRepositoryDep
+) -> DocumentDeletionSnapshot:
+    """Read the shared persisted row, mapping bounded failures to fixed HTTP errors.
+
+    The shared business database is authoritative for both methods: a document
+    that exists only in a separate document store gets the documented 404, and
+    a malformed or inconsistent shared payload gets the sanitized 409, instead
+    of an unhandled store or SQL error.
+    """
+
+    try:
+        persisted = read_document_deletion_view(repository, document_id)
+    except DocumentDeletionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if persisted is None:
+        raise HTTPException(status_code=404, detail=DELETION_DOCUMENT_NOT_FOUND_DETAIL)
+    return persisted
 
 
 def _stable_principal_id(principal: BusinessPrincipal) -> str:
@@ -118,15 +135,9 @@ async def get_document_deletion_request(
     the POST path before anything is projected.
     """
 
-    try:
-        persisted = read_document_deletion_view(repository, document_id)
-    except DocumentDeletionConflictError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    if persisted is None:
-        raise HTTPException(status_code=404, detail='document not found')
+    persisted = _read_persisted_document(document_id, repository)
+    _require_document_scope(persisted.document, principal)
     document = persisted.document
-    require_corpus_scope(principal, document.corpus_id)
-    require_graph_scope(principal, document.group_id)
     can_manage = bool(principal.roles.intersection(DELETION_REQUEST_ROLES))
     return DocumentDeletionRequestView(
         document_id=document.document_id,
@@ -149,13 +160,11 @@ async def create_document_deletion_request_route(
     document_id: Annotated[str, Path(min_length=1, max_length=200)],
     request: DocumentDeletionRequestCreate,
     response: Response,
-    document_store: DocumentStoreDep,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
 ) -> DocumentDeletionRequestReceipt:
     """Record a pending intake request; an exact same-actor retry replays it."""
 
-    _require_document_scope(document_id, document_store, principal)
     requested_by_user_id = _stable_principal_id(principal)
     try:
         receipt, created = create_document_deletion_request(
@@ -165,6 +174,7 @@ async def create_document_deletion_request_route(
             reason=request.reason,
             requested_by=principal.subject,
             requested_by_user_id=requested_by_user_id,
+            authorize=lambda document: _require_document_scope(document, principal),
         )
     except DocumentDeletionNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

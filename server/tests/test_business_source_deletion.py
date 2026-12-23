@@ -408,6 +408,54 @@ def test_persisted_document_identity_conflict_returns_fixed_conflict(tmp_path):
         repository.close()
 
 
+def test_authorize_callback_runs_on_the_persisted_row_before_writing(tmp_path):
+    database_path = str(tmp_path / 'authorize.db')
+    repository = BusinessRepository(database_path)
+    documents = DocumentStore(database_path, str(tmp_path / 'documents'))
+    try:
+        ensure_source_deletion_schema(repository)
+        document = _save_document(documents)
+        snapshot = current_source_snapshot(document, document_id=document.document_id)
+        seen = []
+
+        def reject(persisted: StoredDocument) -> None:
+            seen.append((persisted.document_id, persisted.corpus_id, persisted.group_id))
+            raise RuntimeError('scope rejected')
+
+        with pytest.raises(RuntimeError, match='scope rejected'):
+            create_document_deletion_request(
+                repository,
+                document_id=document.document_id,
+                expected_source_snapshot_sha256=snapshot,
+                reason='Rejected by the scope callback.',
+                requested_by='deletion-admin',
+                requested_by_user_id='user-admin-1',
+                authorize=reject,
+            )
+        assert seen == [(document.document_id, document.corpus_id, document.group_id)]
+        assert _request_rows(repository) == []
+        assert _audit_rows(repository) == []
+        assert repository._connection.in_transaction is False
+
+        allowed = []
+        receipt, created = create_document_deletion_request(
+            repository,
+            document_id=document.document_id,
+            expected_source_snapshot_sha256=snapshot,
+            reason='Allowed by the scope callback.',
+            requested_by='deletion-admin',
+            requested_by_user_id='user-admin-1',
+            authorize=allowed.append,
+        )
+        assert created is True
+        assert receipt.source_snapshot_sha256 == snapshot
+        assert [item.document_id for item in allowed] == [document.document_id]
+        assert len(_request_rows(repository)) == 1
+    finally:
+        documents.close()
+        repository.close()
+
+
 def test_concurrent_identical_requests_and_restart_replay_one_receipt(tmp_path):
     database_path = str(tmp_path / 'concurrent.db')
     documents = DocumentStore(database_path, str(tmp_path / 'documents'))
@@ -626,13 +674,16 @@ def test_request_only_appends_intake_and_audit_without_touching_existing_state(t
 
 @asynccontextmanager
 async def _business_client(
-    tmp_path, monkeypatch, *, initialize_deletion_schema: bool
+    tmp_path, monkeypatch, *, initialize_deletion_schema: bool, split_document_store: bool = False
 ) -> AsyncIterator[SimpleNamespace]:
     database_path = str(tmp_path / 'api-deletion.db')
     repository = BusinessRepository(database_path)
     if initialize_deletion_schema:
         ensure_source_deletion_schema(repository)
-    documents = DocumentStore(database_path, str(tmp_path / 'api-documents'))
+    documents = DocumentStore(
+        str(tmp_path / 'api-separate-documents.db') if split_document_store else database_path,
+        str(tmp_path / 'api-documents'),
+    )
     users = BusinessUserStore(database_path, audit_repository=repository)
     document = _save_document(documents)
 
@@ -732,6 +783,14 @@ async def deletion_harness(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespa
 @pytest_asyncio.fixture
 async def legacy_deletion_harness(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
     async with _business_client(tmp_path, monkeypatch, initialize_deletion_schema=False) as harness:
+        yield harness
+
+
+@pytest_asyncio.fixture
+async def split_deletion_harness(tmp_path, monkeypatch) -> AsyncIterator[SimpleNamespace]:
+    async with _business_client(
+        tmp_path, monkeypatch, initialize_deletion_schema=True, split_document_store=True
+    ) as harness:
         yield harness
 
 
@@ -1056,6 +1115,46 @@ async def test_get_rejects_tampered_persisted_identity_like_post(deletion_harnes
     assert response.status_code == 409, response.text
     assert response.json()['detail'] == DELETION_DOCUMENT_CONFLICT_ERROR
     assert 'corpus-tampered' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_post_route_with_split_document_store_returns_documented_404(split_deletion_harness):
+    harness = split_deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    # The document exists only in the separate document store. The shared
+    # business database is authoritative for both GET and POST.
+    assert (await harness.client.get(url, headers=harness.admin_headers)).status_code == 404
+    response = await harness.client.post(
+        url,
+        json={'source_snapshot_sha256': 'a' * 64, 'reason': 'Split store intake.'},
+        headers=harness.admin_headers,
+    )
+    assert response.status_code == 404, response.text
+    assert response.json() == {'detail': 'document not found'}
+    assert _request_rows(harness.repository) == []
+
+
+@pytest.mark.asyncio
+async def test_post_route_with_malformed_shared_payload_returns_sanitized_409(
+    deletion_harness,
+):
+    harness = deletion_harness
+    url = _deletion_url(harness.document.document_id)
+    harness.repository._connection.execute(
+        'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+        ('{"document_id": "document-a", "secret": "do-not-echo"}', harness.document.document_id),
+    )
+    harness.repository._connection.commit()
+
+    response = await harness.client.post(
+        url,
+        json={'source_snapshot_sha256': 'a' * 64, 'reason': 'Malformed shared payload.'},
+        headers=harness.admin_headers,
+    )
+    assert response.status_code == 409, response.text
+    assert response.json() == {'detail': DELETION_DOCUMENT_CONFLICT_ERROR}
+    assert 'do-not-echo' not in response.text
+    assert _request_rows(harness.repository) == []
 
 
 def test_split_document_store_has_no_deletion_intake_view(tmp_path):

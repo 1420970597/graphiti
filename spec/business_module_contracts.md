@@ -44,7 +44,7 @@
 | `SQLiteJobQueue` | `business_jobs`、`business_job_events`、`business_job_queue_migrations` | 保存任务、持久事件和队列迁移状态。 |
 | `BusinessRepository` | `scenario_templates`、`scenario_snapshots`、`dataset_tasks`、`dataset_samples`、`dataset_exports`、`graph_relation_reviews`、`graph_relation_endpoint_corrections`、`graph_relation_endpoint_provenance`、`audit_events`、`schema_migrations` | 初始化并主要管理这些表。`save_graph_relation_review` 同事务检查端点修订、写复核并写审计，`scenario_snapshots`、`audit_events` 和修订表有不可变/追加触发器。 |
 | `source_policy.py` | `source_export_policies`（经仓储连接懒创建） | `set_source_export_policy` 同事务写策略、按 manifest 来源扫描/撤销并清空 `dataset_exports`、写审计，`disabled_export_sources` 为只读辅助。 |
-| `source_deletion.py` | `document_deletion_requests`（经仓储连接懒创建） | `create_document_deletion_request` 在同一 `BEGIN IMMEDIATE` 内重读 `business_documents` 列/载荷身份与当前来源快照，插入待审核请求并写审计；`read_document_deletion_view` 在同一读取快照内取得持久文档与待审核请求。只登记意向，不删除任何文件、图谱或导出。 |
+| `source_deletion.py` | `document_deletion_requests`（经仓储连接懒创建） | `create_document_deletion_request` 在同一 `BEGIN IMMEDIATE` 内重读 `business_documents` 列/载荷身份与当前来源快照、执行调用方范围授权回调，插入待审核请求并写审计；`read_document_deletion_view` 在同一读取快照内取得持久文档与待审核请求。只登记意向，不删除任何文件、图谱或导出。 |
 | `BusinessUserStore` | `business_users`、`business_sessions`、`business_login_attempts` | 传入 `audit_repository` 时复用仓储连接和锁，会话角色和范围按请求读取。会话上限、淘汰与自助改密/撤销见 2.4。 |
 | `BusinessRetention`（经 `BusinessRepository` 连接） | `business_sessions`（仅删除不可用行）、`business_job_events`（归档后删除受保护范围外的旧事件）、`dataset_exports`（仅已归档 manifest）、`business_retention_archives`、`dataset_export_manifest_tombstones` | 不删除 `business_jobs`、活动导出或审计事件；每批在同一 `BEGIN IMMEDIATE` 内重查保护条件，归档文件校验通过后才清行。 |
 
@@ -173,8 +173,8 @@
 - **请求体**：`{"source_snapshot_sha256": "<64 位小写十六进制>", "reason": "<1–2000 字符>"}`，额外字段拒绝。原因先去首尾空白，再按 2000 字符上限校验；空原因、含 NUL 或非法 Unicode 文本的原因在 DTO 与领域存储层一致拒绝。
 - **状态码**：首次登记 `201`；同一稳定账号 ID、同一来源快照与同一原因（规范化后）的精确重试返回 `200` 和原回执，不新增审计。来源快照不是当前值、已有请求属于其他账号或原因不一致时返回固定 `409`，不回显原因、请求人或来源内容。文档不存在或不可见为 `404`，范围不足为 `403`。该 POST 的原因/字段非法统一返回固定有界 `422`（`invalid deletion request`），不回显被拒原因或请求体；其他接口与其他方法保持 FastAPI 默认校验形状。
 - **持久化语义**：`document_deletion_requests` 每文档最多一条 `pending` 请求，历史回执保留。行内保存文档/语料/图谱标识、不可变来源快照摘要、有界原因及其哈希、请求时用户名、稳定账号 ID、状态和已存页/结构块/分块计数。审计哈希链只记录原因哈希与长度、来源摘要和计数，不记录原因原文、页面文本或凭据；日志同样不记录原因。该领域审计（`document_deletion_requested`）与中间件为每次请求追加的常规请求审计（方法、路径、状态码）是两条独立记录，常规审计不含请求体。
-- **原子性与新鲜度**：`POST` 在同一 `BEGIN IMMEDIATE` 内重读 `business_documents` 的持久列与载荷，校验列/载荷身份一致并重新执行 `validate_document_source`（页面、结构块、分块）。随后查重、插入请求并写审计；任一步失败（包括审计写入失败）整体回滚，不留下请求行或半条审计。
-- **读取边界**：`GET` 只读，不建表、不迁移旧库。它在共享业务数据库上用一次查询（旧库无请求表时在同一只读事务内顺序读取）同时取得持久文档行与其 `pending` 请求，并按与 `POST` 相同的列/载荷身份一致性和 `validate_document_source` 校验后才做范围授权与投影；因此并发 OCR、分块采用或请求写入不会产生混合视图。不返回原因或请求人，只返回文档解析/图谱状态、请求状态/匹配布尔值，以及仅对 `data_admin`/`system_admin` 返回的当前来源摘要（其他角色为 `null`）。来源不一致时保留历史请求并明确报告不匹配，前端不提供覆盖操作。`GET` 与 `POST` 都要求文档行位于共享业务数据库；仅存在于独立文档库的文档明确返回 `404`，不支持拆分部署。
+- **原子性与新鲜度**：`POST` 在同一 `BEGIN IMMEDIATE` 内用与 `GET` 相同的持久行读取逻辑重读 `business_documents` 的持久列与载荷，校验列/载荷身份一致并重新执行 `validate_document_source`（页面、结构块、分块）；范围授权也在这同一事务内对该已验证行执行，随后查重、插入请求并写审计。任一步失败（包括范围授权、审计写入失败）整体回滚，不留下请求行或半条审计。
+- **读取边界**：`GET` 只读，不建表、不迁移旧库。它在共享业务数据库上用一次查询（旧库无请求表时在同一只读事务内顺序读取）同时取得持久文档行与其 `pending` 请求，并按与 `POST` 相同的列/载荷身份一致性和 `validate_document_source` 校验后才做范围授权与投影；因此并发 OCR、分块采用或请求写入不会产生混合视图。不返回原因或请求人，只返回文档解析/图谱状态、请求状态/匹配布尔值，以及仅对 `data_admin`/`system_admin` 返回的当前来源摘要（其他角色为 `null`）。来源不一致时保留历史请求并明确报告不匹配，前端不提供覆盖操作。`GET` 与 `POST` 都要求文档行位于共享业务数据库；仅存在于独立文档库的文档明确返回 `404`，不支持拆分部署。共享库中持久文档行缺失为固定 `404`，载荷损坏或列/载荷身份不一致为固定 `409`，两者都不回显存储内容。
 - **明确不做**：不删除原文件、页面、抽取文本、图谱行、样本或导出，不访问图谱/文件/导出仓储，不启动 worker，不改变来源导出策略。下游影响标记为 `unassessed`。审核、批准执行、保留期限、图谱退役和处理副本删除仍待实现；当前来源禁用仍只阻断导出预检、正式导出和下载，样本读取按自身角色与范围授权。
 
 ## 6. 验证与仍缺边界

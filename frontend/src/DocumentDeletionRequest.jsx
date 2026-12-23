@@ -69,8 +69,9 @@ function listLength(value) {
 
 // Stable, cheap identity of everything the deletion panel displays or
 // submits: status, OCR/enrichment state, source blocks and adopted chunks.
-// A new object with identical content keeps the same signature, so an
-// ordinary parent re-render does not invalidate the loaded view.
+// A new object with identical content keeps the same signature, so a refresh
+// that returns unchanged content still re-reads the intake view (object
+// identity), while submit invalidation stays tied to real content changes.
 export function documentSourceSignature(document) {
   if (!document) return ''
   const parts = [
@@ -147,10 +148,12 @@ export function DocumentDeletionRequest({
 }) {
   const targetDocumentId = documentId ?? document?.document_id ?? ''
   const detailSignature = useMemo(() => documentSourceSignature(document), [document])
+  const initialDocumentRef = useRef(document)
   const initialDetailSignatureRef = useRef(detailSignature)
   const providedMatches = Boolean(
     initialView
     && initialView.document_id === targetDocumentId
+    && document === initialDocumentRef.current
     && detailSignature === initialDetailSignatureRef.current,
   )
   const canEdit = canManage ?? canRequestDocumentDeletion(roles)
@@ -159,7 +162,11 @@ export function DocumentDeletionRequest({
   const submitRef = useRef(0)
   const submittingRef = useRef(false)
   const mountedRef = useRef(true)
-  const detailSignatureRef = useRef(detailSignature)
+  // The unsettled POST, if any. A same-document detail refresh marks it
+  // unowned instead of dropping it: its receipt must never be published, but
+  // it still blocks duplicates until it settles and then triggers one read.
+  const mutationRef = useRef(null)
+  const detailDocumentRef = useRef(document)
   const documentIdRef = useRef(targetDocumentId)
   const [view, setView] = useState(providedMatches ? initialView : null)
   const [reason, setReason] = useState('')
@@ -168,6 +175,10 @@ export function DocumentDeletionRequest({
     error: '',
   })
   const [submitState, setSubmitState] = useState(emptySubmitState)
+  // Set after a 409: the intake GET may already carry a new source digest
+  // while the on-screen document summary is still from the old detail. No
+  // submission may pair those two until the detail is refreshed.
+  const [sourceStale, setSourceStale] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
 
   useEffect(() => {
@@ -176,6 +187,7 @@ export function DocumentDeletionRequest({
       mountedRef.current = false
       requestRef.current += 1
       submitRef.current += 1
+      mutationRef.current = null
     }
   }, [])
 
@@ -186,10 +198,7 @@ export function DocumentDeletionRequest({
       setLoadState({ loading: false, error: '' })
       return undefined
     }
-    const matchingProvided =
-      reloadToken === 0
-      && detailSignature === initialDetailSignatureRef.current
-      && initialView?.document_id === targetDocumentId
+    const matchingProvided = reloadToken === 0 && providedMatches
     if (matchingProvided) {
       setView(initialView)
       setLoadState({ loading: false, error: '' })
@@ -218,24 +227,31 @@ export function DocumentDeletionRequest({
       active = false
       requestRef.current += 1
     }
-  }, [targetDocumentId, detailSignature, reloadToken])
+  }, [targetDocumentId, document, detailSignature, reloadToken])
 
   useEffect(() => {
-    if (detailSignatureRef.current === detailSignature) return
-    detailSignatureRef.current = detailSignature
-    // The detail on screen changed under an unsettled submission: ignore its
-    // eventual receipt and let the reload above publish the new state. The
-    // draft reason is deliberately preserved for the same document.
-    submitRef.current += 1
-    submittingRef.current = false
-    setSubmitState((current) => (current.submitting ? emptySubmitState() : current))
-  }, [detailSignature])
+    if (detailDocumentRef.current === document) return
+    const previousDocumentId = detailDocumentRef.current?.document_id
+    detailDocumentRef.current = document
+    // Only a same-document refresh matters here; a document switch is a
+    // different draft and is reset by the targetDocumentId effect below.
+    if (previousDocumentId !== document?.document_id) return
+    // An explicit 刷新详情 clears the stale-summary gate even when the
+    // fetched content is identical to what was already on screen.
+    setSourceStale(false)
+    const mutation = mutationRef.current
+    if (mutation && mutation.documentId === document?.document_id) {
+      mutation.unowned = true
+    }
+  }, [document])
 
   useEffect(() => {
     if (documentIdRef.current === targetDocumentId) return
     documentIdRef.current = targetDocumentId
     submitRef.current += 1
     submittingRef.current = false
+    mutationRef.current = null
+    setSourceStale(false)
     // A different document is a different draft: clear it.
     setReason((current) => (current ? '' : current))
     setSubmitState((current) => (
@@ -245,9 +261,99 @@ export function DocumentDeletionRequest({
     ))
   }, [targetDocumentId])
 
+  function settleMutation(
+    requestId,
+    documentId,
+    submittedSnapshot,
+    { receipt = null, error = null },
+  ) {
+    if (!mountedRef.current) return
+    const mutation = mutationRef.current
+    if (!mutation || mutation.requestId !== requestId) return
+    mutationRef.current = null
+    if (documentIdRef.current !== documentId) return
+    const owned = submitRef.current === requestId && !mutation.unowned
+    submittingRef.current = false
+    if (!owned) {
+      // A refreshed view no longer owns this mutation: never publish its
+      // receipt, keep any failure visible, and reconcile from the latest read.
+      if (error) {
+        const ambiguous = error?.status === undefined || error?.status === null
+        setSubmitState({
+          ...emptySubmitState(),
+          error: ambiguous
+            ? DELETION_REQUEST_AMBIGUOUS_ERROR
+            : error?.message || '登记删除请求失败。',
+          ambiguous,
+        })
+      } else {
+        setSubmitState((current) => ({ ...current, submitting: false }))
+      }
+      setReloadToken((value) => value + 1)
+      return
+    }
+    if (receipt) {
+      setReason('')
+      setSubmitState({ ...emptySubmitState(), receipt })
+      onRequestCreated?.(receipt)
+      if (receipt?.source_snapshot_sha256 === submittedSnapshot) {
+        setView((current) => {
+          if (!current || current.current_source_snapshot_sha256 !== submittedSnapshot) {
+            return current
+          }
+          return {
+            ...current,
+            request: {
+              request_id: receipt.request_id,
+              status: receipt.status,
+              requested_at: receipt.requested_at,
+              source_matches_current: true,
+              downstream_impact: receipt.downstream_impact,
+            },
+          }
+        })
+      } else {
+        // Never claim a late receipt matches what is on screen.
+        setView(null)
+        setReloadToken((value) => value + 1)
+      }
+      return
+    }
+    if (error?.status === 409) {
+      // The preview no longer matches the persisted source or request:
+      // clear it and reload the authorized view. Keep the failure visible
+      // even when the reload finds another pending request, and do not pair
+      // the reloaded digest with the old detail's counts.
+      setView(null)
+      setSourceStale(true)
+      setReloadToken((value) => value + 1)
+      setSubmitState({
+        ...emptySubmitState(),
+        error: error?.message || '登记删除请求失败。',
+      })
+      return
+    }
+    if (error?.status === undefined || error?.status === null) {
+      // Transport failure: the mutation may already have been recorded, so
+      // do not report a definite failure or invite a blind retry.
+      setView(null)
+      setReloadToken((value) => value + 1)
+      setSubmitState({
+        ...emptySubmitState(),
+        error: DELETION_REQUEST_AMBIGUOUS_ERROR,
+        ambiguous: true,
+      })
+      return
+    }
+    setSubmitState({
+      ...emptySubmitState(),
+      error: error?.message || '登记删除请求失败。',
+    })
+  }
+
   async function submitRequest(event) {
     event.preventDefault()
-    if (!canEdit || !targetDocumentId || !view || submitState.submitting) return
+    if (!canEdit || !targetDocumentId || !view || sourceStale) return
     if (submittingRef.current) return
     let payload
     try {
@@ -261,68 +367,20 @@ export function DocumentDeletionRequest({
     }
     const requestId = ++submitRef.current
     const submittedSnapshot = view.current_source_snapshot_sha256
+    const submittedDocumentId = targetDocumentId
     submittingRef.current = true
+    mutationRef.current = {
+      requestId,
+      documentId: submittedDocumentId,
+      unowned: false,
+    }
     setSubmitState({ ...emptySubmitState(), submitting: true })
     try {
       const saver = api?.createDeletionRequest ?? documentsApi.createDeletionRequest
       const result = await saver(targetDocumentId, payload)
-      if (!mountedRef.current || submitRef.current !== requestId) return
-      submittingRef.current = false
-      setReason('')
-      setSubmitState({ ...emptySubmitState(), receipt: result })
-      onRequestCreated?.(result)
-      if (result?.source_snapshot_sha256 === submittedSnapshot) {
-        setView((current) => {
-          if (!current || current.current_source_snapshot_sha256 !== submittedSnapshot) {
-            return current
-          }
-          return {
-            ...current,
-            request: {
-              request_id: result.request_id,
-              status: result.status,
-              requested_at: result.requested_at,
-              source_matches_current: true,
-              downstream_impact: result.downstream_impact,
-            },
-          }
-        })
-      } else {
-        // Never claim a late receipt matches what is on screen.
-        setView(null)
-        setReloadToken((value) => value + 1)
-      }
+      settleMutation(requestId, submittedDocumentId, submittedSnapshot, { receipt: result })
     } catch (error) {
-      if (!mountedRef.current || submitRef.current !== requestId) return
-      submittingRef.current = false
-      if (error?.status === 409) {
-        // The preview no longer matches the persisted source or request:
-        // clear it and reload the authorized view. Keep the failure visible
-        // even when the reload finds another pending request.
-        setView(null)
-        setReloadToken((value) => value + 1)
-        setSubmitState({
-          ...emptySubmitState(),
-          error: error?.message || '登记删除请求失败。',
-        })
-        return
-      }
-      if (error?.status === undefined || error?.status === null) {
-        // Transport failure: the mutation may already have been recorded, so
-        // do not report a definite failure or invite a blind retry.
-        setView(null)
-        setReloadToken((value) => value + 1)
-        setSubmitState({
-          ...emptySubmitState(),
-          error: DELETION_REQUEST_AMBIGUOUS_ERROR,
-          ambiguous: true,
-        })
-        return
-      }
-      setSubmitState({
-        ...emptySubmitState(),
-        error: error?.message || '登记删除请求失败。',
-      })
+      settleMutation(requestId, submittedDocumentId, submittedSnapshot, { error })
     }
   }
 
@@ -347,6 +405,9 @@ export function DocumentDeletionRequest({
     canEdit
     && view?.current_source_snapshot_sha256
     && matchState !== 'mismatched'
+    && !sourceStale
+    && !loadState.loading
+    && !loadState.error
     && !submitState.submitting,
   )
   const intakeCounts = {
@@ -376,12 +437,21 @@ export function DocumentDeletionRequest({
     {view && <div className="document-deletion-request-summary">
       <div><strong>当前来源版本</strong><span>{view.current_source_snapshot_sha256 ? shortSourceSnapshot(view.current_source_snapshot_sha256) : '仅管理员可见'}</span></div>
       <div><strong>已存内容规模</strong><span>
-        {intakeCounts.pageCount == null ? '页数未知' : `${intakeCounts.pageCount} 页`}
-        {intakeCounts.sourceBlockCount == null ? '' : ` · ${intakeCounts.sourceBlockCount} 个结构块`}
-        {intakeCounts.chunkCount == null ? '' : ` · ${intakeCounts.chunkCount} 个片段`}
+        {sourceStale
+          ? '文档详情已过期，请刷新详情后确认'
+          : <>
+            {intakeCounts.pageCount == null ? '页数未知' : `${intakeCounts.pageCount} 页`}
+            {intakeCounts.sourceBlockCount == null ? '' : ` · ${intakeCounts.sourceBlockCount} 个结构块`}
+            {intakeCounts.chunkCount == null ? '' : ` · ${intakeCounts.chunkCount} 个片段`}
+          </>}
       </span></div>
       <div><strong>下游影响</strong><span>未评估</span></div>
     </div>}
+    {sourceStale && <Callout
+      variant="warning"
+      title="来源版本已更新"
+      description="当前来源摘要来自新的读取，但页面上的文档详情还是旧的。请先刷新文档详情，再登记删除请求。"
+    />}
     {request && <div className={`document-deletion-request-record${matchState === 'mismatched' ? ' is-mismatched' : ''}`}>
       <div><strong>请求 ID</strong><span>{request.request_id}</span></div>
       <div><strong>登记时间</strong><span>{formatRequestTimestamp(request.requested_at)}</span></div>
