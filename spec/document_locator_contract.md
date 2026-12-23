@@ -67,6 +67,11 @@ Each auxiliary block keeps normalized block-local offsets (`char_start == 0`,
 to `header`, `footer`, `footnote` or `endnote`. Body blocks and legacy stored
 locators leave both fields unset; serialization omits unset part fields so prior
 source snapshots, `source_blocks_sha256`, and stored locator JSON stay byte-stable.
+Typed dataset exports keep both fields end to end: JSONL records carry them in
+their locator objects, and GRPO Parquet `grpo.parquet.v8` declares nullable
+`part_path`/`part_role` columns in the typed locator struct. Historical
+`grpo.parquet.v7` artifacts have no such columns and remain readable; their
+locators keep the legacy omitted-field shape.
 Auxiliary parts continue global `table_index` numbering, preserve paragraph,
 list-item and table row order within each part, and never set page fields or
 fabricate page numbers. Chunking treats each part as a structure boundary so

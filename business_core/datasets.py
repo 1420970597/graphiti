@@ -964,13 +964,22 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
         table = parquet.read_table(BytesIO(content))
     except Exception as exc:
         raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
-    expected_schema = GrpoExporter.arrow_schema(pa)
     actual_schema_version = (table.schema.metadata or {}).get(b'schema_version')
-    if actual_schema_version != GrpoExporter.schema_version.encode(
-        'ascii'
-    ) or not table.schema.equals(expected_schema):
+    schema_version = (
+        actual_schema_version.decode('ascii', errors='replace')
+        if actual_schema_version is not None
+        else None
+    )
+    if schema_version not in GrpoExporter.readable_schema_versions:
         raise DatasetValidationError(
-            f'GRPO export schema does not match {GrpoExporter.schema_version}'
+            f'GRPO export schema does not match {GrpoExporter.schema_version} '
+            'or a supported historical schema version'
+        )
+    expected_schema = GrpoExporter.arrow_schema(pa, schema_version=schema_version)
+    if not table.schema.equals(expected_schema):
+        raise DatasetValidationError(
+            f'GRPO export schema does not match {GrpoExporter.schema_version} '
+            'or a supported historical schema version'
         )
     rows = table.to_pylist()
     if not rows:
@@ -1842,7 +1851,8 @@ class SftShareGptExporter:
 #
 # Peak working memory is therefore bounded by the rendered budget, one Arrow
 # table copy of those rows, and the capped output buffer. The single-row-group
-# writer is unchanged, so accepted exports keep their exact bytes.
+# writer is unchanged; only the typed locator struct gained the nullable DOCX
+# part columns in ``grpo.parquet.v8``.
 GRPO_MAX_RENDERED_BYTES = 128 * 1024 * 1024
 GRPO_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
@@ -1871,10 +1881,17 @@ class _BoundedByteSink:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v7'
+    schema_version = 'grpo.parquet.v8'
+    # Historical artifacts stay readable. v7 is the last schema written before
+    # the DOCX part descriptors became typed locator columns.
+    legacy_schema_versions = ('grpo.parquet.v7',)
+    readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
-    def arrow_schema(cls, pa: Any) -> Any:
+    def arrow_schema(cls, pa: Any, *, schema_version: str | None = None) -> Any:
+        version = cls.schema_version if schema_version is None else schema_version
+        if version not in cls.readable_schema_versions:
+            raise ValueError(f'unsupported GRPO Parquet schema version: {version}')
         rubric_type = pa.struct(
             [
                 ('version', pa.string()),
@@ -1898,21 +1915,27 @@ class GrpoExporter:
                 ('reward', reward_type),
             ]
         )
-        locator_type = pa.struct(
-            [
-                ('kind', pa.string()),
-                ('block_start', pa.int64()),
-                ('block_end', pa.int64()),
-                ('char_start', pa.int64()),
-                ('char_end', pa.int64()),
-                ('page_start', pa.int64()),
-                ('page_end', pa.int64()),
-                ('section_path', pa.list_(pa.string())),
-                ('table_index', pa.int64()),
-                ('row_index', pa.int64()),
-                ('enrichment_model_ids', pa.list_(pa.string())),
-            ]
-        )
+        locator_fields = [
+            ('kind', pa.string()),
+            ('block_start', pa.int64()),
+            ('block_end', pa.int64()),
+            ('char_start', pa.int64()),
+            ('char_end', pa.int64()),
+            ('page_start', pa.int64()),
+            ('page_end', pa.int64()),
+            ('section_path', pa.list_(pa.string())),
+            ('table_index', pa.int64()),
+            ('row_index', pa.int64()),
+            ('enrichment_model_ids', pa.list_(pa.string())),
+        ]
+        if version not in cls.legacy_schema_versions:
+            locator_fields.extend(
+                [
+                    ('part_path', pa.string()),
+                    ('part_role', pa.string()),
+                ]
+            )
+        locator_type = pa.struct(locator_fields)
         evidence_type = pa.struct(
             [
                 ('kind', pa.string()),
@@ -1964,7 +1987,7 @@ class GrpoExporter:
                 ('status', pa.string()),
                 ('review_reason', pa.string()),
             ],
-            metadata={b'schema_version': cls.schema_version.encode('ascii')},
+            metadata={b'schema_version': version.encode('ascii')},
         )
 
     @classmethod
@@ -2110,8 +2133,8 @@ class GrpoExporter:
         ``max_rendered_bytes``) while they are rendered, and the Parquet sink is
         capped at ``GRPO_MAX_ARTIFACT_BYTES`` (or ``max_bytes``) while writing,
         so neither the Python rows nor the compressed buffer is unbounded. The
-        established single-row-group writer is kept, so bytes for an accepted
-        export are unchanged.
+        established single-row-group writer is kept; ``grpo.parquet.v8`` adds
+        nullable DOCX part columns to the typed locator struct.
         """
 
         try:
