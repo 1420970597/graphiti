@@ -45,6 +45,7 @@ _SOURCE_PART_PATH_PATTERNS: dict[str, re.Pattern[str]] = {
     'footer': re.compile(r'word/footer[1-9][0-9]*\.xml'),
     'footnote': re.compile(r'word/footnotes\.xml'),
     'endnote': re.compile(r'word/endnotes\.xml'),
+    'comment': re.compile(r'word/comments\.xml'),
 }
 
 
@@ -275,11 +276,11 @@ class SourceLocator(BaseModel):
     chunk locators may be retained as section context and are not required to
     appear verbatim in the rendered chunk text.
 
-    Non-body DOCX blocks extracted from canonical header, footer, footnote or
-    endnote parts keep normalized block-local offsets and record the actual
-    package part in ``part_path`` plus its purpose in ``part_role``. Body blocks
-    and legacy stored locators leave both fields unset and serialize without
-    them, preserving prior source snapshots.
+    Non-body DOCX blocks extracted from canonical header, footer, footnote,
+    endnote or comment parts keep normalized block-local offsets and record the
+    actual package part in ``part_path`` plus its purpose in ``part_role``. Body
+    blocks and legacy stored locators leave both fields unset and serialize
+    without them, preserving prior source snapshots.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -300,7 +301,7 @@ class SourceLocator(BaseModel):
     part_path: str | None = Field(
         default=None, min_length=1, max_length=SOURCE_PART_PATH_MAX_LENGTH
     )
-    part_role: Literal['header', 'footer', 'footnote', 'endnote'] | None = None
+    part_role: Literal['header', 'footer', 'footnote', 'endnote', 'comment'] | None = None
 
     @model_serializer(mode='wrap')
     def _serialize(self, handler: SerializerFunctionWrapHandler):
