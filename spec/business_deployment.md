@@ -229,7 +229,7 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
    real_ip_recursive on;
    ```
 
-2. 在 `$HOME/.config/graphiti/.env.business` 设置 `BUSINESS_TRUSTED_PROXIES_FILE=/etc/graphiti/trusted-proxies.conf`，再重新创建 web 服务。
+2. 在 `$HOME/.config/graphiti/.env.business` 设置 `BUSINESS_TRUSTED_PROXIES_FILE=/etc/graphiti/trusted-proxies.conf`，再重新创建 web 服务。该值会作为 web 容器的宿主 bind mount 源，必须是已存在的可读普通文件的绝对路径；相对路径由 Compose 按项目目录解析，不要使用。Compose 设置 `create_host_path: false`，路径缺失时 `up` 直接报出该路径，而不是创建同名目录；设置后可先运行 `bash scripts/check_business_trusted_proxies.sh` 校验（未设置或留空时通过并提示使用默认片段）。
 
 web 以只读方式挂载该文件到 `/etc/nginx/snippets/trusted-proxies.conf`；未设置或留空时挂载仓库内只有注释的默认文件。不要列出 `0.0.0.0/0`、客户端网段或同时包含不可信容器的共享网桥：被列出的来源可以断言转发头。若链路上有多层可信代理，每一层都要单独列出。修改后应执行 `nginx -t` 并检查实际 `X-Real-IP`，而不是只按代理主机的地址推断。
 
@@ -265,12 +265,18 @@ compose() {
    ```sh
    bash scripts/check_business_compose_config.sh
    ```
-   该脚本仅使用临时合成值校验 Compose dotenv 引号与插值、API/worker 共用后端镜像和 `business_data` 卷、日志轮转与 pids 上限、默认代理信任 snippet 挂载、开发测试覆盖，以及未编辑的 `.env.business.example` 在 `LLM_API_KEY` 为空时拒绝渲染。它需要 Docker/Compose 插件（含 `!override`/`!reset` 语法支持；容器 smoke 文档记录为 Compose 2.24.4+），不验证真实部署 env、外部网络或 Neo4j 状态。
+   该脚本仅使用临时合成值校验 Compose dotenv 引号与插值、API/worker 共用后端镜像和 `business_data` 卷、日志轮转与 pids 上限、默认代理信任 snippet 挂载（含 `create_host_path: false` 与路径预检的接受/拒绝分支）、开发测试覆盖，以及未编辑的 `.env.business.example` 在 `LLM_API_KEY` 为空时拒绝渲染。它需要 Docker/Compose 插件（含 `!override`/`!reset` 语法支持；容器 smoke 文档记录为 Compose 2.24.4+），不验证真实部署 env、外部网络或 Neo4j 状态。
 3. 对真实部署 env 只做静默插值检查，避免把完整渲染结果中的秘密打印到终端或工单：
    ```sh
    compose config --quiet
    ```
    该命令只检查 Compose 可展开、必填变量存在，不代表目标环境可用；需要人工查看渲染结果时应重定向到仓库外权限 `600` 的临时文件并及时删除，也不要转发包含完整 env 的 `docker inspect` 输出。
+   若设置了 `BUSINESS_TRUSTED_PROXIES_FILE`，再用同一值运行路径预检（未设置或留空时直接通过）：
+   ```sh
+   BUSINESS_TRUSTED_PROXIES_FILE=/etc/graphiti/trusted-proxies.conf \
+     bash scripts/check_business_trusted_proxies.sh
+   ```
+   该预检拒绝相对路径、缺失路径、目录和不可读文件；`compose up` 也会因 `create_host_path: false` 在路径缺失时报出该路径，而不是创建同名目录。
 4. 按变更类型重建：
    - 首次构建或修改 `VCS_REF`/镜像内源码：`compose up --build -d`。`VCS_REF` 是构建参数，写入镜像内置回退值和 `org.opencontainers.image.revision` 标签，不是源码来源证明；必须重建共享后端镜像并同时重新创建 `business-api` 与 `business-worker`，不能只操作其中一个。
    - 修改运行时 env（模型端点/密钥、并发、bootstrap、`BUSINESS_CODE_VERSION` 等）：`compose up -d --wait`（若当前 Compose 不支持 `--wait`，用 `compose up -d` 后按“健康检查与日志诊断”检查）。模型相关变量同时进入 API 和 worker，必须一起更新；修改 `BUSINESS_TRUSTED_PROXIES_FILE` 还需重新创建 `web`。
@@ -351,7 +357,7 @@ compose() {
 - 常见故障定位：
   - `business-api` 反复重启/`/readyz` 不通过：先看 `compose logs business-api`。空用户数据库缺少 bootstrap、只设置一项 bootstrap、已公开的 `replace-with-...` 占位凭据、SQLite 文件或卷属主不可写、Neo4j 未就绪或凭据与现有卷不匹配、schema 初始化异常都可能在启动阶段失败；按“首位管理员（bootstrap）”或“运行身份、持久卷属主与资源上限”处理，不要在写入时改属主。`/readyz` 的 `checks.sqlite` 为 `unavailable` 时检查 `/data` 卷及日志；`checks.neo4j` 为 `unavailable` 时检查 Neo4j 健康/日志和 `NEO4J_PASSWORD`（占位值也会保持不可用）；`checks.llm`/`checks.embedding` 为 `unavailable` 时核对 `LLM_*`/`EMBEDDING_*` 是否仍为模板占位值或缺少密钥与端点。
   - `business-worker` 不健康或任务不推进：worker 依赖 API 与 Neo4j 健康，且 `/readyz` 要求全部槽位心跳；查看 `compose logs business-worker`、`compose ps` 和 `GET /api/v1/jobs/queue-depth` 的 `expired_running_leases`/`unreconciled_terminal`/最老等待时长。重启 worker 后过期租约可被重新领取（受最大尝试次数限制），终态失败不会自动重提；不要通过手工编辑 SQLite 伪造租约或状态。
-  - `web` 异常/502/413：检查 `compose logs web` 与 `compose exec -T business-api ... /readyz`；413 通常为文档登记超过代理/API 上限，按“上传大小与临时存储”检查；502/504 检查 API 健康与 nginx 上游日志。需要核对 nginx 配置或响应头时在独立临时容器运行 `scripts/check_business_upload_proxy_smoke.sh`、`scripts/check_business_nginx_security_headers.sh` 或 `scripts/check_business_real_ip_smoke.sh`（仅合成上游/字节，不发布端口、不读取真实凭据；前两项属于业务 CI，真实地址脚本需 Docker 和已固定镜像，均不代表目标部署）。
+  - `web` 异常/502/413：检查 `compose logs web` 与 `compose exec -T business-api ... /readyz`；413 通常为文档登记超过代理/API 上限，按“上传大小与临时存储”检查；502/504 检查 API 健康与 nginx 上游日志。若 web 反复重启且 nginx 报 `include`/`trusted-proxies.conf` 错误，先核对 `BUSINESS_TRUSTED_PROXIES_FILE` 是否为已存在的可读普通文件绝对路径（运行 `bash scripts/check_business_trusted_proxies.sh`），路径缺失时 Compose 会直接报错而不是创建目录。需要核对 nginx 配置或响应头时在独立临时容器运行 `scripts/check_business_upload_proxy_smoke.sh`、`scripts/check_business_nginx_security_headers.sh` 或 `scripts/check_business_real_ip_smoke.sh`（仅合成上游/字节，不发布端口、不读取真实凭据；前两项属于业务 CI，真实地址脚本需 Docker 和已固定镜像，均不代表目标部署）。
   - 文档/任务失败：按上一节查看任务事件、文档 `ingest_diagnostic` 和诊断指引；模型鉴权/限流/响应格式错误先核对部署 env 是否被错误重建或 key 是否失效，不要直接重试前跳过来源与嵌入配置检查。`scripts/check_business_compose_config.sh` 和 `scripts/check_business_container_smoke.sh` 可用于验证 Compose 合成配置、镜像 digest/多架构 manifest、镜像内工具和 Neo4j 健康探针（需要 Docker/Compose 与镜像访问，不读取真实部署 env、不替代目标环境检查）。
 - 当前没有集中式日志服务、指标导出、告警路由、值班通知、SLO/SLA 或自动阈值；运维需自行消费容器日志和队列深度信号，不能把本节的探针当作生产监控完成。
 
@@ -379,6 +385,15 @@ compose() {
 - 指标导出、告警路由、阈值配置、集中式日志、SLO/SLA 和多副本高可用；当前只有容器健康探针、有界日志和队列深度接口。
 - 批量导入/目录导入 CLI、文档删除 API、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
 - 生产级全栈备份恢复、跨模块统一迁移协调器或故障切换流程；本节新增的运维步骤尚未在目标环境执行，文档完成不等于操作验收或业务签字。
+
+## 停机与排空
+
+四个长期运行服务都显式设置 `stop_grace_period`，不再依赖 Docker 默认的 10 秒后 SIGKILL：`business-api` 120 秒、`business-worker` 120 秒、`web` 30 秒、`neo4j` 120 秒。`docker compose stop/down` 按依赖逆序停止服务，每个服务在自己的时限内处理停止信号（默认 SIGTERM；`web` 镜像声明了 `STOPSIGNAL SIGQUIT`），超时才被强制杀死，因此一次停机的等待时间是有界的。`tests/business_core/test_business_compose_config.py` 断言这些值以及所有业务服务都有该配置；调整时限时必须同步更新测试和本节说明。
+
+- `business-api`：uvicorn 收到 SIGTERM 后停止接受新连接并等待在途请求。大文件上传解析、教师评分和导出等同步请求可能较慢，120 秒是尽力而为的上限；uvicorn 未设置 `timeout_graceful_shutdown`，因此 Docker 的时限就是最终边界。超时强杀时 SQLite 写事务保持原子，客户端会收到断连并需重试。
+- `business-worker`：worker 收到 SIGTERM 后设置停止事件，不再认领新任务，正在执行的任务继续运行，并由每 60 秒续租的 180 秒租约保持归属。120 秒内完成的任务正常写入终态；未完成的任务在 SIGKILL 后由租约到期（最多 180 秒）被其他 worker 重新认领，不会永久卡住。交互式 SIGINT（Ctrl+C）仍立即取消。
+- `web`：镜像声明的 `STOPSIGNAL SIGQUIT` 让 nginx 优雅关闭，完成在途静态或代理响应后再退出；30 秒是有界上限。
+- `neo4j`：镜像以 tini 转发停止信号；120 秒用于正常关闭存储和 checkpoint，避免默认 10 秒强杀造成非正常关闭。
 
 ## 尚未完成的运行与发布工作
 

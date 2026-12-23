@@ -71,6 +71,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
     logging: *bounded-logging
+    # uvicorn drains in-flight requests after SIGTERM; large uploads, parsing,
+    # scoring and export requests can be slow, so allow up to two minutes before
+    # Docker escalates to SIGKILL. SQLite writes stay transactional either way.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -140,6 +144,10 @@ services:
     command: ["python", "-m", "graph_service.business.worker"]
     restart: unless-stopped
     logging: *bounded-logging
+    # SIGTERM stops new claims; running jobs keep their 180s lease (renewed every
+    # 60s) and get two minutes to finish. After SIGKILL, lease expiry lets a peer
+    # reclaim the job instead of leaving it stuck.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -178,11 +186,22 @@ services:
         condition: service_healthy
     restart: unless-stopped
     logging: *bounded-logging
+    # The image declares STOPSIGNAL SIGQUIT, so nginx drains in-flight
+    # static/proxy responses gracefully; 30s bounds that wait.
+    stop_grace_period: 30s
     read_only: true
     volumes:
       # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
-      # deployment-owned snippet to trust an outer TLS proxy.
-      - ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}:/etc/nginx/snippets/trusted-proxies.conf:ro
+      # deployment-owned snippet to trust an outer TLS proxy. The source must
+      # already be a readable regular file: create_host_path=false makes `up`
+      # report the missing path instead of letting Docker create a same-named
+      # directory that nginx cannot include.
+      - type: bind
+        source: ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}
+        target: /etc/nginx/snippets/trusted-proxies.conf
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
@@ -212,6 +231,8 @@ services:
     # isolated startup smoke. The JVM used 66 threads when observed; 2048 leaves
     # wide headroom for query and network pools.
     logging: *bounded-logging
+    # Clean store shutdown and checkpointing before Docker escalates to SIGKILL.
+    stop_grace_period: 120s
     healthcheck:
       test:
         - CMD-SHELL

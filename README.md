@@ -399,8 +399,12 @@ persistent defaults:
 - `BUSINESS_WEB_PORT` (default 8080) changes only the host port mapped to the web container's 8080 listener, and
   `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and fallback.
 - `BUSINESS_TRUSTED_PROXIES_FILE` optionally points the web container's read-only
-  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. Leave it unset to trust no
-  forwarded header; the tracked default is inert. Only list the actual outer TLS proxy address/CIDR in that file.
+  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. It must be an absolute path to an
+  existing readable regular file; Compose resolves relative paths against the Compose project directory and refuses
+  to create a missing host path. Leave it unset to trust no forwarded header; the tracked default is inert. Only list
+  the actual outer TLS proxy address/CIDR in that file. Before `up`, pass the configured path explicitly to
+  `bash scripts/check_business_trusted_proxies.sh /etc/graphiti/trusted-proxies.conf`; Compose env files are not
+  automatically loaded by the shell script.
 
 Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
 `BUSINESS_TRUST_PROXY_HEADERS=true` (only the frontend's single resolved `X-Real-IP`, not arbitrary client
@@ -445,6 +449,11 @@ restrict network access at the host firewall. Real client addresses behind that 
 trusts no forwarded header and all proxied clients share one login rate-limit address. Set
 `BUSINESS_TRUSTED_PROXIES_FILE` to a snippet that lists only the actual outer proxy address/CIDR; the trust boundary,
 Docker NAT caveat, and the unconfigured degradation are documented in [spec/business_deployment.md](spec/business_deployment.md).
+
+Shutdown is explicit and bounded: `stop_grace_period` is 120s for the API, worker, and Neo4j and 30s for web, so
+in-flight requests, running jobs, and database shutdown get more than Docker's 10s default without letting a stop
+hang. The worker stops claiming new jobs on SIGTERM and leaves unfinished jobs to lease recovery. Values and
+rationale are documented in [spec/business_deployment.md](spec/business_deployment.md).
 
 ## Limits and validation status
 
