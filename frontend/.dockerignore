@@ -2,8 +2,16 @@ node_modules
 dist
 npm-debug.log*
 
-# Local secrets and credentials must never enter the frontend build context.
+# Local secrets, credentials, keys, data, documents and exports must never
+# enter the frontend build context.
 **/.env*
+**/.envrc
 **/*.pem
 **/*.key
+**/*.p12
+**/id_rsa*
+**/credentials*.json
+**/*.sqlite*
+**/*.pdf
+**/*.zip
 !**/*.example
