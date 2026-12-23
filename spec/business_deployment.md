@@ -155,6 +155,33 @@ Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：�
 
 不在容器启动时自动执行 `chown -R`：API/worker 以非 root 运行且 `cap_drop: ALL`、根文件系统只读，本就没有 chown 权限；自动修复还会掩盖错误的挂载或恢复流程，拖慢启动，并可能递归改变 bind mount 中宿主文件的属主。属主修复必须是部署方的显式离线操作。
 
+### 业务 SQLite 快照恢复与队列重放演练
+
+`scripts/business_recovery_drill.py` 提供可重复的隔离演练，只使用临时目录中的合成中性数据。恢复 worker 无需部署凭据或数据卷，也不会构造模型或图客户端。演练按停写快照流程（关闭全部写者 → WAL checkpoint → `.partial` 归档、校验后改名）备份一份 `/data` 形状的源目录，再恢复到另一个空目录，并要求：
+
+- 每个 SQLite 文件通过 `PRAGMA integrity_check`，恢复文件清单与源目录 SHA-256 清单完全一致；
+- 归档在 `.partial` 阶段即按源清单校验成员类型与每个常规文件的数据哈希，只有通过后才改名发布；恢复只接受常规文件/目录，拒绝链接、设备、绝对路径和 `..` 成员，并向已校验的空目标逐个写成员（不调用 `extractall`），被拒绝的归档不会留下部分文件；
+- 内部恢复阶段只接受演练工作区（私有权限、固定子目录与 facts/evidence 文件名），并在打开任何 SQLite 之前核对演练标识、源目录清单和恢复目录清单；
+- 新进程中的 worker 使用从恢复 SQLite 加载的真实用户存储重新授权排队任务（不使用合成夹具旁路）；被撤销的账号和缺少账号身份的任务会被拒绝（fail closed）；
+- 新进程中的 worker 回收一条已持久化最终结果、租约过期的生成任务，直接使用已存结果完成，不重新调用模型、不重复样本，并保持 attempt、阶段和结果不变；
+- 同一新进程对账一条已成功但未对账的终态任务；再次领取和第二次重放均为空操作；
+- 文档原件、保留归档和持久摄取状态数据库的见证记录在恢复后可读且与源一致；
+- 演练结束后源目录逐字节不变。
+
+从已提交的源码构建开发镜像，以免带入本地配置。演练容器不接入网络或挂载业务卷。CI 通过 `server/tests/test_business_recovery_drill.py` 运行同一演练。
+
+```sh
+git archive HEAD | docker build -f Dockerfile.dev -t graphiti-recovery-drill -
+docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false \
+  graphiti-recovery-drill /opt/server-venv/bin/python scripts/business_recovery_drill.py
+
+docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false \
+  graphiti-recovery-drill /opt/server-venv/bin/python -m pytest \
+  server/tests/test_business_recovery_drill.py -q
+```
+
+该演练证明单节点 SQLite 停写快照、恢复到空目录、生成终态恢复/队列重放与幂等性，不是生产备份恢复验收：它不覆盖 Neo4j `neo4j_data` 的配对恢复与图就绪、真实语料和卷属主、归档加密与异地保留、目标环境密钥注入，也不替代多副本验证或业务签字。Neo4j `/data` 的隔离快照/恢复仍需在可用的目标或隔离 Docker 环境中验证见证节点、重启和健康检查。
+
 生产 Compose 为 `business-api`、`business-worker`、`web` 和 `neo4j` 设置 pids cgroup 上限（分别为 512、1024、256、2048）和 json-file 日志轮转（每文件 10 MiB、保留 3 个，即每容器最多约 30 MiB）。pids 值是在实测或配置上限之上的余量：API 是单个 uvicorn 进程加请求线程池和有界 PDF 解析线程；worker 允许 16 个并发任务，另有页增强和 ONNX 嵌入线程；Neo4j JVM 观测为 66 个线程，2048 为查询和网络线程池留出约 30 倍余量。pids cgroup 同时统计线程，不能按“进程数”设置得过小。Compose 会把服务级 `pids_limit` 归一化到 `deploy.resources.limits.pids`，同一服务同时设置两者且值不同会被拒绝，因此这里只使用 `deploy` 形式。
 
 日志轮转只约束 Docker 的 json-file 驱动（stdout/stderr）。容器内应用自己写出的日志文件（例如 Neo4j 的 `/logs`）不受此限制，也不会被轮转；它们不属于 `business_data`/`neo4j_data` 的业务数据备份范围。`web`、`business-api` 和 `business-worker` 的根文件系统只读，其 `/tmp` 为有界 tmpfs；Neo4j 不在此范围。
@@ -176,6 +203,12 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
 业务与开发镜像使用多架构 manifest digest 固定 `python:3.12-slim`、`node:22-alpine`、`nginxinc/nginx-unprivileged:1.27-alpine`、`neo4j:5.26-community` 和 `falkordb/falkordb:latest`，并保留原 tag 供辨认。更新时用 `docker buildx imagetools inspect` 确认 digest 同时包含 linux/amd64 和 linux/arm64，再同步替换各处引用。
 
 业务 CI 运行 `scripts/check_business_container_smoke.sh` 检查两种架构的 manifest，以及 Neo4j 健康检查所需的 `wget`、`jq`、`base64`、`mktemp`、`tr` 和 nginx 所需的 `wget`。脚本用合成凭据和匿名数据卷，在独立 Compose 项目的内部 `graph` 网络中启动 Neo4j，等待实际健康检查通过。该步骤只运行 Neo4j，运行器为 linux/amd64，无宿主机端口和部署环境文件，并需要支持 `!override` 的 Docker Compose 2.24.4+。`scripts/check_business_upload_proxy_smoke.sh` 在固定 nginx 镜像中校验 `frontend/nginx.conf` 语法，并用缩小上限的同一配置和本地上游验证 multipart 余量、其他路由上限、413 拒绝与流式转发；只发送合成字节，不发布端口，也不需要外部网络。`scripts/check_business_nginx_security_headers.sh` 用同一 nginx 镜像渲染真实配置和合成 SPA 产物，对 SPA 导航、深链接、静态资源缺失、API 成功/错误、nginx 502 与 413 响应逐一断言安全头恰好一份，并确认 API 自带的 `Cache-Control`、`WWW-Authenticate`、`Content-Disposition` 与 bearer 转发未被改写或重复；同样只使用合成上游与临时文件，不发布端口、不使用真实凭据或外部网络。`scripts/check_business_real_ip_smoke.sh` 在同一 nginx 镜像和共享回环命名空间中验证：默认不信任转发头时直连客户端保持区分；经本地外层测试代理后默认退化为共用代理地址；只信任实际代理地址后恢复客户端区分且客户端伪造的转发头无效；信任无关地址不会生效。它不创建地址池、不发布端口，也不使用真实服务、凭据或外部网络；真实部署中的 Docker 端口发布/NAT 可能改变代理看到的来源，操作员必须以实际观测地址配置信任。
+
+### 本地生产拓扑冒烟
+
+`scripts/check_business_production_topology_smoke.sh` 是 9.11/9.12 的可重复本地验证切片，不属于默认 CI。它用 `git archive` 只取当前提交的 tracked 文件（Compose 定义同样从该归档读取，而不是工作区），按运行标签构建后端（带 `VCS_REF` 和 OCI revision 标签）与前端镜像，再以合成临时凭据、关闭遥测、显式已知空闲子网和无宿主机发布端口的方式启动完整 `docker-compose.business.yml` 拓扑；所有容器只加入本项目自己的 `application`、`provider_egress` 和内部 `graph` 网络，且每次 Docker 调用共用同一个已解析的端点。脚本等待 Neo4j、web、API、worker 的真实健康检查，从项目内部经 web/nginx 完成 bootstrap 管理员登录、合成 Markdown 文档登记与回读（原始文件 SHA-256、来源块、分块、元数据与范围一致），检查 `/data` 命名卷属主为 `10001:10001` 且不含明文凭据；移除 bootstrap 设置并强制重建 API/worker/web 后，验证旧会话、同一文档（含原始字节 SHA-256 复检）、重新登录和卷属主仍然有效；最后用一次性中性标记验证 `neo4j_data` 卷在 Neo4j 容器重建后仍持久。脚本还断言拓扑只含 `web`/`business-api`/`business-worker`/Neo4j，无 MCP、开发或测试服务、无源码 checkout 挂载、无宿主机端口，前后端镜像配置和历史不含凭据，worker 为非 root；镜像内容扫描以合成 canary 证明其会实际报错，并按 Compose 项目所有权标签和唯一镜像标签清理且检查无残留（Docker 查询失败也视为失败）。
+
+2026-12-23 在单机 linux/amd64 上运行通过，测试修订为 `684b74e6a08a8f8686b8328deb401279fd479c26`。该主机缺少默认 `docker0` 网桥，因此仅对镜像构建使用 `BUSINESS_SMOKE_BUILD_NETWORK=host`；运行容器仍使用项目自有网络和显式已知空闲子网。该结果只证明本地生产 Compose 拓扑的构建、启动、健康、隔离、配置注入和命名卷跨重建持久化，不包含目标环境部署、数据备份恢复演练、真实模型调用或业务验收。
 
 业务 API 使用用户名和密码登录，返回的 bearer 会话有时效且可通过退出登录、重置密码或停用用户撤销。角色和数据范围按数据库用户记录读取，不由静态访问令牌决定。登录失败请求按 15 分钟窗口限制为每个已验证来源地址最多 30 次、每个来源地址与规范化账号组合最多 10 次；不再设置仅按账号的全局桶，因此其他来源的失败无法锁定账号本身，成功登录只重置该来源与账号组合的失败计数。限速记录以摘要形式持久化在 SQLite 并设有行数上限；同一来源地址与规范化账号组合连续失败 3 次后，在 15 分钟硬阈值之前还会进入逐级延长的短冷却（从 5 秒起每次翻倍，最多 60 秒），冷却或硬阈值中的请求一律返回相同的固定 429 与 1–900 秒的准确数字 `Retry-After`，被拒绝的请求不会刷新冷却倒计时，成功登录清除该组合的失败计数与冷却。生产 Compose 仅信任前端容器转发的 `X-Real-IP`；`BUSINESS_TRUST_PROXY_HEADERS` 关闭时忽略该头并直接使用连接来源地址，其他转发头一律不读取。外层 TLS 代理的可信地址解析默认关闭，配置方法及未配置时的共享限速降级见“外层 TLS 代理与真实客户端地址”；启用时只应信任已配置的代理网段并由前端代理正确解析客户端地址。worker 任务并发数由 `BUSINESS_WORKER_CONCURRENCY` 配置，默认 4，范围为 1-16；单个批量页增强任务的页级并发数由 `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` 配置，默认 2，范围为 1-4。文档登记与解析在 API 请求内同步执行，每个 API 进程固定最多同时处理 2 个登记/解析请求（不新增操作员配置项）；直接单页增强与教师评分的同步模型调用由 `BUSINESS_MODEL_CALL_*` 的全局/账号并发与账号窗口准入限制，超限固定脱敏拒绝而不是排队：路由按有界分块暂存到 `BUSINESS_STORAGE_PATH` 下的隐藏临时文件，增量计算 SHA-256，在 512 MiB 上限内原子发布暂存文件，并在返回响应前将文档清单与分块同步写入 SQLite；PDF、DOCX、DOC 使用文件路径解析，解析与分块移入受限工作线程。TXT、HTML、Markdown 及仅支持字节接口的自定义适配器仍需在受限工作线程内将文件内容读入内存（受单文件上限约束）。FastAPI/Starlette 在进入路由前完成 multipart 解析，超过 1 MiB 的上传会由每个请求暂存到进程临时目录（生产 API 的 `/tmp` 为 600 MiB tmpfs），该 ASGI multipart 暂存阶段不受路由内 2 并发信号量约束。web 代理只在文档登记路由（`POST /api/v1/documents`）将整请求上限提高到 513 MiB（512 MiB 文件加上 multipart 边界、字段头与元数据余量），并以 `proxy_request_buffering off` 流式转发到 API，不再先写入 web 容器的 600 MiB `/tmp`；其他 API 路由保持 512 MiB 整请求上限。`web`、`business-api` 和 `business-worker` 使用非 root 镜像并设置 `read_only: true` 根文件系统；API 与 worker 可写的是 `/data` 持久卷，三者均可写各自的 `/tmp` tmpfs。Neo4j 服务未设置 `read_only: true`，不能被笼统包含在“只读根文件系统”范围内。生产环境镜像、Compose 配置与开发热重载配置分离。
 
@@ -200,6 +233,16 @@ Compose 只通过服务是否加入非 internal 网络提供默认出站能力�
 web 以只读方式挂载该文件到 `/etc/nginx/snippets/trusted-proxies.conf`；未设置或留空时挂载仓库内只有注释的默认文件。不要列出 `0.0.0.0/0`、客户端网段或同时包含不可信容器的共享网桥：被列出的来源可以断言转发头。若链路上有多层可信代理，每一层都要单独列出。修改后应执行 `nginx -t` 并检查实际 `X-Real-IP`，而不是只按代理主机的地址推断。
 
 本次不向 API 传递客户端提供的 `X-Forwarded-For` 链或 `X-Forwarded-Proto`：web 代理显式清空这两个头，只保留解析后的单一 `X-Real-IP`；TLS 边界在外层代理，应用不消费 scheme。如果将来需要原始 scheme，必须像真实地址一样只从已列出的可信 hop 推导，不能让任意请求头决定。开发栈的 Vite 代理直接设置 `X-Real-IP`，不使用该生产 nginx 片段。
+
+### 队列可观测性与告警边界
+
+`GET /api/v1/jobs/queue-depth`（`system_admin`/`data_admin`）在活动深度、调用者活动数与配置上限之外返回：`oldest_claimable_waiting_age_seconds`（最老可领取等待时长，秒，浮点；`null` 表示观测时刻没有可领取的 queued/retry_wait 任务）、`expired_running_leases`（`lease_expires_at <= now` 的 running 任务数）和 `unreconciled_terminal`（`domain_reconciled = 0` 的终态任务数，不解析 payload）。这些是只读监控信号，不含任务、用户、范围或错误标识；接口和部署都不提供告警路由、阈值配置、指标导出或生产 SLA。运维应按自己的部署基线消费这些信号，例如：
+
+- 最老可领取等待时长持续上升或明显超过日常峰值：先判断是积压（可领取等待多）还是 worker 不再领取；积压时结合 `active` 与配置上限，worker 存活时检查其日志和并发。
+- `expired_running_leases` 持续大于 0：worker 崩溃、重启或被杀死后租约未续期；检查 worker 进程、重启次数与日志。
+- `unreconciled_terminal` 持续不降：终态对账补偿停滞；检查 worker 的对账循环、文档/任务状态和 `domain_reconciled=0` 的损坏行。
+
+当前没有内置的指标导出、告警路由、值班通知、SLO/SLA，也没有备份恢复、数据删除或密钥轮换演练；单节点 SQLite 队列的监控不代表多副本恢复或容灾已验收。
 
 
 ## 尚未完成的运行与发布工作

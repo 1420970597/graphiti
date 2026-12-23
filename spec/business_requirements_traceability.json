@@ -347,6 +347,7 @@
         "server/tests/test_business_worker_retry_arbitration.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_generation_finalization.py",
+        "server/tests/test_business_recovery_drill.py",
         "server/tests/test_business_concurrent_startup.py",
         "server/tests/test_business_credential_security.py",
         "server/tests/test_business_graph_ingestion_invalidation_recovery.py",
@@ -595,7 +596,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵与按缺口迭代，需业务确认覆盖口径后验收。"
+      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）已实现并有合成测试；覆盖仅限配置目标且非穷尽，不代表人工接受。仍缺全图覆盖矩阵、真实语料与人工验收，需业务确认覆盖口径。"
     },
     {
       "id": "AC-06",
@@ -797,6 +798,7 @@
         "server/tests/test_business_lease_clock.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_generation_finalization.py",
+        "server/tests/test_business_recovery_drill.py",
         "server/tests/test_business_worker_retry_arbitration.py",
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
