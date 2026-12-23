@@ -471,6 +471,15 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .review-subpanel .panel-heading { margin-bottom: 11px; }
 .review-subpanel h3 { margin: 0; font-size: 13px; font-weight: 650; }
 .review-subpanel .panel-heading p { margin: 4px 0 0; }
+.review-stage-evidence { min-width: 0; }
+.review-stage-evidence-note { margin: 0 0 8px; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.review-stage-section { min-width: 0; padding: 9px 0; border-top: 1px solid #edf1ee; }
+.review-stage-section:first-of-type { border-top: 0; padding-top: 2px; }
+.review-stage-heading { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.review-stage-heading h4 { margin: 0; color: #435153; font-size: 12px; font-weight: 650; }
+.review-stage-source { min-width: 0; }
+.evidence-item p.review-evidence-field-path { margin-top: 5px; color: #4f5e61; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.evidence-item p.review-evidence-excerpt { overflow-wrap: anywhere; }
 .detail-block { padding: 12px 0; border-bottom: 1px solid #e8eeea; }
 .detail-block:first-child { padding-top: 0; }
 .detail-block h3 { margin: 0 0 7px; font-size: 12px; font-weight: 650; }

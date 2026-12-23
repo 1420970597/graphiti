@@ -41,6 +41,11 @@ import {
 } from './GraphEndpointCorrection.jsx'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
+  STAGE_EVIDENCE_UNAVAILABLE,
+  STAGE_EVIDENCE_UNRECORDED,
+  resolveReviewStageEvidence,
+} from './review-stage-evidence.js'
+import {
   GRAPH_RETRIEVAL_NOTICE,
   activeGraphFilterLabels,
   deriveGraphScopeOptions,
@@ -1909,11 +1914,12 @@ export function AppContent({ sessionEpoch }) {
     samplesApi.get(selectedSampleId).then((result) => {
       if (!active || sampleDetailRequest.current !== requestId) return
       const sample = normalizeSample(result)
+      const sampleThink = sample.metadata?.include_think === false ? '' : sample.think ?? ''
       setSelectedSample(sample)
       setCandidateInputs(sample.completions.length
         ? sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
         : [
-          { completion_id: 'candidate-a', answer: sample.answer ?? '', think: sample.think ?? '' },
+          { completion_id: 'candidate-a', answer: sample.answer ?? '', think: sampleThink },
           { completion_id: 'candidate-b', answer: '', think: '' },
         ])
       setPreferenceSelection(createEmptyPreferenceSelection())
@@ -5375,6 +5381,8 @@ export function AppContent({ sessionEpoch }) {
   function renderReview() {
     const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
     const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
+    const stageEvidence = selectedDetailReady ? resolveReviewStageEvidence(selectedSample) : null
+    const thinkDisabled = selectedSample?.metadata?.include_think === false
     // Placeholder completion IDs are display-only: a preference pair must be
     // backed by real, answered candidates or it would submit an ambiguous write.
     const candidateOptions = selectedDetailReady
@@ -5463,9 +5471,27 @@ export function AppContent({ sessionEpoch }) {
           <div className="review-content">
             <div className="detail-block"><h3>问题</h3><p>{selectedSample.question}</p></div>
             <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
-            {selectedSample.think && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
+            {selectedSample.think && !thinkDisabled && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
             <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
-            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><GraphEvidenceSourceMeta title={ref.source_title || ref.document_id || ref.source_id} pageStart={ref.page_start} pageEnd={ref.page_end} locators={ref.source_locators} /></div><p>{ref.excerpt || ref.field_path || '无摘录文本'}</p>{(ref.authorization_note || ref.usage_note) && <div className="source-declaration-line">{ref.authorization_note ? `授权说明：${ref.authorization_note}` : ''}{ref.authorization_note && ref.usage_note ? ' · ' : ''}{ref.usage_note ? `用途说明：${ref.usage_note}` : ''}</div>}</article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
+            <div className="detail-block review-stage-evidence">
+              <h3>阶段输入证据</h3>
+              {stageEvidence?.status === 'unrecorded' && <p className="muted-copy">{STAGE_EVIDENCE_UNRECORDED}</p>}
+              {stageEvidence?.status === 'unavailable' && <Callout variant="warning" title="阶段输入证据不可用" description={STAGE_EVIDENCE_UNAVAILABLE} />}
+              {stageEvidence?.status === 'recorded' && <>
+                {stageEvidence.note && <p className="review-stage-evidence-note">{stageEvidence.note}</p>}
+                {stageEvidence.stages.map((stage) => <section className="review-stage-section" key={stage.stage} aria-label={`${stage.title}输入证据`}>
+                  <div className="review-stage-heading"><h4>{stage.title}</h4></div>
+                  {stage.versionLine && <div className="provenance-line">{stage.versionLine}</div>}
+                  {stage.goalLine && <div className="provenance-line">{stage.goalLine}</div>}
+                  {stage.sources.map((source) => <article className="evidence-item review-stage-source" data-stage={stage.stage} data-source-key={source.key} key={`${stage.stage}:${source.key}`}>
+                    <div><Tag size="sm" variant="neutral" text={source.ref.kind} /><GraphEvidenceSourceMeta title={source.ref.source_title || source.ref.document_id || source.ref.source_id} pageStart={source.ref.page_start} pageEnd={source.ref.page_end} locators={source.ref.source_locators} /></div>
+                    {source.ref.field_path && <p className="review-evidence-field-path">场景字段：{source.ref.field_path}</p>}
+                    {source.ref.excerpt && <p className="review-evidence-excerpt">摘录：{source.ref.excerpt}</p>}
+                  </article>)}
+                </section>)}
+              </>}
+            </div>
+            <div className="detail-block"><h3>来源证据</h3>{selectedSample.evidence?.length ? selectedSample.evidence.map((ref, index) => <article className="evidence-item" key={`${ref.source_id}-${index}`}><div><Tag size="sm" variant="neutral" text={ref.kind} /><GraphEvidenceSourceMeta title={ref.source_title || ref.document_id || ref.source_id} pageStart={ref.page_start} pageEnd={ref.page_end} locators={ref.source_locators} /></div>{ref.field_path && <p className="review-evidence-field-path">场景字段：{ref.field_path}</p>}<p className="review-evidence-excerpt">{ref.excerpt ? `摘录：${ref.excerpt}` : ref.field_path ? '未记录摘录文本' : '无摘录文本'}</p>{(ref.authorization_note || ref.usage_note) && <div className="source-declaration-line">{ref.authorization_note ? `授权说明：${ref.authorization_note}` : ''}{ref.authorization_note && ref.usage_note ? ' · ' : ''}{ref.usage_note ? `用途说明：${ref.usage_note}` : ''}</div>}</article>) : <p className="muted-copy">未返回来源证据。</p>}</div>
             <div className="detail-block"><h3>生成来源</h3><pre>{JSON.stringify(selectedSample.provenance, null, 2)}</pre><div className="provenance-line">场景 {selectedSample.scenario_id} v{selectedSample.scenario_version}</div></div>
             {selectedSample.metadata?.preference_reason && <div className="detail-block preference-summary">
               <h3>偏好选择理由</h3>

@@ -3,6 +3,8 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import { DEFAULT_PAGE_SIZE } from '../src/pagination.js'
+import { STAGE_EVIDENCE_UNAVAILABLE } from '../src/review-stage-evidence.js'
 import {
   createHookHarness,
   findElement,
@@ -219,6 +221,126 @@ function graphSearchResult({
       rrf_score: 0.5,
       ...relation,
     }],
+  }
+}
+
+function reviewSampleSummary(sampleId, question) {
+  return {
+    sample_id: sampleId,
+    question,
+    status: 'needs_review',
+    evidence: [{ kind: 'graph_edge', source_id: 'edge-a' }],
+    completions: [],
+  }
+}
+
+function reviewSampleDetail(overrides = {}) {
+  return {
+    sample_id: 'sample-valid',
+    task_id: 'task-1',
+    scenario_id: 'scenario-1',
+    scenario_version: '3',
+    question: 'Synthetic review question?',
+    think: 'Synthetic think.',
+    answer: 'Synthetic answer.',
+    instruction: '',
+    scenario_context: '{"synthetic":true}',
+    evidence: [
+      {
+        kind: 'graph_edge',
+        source_id: 'edge:42',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 2,
+        page_end: 2,
+        excerpt: 'GRAPH EDGE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'episode',
+        source_id: 'shared',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 1,
+        page_end: 1,
+        excerpt: 'EPISODE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'graph_edge',
+        source_id: 'shared',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 3,
+        page_end: 3,
+        excerpt: 'SHARED EDGE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'scenario_field',
+        source_id: 'field-1',
+        field_path: 'situation.force_level',
+        excerpt: 'SCENARIO FIELD EXCERPT',
+      },
+    ],
+    coverage_units: [],
+    completions: [],
+    rubric: null,
+    status: 'needs_review',
+    provenance: {
+      graph_version: 'evidence-sha256:synthetic',
+      scenario_snapshot_id: 'scenario-1:3',
+      model_id: 'generation-model',
+      prompt_version: 'question.v1;think.think.v1;answer.answer.v1',
+      generator_version: 'generator.v1',
+      schema_version: 'dataset.sample.v2',
+      generation_stages: {
+        question: {
+          model_id: 'model-q',
+          prompt_version: 'question.v1',
+          parameters: { temperature: 0.2 },
+        },
+        think: {
+          model_id: 'model-t',
+          prompt_version: 'think.v1',
+          parameters: { temperature: 0.2 },
+        },
+        answer: {
+          model_id: 'model-a',
+          prompt_version: 'answer.v1',
+          parameters: { temperature: 0.2 },
+        },
+      },
+    },
+    metadata: {
+      include_think: true,
+      answer_template_version: 'answer-template-1',
+      think_template_version: 'think-template-1',
+      coverage_goals: ['关系识别'],
+      graph_scope: 'scope-a',
+      scenario_evidence_version: 'scenario-evidence.v1',
+      stage_sources_version: 'stage-sources.v1',
+      stage_sources: {
+        question: {
+          prompt_version: 'question.v1',
+          source_keys: ['graph_edge:edge:42', 'episode:shared'],
+          source_sha256: 'a'.repeat(64),
+          goal: '关系识别',
+          budget: 2,
+        },
+        think: {
+          prompt_version: 'think.v1',
+          source_keys: ['episode:shared', 'graph_edge:shared'],
+          source_sha256: 'b'.repeat(64),
+        },
+        answer: {
+          prompt_version: 'answer.v1',
+          source_keys: ['episode:shared', 'graph_edge:shared'],
+          source_sha256: 'b'.repeat(64),
+        },
+      },
+    },
+    ...overrides,
   }
 }
 
@@ -609,6 +731,188 @@ test('relation evidence renders resolution details only for resolution admins an
   assert.equal(chunkCalls.length, 2)
   assert.match(textOf(excerpt.tree), /FULL SYNTHETIC SOURCE TEXT/)
   excerpt.unmount()
+  harness.unmount()
+})
+
+async function settleReviewWorkspace(t, harness) {
+  const apiSnapshot = new Map()
+  for (const api of [
+    scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi,
+    jobsApi, generationApi,
+  ]) {
+    apiSnapshot.set(api, Object.fromEntries(
+      Object.entries(api).filter(([, value]) => typeof value === 'function'),
+    ))
+  }
+  t.after(() => {
+    for (const [api, entries] of apiSnapshot) Object.assign(api, entries)
+  })
+  for (const api of apiSnapshot.keys()) {
+    for (const key of Object.keys(api)) {
+      if (typeof api[key] === 'function') api[key] = async () => ({ items: [] })
+    }
+  }
+  harness.flushEffects()
+  await flushPromises()
+  harness.flushEffects()
+}
+
+test('the authorized Review detail shows recorded stage input evidence and keeps stale details out', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await settleReviewWorkspace(t, harness)
+  const timers = []
+  const originalSetTimeout = window.setTimeout
+  window.setTimeout = (callback) => {
+    timers.push(callback)
+    return timers.length
+  }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+
+  const pageRequest = deferred()
+  const pageCalls = []
+  samplesApi.page = (options) => {
+    pageCalls.push(options)
+    return pageRequest.promise
+  }
+  const detailRequests = []
+  samplesApi.get = (sampleId) => {
+    const request = deferred()
+    detailRequests.push({ sampleId, request })
+    return request.promise
+  }
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  assert.equal(timers.length, 1, 'the Review list load is the only page timer')
+  timers[0]()
+  assert.deepEqual(pageCalls, [{ status: '', search: '', limit: DEFAULT_PAGE_SIZE, offset: 0 }])
+
+  // The list and the selected detail stay deferred so the loading state is real.
+  pageRequest.resolve({
+    items: [
+      reviewSampleSummary('sample-valid', 'First synthetic question'),
+      reviewSampleSummary('sample-invalid', 'Second synthetic question'),
+    ],
+    total: 2,
+    next_offset: null,
+  })
+  await flushPromises()
+  harness.flushEffects()
+  assert.equal(detailRequests[0].sampleId, 'sample-valid')
+  assert.match(textOf(currentPage(harness)), /正在读取样本详情/)
+
+  detailRequests[0].request.resolve(reviewSampleDetail())
+  await flushPromises()
+
+  const stageSources = (stage) => findAllInPage(harness, (element) => (
+    element.props?.['data-stage'] === stage
+    && String(element.props?.className ?? '').includes('review-stage-source')
+  ))
+  assert.deepEqual(
+    stageSources('question').map((element) => element.props['data-source-key']),
+    ['graph_edge:edge:42', 'episode:shared'],
+  )
+  assert.deepEqual(
+    stageSources('answer').map((element) => element.props['data-source-key']),
+    ['episode:shared', 'graph_edge:shared'],
+  )
+  assert.equal(stageSources('think').length, 2)
+  const pageText = textOf(currentPage(harness))
+  assert.match(pageText, /阶段来源仅表示生成时记录的证据键与顺序/)
+  assert.match(pageText, /模型 model-q · 提示 question\.v1/)
+  assert.match(pageText, /模型 model-t · 提示 think\.v1 · 模板 think-template-1/)
+  assert.match(pageText, /模型 model-a · 提示 answer\.v1 · 模板 answer-template-1/)
+  assert.match(pageText, /覆盖目标 关系识别 · 问题预算 2/)
+  assert.match(pageText, /场景字段：situation\.force_level/)
+  assert.match(pageText, /摘录：SCENARIO FIELD EXCERPT/)
+
+  // Selecting the second sample starts a new detail request; a late response
+  // from the previous selection must not replace the current one.
+  const queueItems = findAllInPage(harness, (element) => (
+    typeof element.props?.onClick === 'function'
+    && String(element.props?.className ?? '').split(/\s+/).includes('review-queue-item')
+  ))
+  assert.equal(queueItems.length, 2)
+  queueItems[1].props.onClick()
+  harness.flushEffects()
+  assert.equal(detailRequests[1].sampleId, 'sample-invalid')
+  queueItems[0].props.onClick()
+  harness.flushEffects()
+  assert.equal(detailRequests[2].sampleId, 'sample-valid')
+
+  const invalid = reviewSampleDetail({ sample_id: 'sample-invalid' })
+  invalid.metadata.stage_sources_version = 'stage-sources.v2'
+  detailRequests[1].request.resolve(invalid)
+  await flushPromises()
+  assert.equal(
+    findInPage(harness, (element) => element.props?.title === '阶段输入证据不可用'),
+    null,
+  )
+
+  detailRequests[2].request.resolve(reviewSampleDetail())
+  await flushPromises()
+  assert.match(textOf(currentPage(harness)), /阶段输入证据/)
+
+  // A malformed recorded version shows the fixed warning, not a guessed join,
+  // while the existing flat evidence entry stays readable.
+  queueItems[1].props.onClick()
+  harness.flushEffects()
+  detailRequests[3].request.resolve(invalid)
+  await flushPromises()
+  const warning = findInPage(harness, (element) => element.props?.title === '阶段输入证据不可用')
+  assert.ok(warning)
+  assert.equal(warning.props.description, STAGE_EVIDENCE_UNAVAILABLE)
+  assert.match(textOf(currentPage(harness)), /摘录：SCENARIO FIELD EXCERPT/)
+  assert.equal(stageSources('question').length, 0)
+  harness.unmount()
+})
+
+test('teacher scoring does not prefill or submit disabled legacy sample think', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const initialSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = initialSetTimeout })
+
+  const sample = reviewSampleDetail()
+  sample.metadata.include_think = false
+  delete sample.metadata.stage_sources.think
+  delete sample.provenance.generation_stages.think
+  samplesApi.page = async () => ({
+    items: [reviewSampleSummary(sample.sample_id, sample.question)],
+    total: 1,
+    next_offset: null,
+  })
+  samplesApi.get = async () => sample
+  let scoringRequest
+  samplesApi.score = async (sampleId, body) => {
+    scoringRequest = { sampleId, ...body }
+    return sample
+  }
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  const candidateFields = (rows) => findAllInPage(harness, (element) => (
+    element.props?.rows === rows && typeof element.props?.onChange === 'function'
+  ))
+  assert.deepEqual(candidateFields(2).map((field) => field.props.value), ['', ''])
+  candidateFields(4)[1].props.onChange({ target: { value: 'Other synthetic answer.' } })
+  const scoreForm = formWithField(currentPage(harness), 'rubric_version')
+  assert.ok(scoreForm)
+  await scoreForm.props.onSubmit({
+    preventDefault() {},
+    currentTarget: { entries: [['rubric_version', 'rubric.v1'], ['dimensions', '{"scope":"Scope"}']] },
+  })
+  assert.equal(scoringRequest?.sampleId, sample.sample_id)
+  assert.deepEqual(scoringRequest.candidates, [
+    { completion_id: 'candidate-a', answer: sample.answer },
+    { completion_id: 'candidate-b', answer: 'Other synthetic answer.' },
+  ])
   harness.unmount()
 })
 
