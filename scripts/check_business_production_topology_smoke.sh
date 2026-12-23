@@ -207,6 +207,10 @@ compose() {
 
 exec_env=()
 exec_flags=()
+reset_exec_env() {
+  exec_env=()
+  exec_flags=()
+}
 set_exec_var() {
   exec_env+=("$1=$2")
   exec_flags+=(-e "$1")
@@ -216,6 +220,15 @@ compose_exec() {
   docker_cmd "${exec_env[@]}" docker compose -p "$project" --env-file "$work/business.env" \
     -f "$work/src/docker-compose.business.yml" -f "$work/override.yml" \
     exec -T "${exec_flags[@]}" "$@"
+}
+
+# Plain exec for services that only need their own container environment
+# (Neo4j reads NEO4J_AUTH inside the container); no API session, admin or model
+# credentials are forwarded there.
+compose_exec_plain() {
+  docker_cmd docker compose -p "$project" --env-file "$work/business.env" \
+    -f "$work/src/docker-compose.business.yml" -f "$work/override.yml" \
+    exec -T "$@"
 }
 
 run_in_api() {
@@ -412,6 +425,7 @@ Synthetic local document for the production Compose smoke. ${marker}
 "
 markdown_b64="$(printf '%s' "$markdown" | base64 -w 0)"
 
+reset_exec_env
 set_exec_var SMOKE_ADMIN_USER "$admin_user"
 set_exec_var SMOKE_ADMIN_PASSWORD "$admin_password"
 set_exec_var SMOKE_MARKER "$marker"
@@ -574,6 +588,8 @@ volume_owner_check() {
 volume_owner_check 'initial'
 
 # No plaintext credential may be persisted in the business volume.
+reset_exec_env
+set_exec_var SMOKE_ADMIN_PASSWORD "$admin_password"
 set_exec_var LLM_API_KEY "$llm_api_key"
 set_exec_var EMBEDDING_API_KEY "$embedding_api_key"
 set_exec_var NEO4J_PASSWORD "$neo4j_password"
@@ -725,6 +741,9 @@ if contains "$api_env" "\"BUSINESS_AUTH_BOOTSTRAP_USERNAME=$admin_user\"" \
   fail 'bootstrap settings are still present after recreation'
 fi
 
+reset_exec_env
+set_exec_var SMOKE_ADMIN_USER "$admin_user"
+set_exec_var SMOKE_ADMIN_PASSWORD "$admin_password"
 set_exec_var SMOKE_TOKEN "$session_token"
 set_exec_var SMOKE_DOCUMENT_ID "$document_id"
 set_exec_var SMOKE_DOCUMENT_SHA256 "$document_sha"
@@ -795,7 +814,7 @@ log 'session, business record and volume ownership survived recreation'
 
 # --- Neo4j named-volume persistence --------------------------------------
 neo4j_query() {
-  compose_exec neo4j sh -ec '
+  compose_exec_plain neo4j sh -ec '
     set -eu
     umask 077
     cfg=$(mktemp /tmp/smoke-neo4j.XXXXXX)
