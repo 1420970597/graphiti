@@ -76,6 +76,7 @@ from graph_service.business.generation import (
     _evidence_digest,
     _source_key,
     document_sources_share_sqlite,
+    generation_request_identity_payload,
     has_unverifiable_generation_stop_reason,
     iter_legacy_scenario_field_values,
     pinned_correction_dependency_errors,
@@ -1418,7 +1419,7 @@ async def generate_task_samples(
         raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
     request_fields = {
         'task_id': str(task_id),
-        'request': request.model_dump(mode='json'),
+        'request': generation_request_identity_payload(request),
         'graph_scope': task.graph_scope,
         'corpus_ids': sorted(principal.corpus_ids or [])
         if not principal.can_access_all_scopes

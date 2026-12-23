@@ -41,16 +41,22 @@ from graph_service.business.generation import (
     SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
     SCENARIO_FIELD_MAX_DEPTH,
     SCENARIO_ROOT_FIELD_PATH,
+    CoverageIterationPolicy,
     DatasetSampleRepository,
     GenerationModelParameters,
     GenerationRequest,
+    GenerationResult,
     GenerationService,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
+    _candidate_attempt_limit,
+    _coverage_meets_threshold,
+    _coverage_threshold_basis_points,
     _parse_questions,
     _parse_score,
     _QuestionDeduplicator,
     _unique_questions,
+    generation_request_identity_payload,
     iter_legacy_scenario_field_values,
     scenario_field_evidence,
     scenario_field_excerpt_matches,
@@ -2651,6 +2657,10 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'uncovered_coverage_unit_ids',
         'coverage_scope',
         'coverage_exhaustive',
+        'coverage_iteration',
+        'question_generation_call_count',
+        'candidate_attempt_count',
+        'candidate_attempt_limit',
     }
     assert set(dumped['coverage'][0]) == {
         'goal',
@@ -2664,6 +2674,9 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'candidate_coverage_unit_ids',
         'covered_coverage_unit_ids',
         'uncovered_coverage_unit_ids',
+        'generation_rounds',
+        'candidate_attempt_count',
+        'coverage_threshold_met',
     }
     assert set(dumped['candidate_coverage_units'][0]) == {
         'unit_id',
@@ -5732,3 +5745,455 @@ async def test_teacher_scoring_stale_completion_rolls_back(client, app_state, ap
     stored = samples.get(sample.sample_id)
     assert stored is not None
     assert stored.rubric is None
+
+
+class BoundedIterationGraph(FakeGraphiti):
+    """Expose two verified goal edges and script answer retrieval per question."""
+
+    def __init__(
+        self,
+        answer_edges_by_question: dict[str, list[str]] | None = None,
+        default_answer_edges: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.answer_edges_by_question = answer_edges_by_question or {}
+        self.default_answer_edges = default_answer_edges or []
+        self.search_queries: list[str] = []
+
+    def _edge(self, edge_uuid: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            uuid=edge_uuid,
+            group_id='books-graph',
+            name=self.edge_name,
+            fact='实体甲与实体乙存在关系。',
+            source_node_uuid=self.source_node_uuid,
+            target_node_uuid=self.target_node_uuid,
+            episodes=[EPISODE_ID],
+        )
+
+    async def search(self, *, group_ids, query, scope, limit):
+        self.group_ids.append(group_ids)
+        self.search_queries.append(query)
+        edge_ids = (
+            ['edge-1', 'edge-2']
+            if query.startswith('关系识别')
+            else self.answer_edges_by_question.get(query, self.default_answer_edges)
+        )
+        edges = [self._edge(edge_uuid) for edge_uuid in edge_ids]
+        episodes = [self.episode_nodes[EPISODE_ID]] if edges else []
+        return SimpleNamespace(edges=edges, episodes=episodes)
+
+
+def _iteration_request(snapshot, **policy_fields: Any) -> GenerationRequest:
+    return generation_request(snapshot).model_copy(
+        update={
+            'question_count': policy_fields.pop('question_count', 2),
+            'coverage_iteration': CoverageIterationPolicy(**policy_fields),
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_refills_after_first_pass_leaves_coverage_gap(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph({'问题一？': ['edge-1'], '问题二？': ['edge-2']})
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(repository, graphiti, document_store, edge_uuid='edge-2')
+    question_prompts: list[str] = []
+    outputs = iter(['["问题一？"]', '分析一。', '回答一。', '["问题二？"]', '分析二。', '回答二。'])
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            question_prompts.append(prompt)
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot, question_count=2, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # The first pass admitted one sample and left one candidate unit uncovered,
+    # so exactly one bounded refill asked for the remaining budget.
+    assert len(question_prompts) == 2
+    assert '目标数量：2' in question_prompts[0]
+    assert '目标数量：1' in question_prompts[1]
+    assert result.status is TaskStatus.REVIEW
+    assert result.question_count == 2
+    assert result.stop_reason == 'coverage_threshold_met'
+    assert result.covered_coverage_unit_ids == ['graph_edge:edge-1', 'graph_edge:edge-2']
+    assert result.uncovered_coverage_unit_ids == []
+    assert result.coverage_exhaustive is False
+    assert result.coverage_iteration == CoverageIterationPolicy(
+        max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 2
+    assert result.candidate_attempt_limit == 4
+    goal_coverage = result.coverage[0]
+    assert goal_coverage.status == 'covered'
+    assert goal_coverage.generation_rounds == 2
+    assert goal_coverage.candidate_attempt_count == 2
+    assert goal_coverage.coverage_threshold_met is True
+
+
+def test_coverage_threshold_uses_exact_basis_points_and_half_up_rounding():
+    assert _coverage_meets_threshold(2, 3, 0.6666) is True
+    assert _coverage_meets_threshold(2, 3, 0.6667) is False
+    assert _coverage_meets_threshold(1, 3, 0.3333) is True
+    assert _coverage_meets_threshold(1, 3, 0.3334) is False
+    # Exact equality on the configured threshold counts as met.
+    assert _coverage_meets_threshold(3, 4, 0.75) is True
+    assert _coverage_meets_threshold(3, 4, 0.7501) is False
+    assert _coverage_meets_threshold(0, 4, 0.0) is True
+    assert _coverage_meets_threshold(0, 4, 0.0001) is False
+    # A goal with no verified candidate unit cannot claim positive coverage.
+    assert _coverage_meets_threshold(0, 0, 0.0) is True
+    assert _coverage_meets_threshold(0, 0, 0.1) is False
+    assert _coverage_threshold_basis_points(0.66664) == 6666
+    assert _coverage_threshold_basis_points(0.66665) == 6667
+    assert _coverage_threshold_basis_points(1.0) == 10_000
+    with pytest.raises(ValueError, match='non-negative'):
+        _coverage_meets_threshold(-1, 2, 0.5)
+
+
+def test_candidate_attempt_limit_combines_configured_and_derived_bounds(app_state):
+    _, _, snapshot, _ = app_state
+    one_pass = generation_request(snapshot).model_copy(update={'question_count': 5})
+    assert _candidate_attempt_limit(one_pass) == 5
+    derived = one_pass.model_copy(
+        update={'coverage_iteration': CoverageIterationPolicy(max_rounds_per_goal=2)}
+    )
+    assert _candidate_attempt_limit(derived) == 10
+    configured = one_pass.model_copy(
+        update={
+            'coverage_iteration': CoverageIterationPolicy(
+                max_rounds_per_goal=2, max_candidate_attempts=7
+            )
+        }
+    )
+    assert _candidate_attempt_limit(configured) == 7
+    upper_bound = one_pass.model_copy(
+        update={
+            'coverage_iteration': CoverageIterationPolicy(
+                max_rounds_per_goal=3, max_candidate_attempts=100
+            )
+        }
+    )
+    assert _candidate_attempt_limit(upper_bound) == 15
+
+
+def test_coverage_iteration_policy_defaults_and_bounds():
+    default = CoverageIterationPolicy()
+    assert default.version == 'coverage-iteration.v1'
+    assert default.max_rounds_per_goal == 2
+    assert default.max_candidate_attempts is None
+    assert default.coverage_threshold == 1.0
+    for invalid in (
+        {'max_rounds_per_goal': 0},
+        {'max_rounds_per_goal': 5},
+        {'max_candidate_attempts': 0},
+        {'max_candidate_attempts': 201},
+        {'coverage_threshold': -0.01},
+        {'coverage_threshold': 1.01},
+        {'version': 'coverage-iteration.v2'},
+        {'unexpected': True},
+    ):
+        with pytest.raises(ValidationError):
+            CoverageIterationPolicy.model_validate(invalid)
+
+
+def test_generation_request_identity_omits_default_policy_and_binds_configured_policy(app_state):
+    _, _, snapshot, _ = app_state
+    request = generation_request(snapshot)
+    legacy_payload = generation_request_identity_payload(request)
+    assert 'coverage_iteration' not in legacy_payload
+    assert legacy_payload == {
+        key: value
+        for key, value in request.model_dump(mode='json').items()
+        if key != 'coverage_iteration'
+    }
+
+    configured = request.model_copy(
+        update={
+            'coverage_iteration': CoverageIterationPolicy(
+                max_rounds_per_goal=3,
+                max_candidate_attempts=5,
+                coverage_threshold=0.5,
+            )
+        }
+    )
+    payload = generation_request_identity_payload(configured)
+    assert payload['coverage_iteration'] == {
+        'version': 'coverage-iteration.v1',
+        'max_rounds_per_goal': 3,
+        'max_candidate_attempts': 5,
+        'coverage_threshold': 0.5,
+    }
+
+
+def test_stored_legacy_generation_result_defaults_iteration_fields():
+    restored = GenerationResult.model_validate(
+        {
+            'task_id': 'task-1',
+            'sample_ids': ['sample-a'],
+            'status': 'review',
+            'question_count': 1,
+            'retrieved_evidence_count': 0,
+            'duplicate_question_count': 0,
+            'unsupported_question_count': 0,
+            'coverage_goals': ['goal'],
+            'coverage': [
+                {
+                    'goal': 'goal',
+                    'matched': True,
+                    'evidence_count': 1,
+                    'generated_question_count': 1,
+                    'duplicate_question_count': 0,
+                    'unsupported_question_count': 0,
+                    'supported_sample_count': 1,
+                    'status': 'covered',
+                }
+            ],
+            'uncovered_goals': [],
+            'stop_reason': 'question_budget_exhausted',
+            'coverage_note': 'legacy report',
+        }
+    )
+    assert restored.coverage_iteration is None
+    assert restored.question_generation_call_count == 0
+    assert restored.candidate_attempt_count == 0
+    assert restored.candidate_attempt_limit == 0
+    assert restored.coverage_exhaustive is False
+    assert restored.coverage[0].generation_rounds == 0
+    assert restored.coverage[0].candidate_attempt_count == 0
+    assert restored.coverage[0].coverage_threshold_met is False
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_stops_at_max_rounds(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph(default_answer_edges=['edge-1'])
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(repository, graphiti, document_store, edge_uuid='edge-2')
+    question_prompts: list[str] = []
+    outputs = iter(['["问题一？"]', '分析一。', '回答一。', '["问题二？"]', '分析二。', '回答二。'])
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            question_prompts.append(prompt)
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot, question_count=3, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert len(question_prompts) == 2
+    assert result.question_count == 2
+    assert result.stop_reason == 'retry_budget_exhausted'
+    assert result.covered_coverage_unit_ids == ['graph_edge:edge-1']
+    assert result.uncovered_coverage_unit_ids == ['graph_edge:edge-2']
+    assert result.question_generation_call_count == 2
+    assert result.candidate_attempt_count == 2
+    assert result.coverage[0].generation_rounds == 2
+    assert result.coverage[0].coverage_threshold_met is False
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_stops_at_candidate_attempt_budget(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph(default_answer_edges=['edge-1'])
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(repository, graphiti, document_store, edge_uuid='edge-2')
+    question_prompts: list[str] = []
+    outputs = iter(['["问题一？", "问题二？"]', '分析一。', '回答一。', '分析二。', '回答二。'])
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            question_prompts.append(prompt)
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot,
+        question_count=3,
+        max_rounds_per_goal=3,
+        max_candidate_attempts=2,
+        coverage_threshold=1.0,
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # One call produced both allowed candidates; the attempt bound, not the
+    # round or question bound, stopped the refill.
+    assert len(question_prompts) == 1
+    assert '目标数量：2' in question_prompts[0]
+    assert result.question_count == 2
+    assert result.stop_reason == 'candidate_attempt_budget_exhausted'
+    assert result.question_generation_call_count == 1
+    assert result.candidate_attempt_count == 2
+    assert result.candidate_attempt_limit == 2
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_deduplicates_across_rounds_and_existing_scope(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph(default_answer_edges=['edge-1'])
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(repository, graphiti, document_store, edge_uuid='edge-2')
+    samples.create_many([approved_sample('earlier-task', snapshot=snapshot)])
+    outputs = iter(
+        [
+            '["模拟问题？", "新问题一？"]',
+            '分析一。',
+            '回答一。',
+            '["新问题一？"]',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot, question_count=2, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    # The historical question and the question accepted in round one both
+    # block the round-two repeat, and no second sample is admitted.
+    assert result.question_count == 1
+    assert result.duplicate_question_count == 2
+    assert result.coverage[0].duplicate_question_count == 2
+    assert result.stop_reason == 'retry_budget_exhausted'
+    assert len(samples.list(task_id=str(task.task_id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_reports_no_answer_evidence_within_rounds(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    question_prompts: list[str] = []
+    outputs = iter(['["问题一？"]', '["问题二？"]'])
+
+    async def llm_call(prompt: str) -> str:
+        if '生成训练样本问题' in prompt:
+            question_prompts.append(prompt)
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = _iteration_request(
+        snapshot, question_count=2, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    result = await service.generate(str(task.task_id), request)
+
+    assert len(question_prompts) == 2
+    assert result.status is TaskStatus.FAILED
+    assert result.stop_reason == 'no_supported_samples'
+    assert result.sample_ids == []
+    assert result.unsupported_question_count == 2
+    assert result.question_generation_call_count == 2
+    assert samples.list(task_id=str(task.task_id)) == []
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == (
+        'No generated question had retrievable evidence for answer generation.'
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_policy_honors_cancellation_during_refill(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = BoundedIterationGraph(default_answer_edges=['edge-1'])
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    save_relation_review_for_test(repository, graphiti, document_store, edge_uuid='edge-2')
+    cancelled = False
+    question_prompts: list[str] = []
+    outputs = iter(['["问题一？"]', '分析一。', '回答一。', '["问题二？"]'])
+
+    async def llm_call(prompt: str) -> str:
+        nonlocal cancelled
+        if '生成训练样本问题' in prompt:
+            question_prompts.append(prompt)
+            if len(question_prompts) == 2:
+                cancelled = True
+        return next(outputs)
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise JobCancelledError('job cancellation requested')
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(DocumentStore, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+        check_cancelled=check_cancelled,
+        defer_task_failure=True,
+    )
+    request = _iteration_request(
+        snapshot, question_count=2, max_rounds_per_goal=2, coverage_threshold=1.0
+    )
+
+    with pytest.raises(JobCancelledError, match='job cancellation requested'):
+        await service.generate(str(task.task_id), request)
+
+    assert len(question_prompts) == 2
+    assert samples.list(task_id=str(task.task_id)) == []
+    assert repository.get_task(task.task_id).status is TaskStatus.ANSWER_GENERATION
