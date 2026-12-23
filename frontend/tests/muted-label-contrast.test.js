@@ -22,7 +22,7 @@ function ruleBody(css, selector) {
 function declarationValue(body, property) {
   const match = body.match(new RegExp(`(?:^|[;\\s])${property}:\\s*([^;]+);`))
   assert.ok(match, `missing ${property} declaration`)
-  return match[1].trim()
+  return match[1].trim().replace(/\s*!important$/, '')
 }
 
 function parseHex(value) {
@@ -93,6 +93,49 @@ const eyebrowColor = parseColor(
   styles,
   declarationValue(ruleBody(styles, '.eyebrow'), 'color'),
 )
+const mutedColor = parseColor(styles, 'var(--muted)')
+const emptyCellColor = parseColor(
+  styles,
+  declarationValue(ruleBody(styles, '.empty-cell'), 'color'),
+)
+const jobEventTimeColor = parseColor(
+  styles,
+  declarationValue(ruleBody(styles, '.job-event-list time'), 'color'),
+)
+const jobEventStateColor = parseColor(
+  styles,
+  declarationValue(ruleBody(styles, '.job-event-state'), 'color'),
+)
+const topbarDateColor = parseColor(
+  styles,
+  declarationValue(ruleBody(styles, '.topbar-date'), 'color'),
+)
+
+// Every opaque surface that small text can render on across the workspace.
+const textSurfaces = {
+  'root page background': rootBackground,
+  'white panel': { rgb: parseHex('#ffffff'), alpha: 1 },
+  'hover row or enrichment panel': { rgb: parseHex('#fbfcfb'), alpha: 1 },
+  'detail page cell': { rgb: parseHex('#f8faf9'), alpha: 1 },
+  'table header': { rgb: parseHex('#f7f9f8'), alpha: 1 },
+  'selected table row': { rgb: parseHex('#eef5f1'), alpha: 1 },
+  'selected review item': { rgb: parseHex('#eaf4f0'), alpha: 1 },
+  'selected relation option': { rgb: parseHex('#edf5f1'), alpha: 1 },
+  'nav hover': { rgb: parseHex('#f0f5f2'), alpha: 1 },
+}
+// The sticky topbar can scroll over every surface, including the selected relation button.
+const topbarBackdrops = {
+  ...textSurfaces,
+  'selected graph relation': { rgb: parseHex('#e6f2ed'), alpha: 1 },
+}
+
+function assertContrast(selector, color, background, context) {
+  const ratio = contrastRatio(color.rgb, background.rgb)
+  assert.ok(
+    ratio >= 4.5,
+    `${selector} contrast ${ratio.toFixed(2)}:1 must be at least 4.5:1 on ${context}`,
+  )
+}
 
 test('small muted labels meet WCAG AA contrast in their actual background contexts', () => {
   const navLabelRatio = contrastRatio(navLabelColor.rgb, sidebarBackground.rgb)
@@ -101,22 +144,10 @@ test('small muted labels meet WCAG AA contrast in their actual background contex
     `.nav-label contrast ${navLabelRatio.toFixed(2)}:1 must be at least 4.5:1 on the sidebar`,
   )
 
-  const topbarBackdrops = {
-    'root page background': rootBackground,
-    'white panel': { rgb: parseHex('#ffffff'), alpha: 1 },
-    'detail page cell': { rgb: parseHex('#f8faf9'), alpha: 1 },
-    'table header': { rgb: parseHex('#f7f9f8'), alpha: 1 },
-    'selected table row': { rgb: parseHex('#eef5f1'), alpha: 1 },
-    'selected review item': { rgb: parseHex('#eaf4f0'), alpha: 1 },
-    'selected relation option': { rgb: parseHex('#e6f2ed'), alpha: 1 },
-  }
   for (const [context, backdrop] of Object.entries(topbarBackdrops)) {
-    const effectiveBackground = compositeOver(topbarBackground, backdrop)
-    const ratio = contrastRatio(breadcrumbColor.rgb, effectiveBackground)
-    assert.ok(
-      ratio >= 4.5,
-      `.breadcrumb contrast ${ratio.toFixed(2)}:1 must be at least 4.5:1 on the topbar over ${context}`,
-    )
+    const effectiveBackground = { rgb: compositeOver(topbarBackground, backdrop), alpha: 1 }
+    assertContrast('.breadcrumb', breadcrumbColor, effectiveBackground, `the topbar over ${context}`)
+    assertContrast('.topbar-date', topbarDateColor, effectiveBackground, `the topbar over ${context}`)
   }
 
   const eyebrowRatio = contrastRatio(eyebrowColor.rgb, rootBackground.rgb)
@@ -124,4 +155,23 @@ test('small muted labels meet WCAG AA contrast in their actual background contex
     eyebrowRatio >= 4.5,
     `.eyebrow contrast ${eyebrowRatio.toFixed(2)}:1 must be at least 4.5:1 on the page background`,
   )
+})
+
+test('muted text meets WCAG AA contrast on every surface it renders on', () => {
+  for (const [context, backdrop] of Object.entries(textSurfaces)) {
+    assertContrast('--muted', mutedColor, backdrop, context)
+  }
+})
+
+test('empty table cell text meets WCAG AA contrast on table surfaces', () => {
+  for (const context of ['white panel', 'hover row or enrichment panel', 'detail page cell']) {
+    assertContrast('.empty-cell', emptyCellColor, textSurfaces[context], context)
+  }
+})
+
+test('job event time and state text meet WCAG AA contrast on job surfaces', () => {
+  for (const context of ['white panel', 'hover row or enrichment panel', 'detail page cell']) {
+    assertContrast('.job-event-list time', jobEventTimeColor, textSurfaces[context], context)
+    assertContrast('.job-event-state', jobEventStateColor, textSurfaces[context], context)
+  }
 })
