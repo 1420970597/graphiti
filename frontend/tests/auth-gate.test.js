@@ -159,7 +159,7 @@ test('login focuses the username field and keeps the auth gate responsive on nar
   assert.match(mainSource, /loginUsernameInput\.current\?\.focus\(\)/)
   assert.match(
     mainSource,
-    /<Input ref=\{loginUsernameInput\} name="username" autoComplete="username" autoFocus required \/>/,
+    /<Input ref=\{loginUsernameInput\} name="username" autoComplete="username" autoFocus required maxLength=\{nativeMaxLength\(USERNAME_MAX_LENGTH\)\} \/>/,
   )
   assert.match(mainSource, /if \(authView !== 'login' \|\| !loginOpen\) return/)
   assert.match(stylesSource, /\.auth-gate\s*\{[^}]*min-height:\s*100vh;[^}]*min-height:\s*100dvh;/s)

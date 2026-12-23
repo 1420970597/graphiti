@@ -15,6 +15,7 @@ import {
   isCurrentRequest,
 } from '../src/request-state.js'
 import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
+import { SCENARIO_SEARCH_MAX_LENGTH, textLimitError } from '../src/input-limits.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -92,6 +93,7 @@ function createScenarioHarness() {
     'setScenarioDialog', 'setScenarioSearch', 'scenarioSearchRef', 'setScenarios',
     'setScenarioState', 'scenarioListRequest', 'beginRequest', 'isCurrentRequest',
     'scenarioPage', 'setScenarioPage', 'pageRequestKey', 'DEFAULT_PAGE_SIZE',
+    'textLimitError', 'SCENARIO_SEARCH_MAX_LENGTH',
     `${searchBody}\n${saveBody}\n${loadBody}\nreturn { saveScenario, loadScenarios }`,
   )
   const handlers = createHandlers(
@@ -139,6 +141,8 @@ function createScenarioHarness() {
     (value) => { scenarioPage = typeof value === 'function' ? value(scenarioPage) : value },
     pageRequestKey,
     DEFAULT_PAGE_SIZE,
+    textLimitError,
+    SCENARIO_SEARCH_MAX_LENGTH,
   )
 
   return {
