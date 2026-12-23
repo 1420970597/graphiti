@@ -389,6 +389,12 @@ persistent defaults:
   Neo4j fulltext index hits per query. Empty (the default) keeps exact post-filter recall and ordering; a positive
   integer (1–2,147,483,646) bounds hot-term queries at the cost of possibly hiding valid filtered results. Keep it at
   least twice the largest search limit you serve. See `docs/neo4j-fulltext-candidate-limit.md`.
+- `BUSINESS_NEO4J_HEAP_SIZE` (default `2G`), `BUSINESS_NEO4J_PAGE_CACHE_SIZE` (default `512M`),
+  `BUSINESS_NEO4J_GC_LOG_MAX_SIZE` (default `20M`), and `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER` (default `5`) configure
+  the Neo4j JVM inside its 4G container limit and its GC log rotation. The memory defaults follow
+  `neo4j-admin server memory-recommendation --memory=4g`. Keep heap + page cache at or below 3G, and recreate the
+  Neo4j service after changing them. `/logs` persists on the separate `neo4j_logs` volume with bounded rotation;
+  see `spec/business_deployment.md` for the retention contract.
 - `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
   (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
   the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
@@ -438,7 +444,9 @@ a rebuild, but recreate both services together so they load the same value.
 The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
 non-root with read-only root filesystems and declared writable storage/tmpfs; the shared backend image gives API and
 worker the same fixed `10001:10001` identity, and production Compose bounds each service's pids and Docker log
-retention. Neo4j is not included in the read-only root scope. Existing `business_data` volumes, restored backups, and
+retention. Neo4j is not included in the read-only root scope. Neo4j data and operational logs use separate named
+volumes (`neo4j_data` and `neo4j_logs`); the log volume is bounded by Neo4j's log configuration and is not part of the
+business backup set. Existing `business_data` volumes, restored backups, and
 bind mounts must be checked and repaired offline when their owner differs; never add recursive chown to startup. Web,
 API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API publishes no host
 port, and Neo4j is only on the internal `graph` network. Put the web service behind a TLS-terminating proxy and
