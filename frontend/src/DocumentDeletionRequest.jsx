@@ -175,9 +175,7 @@ export function DocumentDeletionRequest({
     error: '',
   })
   const [submitState, setSubmitState] = useState(emptySubmitState)
-  // Set after a 409: the intake GET may already carry a new source digest
-  // while the on-screen document summary is still from the old detail. No
-  // submission may pair those two until the detail is refreshed.
+  // Require a fresh detail after a conflict before accepting another submission.
   const [sourceStale, setSourceStale] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
 
@@ -274,6 +272,7 @@ export function DocumentDeletionRequest({
     if (documentIdRef.current !== documentId) return
     const owned = submitRef.current === requestId && !mutation.unowned
     submittingRef.current = false
+    if (error?.status === 409) setSourceStale(true)
     if (!owned) {
       // A refreshed view no longer owns this mutation: never publish its
       // receipt, keep any failure visible, and reconcile from the latest read.
@@ -322,10 +321,8 @@ export function DocumentDeletionRequest({
     if (error?.status === 409) {
       // The preview no longer matches the persisted source or request:
       // clear it and reload the authorized view. Keep the failure visible
-      // even when the reload finds another pending request, and do not pair
-      // the reloaded digest with the old detail's counts.
+      // even when the reload finds another pending request.
       setView(null)
-      setSourceStale(true)
       setReloadToken((value) => value + 1)
       setSubmitState({
         ...emptySubmitState(),
@@ -353,7 +350,7 @@ export function DocumentDeletionRequest({
 
   async function submitRequest(event) {
     event.preventDefault()
-    if (!canEdit || !targetDocumentId || !view || sourceStale) return
+    if (!canSubmit || !targetDocumentId) return
     if (submittingRef.current) return
     let payload
     try {
@@ -401,20 +398,17 @@ export function DocumentDeletionRequest({
     mismatched: { variant: 'danger', text: '来源不一致' },
   }
   const requestTag = requestTags[requestTagState]
+  const sourceSummary = view?.source_summary
   const canSubmit = Boolean(
     canEdit
     && view?.current_source_snapshot_sha256
+    && sourceSummary
     && matchState !== 'mismatched'
     && !sourceStale
     && !loadState.loading
     && !loadState.error
     && !submitState.submitting,
   )
-  const intakeCounts = {
-    pageCount: Array.isArray(document?.pages) ? document.pages.length : null,
-    sourceBlockCount: Array.isArray(document?.source_blocks) ? document.source_blocks.length : null,
-    chunkCount: Array.isArray(document?.chunks) ? document.chunks.length : null,
-  }
 
   return <section className="document-deletion-request" aria-label="处理副本删除请求">
     <div className="document-deletion-request-heading">
@@ -439,18 +433,16 @@ export function DocumentDeletionRequest({
       <div><strong>已存内容规模</strong><span>
         {sourceStale
           ? '文档详情已过期，请刷新详情后确认'
-          : <>
-            {intakeCounts.pageCount == null ? '页数未知' : `${intakeCounts.pageCount} 页`}
-            {intakeCounts.sourceBlockCount == null ? '' : ` · ${intakeCounts.sourceBlockCount} 个结构块`}
-            {intakeCounts.chunkCount == null ? '' : ` · ${intakeCounts.chunkCount} 个片段`}
-          </>}
+          : sourceSummary
+            ? `${sourceSummary.page_count} 页 · ${sourceSummary.source_block_count} 个结构块 · ${sourceSummary.chunk_count} 个片段`
+            : '规模未知'}
       </span></div>
       <div><strong>下游影响</strong><span>未评估</span></div>
     </div>}
     {sourceStale && <Callout
       variant="warning"
-      title="来源版本已更新"
-      description="当前来源摘要来自新的读取，但页面上的文档详情还是旧的。请先刷新文档详情，再登记删除请求。"
+      title="请重新核对删除请求"
+      description="登记时检测到冲突。请刷新文档详情，核对当前来源与待审核请求后再提交。"
     />}
     {request && <div className={`document-deletion-request-record${matchState === 'mismatched' ? ' is-mismatched' : ''}`}>
       <div><strong>请求 ID</strong><span>{request.request_id}</span></div>

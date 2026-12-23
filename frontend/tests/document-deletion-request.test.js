@@ -51,12 +51,14 @@ function view({
   ingestStatus = 'completed',
   snapshot = SNAPSHOT,
   documentId = 'doc-1',
+  sourceSummary = { page_count: 2, source_block_count: 1, chunk_count: 3 },
 } = {}) {
   return {
     document_id: documentId,
     document_status: documentStatus,
     ingest_status: ingestStatus,
     current_source_snapshot_sha256: snapshot,
+    source_summary: sourceSummary,
     request,
   }
 }
@@ -667,7 +669,12 @@ test('a stale-source 409 keeps submission disabled until the document detail is 
   const api = {
     getDeletionRequest() {
       loads.push(loads.length)
-      return Promise.resolve(view({ snapshot: loads.length === 1 ? snapshotA : snapshotB }))
+      return Promise.resolve(loads.length === 1
+        ? view({ snapshot: snapshotA })
+        : view({
+          snapshot: snapshotB,
+          sourceSummary: { page_count: 3, source_block_count: 1, chunk_count: 3 },
+        }))
     },
     createDeletionRequest(documentId, payload) {
       creates.push(payload)
@@ -695,7 +702,7 @@ test('a stale-source 409 keeps submission disabled until the document detail is 
   assert.equal(submitButton(harness)?.props.disabled, true)
   assert.doesNotMatch(textOf(harness.tree), /2 页 · 1 个结构块 · 3 个片段/)
   assert.match(textOf(harness.tree), /文档详情已过期/)
-  assert.ok(findElement(harness.tree, (element) => element.props?.title === '来源版本已更新'))
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '请重新核对删除请求'))
   // The form cannot send the new digest with the stale summary.
   submitForm(harness)?.props.onSubmit({ preventDefault() {} })
   assert.equal(creates.length, 1)
@@ -785,6 +792,46 @@ test('a same-document refresh settles an in-flight POST without duplicates or an
   await flushPromises()
   assert.match(textOf(harness.tree), /reconciled-request/)
   assert.doesNotMatch(textOf(harness.tree), /request-late/)
+  harness.unmount()
+})
+
+test('a stale POST after refresh requires another confirmation and uses the intake counts', async () => {
+  const post = deferred()
+  const snapshots = []
+  const nextSnapshot = 'b'.repeat(64)
+  let current = view()
+  const api = {
+    getDeletionRequest: async () => current,
+    createDeletionRequest(_documentId, payload) {
+      snapshots.push(payload.source_snapshot_sha256)
+      return post.promise
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1', document: DOCUMENT, canManage: true, api,
+  })
+  await flushPromises()
+  reasonInput(harness).props.onChange({ target: { value: 'Rights holder request' } })
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+  harness.update({ documentId: 'doc-1', document: { ...DOCUMENT }, canManage: true, api })
+  await flushPromises()
+
+  current = view({
+    snapshot: nextSnapshot,
+    sourceSummary: { page_count: 4, source_block_count: 5, chunk_count: 6 },
+  })
+  post.reject(Object.assign(new Error('document source changed'), { status: 409 }))
+  await flushPromises()
+  assert.equal(submitButton(harness).props.disabled, true)
+  submitForm(harness).props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(snapshots, [SNAPSHOT])
+
+  harness.update({ documentId: 'doc-1', document: { ...DOCUMENT }, canManage: true, api })
+  await flushPromises()
+  assert.match(textOf(harness.tree), /4 页 · 5 个结构块 · 6 个片段/)
+  assert.doesNotMatch(textOf(harness.tree), /2 页 · 1 个结构块 · 3 个片段/)
+  assert.equal(reasonInput(harness).props.value, 'Rights holder request')
+  assert.equal(submitButton(harness).props.disabled, false)
   harness.unmount()
 })
 

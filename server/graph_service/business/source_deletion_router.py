@@ -36,6 +36,7 @@ from graph_service.business.source_deletion import (
     DocumentDeletionSourceStaleError,
     create_document_deletion_request,
     read_document_deletion_view,
+    source_intake_summary,
 )
 
 DELETION_REQUEST_ROLES = ('data_admin', 'system_admin')
@@ -143,6 +144,7 @@ async def get_document_deletion_request(
         document_id=document.document_id,
         document_status=document.status,
         ingest_status=document.ingest_status,
+        source_summary=source_intake_summary(document),
         current_source_snapshot_sha256=(
             persisted.current_source_snapshot_sha256 if can_manage else None
         ),

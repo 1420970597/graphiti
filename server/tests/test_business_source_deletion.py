@@ -826,6 +826,7 @@ async def test_deletion_api_requires_authentication_roles_and_document_scope(del
     assert view.status_code == 200
     snapshot = view.json()['current_source_snapshot_sha256']
     assert len(snapshot) == 64
+    summary = view.json()['source_summary']
     payload = {'source_snapshot_sha256': snapshot, 'reason': 'Rights request'}
 
     for headers in (
@@ -840,6 +841,15 @@ async def test_deletion_api_requires_authentication_roles_and_document_scope(del
     assert created.status_code == 201, created.text
     receipt = created.json()
     assert receipt['requested_by_user_id'] == harness.data_admin['user_id']
+    assert (
+        summary
+        == {
+            'page_count': len(harness.document.pages),
+            'source_block_count': len(harness.document.source_blocks),
+            'chunk_count': len(harness.document.chunks),
+        }
+        == {field: receipt[field] for field in summary}
+    )
 
     replay = await harness.client.post(url, json=payload, headers=harness.data_admin_headers)
     assert replay.status_code == 200, replay.text

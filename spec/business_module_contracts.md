@@ -167,7 +167,7 @@
 
 | 方法与路径 | 作用 | 认证与权限 |
 | --- | --- | --- |
-| `GET /api/v1/documents/{document_id}/deletion-request` | 返回已授权文档状态、待审核请求是否匹配当前来源；仅管理员另得当前来源快照摘要。 | 任意已认证角色；须通过文档的语料与图谱范围授权。 |
+| `GET /api/v1/documents/{document_id}/deletion-request` | 返回已授权文档状态、已存页/结构块/片段数及待审核请求是否匹配当前来源；仅管理员另得同一读取快照的来源摘要。 | 任意已认证角色；须通过文档的语料与图谱范围授权。 |
 | `POST /api/v1/documents/{document_id}/deletion-request` | 提交当前来源快照摘要与有界原因，登记待审核删除意向。 | `data_admin`、`system_admin`（现有精确角色），且通过文档范围授权；管理员沿用现有全范围语义。 |
 
 - **请求体**：`{"source_snapshot_sha256": "<64 位小写十六进制>", "reason": "<1–2000 字符>"}`，额外字段拒绝。原因先去首尾空白，再按 2000 字符上限校验；空原因、含 NUL 或非法 Unicode 文本的原因在 DTO 与领域存储层一致拒绝。

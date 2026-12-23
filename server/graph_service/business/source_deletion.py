@@ -135,6 +135,7 @@ class DocumentDeletionRequestView(BaseModel):
     document_id: str
     document_status: str
     ingest_status: str
+    source_summary: SourceIntakeSummary
     current_source_snapshot_sha256: str | None = None
     request: DocumentDeletionRequestStatus | None = None
 
