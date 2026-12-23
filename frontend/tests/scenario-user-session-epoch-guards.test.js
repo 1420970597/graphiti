@@ -1,8 +1,9 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const epochGuard = 'if (sessionEpoch.current !== epoch) return'
 const epochSettlementPattern = 'if \\(sessionEpoch\\.current === epoch\\)'
 

@@ -1,3 +1,4 @@
+import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -42,7 +43,7 @@ after(async () => {
 
 const fullHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 const shortHash = '0123456789ab…'
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
+const mainSource = workspaceSource
 const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
 
 const profile = {
