@@ -211,6 +211,7 @@ function graphSearchResult({
   scope = 'scope-a',
   query = 'alpha',
   relation = {},
+  relations,
   entities = [],
 } = {}) {
   return {
@@ -221,7 +222,7 @@ function graphSearchResult({
     candidate_limit_reached: false,
     unverified_source_count: 0,
     entities,
-    relations: [{
+    relations: relations ?? [{
       uuid: 'relation-1',
       name: 'SYNTHETIC_LINK',
       fact: 'Synthetic fact.',
@@ -236,6 +237,22 @@ function graphSearchResult({
       ...relation,
     }],
   }
+}
+
+function syntheticRelations(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    uuid: `relation-${index + 1}`,
+    name: 'SYNTHETIC_LINK',
+    fact: `Synthetic fact ${index + 1}.`,
+    source_name: 'Synthetic Facility',
+    target_name: 'Synthetic Team',
+    source_node_uuid: 'entity-1',
+    target_node_uuid: 'entity-2',
+    evidence: [],
+    evidence_review: { status: 'supported', history: [] },
+    retrieval_rank: index + 1,
+    rrf_score: 0.5,
+  }))
 }
 
 function reviewSampleSummary(sampleId, question) {
@@ -597,6 +614,60 @@ test('graph search applies exact filters, keeps the submitted snapshot across re
   scopeInput().props.onChange({ target: { value: 'scope-b' } })
   assert.equal(entityFilter().props.value, '')
   assert.equal(relationFilter().props.value, '')
+  harness.unmount()
+})
+
+test('graph search forwards the selected page size, keeps the snapshot on rerun, and reports truncation', async (t) => {
+  const harness = await renderApp(t)
+  await navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+  const limitField = () => findInPage(harness, (element) => (
+    element.type === DropdownField && element.props?.label === '每页条数'
+  ))
+  const truncationNotice = () => findInPage(harness, (element) => (
+    element.props?.title === '结果达到本次上限'
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  const calls = []
+  graphApi.search = async (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return graphSearchResult({
+      scope,
+      query,
+      relations: syntheticRelations(query === 'beta' ? 1 : limit),
+    })
+  }
+
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(calls[0].limit, 10)
+  assert.ok(truncationNotice(), 'a full page is reported as possibly truncated')
+  assert.match(truncationNotice().props.description, /本次最多返回 10 条关系/)
+  assert.match(truncationNotice().props.description, /可调大每页条数（最多 25）/)
+
+  // Changing the page size re-runs the visible query with the same scope and filters.
+  limitField().props.onValueChange('25')
+  await flushPromises()
+  assert.deepEqual(calls[1], {
+    scope: 'scope-a',
+    query: 'alpha',
+    limit: 25,
+    filters: { entity_uuid: '', relation_type: '' },
+  })
+  assert.match(truncationNotice().props.description, /本次最多返回 25 条关系/)
+
+  // A short page is not reported as truncated.
+  queryInput().props.onChange({ target: { value: 'beta' } })
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(calls[2].limit, 25, 'the chosen page size persists across searches')
+  assert.equal(truncationNotice(), null)
   harness.unmount()
 })
 

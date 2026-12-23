@@ -24,7 +24,7 @@ import { GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
 import { isRelationCorrectionStale, relationCorrectionState, selectGraphRelationAfterSearch } from './GraphEndpointCorrection.jsx'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 
-import { deriveGraphScopeOptions, formatGraphSearchError, graphFilterOptionsFromResult, graphRelationMutationId, graphSearchFilterDraft, graphSearchSnapshotKey, isCurrentGraphSearchRequest, normalizeGraphRelation, normalizeGraphSearchFilters, normalizeGraphSearchResult, selectGraphScope, withGraphSearchFilters } from './graph-search-state.js'
+import { GRAPH_SEARCH_DEFAULT_LIMIT, deriveGraphScopeOptions, formatGraphSearchError, graphFilterOptionsFromResult, graphRelationMutationId, graphSearchFilterDraft, graphSearchSnapshotKey, isCurrentGraphSearchRequest, normalizeGraphRelation, normalizeGraphSearchFilters, normalizeGraphSearchLimit, normalizeGraphSearchResult, selectGraphScope, withGraphSearchFilters, withGraphSearchLimit } from './graph-search-state.js'
 import { documentSourceFormatLabel, isVerifiedSessionIdentity, normalizeIdentity, normalizeRecordList, normalizeRoleList, normalizeSample, normalizeSampleList, normalizeSessionList, normalizeSystemSettings, normalizeUserList, readUserScopeField } from './api-data.js'
 import { describeRecentJob } from './recent-job-display.js'
 import { createLazyPageLoader, resolveLazyPageView } from './page-loading.js'
@@ -143,7 +143,6 @@ const JOB_POLL_INTERVAL_MS = 5000
 const GRAPH_SCOPE_OPTIONS_ID = 'graph-scope-options'
 const GRAPH_ENTITY_FILTER_OPTIONS_ID = 'graph-entity-filter-options'
 const GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID = 'graph-relation-type-filter-options'
-const GRAPH_SEARCH_DEFAULT_LIMIT = 10
 const GRAPH_FILTER_MAX_LENGTH = 500
 const USER_ROLES = [
   ['data_admin', '数据管理员'],
@@ -1139,6 +1138,7 @@ export function AppContent({ sessionEpoch }) {
   const [graphRelationTypeFilter, setGraphRelationTypeFilter] = useState('')
   const [graphFilterCatalog, setGraphFilterCatalog] = useState({ entities: [], relationTypes: [] })
   const [graphResults, setGraphResults] = useState(null)
+  const [graphSearchLimit, setGraphSearchLimit] = useState(GRAPH_SEARCH_DEFAULT_LIMIT)
   const [graphSearchEpoch, setGraphSearchEpoch] = useState(0)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
   const [selectedGraphRelationId, setSelectedGraphRelationId] = useState('')
@@ -2412,15 +2412,16 @@ export function AppContent({ sessionEpoch }) {
     setGraphScope(normalizedNextScope)
   }
 
-  async function runGraphSearch({ scope, query, filters = {}, preserveRelationId = '' }) {
+  async function runGraphSearch({ scope, query, filters = {}, preserveRelationId = '', limit = graphSearchLimit }) {
     const requestId = ++graphSearchRequest.current
     const epoch = sessionEpoch.current
     const normalizedFilters = normalizeGraphSearchFilters(filters)
+    const normalizedLimit = normalizeGraphSearchLimit(limit)
     const searchKey = graphSearchSnapshotKey({ graph_scope: scope, query, filters: normalizedFilters })
     graphSearchKey.current = searchKey
     setGraphState({ loading: true, error: '' })
     try {
-      const result = await graphApi.search(scope, query, GRAPH_SEARCH_DEFAULT_LIMIT, normalizedFilters)
+      const result = await graphApi.search(scope, query, normalizedLimit, normalizedFilters)
       if (!isCurrentGraphSearchRequest({
         requestId,
         activeRequestId: graphSearchRequest.current,
@@ -2430,7 +2431,7 @@ export function AppContent({ sessionEpoch }) {
         activeSearchKey: graphSearchKey.current,
       })) return null
       const normalizedGraphResult = normalizeGraphSearchResult(result)
-      setGraphResults(withGraphSearchFilters(normalizedGraphResult, normalizedFilters))
+      setGraphResults(withGraphSearchLimit(withGraphSearchFilters(normalizedGraphResult, normalizedFilters), normalizedLimit))
       setGraphFilterCatalog(graphFilterOptionsFromResult(normalizedGraphResult))
       setSelectedGraphRelationId(selectGraphRelationAfterSearch(
         normalizedGraphResult.relations,
@@ -2472,7 +2473,7 @@ export function AppContent({ sessionEpoch }) {
     })
   }
 
-  async function rerunGraphSearch({ preserveRelationId = selectedGraphRelationId } = {}) {
+  async function rerunGraphSearch({ preserveRelationId = selectedGraphRelationId, limit = graphResults?.search_limit ?? graphSearchLimit } = {}) {
     if (!graphResults) return null
     const scope = graphResults.graph_scope ?? ''
     const query = graphResults.query ?? ''
@@ -2482,7 +2483,16 @@ export function AppContent({ sessionEpoch }) {
     setGraphEntityFilter(filterDraft.entityUuid)
     setGraphRelationTypeFilter(filterDraft.relationType)
     clearGraphSearchState()
-    return runGraphSearch({ scope, query, filters, preserveRelationId })
+    return runGraphSearch({ scope, query, filters, preserveRelationId, limit })
+  }
+
+  async function changeGraphSearchLimit(nextLimit) {
+    const limit = normalizeGraphSearchLimit(nextLimit)
+    setGraphSearchLimit(limit)
+    // Re-run the visible query so the displayed result always matches the
+    // selected page size; without results the choice applies to the next search.
+    if (!graphResults) return null
+    return rerunGraphSearch({ limit })
   }
 
   async function handleEndpointCorrectionSaved(_result, context = {}) {
@@ -4814,6 +4824,7 @@ export function AppContent({ sessionEpoch }) {
     cancelDocumentUpload,
     cancelJob,
     changeGraphScope,
+    changeGraphSearchLimit,
     closeDocumentDetails,
     closeGraphReview,
     createExtractionProfile,
@@ -4866,6 +4877,7 @@ export function AppContent({ sessionEpoch }) {
     graphScope,
     graphScopeOptions,
     graphSearchEpoch,
+    graphSearchLimit,
     graphState,
     handleDocumentCorpusIdChange,
     handleDocumentFileChange,
