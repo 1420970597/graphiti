@@ -765,6 +765,82 @@ def _split_pdf_heading(text: str) -> tuple[str, int, str] | None:
     return heading, body_start, body
 
 
+_NUMBERED_PDF_HEADING = re.compile(r'^(\d{1,3}(?:\.\d{1,3}){0,5})\s+(\S.*)$')
+_NUMBERED_PDF_HEADING_TITLE_LIMIT = 80
+# A leading number followed by one of these units reads as a quantity or a
+# date, not as a section number.
+_NUMBERED_PDF_HEADING_UNITS = (
+    '%',
+    '％',
+    '年',
+    '月',
+    '日',
+    '小时',
+    '时',
+    '分钟',
+    '分',
+    '秒',
+    '米',
+    '厘米',
+    '毫米',
+    '千米',
+    '公里',
+    '千克',
+    '公斤',
+    '克',
+    '吨',
+    '万元',
+    '元',
+    '美元',
+    '万',
+    '倍',
+    '度',
+)
+# After a unit, these starts turn the line into a measured value ("0.5 米以上").
+# A unit followed by an ordinary word ("1 分析与讨论") stays a heading.
+_NUMBERED_PDF_HEADING_UNIT_BOUNDARIES = frozenset(' \t的以左右上下多约余每至宽高长厚深重~-')
+
+
+def _starts_with_quantity(text: str) -> bool:
+    """Whether a numbered title opens with a measured value such as ``米以上``."""
+
+    for unit in _NUMBERED_PDF_HEADING_UNITS:
+        if not text.startswith(unit):
+            continue
+        remainder = text[len(unit) :]
+        if not remainder or remainder[0].isdigit():
+            return True
+        if remainder[0] in _NUMBERED_PDF_HEADING_UNIT_BOUNDARIES:
+            return True
+    return False
+
+
+def _numbered_pdf_heading(text: str) -> tuple[str, ...] | None:
+    """Return the number components when ``text`` is a decimal-numbered heading.
+
+    Multilevel section numbering such as ``1 总则``, ``1.1 范围`` and
+    ``1.1.1 目的`` is a heading style of its own. The surrounding checks in
+    :func:`_is_pdf_heading` still reject multi-line text, sentences and table of
+    contents entries; this helper additionally rejects quantities and dates that
+    merely start with a number.
+    """
+
+    match = _NUMBERED_PDF_HEADING.match(re.sub(r'\s+', ' ', text).strip())
+    if match is None:
+        return None
+    number, title = match.group(1), match.group(2).strip()
+    components = tuple(number.split('.'))
+    if components[0] == '0' or any(
+        len(component) > 1 and component.startswith('0') for component in components
+    ):
+        return None
+    if not title or len(title) > _NUMBERED_PDF_HEADING_TITLE_LIMIT or title[0].isdigit():
+        return None
+    if _starts_with_quantity(title):
+        return None
+    return components
+
+
 def _is_pdf_heading(text: str) -> bool:
     compact = re.sub(r'\s+', ' ', text).strip()
     flattened = re.sub(r'\s+', '', text)
@@ -780,6 +856,8 @@ def _is_pdf_heading(text: str) -> bool:
         return False
     if re.search(r'(?:[.·…_]){3,}', compact):
         return False
+    if _numbered_pdf_heading(compact) is not None:
+        return True
     return bool(
         re.match(r'^第[一二三四五六七八九十百\d]+[章节篇部节]', flattened)
         or re.fullmatch(r'目\s*录', flattened)
@@ -788,6 +866,9 @@ def _is_pdf_heading(text: str) -> bool:
 
 
 def _pdf_heading_level(text: str, *, has_parent: bool) -> int:
+    numbered = _numbered_pdf_heading(text)
+    if numbered is not None:
+        return len(numbered)
     compact = re.sub(r'\s+', '', text)
     if re.match(r'^第[一二三四五六七八九十百\d]+[章篇部]', compact):
         return 1
