@@ -34,6 +34,7 @@ def _docx_document() -> bytes:
         <w:p><w:r><w:t>Opening paragraph.</w:t></w:r></w:p>
         <w:tbl>
           <w:tr>
+            <w:trPr><w:tblHeader/></w:trPr>
             <w:tc><w:p><w:r><w:t>Unit</w:t></w:r></w:p></w:tc>
             <w:tc><w:p><w:r><w:t>Role</w:t></w:r></w:p></w:tc>
           </w:tr>
@@ -118,7 +119,9 @@ def _docx_table_row(values: tuple[str, ...]) -> str:
 
 def _docx_table(headers: tuple[str, str], row: tuple[str, str]) -> str:
     return (
-        f'<w:tbl><w:tr>{_docx_table_row(headers)}</w:tr><w:tr>{_docx_table_row(row)}</w:tr></w:tbl>'
+        '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>'
+        f'{_docx_table_row(headers)}</w:tr>'
+        f'<w:tr>{_docx_table_row(row)}</w:tr></w:tbl>'
     )
 
 
@@ -1203,7 +1206,7 @@ def test_markdown_table_row_indexes_align_with_html_and_docx() -> None:
         'source.docx',
         _docx_with_body(
             '<w:tbl>'
-            f'<w:tr>{_docx_table_row(("Unit", "Role"))}</w:tr>'
+            f'<w:tr><w:trPr><w:tblHeader/></w:trPr>{_docx_table_row(("Unit", "Role"))}</w:tr>'
             f'<w:tr>{_docx_table_row(("Alpha", "Screening"))}</w:tr>'
             f'<w:tr>{_docx_table_row(("Beta", "Escort"))}</w:tr>'
             '</w:tbl>'
@@ -1496,6 +1499,219 @@ def test_docx_keeps_paragraph_and_table_order_with_heading_provenance() -> None:
     assert parsed.source_blocks[3].locator.table_index == 0
     assert parsed.source_blocks[3].locator.row_index == 1
     assert [block.sequence for block in parsed.source_blocks] == list(range(5))
+
+
+def test_docx_extracts_comment_text_as_auxiliary_blocks() -> None:
+    comments = _docx_part_xml(
+        'comments',
+        ''.join(
+            [
+                '<w:comment w:id="0" w:author="Reviewer">'
+                f'{_docx_paragraph("Please verify the first claim.")}</w:comment>',
+                '<w:comment w:id="1" w:author="Editor">'
+                f'{_docx_paragraph("Second review note.")}</w:comment>',
+            ]
+        ),
+    )
+    content = _docx_package_with_parts(
+        _docx_paragraph('Body paragraph.'),
+        [('word/comments.xml', comments)],
+    )
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [
+        (block.text, block.locator.part_path, block.locator.part_role)
+        for block in parsed.source_blocks
+    ] == [
+        ('Body paragraph.', None, None),
+        ('Please verify the first claim.', 'word/comments.xml', 'comment'),
+        ('Second review note.', 'word/comments.xml', 'comment'),
+    ]
+
+
+def test_docx_rejects_alt_chunk_instead_of_silently_dropping_it() -> None:
+    relationships = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId7" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" '
+        b'Target="afchunk.html"/>'
+        b'</Relationships>'
+    )
+    content = _docx_package_with_parts(
+        _docx_paragraph('Before chunk.') + '<w:altChunk r:id="rId7"/>',
+        [
+            ('word/_rels/document.xml.rels', relationships),
+            ('word/afchunk.html', b'<html><body><p>Embedded chunk.</p></body></html>'),
+        ],
+        document_attributes=(
+            ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        ),
+    )
+
+    with pytest.raises(DocumentParseError, match='altChunk'):
+        parse_text_document('source.docx', content, document_id='book')
+
+
+def test_docx_nested_tables_keep_content_and_table_identity() -> None:
+    nested = (
+        '<w:tbl>'
+        f'<w:tr>{_docx_table_row(("Inner A", "Inner B"))}</w:tr>'
+        f'<w:tr>{_docx_table_row(("Inner C", "Inner D"))}</w:tr>'
+        '</w:tbl>'
+    )
+    body_xml = (
+        '<w:tbl>'
+        '<w:tr><w:tc>'
+        f'{_docx_paragraph("Outer one")}{nested}{_docx_paragraph("Outer tail")}'
+        f'</w:tc><w:tc>{_docx_paragraph("Outer two")}</w:tc></w:tr>'
+        f'<w:tr>{_docx_table_row(("Outer three", "Outer four"))}</w:tr>'
+        '</w:tbl>'
+    )
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [
+        ('Outer one / Outer tail | Outer two', 0, 0),
+        ('Inner A | Inner B', 1, 0),
+        ('Inner C | Inner D', 1, 1),
+        ('Outer three | Outer four', 0, 1),
+    ]
+    assert 'Inner A' not in parsed.source_blocks[0].text
+
+
+def test_docx_deeply_nested_tables_keep_identity_without_recursion() -> None:
+    depth = 3000
+    nested = f'<w:tbl><w:tr>{_docx_table_row(("Deepest cell",))}</w:tr></w:tbl>'
+    for _ in range(depth):
+        nested = f'<w:tbl><w:tr><w:tc>{nested}</w:tc></w:tr></w:tbl>'
+
+    parsed = parse_text_document('source.docx', _docx_with_body(nested), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [('Deepest cell', depth, 0)]
+
+
+def test_docx_deeply_nested_cell_wrappers_keep_content_without_recursion() -> None:
+    depth = 1500
+    paragraph = (
+        '<w:p>'
+        + '<w:customXml>' * depth
+        + '<w:r><w:t>Wrapped text</w:t></w:r>'
+        + '</w:customXml>' * depth
+        + '</w:p>'
+    )
+    nested = f'<w:tbl><w:tr>{_docx_table_row(("Nested", "Cell"))}</w:tr></w:tbl>'
+    cell_content = paragraph + nested
+    for _ in range(depth):
+        cell_content = f'<w:customXml>{cell_content}</w:customXml>'
+    body_xml = f'<w:tbl><w:tr><w:tc>{cell_content}</w:tc></w:tr></w:tbl>'
+
+    parsed = parse_text_document('source.docx', _docx_with_body(body_xml), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [
+        ('Wrapped text', 0, 0),
+        ('Nested | Cell', 1, 0),
+    ]
+
+
+def test_docx_table_headers_require_word_header_marker() -> None:
+    marked = (
+        '<w:tbl>'
+        f'<w:tr><w:trPr><w:tblHeader/></w:trPr>{_docx_table_row(("Unit", "Role"))}</w:tr>'
+        f'<w:tr>{_docx_table_row(("Alpha", "Escort"))}</w:tr>'
+        '</w:tbl>'
+    )
+    unmarked = (
+        '<w:tbl>'
+        f'<w:tr>{_docx_table_row(("Unit", "Role"))}</w:tr>'
+        f'<w:tr>{_docx_table_row(("Alpha", "Escort"))}</w:tr>'
+        '</w:tbl>'
+    )
+    disabled = (
+        '<w:tbl>'
+        f'<w:tr><w:trPr><w:tblHeader w:val="0"/></w:trPr>'
+        f'{_docx_table_row(("Unit", "Role"))}</w:tr>'
+        f'<w:tr>{_docx_table_row(("Alpha", "Escort"))}</w:tr>'
+        '</w:tbl>'
+    )
+
+    parsed = parse_text_document(
+        'source.docx', _docx_with_body(marked + unmarked + disabled), document_id='book'
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role',
+        'Unit: Alpha | Role: Escort',
+        'Unit | Role',
+        'Alpha | Escort',
+        'Unit | Role',
+        'Alpha | Escort',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 1, 1, 2, 2]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 0, 1, 0, 1]
+
+
+def test_docx_preserves_source_order_and_provenance_across_new_structures() -> None:
+    nested = f'<w:tbl><w:tr>{_docx_table_row(("Inner", "Row"))}</w:tr></w:tbl>'
+    body_xml = ''.join(
+        [
+            _docx_paragraph('Lead paragraph.'),
+            '<w:tbl>',
+            f'<w:tr><w:trPr><w:tblHeader/></w:trPr>{_docx_table_row(("Key", "Value"))}</w:tr>',
+            f'<w:tr><w:tc>{_docx_paragraph("Outer")}{nested}</w:tc>'
+            f'<w:tc>{_docx_paragraph("Cell")}</w:tc></w:tr>',
+            '</w:tbl>',
+            _docx_paragraph('Trailing paragraph.'),
+        ]
+    )
+    comments = _docx_part_xml(
+        'comments', f'<w:comment w:id="0">{_docx_paragraph("Note.")}</w:comment>'
+    )
+    content = _docx_package_with_parts(body_xml, [('word/comments.xml', comments)])
+
+    parsed = parse_text_document('source.docx', content, document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Lead paragraph.',
+        'Key | Value',
+        'Key: Outer | Value: Cell',
+        'Inner | Row',
+        'Trailing paragraph.',
+        'Note.',
+    ]
+    assert [block.sequence for block in parsed.source_blocks] == list(range(6))
+    assert all(
+        block.locator.block_start == block.locator.block_end == block.sequence
+        for block in parsed.source_blocks
+    )
+    assert [
+        (block.locator.part_path, block.locator.part_role) for block in parsed.source_blocks
+    ] == [
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        ('word/comments.xml', 'comment'),
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [
+        None,
+        0,
+        0,
+        1,
+        None,
+        None,
+    ]
 
 
 def test_markdown_heading_jumps_pop_siblings_and_deeper_ancestors() -> None:

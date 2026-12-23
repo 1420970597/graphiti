@@ -1286,6 +1286,6 @@ async def test_docx_registration_uses_file_backed_format_parser(client, document
     assert summary['file_sha256'] == sha256_bytes(content)
     assert summary['source_block_count'] == 1
     assert summary['chunk_count'] == 1
-    assert document.parser_version == 'docx-structure-v1'
+    assert document.parser_version == 'docx-structure-v2'
     assert document.source_blocks[0].text == 'Synthetic DOCX paragraph.'
     assert document_store.read_original(document.document_id) == content

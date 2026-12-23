@@ -672,7 +672,7 @@ def test_document_openapi_preserves_source_locator_contract() -> None:
     part_role_string = next(
         option for option in part_role_options if option.get('type') == 'string'
     )
-    assert part_role_string['enum'] == ['header', 'footer', 'footnote', 'endnote']
+    assert part_role_string['enum'] == ['header', 'footer', 'footnote', 'endnote', 'comment']
 
     assert schemas['DocumentSourceBlock']['properties']['locator'] == {
         '$ref': '#/components/schemas/SourceLocator'
