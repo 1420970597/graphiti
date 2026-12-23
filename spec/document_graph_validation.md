@@ -157,9 +157,10 @@
 ### 5.8 PDF 页图区域裁剪契约与验收边界
 
 - **接口契约：** `GET /api/v1/documents/{document_id}/pages/{page_number}/image` 新增可选查询参数 `region=left,top,right,bottom`。四个值为归一化显示坐标，均在 `[0,1]`，原点在页面左上角，按包含页面旋转的显示矩形与裁剪框换算；省略 `region` 时完全保持原有整页 PNG 行为。响应仍为 `image/png` 且 `Cache-Control: private, no-store`，并继续先执行语料/图谱范围、文档身份、PDF 格式、页码与原件摘要校验；区域渲染不写入页面、文档或任务元数据，也不生成或持久化证据框。
-- **严格校验与固定错误：** 缺项、多于或少于四项、非数字、`nan`/`inf`、空宽或空高、左右/上下反向及越界均返回 422，`detail` 固定为 `region must be left,top,right,bottom as finite normalized numbers in [0,1] with left < right and top < bottom`。渲染前按显示矩形和 1.5 倍渲染比例估算像素上界，超过 `MAX_PAGE_REGION_PIXELS = 8_000_000` 返回 422 固定 `region is too large to render safely`，不会先分配整页 pixmap 再裁剪。缺页 404、摘要不符 409、越权 403、渲染失败 502 与整页路径一致。
+- **严格校验与固定错误：** 缺项、多于或少于四项、非数字、`nan`/`inf`、空宽或空高、左右/上下反向及越界均返回 422，`detail` 固定为 `region must be left,top,right,bottom as finite normalized numbers in [0,1] with left < right and top < bottom`。渲染前按显示矩形和 1.5 倍渲染比例估算像素上界（每轴向上取整并加 1 以覆盖 MuPDF 的像素取整），超过共享预算 `MAX_PAGE_RENDER_PIXELS = 8_000_000`（`MAX_PAGE_REGION_PIXELS` 保留为同一值的别名）返回 422 固定 `region is too large to render safely`，不会先分配整页 pixmap 再裁剪。整页渲染使用同一预算：显示矩形乘渲染比例后的估算像素超过上限时返回 422 固定 `page is too large to render safely`，不会分配超大 pixmap。缺页 404、摘要不符 409、越权 403、其余渲染失败 502 与整页路径一致。
+- **解析与增强状态：** 文档解析时整页渲染被像素预算拒绝的页面仍按页序保留，但不会把空图交给 enricher，也不会标记 OCR 成功：无可提取文本时 `ocr_status` 记为 `failed`（而非 `pending`），有可提取文本时保持 `not_required`；存在视觉内容或视觉状态未知时 `image_status` 记为 `failed`（而非 `unresolved`），无视觉内容时为 `not_applicable`。同步页增强返回 422 固定 `page is too large to render safely` 并把该页失败状态持久化；后台页增强把该页记为失败并由任务报告失败页。上述失败状态会阻止在未处理的情况下开始图谱摄取。
 - **自动化证据：** 解析器回归验证四色象限区域、90/180/270 度旋转、裁剪框偏移、非法输入、像素上限、页码/加密和整页渲染不变。路由回归覆盖 PNG 与私有缓存头、区域图与整页图不同、旋转页、裁剪页、非法矩形、越权、缺页、摘要不符且不回显摘要/存储键，并验证区域请求前后文档元数据不变。前端在 PDF 来源视图增加区域输入、应用/重置和陈旧响应守卫。
-- **验收边界：** 以上为合成 PDF 的解析器、路由和前端行为测试，不是真实语料、区域级 OCR 或来源引用验收，不产生证据框，也不改变 OCR、抽取提示、图谱或媒体编辑。未进行真实浏览器交互核验，整页渲染仍保持既有无像素上限行为。
+- **验收边界：** 以上为合成 PDF 的解析器、路由和前端行为测试，不是真实语料、区域级 OCR 或来源引用验收，不产生证据框，也不改变 OCR、抽取提示、图谱或媒体编辑。未进行真实浏览器交互核验；整页与区域渲染现在共用 8M 像素预算，超过预算的页面会被明确拒绝或标记失败，而不是静默渲染。
 
 **导出边界回归（TODO 8.12，`5a5459e0`）**
 
