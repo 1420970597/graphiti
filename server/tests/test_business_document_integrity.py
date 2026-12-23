@@ -352,6 +352,27 @@ def test_validate_document_source_accepts_page_locator_fragment_from_page_text()
     assert validate_document_source(document) is not None
 
 
+def test_validate_document_source_rejects_page_locator_with_oversized_range() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page', page_start=1, page_end=10**12, char_start=0, char_end=1
+    )
+    chunk = _chunk('P', locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_block_locator_with_oversized_range() -> None:
+    block = _block()
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=10**12)
+    document = _document(source_blocks=(block,), chunks=(_chunk(locators=(locator,)),))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
 def test_validate_document_source_rejects_block_level_claim_with_unrelated_text() -> None:
     block = _block(char_start=None, char_end=None)
     locator = SourceLocator(kind='paragraph', block_start=0, block_end=0)

@@ -116,6 +116,8 @@ def _validate_page_range(
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     page_count = getattr(document, 'page_count', 0)
     if page_numbers:
+        if page_end - page_start + 1 > len(page_numbers):
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if any(page_number not in page_numbers for page_number in range(page_start, page_end + 1)):
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if isinstance(page_count, int) and page_count > 0 and page_end > page_count:
@@ -247,6 +249,8 @@ def _resolve_block_locator_range(
         return ()
     if not _is_int(block_start) or not _is_int(block_end) or block_start > block_end:
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if block_end - block_start + 1 > len(source_blocks_by_sequence):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     if any(
         sequence not in source_blocks_by_sequence for sequence in range(block_start, block_end + 1)
     ):
@@ -363,9 +367,9 @@ def _validate_chunk_source_attribution(
                 _validate_page_locator_fragment(
                     locator,
                     [
-                        pages_by_number[page_number]
-                        for page_number in range(locator.page_start, locator.page_end + 1)
-                        if page_number in pages_by_number
+                        page
+                        for page_number, page in pages_by_number.items()
+                        if locator.page_start <= page_number <= locator.page_end
                     ]
                     if locator.page_start is not None and locator.page_end is not None
                     else [],
