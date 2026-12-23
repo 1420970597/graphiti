@@ -132,6 +132,12 @@ async def get_graphiti_factory(settings: ZepEnvDep) -> ZepGraphitiFactory:
     return ZepGraphitiFactory(settings)
 
 
+async def get_graphiti(settings: ZepEnvDep) -> AsyncIterator[ZepGraphiti]:
+    """Supply the existing eager dependency used by business routes."""
+    async with ZepGraphitiFactory(settings)() as client:
+        yield client
+
+
 async def initialize_graphiti(settings: ZepEnvDep):
     client = _create_graphiti_client(settings)
     try:
@@ -156,3 +162,4 @@ def get_fact_result_from_edge(edge: EntityEdge):
 
 
 ZepGraphitiFactoryDep = Annotated[ZepGraphitiFactory, Depends(get_graphiti_factory)]
+ZepGraphitiDep = Annotated[ZepGraphiti, Depends(get_graphiti)]
