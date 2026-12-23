@@ -10,18 +10,19 @@ from graph_service.dto import (
     SearchQuery,
     SearchResults,
 )
-from graph_service.zep_graphiti import ZepGraphitiDep, get_fact_result_from_edge
+from graph_service.zep_graphiti import ZepGraphitiFactoryDep, get_fact_result_from_edge
 
 router = APIRouter()
 
 
 @router.post('/search', status_code=status.HTTP_200_OK)
-async def search(query: SearchQuery, graphiti: ZepGraphitiDep):
-    relevant_edges = await graphiti.search(
-        group_ids=query.group_ids,
-        query=query.query,
-        limit=query.max_facts,
-    )
+async def search(query: SearchQuery, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        relevant_edges = await graphiti.search(
+            group_ids=query.group_ids,
+            query=query.query,
+            limit=query.max_facts,
+        )
     facts = [get_fact_result_from_edge(edge) for edge in relevant_edges.edges]
     return SearchResults(
         facts=facts,
@@ -29,30 +30,33 @@ async def search(query: SearchQuery, graphiti: ZepGraphitiDep):
 
 
 @router.get('/entity-edge/{uuid}', status_code=status.HTTP_200_OK)
-async def get_entity_edge(uuid: str, group_id: GroupId, graphiti: ZepGraphitiDep):
-    entity_edge = await graphiti.get_entity_edge(uuid, group_id)
+async def get_entity_edge(uuid: str, group_id: GroupId, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        entity_edge = await graphiti.get_entity_edge(uuid, group_id)
     return get_fact_result_from_edge(entity_edge)
 
 
 @router.get('/episodes/{group_id}', status_code=status.HTTP_200_OK)
-async def get_episodes(group_id: GroupId, last_n: int, graphiti: ZepGraphitiDep):
-    episodes = await graphiti.retrieve_episodes(
-        group_ids=[group_id], last_n=last_n, reference_time=datetime.now(UTC)
-    )
+async def get_episodes(group_id: GroupId, last_n: int, graphiti_factory: ZepGraphitiFactoryDep):
+    async with graphiti_factory() as graphiti:
+        episodes = await graphiti.retrieve_episodes(
+            group_ids=[group_id], last_n=last_n, reference_time=datetime.now(UTC)
+        )
     return episodes
 
 
 @router.post('/get-memory', status_code=status.HTTP_200_OK)
 async def get_memory(
     request: GetMemoryRequest,
-    graphiti: ZepGraphitiDep,
+    graphiti_factory: ZepGraphitiFactoryDep,
 ):
     combined_query = compose_query_from_messages(request.messages)
-    result = await graphiti.search(
-        group_ids=[request.group_id],
-        query=combined_query,
-        limit=request.max_facts,
-    )
+    async with graphiti_factory() as graphiti:
+        result = await graphiti.search(
+            group_ids=[request.group_id],
+            query=combined_query,
+            limit=request.max_facts,
+        )
     facts = [get_fact_result_from_edge(edge) for edge in result.edges]
     return GetMemoryResponse(facts=facts)
 

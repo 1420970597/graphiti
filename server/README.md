@@ -102,8 +102,11 @@ configured graph (`FALKORDB_DATABASE`). Use `DELETE /group/{group_id}` to delete
 | `DELETE /group/{group_id}` | `group_id` in the path |
 
 Every `group_id`, including each item of `group_ids`, must be 1-256 characters long and contain
-only ASCII letters, digits, underscores, or hyphens. Invalid values are rejected with
-`422 Unprocessable Entity` before the graph is touched or, for `POST /messages`, before any
-message is queued.
+only ASCII letters, digits, underscores, or hyphens. The 256-character cap is a REST entry-point
+limit: Graphiti core accepts longer group IDs, so historical IDs longer than 256 characters remain
+usable through the core library even though this server rejects them. Invalid values on a matched
+route are rejected with `422 Unprocessable Entity` before a graph client is created or, for
+`POST /messages`, before any message is queued. A request that does not match a route, such as a
+missing path segment or a slash decoded inside a path parameter, returns `404 Not Found` instead.
 
 The search routes return facts from the `edges` field of Graphiti search results.

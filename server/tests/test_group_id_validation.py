@@ -4,6 +4,7 @@ The tests drive the ASGI app directly and use stub graph clients, so no
 database, model provider, or real deletion path is ever executed.
 """
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -11,10 +12,10 @@ from urllib.parse import quote
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from graph_service import zep_graphiti
 from graph_service.config import get_settings
 from graph_service.main import app
 from graph_service.routers import ingest
-from graph_service.zep_graphiti import get_graphiti
 
 pytestmark = pytest.mark.asyncio
 
@@ -46,6 +47,10 @@ INVALID_PATH_GROUP_IDS = [value for value in INVALID_GROUP_IDS if value and '/' 
 class StubGraphiti:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.closed = 0
+
+    async def close(self):
+        self.closed += 1
 
     async def save_entity_node(self, **kwargs):
         self.calls.append(('save_entity_node', kwargs))
@@ -99,22 +104,21 @@ class RecordingWorker:
 
 
 @pytest.fixture
-def graphiti_stub():
-    return StubGraphiti()
+def graphiti_stub(monkeypatch):
+    stub = StubGraphiti()
+    monkeypatch.setattr(zep_graphiti, '_create_graphiti_client', lambda settings: stub)
+    return stub
 
 
 @pytest.fixture
-def client(graphiti_stub):
-    async def override_get_graphiti():
-        return graphiti_stub
-
+def client():
     async def override_get_settings():
         return object()
 
-    app.dependency_overrides[get_graphiti] = override_get_graphiti
     app.dependency_overrides[get_settings] = override_get_settings
-    yield AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
-    app.dependency_overrides.pop(get_graphiti, None)
+    yield AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url='http://test'
+    )
     app.dependency_overrides.pop(get_settings, None)
 
 
@@ -124,6 +128,46 @@ def message() -> dict:
 
 def messages_payload(group_id):
     return {'group_id': group_id, 'messages': [message()]}
+
+
+INVALID_GROUP_ROUTES = [
+    ('delete', '/group/bad.id', {}),
+    ('get', '/entity-edge/edge-1', {'params': {'group_id': 'bad.id'}}),
+    ('delete', '/entity-edge/edge-1', {'params': {'group_id': 'bad.id'}}),
+    ('delete', '/episode/episode-1', {'params': {'group_id': 'bad.id'}}),
+    ('get', '/episodes/bad.id', {'params': {'last_n': 1}}),
+    ('post', '/entity-node', {'json': {'uuid': 'node-1', 'group_id': 'bad.id', 'name': 'node'}}),
+    ('post', '/search', {'json': {'group_ids': ['bad.id'], 'query': 'x'}}),
+    (
+        'post',
+        '/get-memory',
+        {'json': {'group_id': 'bad.id', 'center_node_uuid': None, 'messages': [message()]}},
+    ),
+]
+
+
+@pytest.mark.parametrize(('method', 'path', 'kwargs'), INVALID_GROUP_ROUTES)
+async def test_invalid_group_ids_are_rejected_before_client_construction(
+    client, monkeypatch, method, path, kwargs
+):
+    """Drive the real routes and fail the client-construction seam if it is reached.
+
+    The fake constructor raises, so a response other than 422 also proves that a
+    construction failure cannot mask the validation error.
+    """
+    constructions = []
+
+    def create_client(settings):
+        constructions.append(settings)
+        raise RuntimeError('graph client construction failed')
+
+    monkeypatch.setattr(zep_graphiti, '_create_graphiti_client', create_client)
+
+    async with client as test_client:
+        response = await getattr(test_client, method)(path, **kwargs)
+
+    assert response.status_code == 422
+    assert constructions == []
 
 
 @pytest.mark.parametrize('group_id', INVALID_GROUP_IDS)
@@ -172,6 +216,7 @@ async def test_invalid_body_group_ids_are_rejected(client, graphiti_stub, group_
 
     assert [response.status_code for response in responses] == [422, 422, 422]
     assert graphiti_stub.calls == []
+    assert graphiti_stub.closed == 0
 
 
 async def test_valid_body_group_ids_reach_handlers(client, graphiti_stub):
@@ -191,6 +236,7 @@ async def test_valid_body_group_ids_reach_handlers(client, graphiti_stub):
         'search',
         'search',
     ]
+    assert graphiti_stub.closed == 3
     # The empty query stays valid as long as the group list is non-empty.
     assert graphiti_stub.calls[1][1]['query'] == ''
 
@@ -204,6 +250,7 @@ async def test_search_group_ids_keep_min_length_and_item_validation(
 
     assert response.status_code == 422
     assert graphiti_stub.calls == []
+    assert graphiti_stub.closed == 0
 
 
 @pytest.mark.parametrize('group_id', INVALID_GROUP_IDS)
@@ -221,6 +268,7 @@ async def test_invalid_query_group_ids_are_rejected(client, graphiti_stub, group
         delete_episode.status_code,
     ] == [422, 422, 422]
     assert graphiti_stub.calls == []
+    assert graphiti_stub.closed == 0
 
 
 @pytest.mark.parametrize('group_id', INVALID_PATH_GROUP_IDS)
@@ -233,6 +281,7 @@ async def test_invalid_path_group_ids_are_rejected(client, graphiti_stub, group_
     assert episodes.status_code == 422
     assert delete_group.status_code == 422
     assert graphiti_stub.calls == []
+    assert graphiti_stub.closed == 0
 
 
 async def test_valid_query_and_path_group_ids_reach_stubbed_handlers(client, graphiti_stub):
@@ -261,6 +310,7 @@ async def test_valid_query_and_path_group_ids_reach_stubbed_handlers(client, gra
         'retrieve_episodes',
         'delete_group',
     ]
+    assert graphiti_stub.closed == 5
 
 
 @pytest.mark.parametrize(
@@ -335,3 +385,46 @@ async def test_openapi_documents_the_group_id_contract(client):
                     seen_group_inputs.add((path, method, parameter['in'], 'group_id'))
 
     assert seen_group_inputs == expected_group_inputs
+
+
+async def test_unmatched_group_paths_return_404(client):
+    async with client as test_client:
+        missing_segment = await test_client.delete('/group/')
+        decoded_slash = await test_client.delete('/group/group%2Fid')
+
+    assert missing_segment.status_code == 404
+    assert decoded_slash.status_code == 404
+
+
+async def test_client_is_closed_when_the_handler_fails(client, graphiti_stub, monkeypatch):
+    async def fail(group_id):
+        raise RuntimeError('handler failed')
+
+    monkeypatch.setattr(graphiti_stub, 'delete_group', fail)
+
+    async with client as test_client:
+        response = await test_client.delete('/group/Group_1')
+
+    assert response.status_code == 500
+    assert graphiti_stub.closed == 1
+
+
+async def test_client_is_closed_when_the_request_is_cancelled(client, graphiti_stub, monkeypatch):
+    started = asyncio.Event()
+
+    async def block(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(graphiti_stub, 'search', block)
+
+    async with client as test_client:
+        task = asyncio.create_task(
+            test_client.post('/search', json={'group_ids': ['Group_1'], 'query': 'x'})
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert graphiti_stub.closed == 1
