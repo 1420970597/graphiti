@@ -23,6 +23,7 @@ from test_business_generation_api import (
     _unexpected_llm_call,
     approved_sample,
     create_snapshot_and_task,
+    generation_request,
     save_supported_reviews_for_sample,
 )
 
@@ -48,6 +49,7 @@ from graph_service.business.graph_corrections import (
     save_correction,
 )
 from graph_service.business.graph_review import relation_evidence_hash
+from graph_service.business.models import TaskStatus
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
@@ -359,6 +361,25 @@ async def test_generation_skips_conflicting_correction_and_its_associated_source
     evidence = await service._retrieve(GRAPH_SCOPE, 'drifted relation', limit=10)
 
     assert evidence == []
+
+
+@pytest.mark.asyncio
+async def test_generation_coverage_inventory_respects_correction_review_gate(business_state):
+    state = business_state
+    _save_review(state.repository)
+    _save_source_correction(state.repository)
+    service = _generation_service(state)
+
+    result = await service.generate(
+        str(state.task.task_id),
+        generation_request(state.snapshot),
+    )
+
+    assert result.status is TaskStatus.FAILED
+    assert result.stop_reason == 'no_verified_graph_evidence'
+    assert result.candidate_coverage_units == []
+    assert result.relation_type_coverage == []
+    assert result.source_coverage == []
 
 
 @pytest.mark.asyncio
