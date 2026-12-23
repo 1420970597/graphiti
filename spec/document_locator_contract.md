@@ -29,11 +29,16 @@ Markdown v2 table parsing emits the header row with `row_index=0` and numbers
 data rows sequentially from `1`, matching HTML and DOCX; the delimiter row is not
 emitted. Single-column tables, short delimiter cells (`-`, `--`, and optional
 alignment colons) and escaped pipes (`\|`) within cells are supported, with
-escaped pipes rendered as literal cell text. These table fixes preserve the
-Markdown v2 block-local offset contract, so the parser version stays
-`markdown-structure-v2`. Stored manifests and source-block snapshots keep their
-recorded parser version and are not rewritten; only newly parsed or re-parsed
-Markdown documents use the corrected table behavior.
+escaped pipes rendered as literal cell text. Pipes inside matched inline code
+spans (single or multiple backticks) are not cell delimiters, and code span
+content is kept literal. Ragged rows keep column alignment: a row shorter than
+the header is padded with labeled empty cells (`Header:`), and a cell beyond the
+header width is emitted as `column N: value` (one-based) instead of an unlabeled
+cell. These table fixes preserve the Markdown v2 block-local offset contract, so
+the parser version stays `markdown-structure-v2`. Stored manifests and
+source-block snapshots keep their recorded parser version and are not rewritten;
+only newly parsed or re-parsed Markdown documents use the corrected table
+behavior.
 
 Markdown v2 also normalizes Setext headings, block-quote markers, link display
 text, image alt text and list continuation paragraphs, and only treats trailing

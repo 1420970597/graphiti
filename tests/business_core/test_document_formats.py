@@ -1288,6 +1288,107 @@ def test_markdown_escaped_pipes_stay_inside_table_cells() -> None:
     )
 
 
+def test_markdown_ragged_table_rows_keep_column_alignment() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit | Role | Status |
+| --- | --- | --- |
+| Alpha | Screening |
+| Beta | Escort | Ready | Extra |
+| Gamma |  | Standby |
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role | Status',
+        'Unit: Alpha | Role: Screening | Status:',
+        'Unit: Beta | Role: Escort | Status: Ready | column 4: Extra',
+        'Unit: Gamma | Role: | Status: Standby',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [0, 0, 0, 0]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_inline_code_span_pipes_stay_inside_table_cells() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Expression | Note |
+| --- | --- |
+| `a | b` | single span |
+| ``x ` | y`` | double span |
+| `tail |` | trailing pipe |
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Expression | Note',
+        'Expression: `a | b` | Note: single span',
+        'Expression: ``x ` | y`` | Note: double span',
+        'Expression: `tail |` | Note: trailing pipe',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_markdown_escaped_and_code_span_pipes_keep_cell_content() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""| Unit | Role |
+| --- | --- |
+| Alpha | left \\| right |
+| Beta | `x | y` |
+| Gamma | `escaped \\| pipe` |
+""",
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Unit | Role',
+        'Unit: Alpha | Role: left | right',
+        'Unit: Beta | Role: `x | y`',
+        'Unit: Gamma | Role: `escaped \\| pipe`',
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [0, 1, 2, 3]
+
+
+def test_markdown_ordinary_pipes_still_delimit_cells() -> None:
+    parsed = parse_text_document(
+        'source.md',
+        b"""Pair | Note
+--- | ---
+`x | y` | code span
+A | B
+""",
+        document_id='book',
+    )
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Pair | Note',
+        'Pair: `x | y` | Note: code span',
+        'Pair: A | Note: B',
+    ]
+
+
 def test_markdown_non_table_pipes_and_code_fences_stay_isolated() -> None:
     parsed = parse_text_document(
         'source.md',

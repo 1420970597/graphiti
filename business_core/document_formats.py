@@ -1125,7 +1125,10 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
     adapters. Document order and structure remain in ``sequence``,
     ``section_path``, ``table_index`` and ``row_index``. Table headers use row
     index 0, data rows are numbered sequentially from 1 (the delimiter row is
-    not emitted), and escaped pipes remain inside their normalized cell text.
+    not emitted), and escaped pipes and pipes inside inline code spans remain
+    inside their normalized cell text. Short rows keep column alignment as
+    labeled empty cells, and cells beyond the header width keep an explicit
+    ``column N`` label.
     """
     blocks: list[DocumentSourceBlock] = []
     heading_outline = _HeadingOutline()
@@ -1202,10 +1205,7 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
             if source_row_index == 0:
                 formatted = ' | '.join(cells)
             else:
-                formatted = ' | '.join(
-                    f'{headers[index]}: {cell}' if index < len(headers) else cell
-                    for index, cell in enumerate(cells)
-                )
+                formatted = _format_markdown_table_data_row(headers, cells)
             emit(
                 formatted,
                 'table_row',
@@ -1356,53 +1356,87 @@ def _parse_markdown(text: str, *, document_id: str) -> list[DocumentSourceBlock]
 _MARKDOWN_DELIMITER_CELL = re.compile(r':?-+:?')
 
 
+def _markdown_code_span_end(text: str, start: int, closers: dict[int, int]) -> int:
+    """Return the end of the backtick run starting at ``start``."""
+    run_end = start + 1
+    while run_end < len(text) and text[run_end] == '`':
+        run_end += 1
+    return closers.get(start, run_end)
+
+
 def _markdown_cells(line: str) -> list[str]:
+    """Split one table row on delimiter pipes.
+
+    Escaped pipes (``\\|``) and pipes inside matched inline code spans stay in
+    their cell. Code span content is copied literally, with variable-length
+    backtick runs matched by :func:`_markdown_code_span_closers`.
+    """
     text = line.strip()
+    code_span_closers = _markdown_code_span_closers(text) if '`' in text else {}
     cells: list[str] = []
     current: list[str] = []
     index = 0
+    last_delimiter = -1
     while index < len(text):
         char = text[index]
-        if char == '\\' and index + 1 < len(text) and text[index + 1] in {'\\', '|'}:
-            current.append(text[index + 1])
+        if char == '\\' and index + 1 < len(text):
+            escaped = text[index + 1]
+            current.append(escaped if escaped in {'\\', '|'} else f'\\{escaped}')
             index += 2
+            continue
+        if char == '`':
+            span_end = _markdown_code_span_end(text, index, code_span_closers)
+            current.append(text[index:span_end])
+            index = span_end
             continue
         if char == '|':
             cells.append(''.join(current).strip())
             current = []
+            last_delimiter = index
         else:
             current.append(char)
         index += 1
     cells.append(''.join(current).strip())
     if text.startswith('|') and len(cells) > 1:
         cells = cells[1:]
-    if _is_unescaped_markdown_pipe(text, len(text) - 1) and len(cells) > 1:
+    if last_delimiter == len(text) - 1 and len(cells) > 1:
         cells = cells[:-1]
     return cells
 
 
-def _is_unescaped_markdown_pipe(text: str, index: int) -> bool:
-    if index < 0 or text[index] != '|':
-        return False
-    backslashes = 0
-    cursor = index - 1
-    while cursor >= 0 and text[cursor] == '\\':
-        backslashes += 1
-        cursor -= 1
-    return backslashes % 2 == 0
-
-
 def _has_unescaped_markdown_pipe(line: str) -> bool:
+    text = line.strip()
+    code_span_closers = _markdown_code_span_closers(text) if '`' in text else {}
     index = 0
-    while index < len(line):
-        char = line[index]
-        if char == '\\' and index + 1 < len(line) and line[index + 1] in {'\\', '|'}:
+    while index < len(text):
+        char = text[index]
+        if char == '\\' and index + 1 < len(text):
             index += 2
+            continue
+        if char == '`':
+            index = _markdown_code_span_end(text, index, code_span_closers)
             continue
         if char == '|':
             return True
         index += 1
     return False
+
+
+def _format_markdown_table_data_row(headers: list[str], cells: list[str]) -> str:
+    """Label every data cell by column, padding short rows and keeping extras.
+
+    Missing trailing cells keep their column alignment as labeled empty cells,
+    and cells beyond the header width keep their content under a stable
+    ``column N`` label instead of being silently merged into the last header.
+    """
+    column_count = max(len(headers), len(cells))
+    formatted: list[str] = []
+    for index in range(column_count):
+        header = headers[index] if index < len(headers) else ''
+        label = header or f'column {index + 1}'
+        cell = cells[index] if index < len(cells) else ''
+        formatted.append(f'{label}: {cell}' if cell else f'{label}:')
+    return ' | '.join(formatted)
 
 
 def _is_markdown_separator_row(cells: list[str]) -> bool:
