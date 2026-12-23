@@ -42,16 +42,22 @@ import {
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
   GRAPH_RETRIEVAL_NOTICE,
+  activeGraphFilterLabels,
   deriveGraphScopeOptions,
   formatGraphSearchError,
+  graphFilterOptionsFromResult,
   graphRelationMutationId,
   graphRelationRetrievalMeta,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
+  graphSearchFilterDraft,
+  graphSearchSnapshotKey,
   isCurrentGraphSearchRequest,
   normalizeGraphRelation,
+  normalizeGraphSearchFilters,
   normalizeGraphSearchResult,
   selectGraphScope,
+  withGraphSearchFilters,
 } from './graph-search-state.js'
 import {
   documentSourceFormatLabel,
@@ -82,6 +88,21 @@ import {
   invalidateRequest,
   isCurrentRequest,
 } from './request-state.js'
+import {
+  MAX_BATCH_REVIEW_SELECTION,
+  batchReviewTargets,
+  classifyBatchReviewError,
+  createEmptyBatchReviewState,
+  formatBatchReviewOutcome,
+  formatBatchReviewSummary,
+  isBatchReviewEligible,
+  mergeReviewTokens,
+  normalizeReviewTokens,
+  pruneBatchReviewSelection,
+  summarizeBatchReviewOutcomes,
+  toggleBatchReviewSelection,
+  upsertSampleRows,
+} from './batch-review.js'
 import {
   INGESTION_STAGE_LABELS,
   resolveIngestionDiagnostic,
@@ -213,12 +234,16 @@ import {
   splitProbedPage,
 } from './pagination.js'
 import {
+  buildCoverageIterationRequest,
   buildGenerationTaskRequest,
+  describeGenerationAttemptCount,
   describeGenerationCandidateQuestionCount,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
   describeGenerationFailureReason,
+  describeGenerationGoalUnitCoverage,
   describeGenerationInstantiation,
+  describeGenerationIterationPolicy,
   describeGenerationMetric,
   describeGenerationStopReason,
   describeGenerationStoredSampleCount,
@@ -294,6 +319,10 @@ const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
 const JOB_POLL_INTERVAL_MS = 5000
 const GRAPH_SCOPE_OPTIONS_ID = 'graph-scope-options'
+const GRAPH_ENTITY_FILTER_OPTIONS_ID = 'graph-entity-filter-options'
+const GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID = 'graph-relation-type-filter-options'
+const GRAPH_SEARCH_DEFAULT_LIMIT = 10
+const GRAPH_FILTER_MAX_LENGTH = 500
 const USER_ROLES = [
   ['data_admin', '数据管理员'],
   ['data_preparer', '数据制备'],
@@ -394,7 +423,8 @@ export function buildSampleReviewUpdate({ status, reason, chosen, rejected, comp
   }
   const values = { status }
   if (!chosen && !rejected) {
-    if (trimmedReason) values.reason = trimmedReason
+    // A non-DPO approval keeps no reason: the server ignores one here, so
+    // sending it would imply an audit record that is never stored.
     return values
   }
   const chosenId = typeof chosen === 'string' ? chosen.trim() : ''
@@ -622,9 +652,60 @@ export function buildDatasetExportRequest({
   return request
 }
 
+export const CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
+
+// Mirrors the server's pinned correction dependency parser: the field being
+// absent means no pins, while a present field must be a unique list of
+// nonblank, whitespace-free document ids.
+function pinnedCorrectionDocumentIds(sample) {
+  const metadata = sample?.metadata
+  if (metadata == null || typeof metadata !== 'object') return null
+  if (!(CORRECTION_DOCUMENT_IDS_METADATA_KEY in metadata)) return null
+  const value = metadata[CORRECTION_DOCUMENT_IDS_METADATA_KEY]
+  if (!Array.isArray(value)) throw new Error('sample correction dependencies are invalid')
+  const documentIds = value.map((item) => {
+    if (typeof item !== 'string' || !item || item !== item.trim() || /\s/.test(item)) {
+      throw new Error('sample correction dependencies are invalid')
+    }
+    return item
+  })
+  if (new Set(documentIds).size !== documentIds.length) {
+    throw new Error('sample correction dependencies are invalid')
+  }
+  return documentIds
+}
+
+// Approximates the server corpus scope for the local estimate. The server
+// resolves current relation corrections itself; the loaded sample metadata
+// only carries the pinned dependencies, so this filter can only fail closed
+// on what the client can see.
+function sampleMatchesSelectedCorpora(sample, selectedCorpusIds, corpusByDocumentId) {
+  const sourceDocumentIds = new Set()
+  for (const reference of sample.evidence ?? []) {
+    if (reference?.kind === 'scenario_field') continue
+    const documentId = reference?.document_id
+    if (documentId == null || !corpusByDocumentId.has(documentId)) return false
+    sourceDocumentIds.add(documentId)
+  }
+  let pinned
+  try {
+    pinned = pinnedCorrectionDocumentIds(sample)
+  } catch {
+    return false
+  }
+  for (const documentId of pinned ?? []) {
+    if (!corpusByDocumentId.has(documentId)) return false
+    sourceDocumentIds.add(documentId)
+  }
+  if (!sourceDocumentIds.size) return false
+  return [...sourceDocumentIds].every((documentId) => (
+    selectedCorpusIds.has(corpusByDocumentId.get(documentId))
+  ))
+}
+
 export function filterApprovedExportSamples(samples, request, documents) {
   const corpusByDocumentId = new Map(documents.map((document) => [document.document_id, document.corpus_id]))
-  const selectedCorpusIds = new Set(request.corpus_ids)
+  const selectedCorpusIds = new Set(request.corpus_ids ?? [])
   return samples.filter((sample) => {
     if (sample.status !== 'approved') return false
     if (request.task_id && sample.task_id !== request.task_id) return false
@@ -642,12 +723,9 @@ export function filterApprovedExportSamples(samples, request, documents) {
       request.graph_scopes?.length
       && !request.graph_scopes.includes(sample.metadata?.graph_scope ?? sample.graph_scope)
     ) return false
-    if (
-      selectedCorpusIds.size
-      && !(sample.evidence ?? []).some((reference) => (
-        reference.document_id != null && selectedCorpusIds.has(corpusByDocumentId.get(reference.document_id))
-      ))
-    ) return false
+    if (selectedCorpusIds.size && !sampleMatchesSelectedCorpora(sample, selectedCorpusIds, corpusByDocumentId)) {
+      return false
+    }
     return true
   })
 }
@@ -1214,6 +1292,9 @@ export function AppContent({ sessionEpoch }) {
   const extractionProfileScope = useRef(graphScope)
   extractionProfileScope.current = graphScope
   const [graphQuery, setGraphQuery] = useState('')
+  const [graphEntityFilter, setGraphEntityFilter] = useState('')
+  const [graphRelationTypeFilter, setGraphRelationTypeFilter] = useState('')
+  const [graphFilterCatalog, setGraphFilterCatalog] = useState({ entities: [], relationTypes: [] })
   const [graphResults, setGraphResults] = useState(null)
   const [graphSearchEpoch, setGraphSearchEpoch] = useState(0)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
@@ -1227,6 +1308,7 @@ export function AppContent({ sessionEpoch }) {
   const [graphReviewSourceStates, setGraphReviewSourceStates] = useState({})
   const graphReviewRequest = useRef(0)
   const graphSearchRequest = useRef(0)
+  const graphSearchKey = useRef('')
   const graphScopeManual = useRef(false)
   const autoGraphScope = useRef('')
   const previousGraphScope = useRef(graphScope)
@@ -1275,6 +1357,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationSnapshotState, setGenerationSnapshotState] = useState({ loading: false, error: '' })
   const [generationInstantiationState, setGenerationInstantiationState] = useState({ loading: false, error: '' })
   const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
+  const [generationCoverageIteration, setGenerationCoverageIteration] = useState(false)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
@@ -1305,6 +1388,18 @@ export function AppContent({ sessionEpoch }) {
   const [reviewSaving, setReviewSaving] = useState(false)
   const [reviewError, setReviewError] = useState('')
   const [reviewReason, setReviewReason] = useState('')
+  // Bounded batch review: the page envelope's revision tokens, the explicit
+  // selection captured with those tokens, and one synchronous run owner.
+  const [reviewTokens, setReviewTokens] = useState({})
+  const [batchReviewSelection, setBatchReviewSelection] = useState(() => new Map())
+  const [batchReviewReason, setBatchReviewReason] = useState('')
+  const [batchReviewState, setBatchReviewState] = useState(createEmptyBatchReviewState)
+  const batchReviewRun = useRef(null)
+  // The loaded window the visible rows and tokens belong to. A filter, search
+  // or page read in progress never authorizes a write from older rows.
+  const [reviewWindow, setReviewWindow] = useState({ key: '', ready: false })
+  const reviewWindowRef = useRef({ key: '', ready: false })
+  const selectedSampleIdRef = useRef('')
   const [preferenceSelection, setPreferenceSelection] = useState(createEmptyPreferenceSelection)
   const [candidateInputs, setCandidateInputs] = useState([
     { completion_id: 'candidate-a', answer: '', think: '' },
@@ -1365,6 +1460,9 @@ export function AppContent({ sessionEpoch }) {
   }, [documents, documentPageItems, identity])
 
   generationResultRef.current = generationResult
+  // Read the live detail selection when a batch settles; a value captured when
+  // the batch started may already point at a different open sample.
+  selectedSampleIdRef.current = selectedSampleId
   jobSessionCallbacks.current = {
     onTerminal: handleTerminalJob,
     onGenerationJob: restoreGenerationResult,
@@ -1379,6 +1477,7 @@ export function AppContent({ sessionEpoch }) {
     previousIdentityKey.current = identityKey
     graphScopeManual.current = false
     autoGraphScope.current = ''
+    clearGraphFilters()
     clearGraphSearchState()
     updateGraphScope('')
   }, [identityKey])
@@ -1386,6 +1485,7 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (previousGraphScope.current === graphScope) return
     previousGraphScope.current = graphScope
+    clearGraphFilters()
     clearGraphSearchState()
   }, [graphScope])
 
@@ -1664,6 +1764,13 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (page !== 'review' || !tokenPresent) return undefined
+    // A filter, search or page switch starts a new window. Stop unsent batch
+    // writes, but keep the run owner until its in-flight write settles so the
+    // sent outcome and remaining count can still be reported.
+    if (batchReviewRun.current) batchReviewRun.current.cancelled = true
+    setBatchReviewSelection(new Map())
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
     // A filter or search switch starts a new window; an old next offset must
     // not be appended to the new query while its first page is in flight.
     setSamplePage({ offset: 0, nextOffset: null, total: null })
@@ -1673,15 +1780,44 @@ export function AppContent({ sessionEpoch }) {
     return () => {
       window.clearTimeout(timer)
       invalidateRequest(sampleListRequest.current)
+      // Leaving the page is a navigation in the same session: stop unsent
+      // writes, but let the in-flight one settle and report its outcome.
+      if (batchReviewRun.current) batchReviewRun.current.cancelled = true
+      reviewWindowRef.current = { key: '', ready: false }
     }
   }, [page, sampleFilter, sampleSearch, tokenPresent])
 
+  function currentReviewWindowKey() {
+    return pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+  }
+
+  // Synchronous gate for checkbox and submit handlers. React state can lag a
+  // debounce or an in-flight read by a render, so handlers consult this ref
+  // instead of the last rendered list.
+  function batchReviewWindowAcceptsInput() {
+    const window = reviewWindowRef.current
+    return Boolean(
+      pageRef.current === 'review'
+      && window.ready
+      && window.key === currentReviewWindowKey()
+    )
+  }
+
+  function invalidateReviewWindow() {
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
+  }
+
   async function loadSamplePage({ append = false, refreshCount = null } = {}) {
+    // Pagination is fenced while a batch owns the queue window: its targets
+    // and tokens were captured from the page the reviewer selected.
+    if (append && batchReviewRun.current) return null
     const epoch = sessionEpoch.current
     const status = sampleFilter
     const search = sampleSearch.trim()
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
     const key = pageRequestKey({ filter: status, search, offset })
+    const windowKey = pageRequestKey({ filter: status, search, offset: 0 })
     const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key })
     if (!request) return null
     const isCurrent = () => isCurrentRequest(
@@ -1689,6 +1825,7 @@ export function AppContent({ sessionEpoch }) {
       request,
       { sessionEpoch: sessionEpoch.current, key },
     )
+    reviewWindowRef.current = { key: windowKey, ready: false }
     setSampleState({ loading: true, error: '' })
     try {
       const result = await samplesApi.page({
@@ -1699,7 +1836,19 @@ export function AppContent({ sessionEpoch }) {
       })
       if (!isCurrent()) return null
       const items = normalizeSampleList(result?.items)
-      const merged = append ? [...reviewSamples, ...items] : items
+      // Offset pages can overlap; upsert by id so a row is rendered once with
+      // the newest payload instead of appearing twice.
+      const merged = upsertSampleRows(append ? reviewSamples : [], items)
+      // Tokens belong to the rows this page actually rendered. A selection
+      // survives a reload only while the row stays visible with the same
+      // content revision, so changed content is always re-confirmed.
+      const mergedTokens = mergeReviewTokens(
+        reviewTokens,
+        result?.review_tokens,
+        { append },
+      )
+      setReviewTokens(mergedTokens)
+      setBatchReviewSelection((selection) => pruneBatchReviewSelection(selection, merged, mergedTokens))
       setReviewSamples(merged)
       setSamplePage({
         offset,
@@ -1707,10 +1856,14 @@ export function AppContent({ sessionEpoch }) {
         total: typeof result?.total === 'number' ? result.total : null,
       })
       setSelectedSampleId((current) => preserveReviewSampleSelection(merged, current))
+      reviewWindowRef.current = { key: windowKey, ready: true }
+      setReviewWindow({ key: windowKey, ready: true })
       setSampleState({ loading: false, error: '' })
       return result
     } catch (error) {
       if (isCurrent()) {
+        reviewWindowRef.current = { key: windowKey, ready: false }
+        setReviewWindow({ key: windowKey, ready: false })
         setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
       }
       return null
@@ -1718,6 +1871,16 @@ export function AppContent({ sessionEpoch }) {
   }
 
   const visibleReviewSamples = reviewSamples
+  // Render-side mirror of the synchronous gate. Rows from an older filter or
+  // a failed page read are never offered for checkbox selection.
+  const batchReviewWindowReady = Boolean(
+    page === 'review'
+    && tokenPresent
+    && !sampleState.loading
+    && !sampleState.error
+    && reviewWindow.ready
+    && reviewWindow.key === pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+  )
 
   useEffect(() => {
     if (page !== 'review' || sampleState.loading) return
@@ -2276,11 +2439,21 @@ export function AppContent({ sessionEpoch }) {
     setDocumentDetailState({ loading: false, error: '' })
   }
 
+  function clearGraphFilters() {
+    setGraphEntityFilter('')
+    setGraphRelationTypeFilter('')
+    setGraphFilterCatalog({ entities: [], relationTypes: [] })
+  }
+
   function clearGraphSearchState() {
     graphSearchRequest.current += 1
+    graphSearchKey.current = ''
     graphReviewRequest.current += 1
     setGraphSearchEpoch((current) => current + 1)
     setGraphResults(null)
+    // Filter choices only describe the cleared results; the input draft stays
+    // so a failed retry can still reuse or edit the submitted filters.
+    setGraphFilterCatalog({ entities: [], relationTypes: [] })
     setGraphState({ loading: false, error: '' })
     setSelectedGraphRelationId('')
     setGraphReviewDialog(null)
@@ -2294,7 +2467,10 @@ export function AppContent({ sessionEpoch }) {
 
   function changeGraphScope(nextScope) {
     graphScopeManual.current = true
-    if (nextScope !== graphScope) clearGraphSearchState()
+    if (nextScope !== graphScope) {
+      clearGraphFilters()
+      clearGraphSearchState()
+    }
     updateGraphScope(nextScope)
   }
 
@@ -2315,20 +2491,26 @@ export function AppContent({ sessionEpoch }) {
     setGraphScope(normalizedNextScope)
   }
 
-  async function runGraphSearch({ scope, query, preserveRelationId = '' }) {
+  async function runGraphSearch({ scope, query, filters = {}, preserveRelationId = '' }) {
     const requestId = ++graphSearchRequest.current
     const epoch = sessionEpoch.current
+    const normalizedFilters = normalizeGraphSearchFilters(filters)
+    const searchKey = graphSearchSnapshotKey({ graph_scope: scope, query, filters: normalizedFilters })
+    graphSearchKey.current = searchKey
     setGraphState({ loading: true, error: '' })
     try {
-      const result = await graphApi.search(scope, query)
+      const result = await graphApi.search(scope, query, GRAPH_SEARCH_DEFAULT_LIMIT, normalizedFilters)
       if (!isCurrentGraphSearchRequest({
         requestId,
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
+        searchKey,
+        activeSearchKey: graphSearchKey.current,
       })) return null
       const normalizedGraphResult = normalizeGraphSearchResult(result)
-      setGraphResults(normalizedGraphResult)
+      setGraphResults(withGraphSearchFilters(normalizedGraphResult, normalizedFilters))
+      setGraphFilterCatalog(graphFilterOptionsFromResult(normalizedGraphResult))
       setSelectedGraphRelationId(selectGraphRelationAfterSearch(
         normalizedGraphResult.relations,
         preserveRelationId,
@@ -2341,6 +2523,8 @@ export function AppContent({ sessionEpoch }) {
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
+        searchKey,
+        activeSearchKey: graphSearchKey.current,
       })) return null
       setGraphState({ loading: false, error: formatGraphSearchError(error) })
       return null
@@ -2357,7 +2541,14 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     graphScopeManual.current = true
-    await runGraphSearch({ scope, query })
+    await runGraphSearch({
+      scope,
+      query,
+      filters: {
+        entity_uuid: graphEntityFilter,
+        relation_type: graphRelationTypeFilter,
+      },
+    })
   }
 
   async function rerunGraphSearch({ preserveRelationId = selectedGraphRelationId } = {}) {
@@ -2365,8 +2556,12 @@ export function AppContent({ sessionEpoch }) {
     const scope = graphResults.graph_scope ?? ''
     const query = graphResults.query ?? ''
     if (!scope || !query) return null
+    const filters = graphResults.filters ?? {}
+    const filterDraft = graphSearchFilterDraft({ filters })
+    setGraphEntityFilter(filterDraft.entityUuid)
+    setGraphRelationTypeFilter(filterDraft.relationType)
     clearGraphSearchState()
-    return runGraphSearch({ scope, query, preserveRelationId })
+    return runGraphSearch({ scope, query, filters, preserveRelationId })
   }
 
   async function handleEndpointCorrectionSaved(_result, context = {}) {
@@ -2376,10 +2571,11 @@ export function AppContent({ sessionEpoch }) {
     }
     const scope = graphResults?.graph_scope ?? context.graphScope ?? ''
     const query = graphResults?.query ?? ''
+    const filters = graphResults?.filters ?? {}
     const preserveRelationId = context.relationUuid || selectedGraphRelationId || ''
     clearGraphSearchState()
     if (!scope || !query) return
-    await runGraphSearch({ scope, query, preserveRelationId })
+    await runGraphSearch({ scope, query, filters, preserveRelationId })
   }
 
   function setExtractionProfileErrorForScope(scope, message) {
@@ -3473,6 +3669,19 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     let generationRequest
+    let coverageIteration = null
+    if (generationCoverageIteration) {
+      try {
+        coverageIteration = buildCoverageIterationRequest({
+          maxRoundsPerGoal: form.get('coverage_max_rounds'),
+          coverageThresholdPercent: form.get('coverage_threshold_percent'),
+          maxCandidateAttempts: String(form.get('coverage_max_attempts') ?? '').trim(),
+        })
+      } catch (error) {
+        setGenerationError(error.message)
+        return
+      }
+    }
     try {
       generationRequest = buildGenerationTaskRequest({
         questionCount,
@@ -3483,6 +3692,7 @@ export function AppContent({ sessionEpoch }) {
         answerTemplateVersion,
         instruction: String(form.get('instruction') ?? '').trim(),
         includeThink: includeThinkValue,
+        coverageIteration,
       })
     } catch (error) {
       setGenerationError(error.message)
@@ -3692,6 +3902,138 @@ export function AppContent({ sessionEpoch }) {
     } finally {
       if (sessionEpoch.current === epoch) setReviewSaving(false)
     }
+  }
+
+  function resetBatchReviewSelection() {
+    // Never drop the run owner while a write is in flight: the loop keeps the
+    // owner until that call settles, then reports its outcome and remainder.
+    if (batchReviewRun.current) {
+      batchReviewRun.current.cancelled = true
+      setBatchReviewSelection(new Map())
+      return
+    }
+    setBatchReviewSelection(new Map())
+    setBatchReviewState(createEmptyBatchReviewState())
+  }
+
+  async function submitBatchReview(action) {
+    // Synchronous fences: a second click in the same tick must never start a
+    // second serial loop, and rows from an unloaded or superseded window must
+    // never become writes.
+    if (batchReviewRun.current || !batchReviewWindowAcceptsInput()) return
+    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
+    if (!capabilities.sampleReview) {
+      setBatchReviewState((current) => ({ ...current, error: '当前账号无样本审核权限。' }))
+      return
+    }
+    const targets = batchReviewTargets(batchReviewSelection, visibleReviewSamples, reviewTokens)
+    if (!targets.length) return
+    const reason = batchReviewReason.trim()
+    if (action === 'rejected' && !reason) {
+      setBatchReviewState((current) => ({ ...current, error: '批量拒绝必须填写原因。' }))
+      return
+    }
+    const actionLabel = action === 'approved' ? '批量批准' : '批量拒绝'
+    if (!window.confirm(`${actionLabel} ${targets.length} 条样本？每条样本独立提交并记录审计；失败、无权限或结果未知的条目不会自动重试。`)) return
+    const run = {
+      epoch: sessionEpoch.current,
+      page: pageRef.current,
+      cancelled: false,
+      suppressPublish: false,
+      outcomes: [],
+    }
+    batchReviewRun.current = run
+    setBatchReviewState({ running: true, action, error: '', outcomes: [], summary: null })
+    const sameEpoch = () => isCurrentSessionEpoch(run.epoch, sessionEpoch.current)
+    // A rejection is the only review that stores a reason; a batch approval
+    // never sets a DPO pair, so the server would ignore one.
+    const values = action === 'rejected'
+      ? { status: 'rejected', reason }
+      : { status: 'approved' }
+    let remaining = 0
+    for (let index = 0; index < targets.length; index += 1) {
+      // The owner can be dropped by a workspace reset while a call is in
+      // flight; a cancelled window must never start the next write either.
+      if (batchReviewRun.current !== run || run.cancelled || !sameEpoch()) {
+        remaining = targets.length - index
+        break
+      }
+      const target = targets[index]
+      try {
+        // Reuse the exact single-sample PATCH once per selected row, serially,
+        // with the token captured when the row was selected.
+        await samplesApi.review(target.sampleId, values, {
+          ifMatch: `"${target.token}"`,
+        })
+        if (!sameEpoch()) {
+          run.suppressPublish = true
+          remaining = targets.length - index - 1
+          break
+        }
+        run.outcomes.push({
+          sampleId: target.sampleId,
+          result: 'completed',
+          message: '',
+          ...(action === 'rejected' ? { reason } : {}),
+        })
+      } catch (error) {
+        const outcome = classifyBatchReviewError(error)
+        if (!sameEpoch()) {
+          run.suppressPublish = true
+          remaining = targets.length - index - 1
+          break
+        }
+        run.outcomes.push({
+          sampleId: target.sampleId,
+          result: outcome,
+          message: error?.message ?? '',
+        })
+        // A lost session stops the loop: no result may be published and no
+        // further write may be sent. An unknown write outcome also stops,
+        // because a retry could duplicate a committed review.
+        if (outcome === 'unauthorized') {
+          run.suppressPublish = true
+          remaining = targets.length - index - 1
+          break
+        }
+        if (outcome === 'unknown') {
+          remaining = targets.length - index - 1
+          break
+        }
+      }
+      if (run.cancelled) {
+        remaining = targets.length - index - 1
+        break
+      }
+    }
+    // The in-flight write has settled; release the owner exactly once. A
+    // workspace reset (logout) may already have dropped it: then this run is
+    // abandoned and must not publish anything.
+    const ownsOperation = batchReviewRun.current === run
+    if (ownsOperation) batchReviewRun.current = null
+    // A new epoch (logout, 401, login) owns a fresh workspace: this run must
+    // not publish results, clear its selection or reload its list.
+    if (!ownsOperation || !sameEpoch() || run.suppressPublish) return
+    setBatchReviewSelection(new Map())
+    setBatchReviewState({
+      running: false,
+      action,
+      error: '',
+      outcomes: run.outcomes,
+      summary: summarizeBatchReviewOutcomes(run.outcomes, remaining),
+    })
+    // Reconcile the detail that is open now, not the one captured at start.
+    const liveSelectedSampleId = selectedSampleIdRef.current
+    if (
+      pageRef.current === 'review'
+      && liveSelectedSampleId
+      && run.outcomes.some((outcome) => outcome.sampleId === liveSelectedSampleId)
+    ) {
+      setSampleDetailReload((current) => current + 1)
+    }
+    // A cancelled run must not reload the window it started from: the filter
+    // or navigation already owns a newer one. It still reports what was sent.
+    if (!run.cancelled && pageRef.current === 'review') await reloadSamples()
   }
 
   function clearExportPreflight() {
@@ -4188,6 +4530,13 @@ export function AppContent({ sessionEpoch }) {
     setReviewSaving(false)
     setReviewError('')
     setReviewReason('')
+    batchReviewRun.current = null
+    setReviewTokens({})
+    setBatchReviewSelection(new Map())
+    setBatchReviewReason('')
+    setBatchReviewState(createEmptyBatchReviewState())
+    reviewWindowRef.current = { key: '', ready: false }
+    setReviewWindow({ key: '', ready: false })
     setPreferenceSelection(createEmptyPreferenceSelection())
     setCandidateInputs([
       { completion_id: 'candidate-a', answer: '', think: '' },
@@ -4599,6 +4948,28 @@ export function AppContent({ sessionEpoch }) {
                 <datalist id={GRAPH_SCOPE_OPTIONS_ID}>
                   {graphScopeOptions.map((option) => <option key={option.value} value={option.value} label={graphScopeOptionLabel(option)}>{graphScopeOptionLabel(option)}</option>)}
                 </datalist>
+                <div className="graph-search-filters" role="group" aria-label="图谱检索筛选（可选，精确匹配）">
+                  <FormControl className="field-control graph-search-filter">
+                    <Label htmlFor="graph-entity-filter">实体筛选</Label>
+                    <div className="graph-search-filter-control">
+                      <Input id="graph-entity-filter" value={graphEntityFilter} onChange={(event) => setGraphEntityFilter(event.target.value)} list={GRAPH_ENTITY_FILTER_OPTIONS_ID} placeholder="选择或输入可见实体 UUID" maxLength={GRAPH_FILTER_MAX_LENGTH} />
+                      <IconButton icon={<X size={14} />} aria-label="清除实体筛选" title="清除实体筛选" variant="tertiary" size="small" type="button" disabled={!graphEntityFilter} onClick={() => setGraphEntityFilter('')} />
+                    </div>
+                  </FormControl>
+                  <FormControl className="field-control graph-search-filter">
+                    <Label htmlFor="graph-relation-type-filter">关系类型筛选</Label>
+                    <div className="graph-search-filter-control">
+                      <Input id="graph-relation-type-filter" value={graphRelationTypeFilter} onChange={(event) => setGraphRelationTypeFilter(event.target.value)} list={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID} placeholder="选择或输入可见关系类型" maxLength={GRAPH_FILTER_MAX_LENGTH} />
+                      <IconButton icon={<X size={14} />} aria-label="清除关系类型筛选" title="清除关系类型筛选" variant="tertiary" size="small" type="button" disabled={!graphRelationTypeFilter} onClick={() => setGraphRelationTypeFilter('')} />
+                    </div>
+                  </FormControl>
+                  <datalist id={GRAPH_ENTITY_FILTER_OPTIONS_ID}>
+                    {graphFilterCatalog.entities.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
+                  </datalist>
+                  <datalist id={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID}>
+                    {graphFilterCatalog.relationTypes.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
+                  </datalist>
+                </div>
               </form>
               {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
@@ -4617,6 +4988,10 @@ export function AppContent({ sessionEpoch }) {
                     {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
                   </div>}
                   <div className="graph-query-caption">检索主题：{graphResults.query}</div>
+                  {activeGraphFilterLabels(graphResults.filters).length > 0 && <div className="graph-applied-filters" role="status">
+                    <span>本次筛选：</span>
+                    {activeGraphFilterLabels(graphResults.filters).map((label) => <Tag key={label} size="sm" variant="info" text={label} />)}
+                  </div>}
                 </section>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
@@ -4677,13 +5052,13 @@ export function AppContent({ sessionEpoch }) {
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
                       {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
                       {canCorrectEndpoints && <GraphEndpointCorrection
-                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
+                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
                         relation={selectedGraphRelation}
                         relations={graphResults.relations}
                         graphScope={graphResults.graph_scope}
                         roles={identity?.roles ?? []}
                         sessionKey={identityKey}
-                        searchKey={graphSearchEpoch}
+                        searchKey={`${graphSearchEpoch}:${graphResults.filter_key ?? ''}`}
                         onSaved={handleEndpointCorrectionSaved}
                         onRefreshRequested={() => {
                           void rerunGraphSearch({ preserveRelationId: selectedGraphRelation.uuid })
@@ -4702,7 +5077,7 @@ export function AppContent({ sessionEpoch }) {
                           {evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}
                         </div>
                         {canInspectResolution && <GraphResolutionDetails
-                          key={`${identityKey}:${graphResults.graph_scope}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
+                          key={`${identityKey}:${graphResults.graph_scope}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
                           evidence={evidence}
                           relation={selectedGraphRelation}
                           graphScope={graphResults.graph_scope}
@@ -4903,6 +5278,15 @@ export function AppContent({ sessionEpoch }) {
               </div></details>
               <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
               {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
+              <label className="checkbox-row"><input name="coverage_iteration_enabled" type="checkbox" checked={generationCoverageIteration} onChange={(event) => setGenerationCoverageIteration(event.target.checked)} />启用有界覆盖缺口迭代（默认关闭，保持单轮生成）</label>
+              {generationCoverageIteration && <div className="form-grid">
+                <div className="form-two-col">
+                  <Field label="每目标最多生成轮次（1–4）"><Input name="coverage_max_rounds" type="number" min="1" max="4" step="1" defaultValue="2" required /></Field>
+                  <Field label="覆盖阈值（%，0–100）"><Input name="coverage_threshold_percent" type="number" min="0" max="100" step="0.01" defaultValue="100" required /></Field>
+                </div>
+                <Field label="候选尝试上限（可选，1–200）"><Input name="coverage_max_attempts" type="number" min="1" max="200" step="1" placeholder="留空则使用问题数量 × 轮次得到的显式上限" /></Field>
+                <p className="secondary-text">阈值按配置目标的已验证候选关系单元中被已入库样本答案证据覆盖的比例计算，按万分位精度比较。覆盖仍只限配置目标检索结果，不代表全图覆盖，也不等于人工审核验收。</p>
+              </div>}
               {generationError && <Callout variant="danger" title="生成未完成" description={generationError} />}
               <div className="form-submit-row"><Button variant="primary" type="submit" disabled={generationSaving || templateState.loading} iconLeft={<Sparkles size={15} />}>{generationSaving ? '正在提交任务…' : '确认并排队'}</Button></div>
             </form>}
@@ -4911,7 +5295,7 @@ export function AppContent({ sessionEpoch }) {
         <TabsContent value="results" forceMount>
         {generationResult ? <section className="panel">
         <div className="panel-heading"><div><h2>最近生成结果</h2><p>任务 {generationResult.task_id}</p></div><StatusTag status={generationResult.status} /></div>
-        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
+        <div className="metric-grid compact-metrics"><div className="metric"><span>有效候选数</span><strong>{describeGenerationCandidateQuestionCount(generationResult)}</strong><small>覆盖目标生成问题合计</small></div><div className="metric"><span>问题生成调用</span><strong>{describeGenerationMetric(generationResult.question_generation_call_count)}</strong><small>有界轮次内的模型调用</small></div><div className="metric"><span>候选尝试</span><strong>{describeGenerationAttemptCount(generationResult)}</strong><small>实际 / 显式上限</small></div><div className="metric"><span>二次检索证据</span><strong>{describeGenerationMetric(generationResult.retrieved_evidence_count)}</strong><small>问题二次检索，不含目标初检</small></div><div className="metric"><span>近重复过滤</span><strong>{describeGenerationMetric(generationResult.duplicate_question_count)}</strong><small>跨覆盖目标与轮次</small></div><div className="metric"><span>无证据问题</span><strong>{describeGenerationMetric(generationResult.unsupported_question_count)}</strong><small>未进入样本</small></div><div className="metric"><span>已入库样本</span><strong>{describeGenerationStoredSampleCount(generationResult)}</strong><small>实际持久化</small></div><div className="metric"><span>场景快照</span><strong>{snapshotPanelState === 'ready' ? `v${generationResult.snapshot.snapshot_version}` : snapshotPanelState === 'loading' ? '读取中' : snapshotPanelState === 'error' ? '读取失败' : '未返回'}</strong><small>{snapshotPanelState === 'ready' ? generationResult.snapshot.scenario_id : snapshotPanelState === 'error' ? '可重试读取' : generationResult.task_id}</small></div></div>
         {snapshotPanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景快照读取失败" description={generationSnapshotState.error || '服务端未返回场景快照'} /><Button variant="secondary" size="small" onClick={() => loadGenerationSnapshot(generationResult)}>重试读取快照</Button></div>}
         {snapshotPanelState === 'idle' && <p className="secondary-text">任务未返回场景快照，无法展示固定的模板版本。</p>}
         {snapshotPanelState === 'ready' && <details className="generation-coverage-details">
@@ -4926,9 +5310,10 @@ export function AppContent({ sessionEpoch }) {
           <summary>覆盖详情 · {describeGenerationCoverageSummary(generationResult)}</summary>
           <Callout variant="warning" title="覆盖说明" description={generationResult.coverage_note || '覆盖范围说明不可用。请勿据此宣称图谱内容已穷尽。'} />
           <div className="provenance-line">停止原因：{describeGenerationStopReason(generationResult.stop_reason)} · 未覆盖配置目标：{describeGenerationUncoveredGoals(generationResult)}</div>
-          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系。</div>
+          <div className="provenance-line">覆盖迭代策略：{describeGenerationIterationPolicy(generationResult)} · 问题生成调用 {describeGenerationMetric(generationResult.question_generation_call_count)} 次 · 候选尝试 {describeGenerationAttemptCount(generationResult)}</div>
+          <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系；单元覆盖只来自已入库样本的答案证据，不代表人工已接受。</div>
           {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
-          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '状态']}>
+          <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '单元覆盖', '轮次', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
               <TableCell>{item.matched ? '是' : '否'}</TableCell>
@@ -4937,9 +5322,11 @@ export function AppContent({ sessionEpoch }) {
               <TableCell>{describeGenerationMetric(item.duplicate_question_count)}</TableCell>
               <TableCell>{describeGenerationMetric(item.unsupported_question_count)}</TableCell>
               <TableCell>{describeGenerationMetric(item.supported_sample_count)}</TableCell>
+              <TableCell>{describeGenerationGoalUnitCoverage(item)}</TableCell>
+              <TableCell>{describeGenerationMetric(item.generation_rounds)}</TableCell>
               <TableCell>{item.status === 'covered' ? '有证据并生成' : item.status === 'no_evidence' ? '无检索证据' : item.status === 'no_questions' ? '未生成问题' : '没有可用样本'}</TableCell>
             </TableRow>)}
-            {!generationResult.coverage?.length && <EmptyRow colSpan={8}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
+            {!generationResult.coverage?.length && <EmptyRow colSpan={10}>{describeGenerationCoverageTableEmpty(generationResult)}</EmptyRow>}
           </DataTable>
           {generationResult.snapshot && <div className="provenance-line">场景模板 {generationResult.snapshot.template_id} v{generationResult.snapshot.template_version} · 图谱范围 {generationResult.graphScope}</div>}
         </details>
@@ -4991,6 +5378,8 @@ export function AppContent({ sessionEpoch }) {
     const candidateOptions = selectedDetailReady
       ? (selectedSample.completions ?? []).filter((item) => item.completion_id && item.answer)
       : []
+    const batchSelectionCount = batchReviewSelection.size
+    const batchAtLimit = batchSelectionCount >= MAX_BATCH_REVIEW_SELECTION
     const preferenceSelected = Boolean(preferenceSelection.chosen || preferenceSelection.rejected)
     let preferenceProblem = ''
     if (preferenceSelected) {
@@ -5016,23 +5405,52 @@ export function AppContent({ sessionEpoch }) {
       <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
       <div className="review-workspace">
       <section className="panel page-panel review-queue">
-        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => setSampleFilter(value === '__all__' ? '' : value)} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => setSampleSearch(event.target.value)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
+        <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleSearch(event.target.value) }} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
         {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
+        {capabilities.sampleReview && <section className="batch-review-bar" aria-label="批量审核">
+          <div className="batch-review-heading"><strong>批量审核</strong><span className="secondary-text" aria-live="polite">已选择 {batchSelectionCount} / {MAX_BATCH_REVIEW_SELECTION} 条（仅限当前可见的待审核样本）</span></div>
+          <Field label="批量拒绝原因（仅拒绝时记录，拒绝必填）"><TextArea value={batchReviewReason} onChange={(event) => setBatchReviewReason(event.target.value)} rows={2} maxLength={2000} placeholder="共享的拒绝原因；批量批准不使用并记录此原因" /></Field>
+          <div className="batch-review-actions">
+            <Button variant="primary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady} onClick={() => submitBatchReview('approved')} iconLeft={<Check size={15} />}>{batchReviewState.running && batchReviewState.action === 'approved' ? '批量提交中…' : '批量批准所选'}</Button>
+            <Button variant="secondary" size="small" disabled={!batchSelectionCount || batchReviewState.running || !batchReviewWindowReady || !batchReviewReason.trim()} onClick={() => submitBatchReview('rejected')} iconLeft={<X size={15} />}>{batchReviewState.running && batchReviewState.action === 'rejected' ? '批量提交中…' : '批量拒绝所选'}</Button>
+            <Button variant="tertiary" size="small" disabled={!batchSelectionCount || batchReviewState.running} onClick={resetBatchReviewSelection}>清除选择</Button>
+          </div>
+          {batchReviewState.error && <Callout variant="danger" title="批量审核未开始" description={batchReviewState.error} />}
+          {batchReviewState.summary && <Callout variant={batchReviewState.summary.unknown || batchReviewState.summary.unauthorized ? 'warning' : 'info'} title="批量审核结果" description={formatBatchReviewSummary(batchReviewState.summary)} />}
+          {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.result === 'completed' && outcome.reason && <span className="secondary-text">拒绝原因：{outcome.reason}</span>}{outcome.message && <span className="secondary-text">{outcome.message}</span>}</li>)}</ul>}
+        </section>}
         <div className="review-queue-list" role="group" aria-label="待审核样本">
           {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
           {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample, sampleIndex) => {
             const bestScoreLabel = formatBestCompletionReward(sample.completions)
             const selectable = Boolean(sample.sample_id)
-            return <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} key={sample.sample_id || `sample-${sampleIndex}`} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
-              <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
-              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
-            </button>
+            const batchEligible = capabilities.sampleReview && isBatchReviewEligible(sample, reviewTokens)
+            const batchChecked = batchEligible && batchReviewSelection.has(sample.sample_id)
+            const batchSelectable = batchEligible && batchReviewWindowReady && !batchReviewState.running && (batchChecked || !batchAtLimit)
+            return <div className="review-queue-row" key={sample.sample_id || `sample-${sampleIndex}`}>
+              {capabilities.sampleReview && <label className="review-batch-checkbox" title={batchSelectable ? '选择此样本进行批量审核' : '只有成功加载的当前窗口中的待审核样本可批量审核'}>
+                <input
+                  type="checkbox"
+                  checked={batchChecked}
+                  disabled={!batchSelectable}
+                  aria-label={`选择样本 ${sample.sample_id || sampleIndex + 1} 进行批量审核`}
+                  onChange={() => {
+                    if (!batchReviewWindowAcceptsInput() || batchReviewRun.current) return
+                    setBatchReviewSelection((current) => toggleBatchReviewSelection(current, sample.sample_id, reviewTokens[sample.sample_id]))
+                  }}
+                />
+              </label>}
+              <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
+                <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
+                <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
+              </button>
+            </div>
           })}
           {!sampleState.loading && !sampleState.error && !visibleReviewSamples.length && <div className="empty-state">当前没有匹配的样本。</div>}
         </div>
         <div className="table-footer">
           <span>{pageRangeLabel({ offset: 0, itemCount: reviewSamples.length, total: samplePage.total })}</span>
-          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading}>{sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
+          {samplePage.nextOffset !== null && <Button variant="secondary" size="small" onClick={() => loadSamplePage({ append: true })} disabled={sampleState.loading || batchReviewState.running}>{batchReviewState.running ? '批量审核中…' : sampleState.loading ? '读取中…' : '加载更多样本'}</Button>}
         </div>
       </section>
       {selectedSampleId && <section className="panel review-detail-panel">
@@ -5073,9 +5491,9 @@ export function AppContent({ sessionEpoch }) {
             {!capabilities.teacherScoring && <section className="review-subpanel"><div className="panel-heading"><div><h3>教师奖励模型评分</h3><p>当前账号仅可查看评分结果。</p></div></div>{scoreList || <p className="muted-copy">尚无教师评分。</p>}</section>}
             {capabilities.sampleReview ? <section className="review-subpanel"><div className="panel-heading"><div><h3>人工审核</h3><p>只允许人工明确更新样本状态。</p></div></div>
               {candidateOptions.length >= 2 ? <div className="form-two-col"><DropdownField label="DPO chosen 候选" value={preferenceSelection.chosen || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, chosen: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /><DropdownField label="DPO rejected 候选" value={preferenceSelection.rejected || '__none__'} onValueChange={(value) => setPreferenceSelection((current) => ({ ...current, rejected: value === '__none__' ? '' : value }))} options={[{ value: '__none__', label: '不设置偏好对' }, ...candidateOptions.map((item) => ({ value: item.completion_id, label: item.completion_id }))]} /></div> : <p className="secondary-text">至少需要两个已评分候选才能设置 DPO 偏好对。</p>}
-              <Field label="审核原因（拒绝或设置 DPO 偏好对时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="记录证据不足、格式不符、偏好选择理由或其他审核原因" /></Field>
+              <Field label="审核原因（拒绝或设置 DPO 偏好对时必填）"><TextArea value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} rows={3} maxLength={2000} placeholder="拒绝或设置 DPO 偏好对时保存；普通批准不记录原因" /></Field>
               {preferenceProblem && <p className="error-note">{preferenceProblem}</p>}
-              {selectedSample.review_reason && <div className="secondary-text">上次审核原因：{selectedSample.review_reason}</div>}
+              {selectedSample.review_reason && <div className="secondary-text">{selectedSample.status === 'rejected' ? '拒绝原因' : '上次拒绝原因'}：{selectedSample.review_reason}</div>}
               {reviewError && <Callout variant="danger" title="审核状态未更新" description={reviewError} />}
               <div className="review-button-row"><Button variant="primary" disabled={reviewSaving || selectedSample.status === 'approved' || Boolean(preferenceProblem)} onClick={() => submitSampleReview('approved')} iconLeft={<Check size={15} />}>{reviewSaving ? '保存中…' : '批准样本'}</Button><Button variant="secondary" disabled={reviewSaving || selectedSample.status === 'rejected' || !reviewReason.trim()} onClick={() => submitSampleReview('rejected')} iconLeft={<X size={15} />}>拒绝样本</Button></div>
             </section> : capabilities.teacherScoring && <p className="secondary-text">当前账号仅可进行教师评分，不能审核样本。</p>}
@@ -5096,6 +5514,10 @@ export function AppContent({ sessionEpoch }) {
     const approvedSamples = filterApprovedExportSamples(samples, request, documents)
     const approvedCount = approvedSamples.length
     const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
+    const currentMatchingCount = Number.isInteger(currentExportPreview?.matching_approved_sample_count)
+      ? currentExportPreview.matching_approved_sample_count
+      : null
+    const displayedMatchingCount = currentMatchingCount ?? approvedCount
     const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
     const exportPreviewWarnings = formatExportPreviewWarnings(
       currentExportPreview?.warnings,
@@ -5108,7 +5530,7 @@ export function AppContent({ sessionEpoch }) {
     return <>
       <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
       <section className="panel">
-        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div><Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准`} /></div>
+        <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div>{!currentExportPreview && <Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准（估算）`} />}</div>
         {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
         {documentState.error && <Callout variant="danger" title="语料或图谱选项读取失败" description={documentState.error} />}
         {!canExport && <Callout variant="info" title="只读导出历史" description="当前账号仅可查看导出记录，不能运行预检或下载数据集。" />}
@@ -5135,7 +5557,7 @@ export function AppContent({ sessionEpoch }) {
           {exportFormat === 'grpo' && <Callout variant="info" title="Parquet 依赖" description="服务端需安装 Parquet 可选依赖。" />}
           {['dpo', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="偏好对要求" description="导出样本需包含有效的人类偏好对。" />}
           {['llamafactory_sft', 'llamafactory_dpo'].includes(exportFormat) && <Callout variant="info" title="LLaMA-Factory ZIP 包" description="ZIP 包含 data.jsonl（每行一条 JSON 记录）与 dataset_info.json（官方列映射）；metadata_json 仅用于追溯，不映射到训练字段；只包含当前筛选的已批准样本。" />}
-          <div className="export-summary"><strong>{currentExportPreview?.matching_approved_sample_count ?? approvedCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（图谱范围按样本元数据，语料按样本证据文档匹配）。运行预检后显示服务端结果。'}</span></div>
+          <div className="export-summary"><strong>{displayedMatchingCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（估算；图谱范围按样本元数据，语料按样本证据与修订依赖文档匹配）。运行预检后显示服务端结果。'}</span></div>
           {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
           {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
           {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
@@ -5345,6 +5767,7 @@ export function AppContent({ sessionEpoch }) {
           <ul>
             <li>DPO 偏好对只能从同一问题下两个不同的已评分候选答案中选择；设置偏好对并批准样本时必须填写审核原因，作为偏好理由保留。</li>
             <li>拒绝样本必须填写原因；普通批准可不填写原因，填写后随审核记录保存。教师评分不能替代人工审核。</li>
+            <li>批量审核只作用于当前可见的待审核样本，最多 20 条，逐条串行提交并独立审计；拒绝需共享原因，失败或结果未知的条目不自动重试。</li>
           </ul>
         </section>
         <section className="manual-section">

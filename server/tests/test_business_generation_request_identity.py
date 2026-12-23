@@ -16,6 +16,7 @@ from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    CoverageIterationPolicy,
     CoverageResult,
     DatasetSampleRepository,
     GenerationModelParameters,
@@ -227,9 +228,14 @@ def _legacy_identity_payload(
 ) -> dict[str, Any]:
     settings = _settings()
     principal = _principal()
+    request_payload = request.model_dump(mode='json')
+    if request_payload.get('coverage_iteration') is None:
+        # Requests accepted before the optional coverage iteration policy
+        # existed stored no field at all.
+        request_payload.pop('coverage_iteration', None)
     payload: dict[str, Any] = {
         'task_id': str(task.task_id),
-        'request': request.model_dump(mode='json'),
+        'request': request_payload,
         'graph_scope': task.graph_scope,
         'corpus_ids': sorted(principal.corpus_ids or []),
         'all_scopes': principal.can_access_all_scopes,
@@ -302,6 +308,7 @@ async def _create_accepted_samples(
         {'answer_template_version': 'answer-v2'},
         {'instruction': 'Different instruction.'},
         {'include_think': False},
+        {'coverage_iteration': CoverageIterationPolicy(max_rounds_per_goal=2)},
         {'scenario_snapshot_version': 2},
         {'scenario_id': uuid4()},
     ],
@@ -1018,6 +1025,53 @@ async def test_router_idempotent_replay_of_unverifiable_result_is_not_success(
         assert stored_task is not None
         assert stored_task.status is TaskStatus.REVIEW
         assert stored_task.progress == 90
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_coverage_iteration_policy_is_stored_and_replays_idempotently(tmp_path):
+    queue, repository, _snapshot, task, request = _setup(tmp_path)
+    try:
+        configured = request.model_copy(
+            update={
+                'coverage_iteration': CoverageIterationPolicy(
+                    max_rounds_per_goal=3,
+                    max_candidate_attempts=4,
+                    coverage_threshold=0.5,
+                )
+            }
+        )
+        first = await generate_task_samples(
+            task.task_id,
+            configured,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='coverage-policy-key',
+        )
+        replay = await generate_task_samples(
+            task.task_id,
+            configured,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+            idempotency_key='coverage-policy-key',
+        )
+
+        assert replay.job_id == first.job_id
+        queued = queue.get(first.job_id)
+        assert queued is not None
+        assert queued.payload['request']['coverage_iteration'] == {
+            'version': 'coverage-iteration.v1',
+            'max_rounds_per_goal': 3,
+            'max_candidate_attempts': 4,
+            'coverage_threshold': 0.5,
+        }
+        assert len(queue.list_jobs(job_type='dataset_generation')) == 1
     finally:
         queue.close()
         repository.close()
