@@ -107,8 +107,9 @@ registration completed on the server.
   Arrow conversion. Formal training scale, model weights/training, and real approved samples remain unaccepted; the
   development image does not install LLaMA-Factory. Reproduce with `tests/business_core/test_llamafactory_int.py` in
   a one-off `graphiti-app-dev:latest` container (`network_mode: none`, `--pull never`) that read-only mounts an
-  external LLaMA-Factory 0.9.5 venv at `/opt/lf-venv` and appends `/opt/venv` site-packages for pytest; report at
-  `output/verification/llamafactory-reader-v2-1222.json`. Built-in LLaMA-Factory SFT/DPO readers and writers share
+  external LLaMA-Factory 0.9.5 venv at `/opt/lf-venv` and appends `/opt/venv` site-packages for pytest. The test
+  asserts the canonical readback, official aligned records and tokenized training fields for all four cases.
+  Built-in LLaMA-Factory SFT/DPO readers and writers share
   format-specific bounds: ZIP input at most 128 MiB, `dataset_info.json` at most 1 MiB, `data.jsonl`/`data.json` at
   most 64 MiB, and combined declared member sizes at most 65 MiB. Readers accept only `ZIP_STORED` and `ZIP_DEFLATED`
   members (the writers emit `ZIP_DEFLATED`) and check declared sizes and compression methods before decompressing
