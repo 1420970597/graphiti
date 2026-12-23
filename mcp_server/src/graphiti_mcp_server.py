@@ -1082,13 +1082,17 @@ async def initialize_server() -> ServerConfig:
     )
 
     # Configuration file argument
-    # Default to config/config.yaml relative to the mcp_server directory
+    # Precedence: explicit --config > non-empty CONFIG_PATH > config/config.yaml
+    # relative to the mcp_server directory.
     default_config = Path(__file__).parent.parent / 'config' / 'config.yaml'
     parser.add_argument(
         '--config',
         type=Path,
-        default=default_config,
-        help='Path to YAML configuration file (default: config/config.yaml)',
+        default=None,
+        help=(
+            'Path to YAML configuration file '
+            '(default: CONFIG_PATH environment variable, or config/config.yaml)'
+        ),
     )
 
     # Transport arguments
@@ -1144,9 +1148,12 @@ async def initialize_server() -> ServerConfig:
 
     args = parser.parse_args()
 
-    # Set config path in environment for the settings to pick up
-    if args.config:
+    # Set config path in environment for the settings to pick up.
+    # Do not overwrite a non-empty CONFIG_PATH when --config is omitted.
+    if args.config is not None:
         os.environ['CONFIG_PATH'] = str(args.config)
+    elif not os.environ.get('CONFIG_PATH'):
+        os.environ['CONFIG_PATH'] = str(default_config)
 
     # Load configuration with environment variables and YAML
     config = GraphitiConfig()

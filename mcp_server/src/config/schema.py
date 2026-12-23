@@ -12,6 +12,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config' / 'config.yaml'
+
 
 class YamlSettingsSource(PydanticBaseSettingsSource):
     """Custom settings source for loading from YAML files."""
@@ -283,7 +285,7 @@ class GraphitiConfig(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """Customize settings sources to include YAML."""
-        config_path = Path(os.environ.get('CONFIG_PATH', 'config/config.yaml'))
+        config_path = Path(os.environ.get('CONFIG_PATH') or DEFAULT_CONFIG_PATH)
         yaml_settings = YamlSettingsSource(settings_cls, config_path)
         # Priority: CLI args (init) > env vars > yaml > defaults
         return (init_settings, env_settings, yaml_settings, dotenv_settings)
