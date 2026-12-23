@@ -342,6 +342,11 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .toolbar-count { margin-left: auto; color: #586669; font-size: 11px; white-space: nowrap; }
 .graph-search-toolbar { align-items: flex-end; }
 .graph-search-toolbar .field-control { min-width: 180px; flex: 1; }
+.graph-search-filters { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding-top: 4px; }
+.graph-search-filter { min-width: 220px; flex: 1; }
+.graph-search-filter-control { display: flex; align-items: center; gap: 4px; }
+.graph-search-filter-control > :first-child { flex: 1; min-width: 0; }
+.graph-applied-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; color: #586669; font-size: 11px; }
 .graph-feedback { padding: 12px 14px 0; }
 .graph-empty-state { margin: 12px 14px; }
 .extraction-profile-panel { display: grid; gap: 13px; }
@@ -602,6 +607,8 @@ button:disabled { cursor: not-allowed; opacity: .56; }
   .scenario-value-editor { grid-template-columns: minmax(100px, .55fr) minmax(0, 1.45fr); }
   .graph-search-toolbar { align-items: stretch; }
   .graph-search-toolbar .field-control { min-width: 100%; }
+  .graph-search-filters { flex-direction: column; align-items: stretch; }
+  .graph-search-filter { min-width: 100%; }
   .graph-entity-list { grid-template-columns: 1fr; }
   .graph-relation-workspace { grid-template-columns: minmax(0, 1fr); }
   .graph-relation-detail { scroll-margin-top: 116px; }

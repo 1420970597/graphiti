@@ -345,6 +345,138 @@ test('graph search sends the edited scope and query, clears prior results on sco
   harness.unmount()
 })
 
+test('graph search applies exact filters, keeps the submitted snapshot across refresh, clears on scope change, and drops a stale filtered response', async (t) => {
+  const harness = await renderApp(t)
+  navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
+  const relationFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见关系类型')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  const calls = []
+  graphApi.search = async (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return graphSearchResult({
+      scope,
+      query,
+      entities: [
+        { uuid: 'entity-1', name: 'Alpha One', summary: '', labels: [] },
+        { uuid: 'entity-2', name: 'Beta Two', summary: '', labels: [] },
+      ],
+    })
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[0], {
+    scope: 'scope-a',
+    query: 'alpha',
+    limit: 10,
+    filters: { entity_uuid: '', relation_type: '' },
+  })
+  assert.ok(findInPage(harness, (element) => element.type === 'option' && element.props?.value === 'entity-1'))
+  assert.ok(findInPage(harness, (element) => element.type === 'option' && element.props?.value === 'SYNTHETIC_LINK'))
+
+  entityFilter().props.onChange({ target: { value: 'entity-1' } })
+  relationFilter().props.onChange({ target: { value: 'SYNTHETIC_LINK' } })
+  const first = deferred()
+  graphApi.search = (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return first.promise
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[1].filters, { entity_uuid: 'entity-1', relation_type: 'SYNTHETIC_LINK' })
+
+  entityFilter().props.onChange({ target: { value: 'entity-2' } })
+  graphApi.search = async (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return graphSearchResult({
+      scope,
+      query,
+      relation: { uuid: 'relation-2', fact: 'Second filtered fact.' },
+    })
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[2].filters, { entity_uuid: 'entity-2', relation_type: 'SYNTHETIC_LINK' })
+
+  first.resolve(graphSearchResult({
+    scope: 'scope-a',
+    query: 'alpha',
+    relation: { uuid: 'relation-1', fact: 'Stale filtered fact.' },
+  }))
+  await flushPromises()
+  assert.match(textOf(currentPage(harness)), /Second filtered fact/)
+  assert.doesNotMatch(textOf(currentPage(harness)), /Stale filtered fact/)
+  const appliedFilters = findInPage(harness, (element) => (
+    String(element.props?.className ?? '').includes('graph-applied-filters')
+  ))
+  assert.ok(appliedFilters)
+  assert.deepEqual(
+    findAllElements(appliedFilters.props.children, (element) => element.props?.text !== undefined)
+      .map((element) => element.props.text),
+    ['实体 entity-2', '关系类型 SYNTHETIC_LINK'],
+  )
+
+  findInPage(harness, (element) => element.props?.['aria-label'] === '清除实体筛选').props.onClick()
+  assert.equal(entityFilter().props.value, '')
+  assert.equal(relationFilter().props.value, 'SYNTHETIC_LINK')
+
+  const correction = findInPage(harness, (element) => element.type?.name === 'GraphEndpointCorrection')
+  assert.ok(correction)
+  correction.props.onRefreshRequested()
+  await flushPromises()
+  assert.deepEqual(calls[3].filters, { entity_uuid: 'entity-2', relation_type: 'SYNTHETIC_LINK' })
+  assert.equal(entityFilter().props.value, 'entity-2')
+
+  scopeInput().props.onChange({ target: { value: 'scope-b' } })
+  assert.equal(entityFilter().props.value, '')
+  assert.equal(relationFilter().props.value, '')
+  harness.unmount()
+})
+
+test('a failed same-scope graph search clears stale filter choices but keeps the input draft', async (t) => {
+  const harness = await renderApp(t)
+  navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+  const catalogOption = (value) => findInPage(harness, (element) => (
+    element.type === 'option' && element.props?.value === value
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  graphApi.search = async (scope, query) => graphSearchResult({
+    scope,
+    query,
+    entities: [{ uuid: 'entity-1', name: 'Alpha One', summary: '', labels: [] }],
+  })
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.ok(catalogOption('entity-1'))
+  assert.ok(catalogOption('SYNTHETIC_LINK'))
+
+  entityFilter().props.onChange({ target: { value: 'entity-1' } })
+  graphApi.search = async () => { throw new Error('graph search failed') }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.ok(findInPage(harness, (element) => element.props?.title === '图谱检索失败'))
+  assert.equal(catalogOption('entity-1'), null)
+  assert.equal(catalogOption('SYNTHETIC_LINK'), null)
+  assert.equal(entityFilter().props.value, 'entity-1')
+  harness.unmount()
+})
+
 test('graph search validates input and reports empty relations, candidate limits, and unverified sources', async (t) => {
   const harness = await renderApp(t)
   navigate(harness, '文档与图谱')

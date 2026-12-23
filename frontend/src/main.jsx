@@ -42,16 +42,22 @@ import {
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
 import {
   GRAPH_RETRIEVAL_NOTICE,
+  activeGraphFilterLabels,
   deriveGraphScopeOptions,
   formatGraphSearchError,
+  graphFilterOptionsFromResult,
   graphRelationMutationId,
   graphRelationRetrievalMeta,
   graphRelationSourceSummary,
   graphScopeOptionLabel,
+  graphSearchFilterDraft,
+  graphSearchSnapshotKey,
   isCurrentGraphSearchRequest,
   normalizeGraphRelation,
+  normalizeGraphSearchFilters,
   normalizeGraphSearchResult,
   selectGraphScope,
+  withGraphSearchFilters,
 } from './graph-search-state.js'
 import {
   documentSourceFormatLabel,
@@ -309,6 +315,10 @@ const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
 const JOB_POLL_INTERVAL_MS = 5000
 const GRAPH_SCOPE_OPTIONS_ID = 'graph-scope-options'
+const GRAPH_ENTITY_FILTER_OPTIONS_ID = 'graph-entity-filter-options'
+const GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID = 'graph-relation-type-filter-options'
+const GRAPH_SEARCH_DEFAULT_LIMIT = 10
+const GRAPH_FILTER_MAX_LENGTH = 500
 const USER_ROLES = [
   ['data_admin', '数据管理员'],
   ['data_preparer', '数据制备'],
@@ -1221,6 +1231,9 @@ export function AppContent({ sessionEpoch }) {
   const extractionProfileScope = useRef(graphScope)
   extractionProfileScope.current = graphScope
   const [graphQuery, setGraphQuery] = useState('')
+  const [graphEntityFilter, setGraphEntityFilter] = useState('')
+  const [graphRelationTypeFilter, setGraphRelationTypeFilter] = useState('')
+  const [graphFilterCatalog, setGraphFilterCatalog] = useState({ entities: [], relationTypes: [] })
   const [graphResults, setGraphResults] = useState(null)
   const [graphSearchEpoch, setGraphSearchEpoch] = useState(0)
   const [graphState, setGraphState] = useState({ loading: false, error: '' })
@@ -1234,6 +1247,7 @@ export function AppContent({ sessionEpoch }) {
   const [graphReviewSourceStates, setGraphReviewSourceStates] = useState({})
   const graphReviewRequest = useRef(0)
   const graphSearchRequest = useRef(0)
+  const graphSearchKey = useRef('')
   const graphScopeManual = useRef(false)
   const autoGraphScope = useRef('')
   const previousGraphScope = useRef(graphScope)
@@ -1402,6 +1416,7 @@ export function AppContent({ sessionEpoch }) {
     previousIdentityKey.current = identityKey
     graphScopeManual.current = false
     autoGraphScope.current = ''
+    clearGraphFilters()
     clearGraphSearchState()
     updateGraphScope('')
   }, [identityKey])
@@ -1409,6 +1424,7 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (previousGraphScope.current === graphScope) return
     previousGraphScope.current = graphScope
+    clearGraphFilters()
     clearGraphSearchState()
   }, [graphScope])
 
@@ -2362,11 +2378,21 @@ export function AppContent({ sessionEpoch }) {
     setDocumentDetailState({ loading: false, error: '' })
   }
 
+  function clearGraphFilters() {
+    setGraphEntityFilter('')
+    setGraphRelationTypeFilter('')
+    setGraphFilterCatalog({ entities: [], relationTypes: [] })
+  }
+
   function clearGraphSearchState() {
     graphSearchRequest.current += 1
+    graphSearchKey.current = ''
     graphReviewRequest.current += 1
     setGraphSearchEpoch((current) => current + 1)
     setGraphResults(null)
+    // Filter choices only describe the cleared results; the input draft stays
+    // so a failed retry can still reuse or edit the submitted filters.
+    setGraphFilterCatalog({ entities: [], relationTypes: [] })
     setGraphState({ loading: false, error: '' })
     setSelectedGraphRelationId('')
     setGraphReviewDialog(null)
@@ -2380,7 +2406,10 @@ export function AppContent({ sessionEpoch }) {
 
   function changeGraphScope(nextScope) {
     graphScopeManual.current = true
-    if (nextScope !== graphScope) clearGraphSearchState()
+    if (nextScope !== graphScope) {
+      clearGraphFilters()
+      clearGraphSearchState()
+    }
     updateGraphScope(nextScope)
   }
 
@@ -2401,20 +2430,26 @@ export function AppContent({ sessionEpoch }) {
     setGraphScope(normalizedNextScope)
   }
 
-  async function runGraphSearch({ scope, query, preserveRelationId = '' }) {
+  async function runGraphSearch({ scope, query, filters = {}, preserveRelationId = '' }) {
     const requestId = ++graphSearchRequest.current
     const epoch = sessionEpoch.current
+    const normalizedFilters = normalizeGraphSearchFilters(filters)
+    const searchKey = graphSearchSnapshotKey({ graph_scope: scope, query, filters: normalizedFilters })
+    graphSearchKey.current = searchKey
     setGraphState({ loading: true, error: '' })
     try {
-      const result = await graphApi.search(scope, query)
+      const result = await graphApi.search(scope, query, GRAPH_SEARCH_DEFAULT_LIMIT, normalizedFilters)
       if (!isCurrentGraphSearchRequest({
         requestId,
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
+        searchKey,
+        activeSearchKey: graphSearchKey.current,
       })) return null
       const normalizedGraphResult = normalizeGraphSearchResult(result)
-      setGraphResults(normalizedGraphResult)
+      setGraphResults(withGraphSearchFilters(normalizedGraphResult, normalizedFilters))
+      setGraphFilterCatalog(graphFilterOptionsFromResult(normalizedGraphResult))
       setSelectedGraphRelationId(selectGraphRelationAfterSearch(
         normalizedGraphResult.relations,
         preserveRelationId,
@@ -2427,6 +2462,8 @@ export function AppContent({ sessionEpoch }) {
         activeRequestId: graphSearchRequest.current,
         sessionEpoch: epoch,
         activeSessionEpoch: sessionEpoch.current,
+        searchKey,
+        activeSearchKey: graphSearchKey.current,
       })) return null
       setGraphState({ loading: false, error: formatGraphSearchError(error) })
       return null
@@ -2443,7 +2480,14 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     graphScopeManual.current = true
-    await runGraphSearch({ scope, query })
+    await runGraphSearch({
+      scope,
+      query,
+      filters: {
+        entity_uuid: graphEntityFilter,
+        relation_type: graphRelationTypeFilter,
+      },
+    })
   }
 
   async function rerunGraphSearch({ preserveRelationId = selectedGraphRelationId } = {}) {
@@ -2451,8 +2495,12 @@ export function AppContent({ sessionEpoch }) {
     const scope = graphResults.graph_scope ?? ''
     const query = graphResults.query ?? ''
     if (!scope || !query) return null
+    const filters = graphResults.filters ?? {}
+    const filterDraft = graphSearchFilterDraft({ filters })
+    setGraphEntityFilter(filterDraft.entityUuid)
+    setGraphRelationTypeFilter(filterDraft.relationType)
     clearGraphSearchState()
-    return runGraphSearch({ scope, query, preserveRelationId })
+    return runGraphSearch({ scope, query, filters, preserveRelationId })
   }
 
   async function handleEndpointCorrectionSaved(_result, context = {}) {
@@ -2462,10 +2510,11 @@ export function AppContent({ sessionEpoch }) {
     }
     const scope = graphResults?.graph_scope ?? context.graphScope ?? ''
     const query = graphResults?.query ?? ''
+    const filters = graphResults?.filters ?? {}
     const preserveRelationId = context.relationUuid || selectedGraphRelationId || ''
     clearGraphSearchState()
     if (!scope || !query) return
-    await runGraphSearch({ scope, query, preserveRelationId })
+    await runGraphSearch({ scope, query, filters, preserveRelationId })
   }
 
   function setExtractionProfileErrorForScope(scope, message) {
@@ -4710,6 +4759,28 @@ export function AppContent({ sessionEpoch }) {
                 <datalist id={GRAPH_SCOPE_OPTIONS_ID}>
                   {graphScopeOptions.map((option) => <option key={option.value} value={option.value} label={graphScopeOptionLabel(option)}>{graphScopeOptionLabel(option)}</option>)}
                 </datalist>
+                <div className="graph-search-filters" role="group" aria-label="图谱检索筛选（可选，精确匹配）">
+                  <FormControl className="field-control graph-search-filter">
+                    <Label htmlFor="graph-entity-filter">实体筛选</Label>
+                    <div className="graph-search-filter-control">
+                      <Input id="graph-entity-filter" value={graphEntityFilter} onChange={(event) => setGraphEntityFilter(event.target.value)} list={GRAPH_ENTITY_FILTER_OPTIONS_ID} placeholder="选择或输入可见实体 UUID" maxLength={GRAPH_FILTER_MAX_LENGTH} />
+                      <IconButton icon={<X size={14} />} aria-label="清除实体筛选" title="清除实体筛选" variant="tertiary" size="small" type="button" disabled={!graphEntityFilter} onClick={() => setGraphEntityFilter('')} />
+                    </div>
+                  </FormControl>
+                  <FormControl className="field-control graph-search-filter">
+                    <Label htmlFor="graph-relation-type-filter">关系类型筛选</Label>
+                    <div className="graph-search-filter-control">
+                      <Input id="graph-relation-type-filter" value={graphRelationTypeFilter} onChange={(event) => setGraphRelationTypeFilter(event.target.value)} list={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID} placeholder="选择或输入可见关系类型" maxLength={GRAPH_FILTER_MAX_LENGTH} />
+                      <IconButton icon={<X size={14} />} aria-label="清除关系类型筛选" title="清除关系类型筛选" variant="tertiary" size="small" type="button" disabled={!graphRelationTypeFilter} onClick={() => setGraphRelationTypeFilter('')} />
+                    </div>
+                  </FormControl>
+                  <datalist id={GRAPH_ENTITY_FILTER_OPTIONS_ID}>
+                    {graphFilterCatalog.entities.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
+                  </datalist>
+                  <datalist id={GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID}>
+                    {graphFilterCatalog.relationTypes.map((option) => <option key={option.value} value={option.value} label={option.label}>{option.label}</option>)}
+                  </datalist>
+                </div>
               </form>
               {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
               {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
@@ -4728,6 +4799,10 @@ export function AppContent({ sessionEpoch }) {
                     {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
                   </div>}
                   <div className="graph-query-caption">检索主题：{graphResults.query}</div>
+                  {activeGraphFilterLabels(graphResults.filters).length > 0 && <div className="graph-applied-filters" role="status">
+                    <span>本次筛选：</span>
+                    {activeGraphFilterLabels(graphResults.filters).map((label) => <Tag key={label} size="sm" variant="info" text={label} />)}
+                  </div>}
                 </section>
                 {graphResults.relations.length > 0 && <section className="graph-section graph-map-section"><div className="graph-section-heading"><h2>关联视图</h2><span>点击关系边，或按跨文档共享实体逐书定位证据</span></div><GraphNeighborhood entities={graphResults.entities} relations={graphResults.relations} selectedRelationId={selectedGraphRelationId} onSelectRelation={setSelectedGraphRelationId} /></section>}
                 {graphResults.entities.length > 0 && <details className="graph-entity-details">
@@ -4788,13 +4863,13 @@ export function AppContent({ sessionEpoch }) {
                       {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
                       {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
                       {canCorrectEndpoints && <GraphEndpointCorrection
-                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
+                        key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
                         relation={selectedGraphRelation}
                         relations={graphResults.relations}
                         graphScope={graphResults.graph_scope}
                         roles={identity?.roles ?? []}
                         sessionKey={identityKey}
-                        searchKey={graphSearchEpoch}
+                        searchKey={`${graphSearchEpoch}:${graphResults.filter_key ?? ''}`}
                         onSaved={handleEndpointCorrectionSaved}
                         onRefreshRequested={() => {
                           void rerunGraphSearch({ preserveRelationId: selectedGraphRelation.uuid })
@@ -4813,7 +4888,7 @@ export function AppContent({ sessionEpoch }) {
                           {evidence.document_id && evidence.page_start && <IconButton icon={<BookOpenText size={14} />} aria-label="查看引用原文页" title="查看引用原文页" variant="tertiary" onClick={() => openDocumentDetails(evidence.document_id, evidence.page_start)} />}
                         </div>
                         {canInspectResolution && <GraphResolutionDetails
-                          key={`${identityKey}:${graphResults.graph_scope}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
+                          key={`${identityKey}:${graphResults.graph_scope}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${evidence.episode_id}:${evidence.document_id ?? ''}:${evidence.chunk_id ?? ''}`}
                           evidence={evidence}
                           relation={selectedGraphRelation}
                           graphScope={graphResults.graph_scope}
