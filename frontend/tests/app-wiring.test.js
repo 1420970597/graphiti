@@ -3,6 +3,8 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import { DEFAULT_PAGE_SIZE } from '../src/pagination.js'
+import { STAGE_EVIDENCE_UNAVAILABLE } from '../src/review-stage-evidence.js'
 import {
   createHookHarness,
   findElement,
@@ -158,13 +160,14 @@ function installSyntheticFormData(t) {
   t.after(() => { globalThis.FormData = RealFormData })
 }
 
-async function renderApp(t, { roles = ['system_admin'] } = {}) {
+async function renderApp(t, { roles = ['system_admin'], identity = {} } = {}) {
   installSyntheticFormData(t)
   authApi.login = async (username) => ({
     token: 'synthetic-token',
     user_id: 'user-1',
     username,
     roles,
+    ...identity,
   })
   documentsApi.formats = async () => ({
     max_file_bytes: 1024 * 1024,
@@ -218,6 +221,126 @@ function graphSearchResult({
       rrf_score: 0.5,
       ...relation,
     }],
+  }
+}
+
+function reviewSampleSummary(sampleId, question) {
+  return {
+    sample_id: sampleId,
+    question,
+    status: 'needs_review',
+    evidence: [{ kind: 'graph_edge', source_id: 'edge-a' }],
+    completions: [],
+  }
+}
+
+function reviewSampleDetail(overrides = {}) {
+  return {
+    sample_id: 'sample-valid',
+    task_id: 'task-1',
+    scenario_id: 'scenario-1',
+    scenario_version: '3',
+    question: 'Synthetic review question?',
+    think: 'Synthetic think.',
+    answer: 'Synthetic answer.',
+    instruction: '',
+    scenario_context: '{"synthetic":true}',
+    evidence: [
+      {
+        kind: 'graph_edge',
+        source_id: 'edge:42',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 2,
+        page_end: 2,
+        excerpt: 'GRAPH EDGE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'episode',
+        source_id: 'shared',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 1,
+        page_end: 1,
+        excerpt: 'EPISODE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'graph_edge',
+        source_id: 'shared',
+        document_id: 'document-1',
+        source_title: 'Synthetic Source',
+        page_start: 3,
+        page_end: 3,
+        excerpt: 'SHARED EDGE EXCERPT',
+        source_locators: [],
+      },
+      {
+        kind: 'scenario_field',
+        source_id: 'field-1',
+        field_path: 'situation.force_level',
+        excerpt: 'SCENARIO FIELD EXCERPT',
+      },
+    ],
+    coverage_units: [],
+    completions: [],
+    rubric: null,
+    status: 'needs_review',
+    provenance: {
+      graph_version: 'evidence-sha256:synthetic',
+      scenario_snapshot_id: 'scenario-1:3',
+      model_id: 'generation-model',
+      prompt_version: 'question.v1;think.think.v1;answer.answer.v1',
+      generator_version: 'generator.v1',
+      schema_version: 'dataset.sample.v2',
+      generation_stages: {
+        question: {
+          model_id: 'model-q',
+          prompt_version: 'question.v1',
+          parameters: { temperature: 0.2 },
+        },
+        think: {
+          model_id: 'model-t',
+          prompt_version: 'think.v1',
+          parameters: { temperature: 0.2 },
+        },
+        answer: {
+          model_id: 'model-a',
+          prompt_version: 'answer.v1',
+          parameters: { temperature: 0.2 },
+        },
+      },
+    },
+    metadata: {
+      include_think: true,
+      answer_template_version: 'answer-template-1',
+      think_template_version: 'think-template-1',
+      coverage_goals: ['关系识别'],
+      graph_scope: 'scope-a',
+      scenario_evidence_version: 'scenario-evidence.v1',
+      stage_sources_version: 'stage-sources.v1',
+      stage_sources: {
+        question: {
+          prompt_version: 'question.v1',
+          source_keys: ['graph_edge:edge:42', 'episode:shared'],
+          source_sha256: 'a'.repeat(64),
+          goal: '关系识别',
+          budget: 2,
+        },
+        think: {
+          prompt_version: 'think.v1',
+          source_keys: ['episode:shared', 'graph_edge:shared'],
+          source_sha256: 'b'.repeat(64),
+        },
+        answer: {
+          prompt_version: 'answer.v1',
+          source_keys: ['episode:shared', 'graph_edge:shared'],
+          source_sha256: 'b'.repeat(64),
+        },
+      },
+    },
+    ...overrides,
   }
 }
 
@@ -342,6 +465,138 @@ test('graph search sends the edited scope and query, clears prior results on sco
   assert.match(textOf(currentPage(harness)), /命中实体/)
   assert.match(textOf(currentPage(harness)), /检索主题：beta/)
   assert.ok(findInPage(harness, (element) => String(element.props?.className ?? '').includes('graph-relation-option')))
+  harness.unmount()
+})
+
+test('graph search applies exact filters, keeps the submitted snapshot across refresh, clears on scope change, and drops a stale filtered response', async (t) => {
+  const harness = await renderApp(t)
+  navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
+  const relationFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见关系类型')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  const calls = []
+  graphApi.search = async (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return graphSearchResult({
+      scope,
+      query,
+      entities: [
+        { uuid: 'entity-1', name: 'Alpha One', summary: '', labels: [] },
+        { uuid: 'entity-2', name: 'Beta Two', summary: '', labels: [] },
+      ],
+    })
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[0], {
+    scope: 'scope-a',
+    query: 'alpha',
+    limit: 10,
+    filters: { entity_uuid: '', relation_type: '' },
+  })
+  assert.ok(findInPage(harness, (element) => element.type === 'option' && element.props?.value === 'entity-1'))
+  assert.ok(findInPage(harness, (element) => element.type === 'option' && element.props?.value === 'SYNTHETIC_LINK'))
+
+  entityFilter().props.onChange({ target: { value: 'entity-1' } })
+  relationFilter().props.onChange({ target: { value: 'SYNTHETIC_LINK' } })
+  const first = deferred()
+  graphApi.search = (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return first.promise
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[1].filters, { entity_uuid: 'entity-1', relation_type: 'SYNTHETIC_LINK' })
+
+  entityFilter().props.onChange({ target: { value: 'entity-2' } })
+  graphApi.search = async (scope, query, limit, filters) => {
+    calls.push({ scope, query, limit, filters })
+    return graphSearchResult({
+      scope,
+      query,
+      relation: { uuid: 'relation-2', fact: 'Second filtered fact.' },
+    })
+  }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.deepEqual(calls[2].filters, { entity_uuid: 'entity-2', relation_type: 'SYNTHETIC_LINK' })
+
+  first.resolve(graphSearchResult({
+    scope: 'scope-a',
+    query: 'alpha',
+    relation: { uuid: 'relation-1', fact: 'Stale filtered fact.' },
+  }))
+  await flushPromises()
+  assert.match(textOf(currentPage(harness)), /Second filtered fact/)
+  assert.doesNotMatch(textOf(currentPage(harness)), /Stale filtered fact/)
+  const appliedFilters = findInPage(harness, (element) => (
+    String(element.props?.className ?? '').includes('graph-applied-filters')
+  ))
+  assert.ok(appliedFilters)
+  assert.deepEqual(
+    findAllElements(appliedFilters.props.children, (element) => element.props?.text !== undefined)
+      .map((element) => element.props.text),
+    ['实体 entity-2', '关系类型 SYNTHETIC_LINK'],
+  )
+
+  findInPage(harness, (element) => element.props?.['aria-label'] === '清除实体筛选').props.onClick()
+  assert.equal(entityFilter().props.value, '')
+  assert.equal(relationFilter().props.value, 'SYNTHETIC_LINK')
+
+  const correction = findInPage(harness, (element) => element.type?.name === 'GraphEndpointCorrection')
+  assert.ok(correction)
+  correction.props.onRefreshRequested()
+  await flushPromises()
+  assert.deepEqual(calls[3].filters, { entity_uuid: 'entity-2', relation_type: 'SYNTHETIC_LINK' })
+  assert.equal(entityFilter().props.value, 'entity-2')
+
+  scopeInput().props.onChange({ target: { value: 'scope-b' } })
+  assert.equal(entityFilter().props.value, '')
+  assert.equal(relationFilter().props.value, '')
+  harness.unmount()
+})
+
+test('a failed same-scope graph search clears stale filter choices but keeps the input draft', async (t) => {
+  const harness = await renderApp(t)
+  navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+  const catalogOption = (value) => findInPage(harness, (element) => (
+    element.type === 'option' && element.props?.value === value
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  graphApi.search = async (scope, query) => graphSearchResult({
+    scope,
+    query,
+    entities: [{ uuid: 'entity-1', name: 'Alpha One', summary: '', labels: [] }],
+  })
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.ok(catalogOption('entity-1'))
+  assert.ok(catalogOption('SYNTHETIC_LINK'))
+
+  entityFilter().props.onChange({ target: { value: 'entity-1' } })
+  graphApi.search = async () => { throw new Error('graph search failed') }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.ok(findInPage(harness, (element) => element.props?.title === '图谱检索失败'))
+  assert.equal(catalogOption('entity-1'), null)
+  assert.equal(catalogOption('SYNTHETIC_LINK'), null)
+  assert.equal(entityFilter().props.value, 'entity-1')
   harness.unmount()
 })
 
@@ -476,6 +731,188 @@ test('relation evidence renders resolution details only for resolution admins an
   assert.equal(chunkCalls.length, 2)
   assert.match(textOf(excerpt.tree), /FULL SYNTHETIC SOURCE TEXT/)
   excerpt.unmount()
+  harness.unmount()
+})
+
+async function settleReviewWorkspace(t, harness) {
+  const apiSnapshot = new Map()
+  for (const api of [
+    scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi,
+    jobsApi, generationApi,
+  ]) {
+    apiSnapshot.set(api, Object.fromEntries(
+      Object.entries(api).filter(([, value]) => typeof value === 'function'),
+    ))
+  }
+  t.after(() => {
+    for (const [api, entries] of apiSnapshot) Object.assign(api, entries)
+  })
+  for (const api of apiSnapshot.keys()) {
+    for (const key of Object.keys(api)) {
+      if (typeof api[key] === 'function') api[key] = async () => ({ items: [] })
+    }
+  }
+  harness.flushEffects()
+  await flushPromises()
+  harness.flushEffects()
+}
+
+test('the authorized Review detail shows recorded stage input evidence and keeps stale details out', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await settleReviewWorkspace(t, harness)
+  const timers = []
+  const originalSetTimeout = window.setTimeout
+  window.setTimeout = (callback) => {
+    timers.push(callback)
+    return timers.length
+  }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+
+  const pageRequest = deferred()
+  const pageCalls = []
+  samplesApi.page = (options) => {
+    pageCalls.push(options)
+    return pageRequest.promise
+  }
+  const detailRequests = []
+  samplesApi.get = (sampleId) => {
+    const request = deferred()
+    detailRequests.push({ sampleId, request })
+    return request.promise
+  }
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  assert.equal(timers.length, 1, 'the Review list load is the only page timer')
+  timers[0]()
+  assert.deepEqual(pageCalls, [{ status: '', search: '', limit: DEFAULT_PAGE_SIZE, offset: 0 }])
+
+  // The list and the selected detail stay deferred so the loading state is real.
+  pageRequest.resolve({
+    items: [
+      reviewSampleSummary('sample-valid', 'First synthetic question'),
+      reviewSampleSummary('sample-invalid', 'Second synthetic question'),
+    ],
+    total: 2,
+    next_offset: null,
+  })
+  await flushPromises()
+  harness.flushEffects()
+  assert.equal(detailRequests[0].sampleId, 'sample-valid')
+  assert.match(textOf(currentPage(harness)), /正在读取样本详情/)
+
+  detailRequests[0].request.resolve(reviewSampleDetail())
+  await flushPromises()
+
+  const stageSources = (stage) => findAllInPage(harness, (element) => (
+    element.props?.['data-stage'] === stage
+    && String(element.props?.className ?? '').includes('review-stage-source')
+  ))
+  assert.deepEqual(
+    stageSources('question').map((element) => element.props['data-source-key']),
+    ['graph_edge:edge:42', 'episode:shared'],
+  )
+  assert.deepEqual(
+    stageSources('answer').map((element) => element.props['data-source-key']),
+    ['episode:shared', 'graph_edge:shared'],
+  )
+  assert.equal(stageSources('think').length, 2)
+  const pageText = textOf(currentPage(harness))
+  assert.match(pageText, /阶段来源仅表示生成时记录的证据键与顺序/)
+  assert.match(pageText, /模型 model-q · 提示 question\.v1/)
+  assert.match(pageText, /模型 model-t · 提示 think\.v1 · 模板 think-template-1/)
+  assert.match(pageText, /模型 model-a · 提示 answer\.v1 · 模板 answer-template-1/)
+  assert.match(pageText, /覆盖目标 关系识别 · 问题预算 2/)
+  assert.match(pageText, /场景字段：situation\.force_level/)
+  assert.match(pageText, /摘录：SCENARIO FIELD EXCERPT/)
+
+  // Selecting the second sample starts a new detail request; a late response
+  // from the previous selection must not replace the current one.
+  const queueItems = findAllInPage(harness, (element) => (
+    typeof element.props?.onClick === 'function'
+    && String(element.props?.className ?? '').split(/\s+/).includes('review-queue-item')
+  ))
+  assert.equal(queueItems.length, 2)
+  queueItems[1].props.onClick()
+  harness.flushEffects()
+  assert.equal(detailRequests[1].sampleId, 'sample-invalid')
+  queueItems[0].props.onClick()
+  harness.flushEffects()
+  assert.equal(detailRequests[2].sampleId, 'sample-valid')
+
+  const invalid = reviewSampleDetail({ sample_id: 'sample-invalid' })
+  invalid.metadata.stage_sources_version = 'stage-sources.v2'
+  detailRequests[1].request.resolve(invalid)
+  await flushPromises()
+  assert.equal(
+    findInPage(harness, (element) => element.props?.title === '阶段输入证据不可用'),
+    null,
+  )
+
+  detailRequests[2].request.resolve(reviewSampleDetail())
+  await flushPromises()
+  assert.match(textOf(currentPage(harness)), /阶段输入证据/)
+
+  // A malformed recorded version shows the fixed warning, not a guessed join,
+  // while the existing flat evidence entry stays readable.
+  queueItems[1].props.onClick()
+  harness.flushEffects()
+  detailRequests[3].request.resolve(invalid)
+  await flushPromises()
+  const warning = findInPage(harness, (element) => element.props?.title === '阶段输入证据不可用')
+  assert.ok(warning)
+  assert.equal(warning.props.description, STAGE_EVIDENCE_UNAVAILABLE)
+  assert.match(textOf(currentPage(harness)), /摘录：SCENARIO FIELD EXCERPT/)
+  assert.equal(stageSources('question').length, 0)
+  harness.unmount()
+})
+
+test('teacher scoring does not prefill or submit disabled legacy sample think', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const initialSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = initialSetTimeout })
+
+  const sample = reviewSampleDetail()
+  sample.metadata.include_think = false
+  delete sample.metadata.stage_sources.think
+  delete sample.provenance.generation_stages.think
+  samplesApi.page = async () => ({
+    items: [reviewSampleSummary(sample.sample_id, sample.question)],
+    total: 1,
+    next_offset: null,
+  })
+  samplesApi.get = async () => sample
+  let scoringRequest
+  samplesApi.score = async (sampleId, body) => {
+    scoringRequest = { sampleId, ...body }
+    return sample
+  }
+
+  navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  const candidateFields = (rows) => findAllInPage(harness, (element) => (
+    element.props?.rows === rows && typeof element.props?.onChange === 'function'
+  ))
+  assert.deepEqual(candidateFields(2).map((field) => field.props.value), ['', ''])
+  candidateFields(4)[1].props.onChange({ target: { value: 'Other synthetic answer.' } })
+  const scoreForm = formWithField(currentPage(harness), 'rubric_version')
+  assert.ok(scoreForm)
+  await scoreForm.props.onSubmit({
+    preventDefault() {},
+    currentTarget: { entries: [['rubric_version', 'rubric.v1'], ['dimensions', '{"scope":"Scope"}']] },
+  })
+  assert.equal(scoringRequest?.sampleId, sample.sample_id)
+  assert.deepEqual(scoringRequest.candidates, [
+    { completion_id: 'candidate-a', answer: sample.answer },
+    { completion_id: 'candidate-b', answer: 'Other synthetic answer.' },
+  ])
   harness.unmount()
 })
 
@@ -660,6 +1097,103 @@ test('export format changes drive format guidance and invalidate a completed pre
   harness.unmount()
 })
 
+test('export page scopes samples by every source corpus and shows the server preflight count', async (t) => {
+  const harness = await renderApp(t)
+  const evidence = (documentId, kind = 'episode') => ({ kind, document_id: documentId })
+  const sample = (sampleId, overrides = {}) => ({
+    sample_id: sampleId, task_id: 'task-1', scenario_id: 'scenario-1',
+    scenario_version: '1', status: 'approved', coverage_units: [],
+    evidence: [evidence('document-a')],
+    ...overrides,
+  })
+  const samples = [
+    sample('sample-plain'),
+    sample('sample-mixed', {
+      evidence: [evidence('document-a'), evidence('document-b', 'graph_edge')],
+    }),
+    sample('sample-pinned', { metadata: { correction_document_ids: ['document-c'] } }),
+    sample('sample-correction-only', {
+      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
+      metadata: { correction_document_ids: ['document-c'] },
+    }),
+    sample('sample-scenario-only', {
+      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
+    }),
+    sample('sample-unknown', { evidence: [evidence('document-missing')] }),
+  ]
+  samplesApi.list = async () => samples
+  documentsApi.list = async () => [
+    { document_id: 'document-a', corpus_id: 'corpus-a', group_id: 'scope-a' },
+    { document_id: 'document-b', corpus_id: 'corpus-b', group_id: 'scope-a' },
+    { document_id: 'document-c', corpus_id: 'corpus-c', group_id: 'scope-a' },
+  ]
+  datasetsApi.listExports = async () => []
+  jobsApi.list = async () => []
+  let previewCalls = 0
+  datasetsApi.preview = async () => {
+    previewCalls += 1
+    return {
+      matching_approved_sample_count: 0,
+      eligible_sample_count: 0,
+      invalid_sample_count: 0,
+      schema_version: 'synthetic-v1',
+      warnings: [],
+      warning_codes: [],
+      sample_issues: [],
+      sample_issues_truncated: false,
+    }
+  }
+
+  harness.flushEffects()
+  await flushPromises()
+  navigate(harness, '数据集导出')
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  const summary = () => textOf(findInPage(harness, (element) => (
+    element.props?.className === 'export-summary'
+  )))
+  const countBadge = () => findInPage(harness, (element) => (
+    typeof element.props?.text === 'string' && element.props.text.includes('条已批准')
+  ))
+  const corpusField = () => findInPage(harness, (element) => (
+    element.props?.label === '语料库' && typeof element.props?.onValuesChange === 'function'
+  ))
+  const chooseCorpora = (values) => corpusField().props.onValuesChange(values)
+
+  assert.match(summary(), /^6条本地已批准样本符合当前筛选（估算/)
+  assert.match(countBadge().props.text, /6 条已批准（估算）/)
+  assert.deepEqual(corpusField().props.options, ['corpus-a', 'corpus-b', 'corpus-c'])
+
+  chooseCorpora(['corpus-a'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-a', 'corpus-b'])
+  assert.match(summary(), /^2条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-a', 'corpus-b', 'corpus-c'])
+  assert.match(summary(), /^4条本地已批准样本符合当前筛选（估算/)
+  chooseCorpora(['corpus-c'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+
+  findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
+  await flushPromises()
+  assert.equal(previewCalls, 1)
+  assert.match(summary(), /^0条样本匹配预检。/)
+  assert.equal(countBadge(), null)
+  assert.equal(
+    findInPage(harness, (element) => element.props?.children === '确认并下载').props.disabled,
+    true,
+  )
+  assert.ok(findInPage(harness, (element) => element.props?.title === '缺少已批准样本'))
+
+  chooseCorpora(['corpus-a'])
+  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+  assert.match(countBadge().props.text, /1 条已批准（估算）/)
+  harness.unmount()
+})
+
 test('read-only workspaces hide document registration and export controls', async (t) => {
   const harness = await renderApp(t, { roles: ['read_only'] })
   navigate(harness, '文档与图谱')
@@ -786,5 +1320,283 @@ test('DocumentDetailView applies only the current chunk preview and sends the ad
   assert.equal(applied.payload.source_blocks_sha256, 'e'.repeat(64))
   assert.equal(applied.payload.preview_sha256, 'f'.repeat(64))
   assert.equal(refreshed.length, 1)
+  harness.unmount()
+})
+
+function publishedScenarioFixture(overrides = {}) {
+  return {
+    template_id: 'library-inventory',
+    version: 3,
+    name: '馆藏清点',
+    description: '合成馆藏清点基线',
+    initial_situation: { branch: 'reading-room' },
+    forces: [],
+    objectives: ['核对在架图书'],
+    constraints: [],
+    parameters: { staff: 2, shift: 'morning' },
+    source_reference: '',
+    status: 'published',
+    updated_at: '2026-01-02T03:04:05Z',
+    ...overrides,
+  }
+}
+
+function syntheticInstance(overrides = {}) {
+  return {
+    scenario_id: 'scenario-synthetic-1',
+    template_id: 'library-inventory',
+    template_version: 3,
+    snapshot_version: 1,
+    graph_scope: 'library-scope',
+    input_parameters: { staff: 3 },
+    overrides: { description: '实例化说明' },
+    diff: [{
+      path: '/description',
+      before: '合成馆藏清点基线',
+      after: '实例化说明',
+      before_present: true,
+      after_present: true,
+    }],
+    snapshot: {
+      scenario_id: 'scenario-synthetic-1',
+      template_id: 'library-inventory',
+      template_version: 3,
+      snapshot_version: 1,
+      graph_scope: 'library-scope',
+      data: {},
+      has_instantiation: true,
+      created_at: '2026-01-02T03:04:05Z',
+    },
+    created_at: '2026-01-02T03:04:05Z',
+    ...overrides,
+  }
+}
+
+async function openScenarioLibrary(harness, items = [publishedScenarioFixture()]) {
+  navigate(harness, '场景库')
+  scenariosApi.list = async () => ({ items, total: items.length })
+  const refresh = findInPage(harness, (element) => element.props?.children === '刷新')
+  assert.ok(refresh, 'scenario library refresh action should render')
+  refresh.props.onClick()
+  await flushPromises()
+}
+
+function scenarioRowActions(harness, templateId, version) {
+  return findAllInPage(harness, (element) => (
+    typeof element.props?.onInstantiate === 'function'
+    && element.props?.scenario?.template_id === templateId
+    && element.props?.scenario?.version === version
+  ))[0] ?? null
+}
+
+function openInstantiation(harness, templateId = 'library-inventory', version = 3) {
+  const actions = scenarioRowActions(harness, templateId, version)
+  assert.ok(actions, 'scenario row actions should render')
+  actions.props.onInstantiate(actions.props.scenario)
+  return actions
+}
+
+function instantiateModal(harness) {
+  return findInPage(harness, (element) => (
+    typeof element.props?.title === 'string'
+    && element.props.title.startsWith('实例化「')
+    && element.props?.onClose
+  ))
+}
+
+function inModal(harness, predicate) {
+  const dialog = instantiateModal(harness)
+  assert.ok(dialog, 'instantiation dialog should be open')
+  return findElement(dialog.props.children, predicate)
+}
+
+function instantiationForm(harness) {
+  return inModal(harness, (element) => (
+    element.type === 'form' && typeof element.props?.onSubmit === 'function'
+  ))
+}
+
+function instantiationScopeInput(harness) {
+  return inModal(harness, (element) => element.props?.name === 'graph_scope')
+}
+
+function instantiationFields(harness) {
+  return inModal(harness, (element) => (
+    typeof element.props?.onFieldChange === 'function'
+    && element.props?.template?.template_id === 'library-inventory'
+  ))
+}
+
+test('scenario library instantiation is role-exact, validates typed fields, and shows the server result', async (t) => {
+  const harness = await renderApp(t, {
+    roles: ['data_preparer'],
+    identity: { graph_scopes: ['library-scope'] },
+  })
+  await openScenarioLibrary(harness, [
+    publishedScenarioFixture(),
+    publishedScenarioFixture({ version: 4, status: 'draft', description: '合成草稿' }),
+  ])
+
+  const draftActions = scenarioRowActions(harness, 'library-inventory', 4)
+  assert.equal(draftActions.props.canInstantiateScenarios, true)
+  draftActions.props.onInstantiate(draftActions.props.scenario)
+  assert.equal(instantiateModal(harness), null, 'a draft version cannot open the instantiation dialog')
+
+  openInstantiation(harness)
+  const dialog = instantiateModal(harness)
+  assert.ok(dialog)
+  assert.match(dialog.props.title, /馆藏清点/)
+  assert.match(dialog.props.description, /不可变版本/)
+
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+  instantiationFields(harness).props.onFieldChange('parametersJson', '[]')
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+
+  const errorCallout = inModal(harness, (element) => element.props?.title === '实例化未完成')
+  assert.ok(errorCallout)
+  assert.match(errorCallout.props.description, /JSON 对象/)
+
+  const calls = []
+  scenariosApi.instantiate = async (templateId, version, request) => {
+    calls.push({ templateId, version, request })
+    return syntheticInstance()
+  }
+  instantiationFields(harness).props.onFieldChange('parametersJson', '{"staff":3}')
+  instantiationFields(harness).props.onFieldChange('overridesJson', '{"description":"实例化说明"}')
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.deepEqual(calls, [{
+    templateId: 'library-inventory',
+    version: 3,
+    request: {
+      template_id: 'library-inventory',
+      template_version: 3,
+      graph_scope: 'library-scope',
+      input_parameters: { staff: 3 },
+      overrides: { description: '实例化说明' },
+    },
+  }])
+  const resultText = textOf(instantiateModal(harness))
+  assert.match(resultText, /服务端已创建场景快照/)
+  assert.match(resultText, /模板 v3 已固定 · 快照 v1/)
+  assert.match(resultText, /scenario-synthetic-1/)
+  assert.match(resultText, /library-scope/)
+  const changeList = inModal(harness, (element) => Array.isArray(element.props?.changes))
+  assert.deepEqual(changeList.props.changes, syntheticInstance().diff)
+
+  scenariosApi.instantiate = async () => syntheticInstance({ diff: [] })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  const emptyChangeList = inModal(harness, (element) => Array.isArray(element.props?.changes))
+  assert.deepEqual(emptyChangeList.props.changes, [])
+  assert.equal(emptyChangeList.props.emptyText, '实例与模板字段一致，无覆盖差异。')
+
+  const close = inModal(harness, (element) => (
+    element.props?.children === '关闭' && typeof element.props?.onClick === 'function'
+  ))
+  close.props.onClick()
+  assert.equal(instantiateModal(harness), null, 'the settled dialog can be closed')
+  harness.unmount()
+})
+
+test('scenario library instantiation rejects an unauthorized graph scope before any request', async (t) => {
+  const harness = await renderApp(t, {
+    roles: ['data_preparer'],
+    identity: { graph_scopes: ['library-scope'] },
+  })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+
+  const calls = []
+  scenariosApi.instantiate = async (...args) => { calls.push(args); return syntheticInstance() }
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'other-scope' } })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+
+  assert.deepEqual(calls, [])
+  const errorCallout = inModal(harness, (element) => element.props?.title === '实例化未完成')
+  assert.ok(errorCallout)
+  assert.match(errorCallout.props.description, /other-scope 不在当前账号授权范围内/)
+  harness.unmount()
+})
+
+test('scenario instantiation requires assignments for preparers and permits administrator scopes', async (t) => {
+  for (const [role, graph_scopes, expectedCalls] of [
+    ['data_preparer', null, 0],
+    ['data_admin', ['assigned-scope'], 1],
+    ['system_admin', [], 1],
+  ]) {
+    const harness = await renderApp(t, { roles: [role], identity: { graph_scopes } })
+    await openScenarioLibrary(harness)
+    openInstantiation(harness)
+    const calls = []
+    scenariosApi.instantiate = async (...args) => { calls.push(args); return syntheticInstance() }
+    instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+    instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+    await flushPromises()
+    assert.equal(calls.length, expectedCalls, role)
+    harness.unmount()
+  }
+})
+
+test('scenario instantiation accepts one submit before the dialog re-renders', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_admin'] })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+
+  const pending = deferred()
+  let calls = 0
+  scenariosApi.instantiate = () => { calls += 1; return pending.promise }
+  const submit = instantiationForm(harness).props.onSubmit
+  const close = instantiateModal(harness).props.onClose
+  submit({ preventDefault() {} })
+  submit({ preventDefault() {} })
+  close()
+  assert.equal(calls, 1)
+  assert.ok(instantiateModal(harness))
+
+  pending.resolve(syntheticInstance())
+  await flushPromises()
+  assert.match(textOf(instantiateModal(harness)), /服务端已创建场景快照/)
+  harness.unmount()
+})
+
+test('scenario library instantiation ignores a superseded late response', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_admin'] })
+  await openScenarioLibrary(harness)
+  openInstantiation(harness)
+
+  const pending = deferred()
+  scenariosApi.instantiate = () => pending.promise
+  instantiationScopeInput(harness).props.onChange({ target: { value: 'library-scope' } })
+  instantiationForm(harness).props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  const close = inModal(harness, (element) => (
+    element.props?.children === '关闭' && typeof element.props?.onClick === 'function'
+  ))
+  assert.equal(close.props.disabled, true, 'the owner dialog stays open while its request is pending')
+  assert.match(textOf(instantiateModal(harness)), /正在创建快照…/)
+
+  openInstantiation(harness)
+  assert.doesNotMatch(textOf(instantiateModal(harness)), /正在创建快照…/)
+
+  pending.resolve(syntheticInstance({ template_version: 9, snapshot_version: 9 }))
+  await flushPromises()
+
+  const reopened = instantiateModal(harness)
+  assert.doesNotMatch(textOf(reopened), /模板 v9 已固定/)
+  assert.doesNotMatch(textOf(reopened), /模板 v3 已固定 · 快照 v1/)
+  harness.unmount()
+})
+
+test('scenario library instantiation entry is hidden from roles the API does not accept', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await openScenarioLibrary(harness)
+  const actions = scenarioRowActions(harness, 'library-inventory', 3)
+  assert.equal(actions.props.canInstantiateScenarios, false)
+  actions.props.onInstantiate(actions.props.scenario)
+  assert.equal(instantiateModal(harness), null, 'the entry guard rejects a role the API does not accept')
   harness.unmount()
 })

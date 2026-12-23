@@ -790,6 +790,175 @@ async def test_scenario_api_validates_structured_time_and_force_fields(client):
 
 
 @pytest.mark.asyncio
+async def test_scenario_api_checks_each_complete_time_pair_independently(client):
+    masked_start_end = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Masked start end inversion',
+            'initial_situation': {
+                'start_time': '2031-06-02T00:00:00Z',
+                'end_time': '2031-06-01T00:00:00Z',
+                'valid_from': '2031-05-01T00:00:00Z',
+                'valid_to': '2031-07-01T00:00:00Z',
+            },
+        },
+    )
+    masked_validity = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Masked validity inversion',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-06-02T00:00:00Z',
+                'valid_to': '2031-06-01T00:00:00Z',
+            },
+        },
+    )
+    equal_instants = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Equivalent timezones',
+            'initial_situation': {
+                'start_time': '2031-05-06T12:00:00+02:00',
+                'end_time': '2031-05-06T10:00:00Z',
+            },
+        },
+    )
+    disjoint_pairs = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Disjoint valid pairs',
+            'parameters': {
+                'start_time': '2031-05-06T00:00:00Z',
+                'end_time': '2031-05-07T00:00:00Z',
+                'valid_from': '2031-07-01T00:00:00',
+                'valid_to': '2031-08-01T00:00:00+00:00',
+            },
+        },
+    )
+    mixed_aliases = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Mixed aliases',
+            'initial_situation': {
+                'start_time': '2031-05-08T00:00:00Z',
+                'valid_to': '2031-05-07T00:00:00Z',
+            },
+        },
+    )
+
+    assert masked_start_end.status_code == 422
+    assert 'start_time is after end_time' in masked_start_end.text
+    assert masked_validity.status_code == 422
+    assert 'valid_from is after valid_to' in masked_validity.text
+    assert equal_instants.status_code == 201
+    assert disjoint_pairs.status_code == 201
+    assert mixed_aliases.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('timestamp', [1e20, -1e20, 253402300800.0, -62135596801.0])
+async def test_scenario_api_rejects_out_of_range_finite_epoch(client, timestamp):
+    response = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Out of range epoch', 'initial_situation': {'timestamp': timestamp}},
+    )
+
+    assert response.status_code == 422
+    assert 'outside the supported timestamp range' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_api_rejects_nested_epoch_too_large_for_float(client):
+    before = await client.get('/api/v1/scenarios/templates')
+    assert before.status_code == 200
+    response = await client.post(
+        '/api/v1/scenarios/templates',
+        json={'name': 'Observatory', 'forces': [{'units': [{'timestamp': 10**400}]}]},
+    )
+
+    assert response.status_code == 422
+    assert 'forces[0].units[0].timestamp is outside the supported timestamp range' in response.text
+    after = await client.get('/api/v1/scenarios/templates')
+    assert after.status_code == 200
+    assert after.json() == before.json()
+
+
+@pytest.mark.asyncio
+async def test_scenario_template_version_rejects_masked_time_inversion(client):
+    created = await client.post('/api/v1/scenarios/templates', json={'name': 'Version guard'})
+    assert created.status_code == 201
+    response = await client.post(
+        f'/api/v1/scenarios/templates/{created.json()["template_id"]}/versions',
+        params={'expected_version': 1},
+        json={
+            'name': 'Version guard',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-06-02T00:00:00Z',
+                'valid_to': '2031-06-01T00:00:00Z',
+            },
+        },
+    )
+
+    assert response.status_code == 422
+    assert 'valid_from is after valid_to' in response.text
+
+
+@pytest.mark.asyncio
+async def test_scenario_instance_rejects_invalid_merged_parameters_without_new_snapshot(client):
+    created = await client.post(
+        '/api/v1/scenarios/templates',
+        json={
+            'name': 'Merged time guard',
+            'parameters': {
+                'start_time': '2031-05-01T00:00:00Z',
+                'end_time': '2031-07-01T00:00:00Z',
+                'valid_from': '2031-05-02T00:00:00Z',
+                'valid_to': '2031-05-03T00:00:00Z',
+            },
+        },
+    )
+    assert created.status_code == 201
+    template_id = created.json()['template_id']
+    assert (await publish_template_api(client, template_id)).status_code == 200
+    scenario_id = str(uuid4())
+    first = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'scenario_id': scenario_id,
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'input_parameters': {'phase': 'first'},
+        },
+    )
+    assert first.status_code == 201
+    first_snapshot = first.json()
+
+    rejected = await client.post(
+        '/api/v1/scenarios/instances',
+        json={
+            'scenario_id': scenario_id,
+            'template_id': template_id,
+            'template_version': 1,
+            'graph_scope': 'public-books',
+            'input_parameters': {'start_time': '2031-08-02T00:00:00Z'},
+        },
+    )
+
+    assert rejected.status_code == 422
+    assert 'start_time is after end_time' in rejected.text
+    unchanged = await client.get(f'/api/v1/scenarios/instances/{scenario_id}/snapshots/1')
+    missing = await client.get(f'/api/v1/scenarios/instances/{scenario_id}/snapshots/2')
+    assert unchanged.status_code == 200
+    assert unchanged.json() == first_snapshot
+    assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_scenario_api_validates_force_unit_references(client):
     valid = await client.post(
         '/api/v1/scenarios/templates',

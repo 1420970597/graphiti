@@ -48,6 +48,8 @@ PURE_BUSINESS_MODULES = (
     'retrieval',
     'embedding',
     'page_enrichment',
+    'page_enrichment_work',
+    'owned_work',
     'provider_config',
     'model_admission',
     'retention',

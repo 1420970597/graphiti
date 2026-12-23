@@ -46,15 +46,19 @@ _TIME_KEYS = {
 }
 _START_TIME_KEYS = {'start_time', 'valid_from'}
 _END_TIME_KEYS = {'end_time', 'valid_to'}
+_TIME_PAIRS = (('start_time', 'end_time'), ('valid_from', 'valid_to'))
 
 
 def _parse_scenario_time(value: Any, field_name: str) -> datetime:
     if isinstance(value, bool):
         raise ValueError(f'{field_name} must be an ISO-8601 timestamp or a finite number')
     if isinstance(value, int | float):
-        if not isfinite(float(value)):
+        if isinstance(value, float) and not isfinite(value):
             raise ValueError(f'{field_name} must be finite')
-        return datetime.fromtimestamp(float(value), UTC)
+        try:
+            return datetime.fromtimestamp(value, UTC)
+        except (OverflowError, OSError, ValueError) as error:
+            raise ValueError(f'{field_name} is outside the supported timestamp range') from error
     if isinstance(value, str) and value.strip():
         try:
             parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
@@ -70,6 +74,17 @@ def _validate_time_fields(value: dict[str, Any], context: str) -> None:
         if value[key] is None:
             raise ValueError(f'{context}.{key} cannot be null')
         parsed[key] = _parse_scenario_time(value[key], f'{context}.{key}')
+    has_complete_pair = False
+    for start_key, end_key in _TIME_PAIRS:
+        if start_key not in parsed or end_key not in parsed:
+            continue
+        has_complete_pair = True
+        if parsed[start_key] > parsed[end_key]:
+            raise ValueError(
+                f'{context} start time must not be after end time: {start_key} is after {end_key}'
+            )
+    if has_complete_pair:
+        return
     starts = [parsed[key] for key in _START_TIME_KEYS if key in parsed]
     ends = [parsed[key] for key in _END_TIME_KEYS if key in parsed]
     if starts and ends and min(starts) > max(ends):
