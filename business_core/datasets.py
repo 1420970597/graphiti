@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -41,6 +42,17 @@ class _NonFiniteJsonNumberError(DatasetValidationError):
     def __init__(self, token: str) -> None:
         super().__init__(f'non-finite JSON number {token!r}')
         self.token = token
+
+
+# Canonical think boundary markers shared by the writers, the omission scan,
+# and the readers. The exact spelling is what the canonical writers render; the
+# patterns below match its case and whitespace variants as well, so a value
+# such as '< THINK >' cannot pass as ordinary text while '<thinker>' still can.
+THINK_OPEN_MARKER = '<think>'
+THINK_CLOSE_MARKER = '</think>'
+_THINK_OPEN_PATTERN = re.compile(r'<\s*think\s*>', re.IGNORECASE)
+_THINK_CLOSE_PATTERN = re.compile(r'<\s*/\s*think\s*>', re.IGNORECASE)
+_THINK_MARKER_PATTERN = re.compile(r'<\s*/?\s*think\s*>', re.IGNORECASE)
 
 
 def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -776,6 +788,43 @@ def _validate_jsonl_metadata(
     _validate_jsonl_provenance_mapping(metadata.get('provenance'), context=context)
 
 
+def _validate_think_output(
+    text: str,
+    *,
+    include_think: bool,
+    context: str,
+    field: str,
+) -> None:
+    """Check one rendered text field against the ``include_think`` policy.
+
+    A writer emits either the plain answer or exactly one leading
+    ``think`` block followed by the answer, and its reserved boundaries are
+    matched across case and inner whitespace here. Text without any boundary
+    stays valid under both policies: ``include_think=True`` does not require a
+    block because the think property itself is optional, so historical
+    artifacts without one remain readable. A block under
+    ``include_think=False`` is the direct flag/structure mismatch, and a block
+    that is not one leading open/close pair is ambiguous on readback.
+    """
+
+    markers = list(_THINK_MARKER_PATTERN.finditer(text))
+    if not markers:
+        return
+    if not include_think:
+        raise DatasetValidationError(
+            f'{context}: {field} contains a think boundary but metadata.include_think is false'
+        )
+    if (
+        len(markers) != 2
+        or markers[0].start() != 0
+        or _THINK_OPEN_PATTERN.fullmatch(markers[0].group()) is None
+        or _THINK_CLOSE_PATTERN.fullmatch(markers[1].group()) is None
+    ):
+        raise DatasetValidationError(
+            f'{context}: {field} must contain at most one leading think block'
+        )
+
+
 def _validate_export_status(value: Any, *, require_approved: bool, context: str) -> DatasetStatus:
     valid_statuses = {status.value for status in DatasetStatus}
     if value not in valid_statuses:
@@ -900,6 +949,12 @@ def read_alpaca_jsonl(
             require_approved=require_approved,
             seen_sample_ids=seen_sample_ids,
         )
+        _validate_think_output(
+            record['output'],
+            include_think=metadata['include_think'],
+            context=f'Alpaca record {index}',
+            field='output',
+        )
     return records
 
 
@@ -942,6 +997,12 @@ def read_sharegpt_jsonl(
             require_approved=require_approved,
             seen_sample_ids=seen_sample_ids,
         )
+        _validate_think_output(
+            conversations[-1]['value'],
+            include_think=metadata['include_think'],
+            context=f'ShareGPT record {index}',
+            field='gpt message',
+        )
     return records
 
 
@@ -978,6 +1039,13 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
             require_approved=require_approved,
             seen_sample_ids=seen_sample_ids,
         )
+        for field in ('chosen', 'rejected'):
+            _validate_think_output(
+                record[field],
+                include_think=metadata['include_think'],
+                context=context,
+                field=field,
+            )
         chosen_id, rejected_id = _validate_dpo_review_metadata(metadata, context=context)
         rubric_payload = metadata.get('rubric')
         if not isinstance(rubric_payload, Mapping):
@@ -1774,18 +1842,15 @@ def iter_jsonl_export_records(
 # fully assembled row is scanned once before serialization. The omission scan is
 # marker-only: it matches the reserved boundary markers in exported values, not
 # ordinary angle brackets, and it never inspects unexported sample fields.
-# Readers keep accepting historical artifacts unchanged; this contract adds no
-# reader or schema validation, and arbitrary metadata governance remains out of
-# scope.
-THINK_OPEN_MARKER = '<think>'
-THINK_CLOSE_MARKER = '</think>'
-RESERVED_THINK_MARKERS = (THINK_OPEN_MARKER, THINK_CLOSE_MARKER)
+# Readers check the same boundary shape against the recorded ``include_think``
+# flag while still accepting historical artifacts without a block. Arbitrary
+# metadata governance remains out of scope.
 
 
 def _reserved_think_markers(text: str) -> list[str]:
     """Return the reserved think boundary markers present in a text value."""
 
-    return [marker for marker in RESERVED_THINK_MARKERS if marker in text]
+    return list(dict.fromkeys(_THINK_MARKER_PATTERN.findall(text)))
 
 
 def _require_marker_free(text: str, *, context: str, field: str) -> str:
@@ -1818,7 +1883,7 @@ def _render_think_block(think: str, answer: str, *, context: str) -> str:
 
 def _render_output(sample: DatasetSample, include_think: bool) -> str:
     answer = _require_marker_free(sample.answer, context=sample.sample_id, field='answer')
-    if include_think and sample.think:
+    if include_think and _is_nonblank(sample.think):
         return _render_think_block(sample.think, answer, context=sample.sample_id)
     return answer
 
@@ -1826,7 +1891,7 @@ def _render_output(sample: DatasetSample, include_think: bool) -> str:
 def _render_candidate(completion: CandidateCompletion, include_think: bool, *, context: str) -> str:
     field_context = f'{context} completion {completion.completion_id}'
     answer = _require_marker_free(completion.answer, context=field_context, field='answer')
-    if include_think and completion.think:
+    if include_think and _is_nonblank(completion.think):
         return _render_think_block(completion.think, answer, context=field_context)
     return answer
 
@@ -3122,7 +3187,7 @@ def _contains_reserved_think_marker(value: Any) -> bool:
     while pending:
         item = pending.pop()
         if isinstance(item, str):
-            if any(marker in item for marker in RESERVED_THINK_MARKERS):
+            if _THINK_MARKER_PATTERN.search(item):
                 return True
         elif isinstance(item, Mapping):
             pending.extend(item.values())
