@@ -1,3 +1,4 @@
+import base64
 import copy
 import importlib.util
 import json
@@ -1637,7 +1638,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert pa.types.is_list(locator_type)
     assert pa.types.is_struct(locator_type.value_type)
     assert locator_type.value_type.field('kind').type == pa.string()
-    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v8'
     assert table.column('review_reason')[0].as_py() == sample.review_reason
     provenance = table.column('provenance')[0].as_py()
     exported_stages = json.loads(provenance['generation_stages_json'])
@@ -1653,6 +1654,161 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert rows[0]['evidence_refs'][0]['usage_note'] == 'Training and evaluation only.'
     assert rows[0]['review_reason'] == sample.review_reason
     validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
+
+
+def _docx_part_and_body_evidence() -> EvidenceRef:
+    """Body locator plus every supported DOCX auxiliary part role."""
+
+    return EvidenceRef(
+        kind='document_chunk',
+        source_id='corpus:book:docx-parts',
+        document_id='book',
+        source_locators=(
+            SourceLocator(kind='paragraph', block_start=1, block_end=1, char_start=0, char_end=12),
+            SourceLocator(
+                kind='paragraph',
+                block_start=2,
+                block_end=2,
+                char_start=0,
+                char_end=12,
+                part_path='word/header1.xml',
+                part_role='header',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=3,
+                block_end=3,
+                char_start=0,
+                char_end=12,
+                part_path='word/footer1.xml',
+                part_role='footer',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=4,
+                block_end=4,
+                char_start=0,
+                char_end=12,
+                part_path='word/footnotes.xml',
+                part_role='footnote',
+            ),
+            SourceLocator(
+                kind='paragraph',
+                block_start=5,
+                block_end=5,
+                char_start=0,
+                char_end=12,
+                part_path='word/endnotes.xml',
+                part_role='endnote',
+            ),
+        ),
+    )
+
+
+def test_grpo_parquet_preserves_docx_part_locator_fields() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+
+    sample = _grpo_sample(evidence=[_docx_part_and_body_evidence()])
+    content = GrpoExporter.to_parquet_bytes([sample])
+    table = parquet.read_table(BytesIO(content))
+
+    locator_struct = (
+        table.schema.field('evidence_refs').type.value_type.field('source_locators').type.value_type
+    )
+    assert pa.types.is_struct(locator_struct)
+    assert locator_struct.field('part_path').type == pa.string()
+    assert locator_struct.field('part_role').type == pa.string()
+
+    parquet_file = parquet.ParquetFile(BytesIO(content))
+    assert parquet_file.metadata.num_row_groups == 1
+    assert parquet_file.metadata.num_rows == 1
+    assert 0 < len(content) <= datasets_module.GRPO_MAX_ARTIFACT_BYTES
+
+    rows = read_grpo_parquet(content)
+    locators = rows[0]['evidence_refs'][0]['source_locators']
+    expected = [locator.model_dump(mode='json') for locator in sample.evidence[0].source_locators]
+    # The body locator's JSON omits unset part fields; the typed Parquet column
+    # carries explicit nulls for them in the successor schema.
+    assert 'part_path' not in expected[0] and 'part_role' not in expected[0]
+    assert locators[0]['part_path'] is None
+    assert locators[0]['part_role'] is None
+    assert {key: value for key, value in locators[0].items() if not key.startswith('part_')} == (
+        expected[0]
+    )
+    assert locators[1:] == expected[1:]
+    assert [(locator['part_path'], locator['part_role']) for locator in locators[1:]] == [
+        ('word/header1.xml', 'header'),
+        ('word/footer1.xml', 'footer'),
+        ('word/footnotes.xml', 'footnote'),
+        ('word/endnotes.xml', 'endnote'),
+    ]
+    validate_export_content('grpo', content)
+
+
+_GRPO_V7_ARTIFACT = Path(__file__).parent / 'fixtures' / 'grpo_v7_c95cabe8.parquet.b64'
+
+
+def _historical_grpo_v7_artifact() -> bytes:
+    """Genuine v7 Parquet bytes from the writer at c95cabe8, before part columns."""
+
+    return base64.b64decode(_GRPO_V7_ARTIFACT.read_bytes())
+
+
+def test_grpo_reader_accepts_historical_v7_artifact_without_part_fields() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    content = _historical_grpo_v7_artifact()
+
+    table = parquet.read_table(BytesIO(content))
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+    fixture_locator = (
+        table.schema.field('evidence_refs').type.value_type.field('source_locators').type.value_type
+    )
+    assert pa.types.is_struct(fixture_locator)
+    with pytest.raises(KeyError):
+        fixture_locator.field('part_path')
+
+    rows = read_grpo_parquet(content)
+    locator = rows[0]['evidence_refs'][0]['source_locators'][0]
+    assert locator['kind'] == 'paragraph'
+    assert locator['section_path'] == ['Chapter 1']
+    # v7 predates the typed part columns: legacy rows omit the keys entirely.
+    assert 'part_path' not in locator
+    assert 'part_role' not in locator
+    validate_export_content('grpo', content)
+
+
+def test_grpo_reader_binds_schema_version_to_physical_schema() -> None:
+    from io import BytesIO
+
+    pa = pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+
+    def _relabel(content: bytes, version: bytes) -> bytes:
+        table = parquet.read_table(BytesIO(content))
+        sink = pa.BufferOutputStream()
+        parquet.write_table(table.replace_schema_metadata({b'schema_version': version}), sink)
+        return sink.getvalue().to_pybytes()
+
+    v7_content = _historical_grpo_v7_artifact()
+    v8_content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+    assert parquet.read_table(BytesIO(v8_content)).schema.metadata[b'schema_version'] == (
+        b'grpo.parquet.v8'
+    )
+
+    # Neither a v8 artifact relabeled as v7 nor a genuine v7 artifact relabeled
+    # as v8 may pass: the declared version must match the physical schema.
+    for relabeled in (
+        _relabel(v8_content, b'grpo.parquet.v7'),
+        _relabel(v7_content, b'grpo.parquet.v8'),
+    ):
+        with pytest.raises(DatasetValidationError, match='schema'):
+            read_grpo_parquet(relabeled)
 
 
 def test_grpo_reader_rejects_invalid_arrow_field_types() -> None:
@@ -2218,12 +2374,30 @@ def test_grpo_parquet_rejects_invalid_typed_locators() -> None:
         {'table_index': -1},
         {'row_index': -1},
         {'enrichment_model_ids': ['']},
+        {'part_path': 'word/header1.xml'},
+        {'part_role': 'header'},
+        {'part_path': 'word/footer1.xml', 'part_role': 'header'},
+        {'part_path': 'word/header1.xml', 'part_role': 'body'},
+        {'part_path': 'word/header.xml', 'part_role': 'header'},
+        {'part_path': '', 'part_role': 'header'},
+        {'part_path': 'x' * 201, 'part_role': 'header'},
     ]
     for mutation in mutations:
         row = copy.deepcopy(base_row)
         row['evidence_refs'][0]['source_locators'][0].update(mutation)
         with pytest.raises(DatasetValidationError, match='source_locators'):
             read_grpo_parquet(_parquet_with_rows([row]))
+
+    accepted_row = copy.deepcopy(base_row)
+    accepted_row['evidence_refs'][0]['source_locators'][0].update(
+        {'part_path': 'word/header1.xml', 'part_role': 'header'}
+    )
+    accepted = read_grpo_parquet(_parquet_with_rows([accepted_row]))[0]
+    accepted_locator = accepted['evidence_refs'][0]['source_locators'][0]
+    assert (accepted_locator['part_path'], accepted_locator['part_role']) == (
+        'word/header1.xml',
+        'header',
+    )
 
 
 def test_grpo_parquet_accepts_valid_structural_locator_without_pages() -> None:
