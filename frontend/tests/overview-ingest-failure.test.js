@@ -8,6 +8,7 @@ import { createServer } from 'vite'
 let vite
 let getWorkspaceCapabilities
 let OverviewRecentDocuments
+let overviewIngestFailureHint
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 const stylesSource = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
@@ -30,7 +31,7 @@ before(async () => {
     server: { middlewareMode: true, watch: null, hmr: false },
     ssr: { noExternal: ['@openuidev/react-ui'] },
   })
-  ;({ getWorkspaceCapabilities, OverviewRecentDocuments } = await vite.ssrLoadModule('/src/main.jsx'))
+  ;({ getWorkspaceCapabilities, OverviewRecentDocuments, overviewIngestFailureHint } = await vite.ssrLoadModule('/src/main.jsx'))
 })
 
 after(async () => {
@@ -148,6 +149,23 @@ test('role capabilities gate failure retry while keeping failure state visible',
   }
 })
 
+test('failed ingestion metric hint follows document write capability by role', () => {
+  for (const roles of [[], ['read_only'], ['reviewer'], ['read_only', 'reviewer']]) {
+    assert.equal(
+      overviewIngestFailureHint(getWorkspaceCapabilities(roles)),
+      '查看失败详情',
+      JSON.stringify(roles),
+    )
+  }
+  for (const roles of [['data_preparer'], ['data_admin'], ['system_admin']]) {
+    assert.equal(
+      overviewIngestFailureHint(getWorkspaceCapabilities(roles)),
+      '打开文档处理并重试',
+      JSON.stringify(roles),
+    )
+  }
+})
+
 test('failed documents with unresolved pages remain retryable under existing confirmation flow', () => {
   const html = renderDocuments({
     documents: [documentFixture({ ingest_status: 'failed', unresolved_pages: [2, 4] })],
@@ -211,6 +229,8 @@ test('overview counts failed documents separately, scopes documents, and reuses 
   assert.match(overview, /queue\.documentsFailedIngestion > 0/)
   assert.match(overview, /metric metric-action metric-danger/)
   assert.match(overview, /入库失败文档/)
+  assert.match(overview, /<strong>\{queue\.documentsFailedIngestion\}<\/strong>/)
+  assert.match(overview, /<small>\{overviewIngestFailureHint\(capabilities\)\}<\/small>/)
   assert.match(overview, /canWrite=\{capabilities\.documentWrites\}/)
   assert.match(overview, /onRetry=\{ingestDocument\}/)
   assert.match(overview, /submittingIds=\{ingestSubmittingIds\}/)
