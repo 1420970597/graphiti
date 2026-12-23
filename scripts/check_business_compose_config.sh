@@ -57,6 +57,27 @@ env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   docker compose -p graphiti-business-config-check --env-file "$work/business.env" \
     -f docker-compose.business.yml config --format json > "$work/business.json"
 
+# The web UI host bind is configurable and defaults to every interface.
+# Loopback is the documented local-only mode behind a same-host TLS proxy;
+# an explicit interface and port must reach the published mapping unchanged.
+tr -d '[:space:]' < "$work/business.json" > "$work/business.compact.json"
+grep -F -q -- '"host_ip":"0.0.0.0","target":8080,"published":"8080"' "$work/business.compact.json" \
+  || { printf 'web must publish 0.0.0.0:8080:8080 when BUSINESS_WEB_BIND is unset\n' >&2; exit 1; }
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  BUSINESS_WEB_BIND=127.0.0.1 \
+  docker compose -p graphiti-business-loopback-check --env-file "$work/business.env" \
+    -f docker-compose.business.yml config --format json > "$work/loopback.json"
+tr -d '[:space:]' < "$work/loopback.json" > "$work/loopback.compact.json"
+grep -F -q -- '"host_ip":"127.0.0.1","target":8080,"published":"8080"' "$work/loopback.compact.json" \
+  || { printf 'BUSINESS_WEB_BIND=127.0.0.1 must publish the web port on loopback only\n' >&2; exit 1; }
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+  BUSINESS_WEB_BIND=192.0.2.10 BUSINESS_WEB_PORT=9443 \
+  docker compose -p graphiti-business-external-check --env-file "$work/business.env" \
+    -f docker-compose.business.yml config --format json > "$work/external.json"
+tr -d '[:space:]' < "$work/external.json" > "$work/external.compact.json"
+grep -F -q -- '"host_ip":"192.0.2.10","target":8080,"published":"9443"' "$work/external.compact.json" \
+  || { printf 'BUSINESS_WEB_BIND and BUSINESS_WEB_PORT must reach the published web port\n' >&2; exit 1; }
+
 # Compose config output escapes each literal $ as $$ for round-tripping.
 count_config "$work/business.json" 2 '"LLM_API_KEY": "ci-$$-key # with spaces"'
 count_config "$work/business.json" 2 '"LLM_MODEL_ID": "ci-$$$$-model"'
@@ -194,6 +215,8 @@ grep -q '^BUSINESS_NEO4J_PAGE_CACHE_SIZE=512M$' .env.business.example
 grep -q '^BUSINESS_NEO4J_GC_LOG_MAX_SIZE=20M$' .env.business.example
 grep -q '^BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER=5$' .env.business.example
 grep -q '^GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=$' .env.business.example
+grep -q '^BUSINESS_WEB_BIND=127.0.0.1$' .env.business.example
+grep -q '^BUSINESS_WEB_PORT=8080$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_USERNAME=$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_PASSWORD=$' .env.business.example
 if env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
