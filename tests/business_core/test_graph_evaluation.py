@@ -1738,6 +1738,73 @@ def test_gold_set_refuses_draft_evaluation_and_unpinned_retrieval_labels() -> No
         GraphGoldSet.model_validate(values)
 
 
+@pytest.mark.parametrize(
+    'example_updates',
+    [
+        pytest.param(
+            {'relations': [], 'retrieval_queries': []},
+            id='entity-annotation',
+        ),
+        pytest.param(
+            {'retrieval_queries': []},
+            id='relation-annotation',
+        ),
+        pytest.param(
+            {
+                'entities': [],
+                'relations': [],
+                'retrieval_queries': [
+                    {
+                        'query_id': 'query-empty',
+                        'query': 'Which relation does not exist?',
+                        'relevant_relation_ids': [],
+                        'relevance_complete': True,
+                    }
+                ],
+            },
+            id='retrieval-query-annotation',
+        ),
+    ],
+)
+def test_reviewed_gold_set_accepts_each_annotation_category(
+    example_updates: dict[str, object],
+) -> None:
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values['examples'][0].update(example_updates)
+    gold_set = GraphGoldSet.model_validate(values)
+    assert gold_set.status == 'reviewed'
+
+
+def test_reviewed_gold_set_rejects_zero_gold_annotations(tmp_path: Path) -> None:
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values['examples'][0].update({'entities': [], 'relations': [], 'retrieval_queries': []})
+    with pytest.raises(
+        ValueError, match='at least one entity, relation, or retrieval query annotation'
+    ):
+        GraphGoldSet.model_validate(values)
+
+    path = tmp_path / 'empty-reviewed-gold-set.json'
+    path.write_text(json.dumps(values), encoding='utf-8')
+    with pytest.raises(
+        ValueError, match='at least one entity, relation, or retrieval query annotation'
+    ):
+        load_graph_gold_set(path, require_reviewed=True)
+
+
+def test_draft_gold_set_may_keep_zero_gold_annotations() -> None:
+    values = _reviewed_gold_set().model_dump(mode='json')
+    values.update({'status': 'draft', 'reviewed_at': None, 'reviewed_by': []})
+    values['examples'][0].update({'entities': [], 'relations': [], 'retrieval_queries': []})
+    draft = GraphGoldSet.model_validate(values)
+    assert draft.status == 'draft'
+
+    with pytest.raises(ValueError, match='manually reviewed'):
+        evaluate_graph_gold_set(
+            draft,
+            predictions_by_example={'example-a': GraphExamplePrediction()},
+        )
+
+
 def test_gold_set_scores_repeated_labels_per_example_without_collapsing() -> None:
     base = _reviewed_gold_set()
     first = base.examples[0].model_copy(
