@@ -2596,6 +2596,145 @@ def test_non_reserved_angle_brackets_are_preserved() -> None:
     assert record['output'].endswith(answer)
 
 
+# Case and whitespace variants of the reserved boundaries, assembled from
+# fragments like THINK_OPEN/THINK_CLOSE above.
+THINK_OPEN_UPPER = '<' + 'THINK>'
+THINK_OPEN_SPACED = '< ' + 'think >'
+THINK_CLOSE_MIXED = '</ ' + 'Think >'
+THINK_MARKER_VARIANTS = (THINK_OPEN_UPPER, THINK_OPEN_SPACED, THINK_CLOSE_MIXED)
+
+
+@pytest.mark.parametrize('marker', THINK_MARKER_VARIANTS)
+def test_think_marker_matching_ignores_case_and_whitespace(marker: str) -> None:
+    with pytest.raises(DatasetValidationError, match='answer must not contain reserved'):
+        SftAlpacaExporter.to_records([_sample(answer=f'visible {marker} hidden')])
+    with pytest.raises(DatasetValidationError, match='think must not contain reserved'):
+        SftAlpacaExporter.to_records([_sample(think=f'reasoning {marker} more')])
+
+
+@pytest.mark.parametrize('marker', THINK_MARKER_VARIANTS)
+def test_omitted_think_scan_matches_marker_variants(marker: str) -> None:
+    sample = _sample(metadata={'answer_template_snapshot': f'quote {marker} tail'})
+
+    with pytest.raises(DatasetValidationError, match="export field 'metadata'"):
+        SftAlpacaExporter.to_records([sample], include_think=False)
+
+
+@pytest.mark.parametrize('blank', ['   ', '\n\t ', '\u3000'])
+def test_whitespace_only_think_renders_no_block(blank: str) -> None:
+    sample = _sample(think=blank)
+    assert SftAlpacaExporter.to_records([sample])[0]['output'] == sample.answer
+    assert (
+        SftShareGptExporter.to_records([sample])[0]['conversations'][-1]['value']
+        == sample.answer
+    )
+
+    grpo = _grpo_sample()
+    grpo = grpo.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(update={'think': blank})
+                for completion in grpo.completions
+            ]
+        }
+    )
+    row = GrpoExporter.to_rows([grpo])[0]
+    assert [completion['text'] for completion in row['completions']] == [
+        'candidate A',
+        'candidate B',
+    ]
+
+    dpo = _dpo_sample()
+    dpo = dpo.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(update={'think': blank}) for completion in dpo.completions
+            ]
+        }
+    )
+    record = DpoExporter.to_records([dpo])[0]
+    assert record['chosen'] == 'candidate A'
+    assert record['rejected'] == 'candidate B'
+
+
+@pytest.mark.parametrize(
+    ('format_name', 'make_record', 'reader'),
+    [
+        ('alpaca', lambda: SftAlpacaExporter.to_records([_sample()])[0], read_alpaca_jsonl),
+        (
+            'sharegpt',
+            lambda: SftShareGptExporter.to_records([_sample()])[0],
+            read_sharegpt_jsonl,
+        ),
+        ('dpo', lambda: DpoExporter.to_records([_dpo_sample()])[0], read_dpo_jsonl),
+    ],
+    ids=['alpaca', 'sharegpt', 'dpo'],
+)
+def test_readers_reject_think_block_when_include_think_is_false(
+    format_name: str,
+    make_record: Callable[[], dict[str, Any]],
+    reader: Callable[[bytes], list[dict[str, Any]]],
+) -> None:
+    record = make_record()
+    record['metadata']['include_think'] = False
+
+    with pytest.raises(DatasetValidationError, match='metadata.include_think is false'):
+        reader(_jsonl(record))
+    with pytest.raises(DatasetValidationError, match='metadata.include_think is false'):
+        validate_export_content(format_name, _jsonl(record))
+
+
+@pytest.mark.parametrize(
+    'output',
+    [
+        f'{THINK_CLOSE}\nanswer',
+        f'{THINK_OPEN}reasoning only',
+        f'prefix {THINK_OPEN}reasoning{THINK_CLOSE}\nanswer',
+        f'{THINK_OPEN}first{THINK_CLOSE}\nmid\n{THINK_OPEN}second{THINK_CLOSE}',
+    ],
+    ids=['close-only', 'open-only', 'not-leading', 'two-blocks'],
+)
+def test_reader_rejects_ambiguous_think_structure(output: str) -> None:
+    record = SftAlpacaExporter.to_records([_sample()])[0]
+    record['output'] = output
+
+    with pytest.raises(DatasetValidationError, match='at most one leading think block'):
+        read_alpaca_jsonl(_jsonl(record))
+
+
+def test_reader_accepts_legacy_think_flag_without_block() -> None:
+    record = SftAlpacaExporter.to_records([_sample(think=None)])[0]
+    assert record['metadata']['include_think'] is True
+
+    assert read_alpaca_jsonl(_jsonl(record))[0]['output'] == record['output']
+
+
+def test_reader_accepts_legacy_whitespace_only_think_block() -> None:
+    sample = _sample()
+    record = SftAlpacaExporter.to_records([sample])[0]
+    record['output'] = f'{THINK_OPEN}   {THINK_CLOSE}\n{sample.answer}'
+
+    assert read_alpaca_jsonl(_jsonl(record))[0]['output'] == record['output']
+
+
+def test_llamafactory_reader_rejects_think_block_when_include_think_is_false() -> None:
+    archive = LlamaFactorySftExporter.to_zip_bytes([_sample()])
+    payloads = _llamafactory_payloads(archive)
+    dataset_info = json.loads(payloads['dataset_info.json'])
+    records = _llamafactory_jsonl_records(payloads['data.jsonl'])
+    metadata = json.loads(records[0]['metadata_json'])
+    metadata['include_think'] = False
+    records[0]['metadata_json'] = json.dumps(
+        metadata, ensure_ascii=False, separators=(',', ':')
+    )
+    tampered = _llamafactory_v2_zip(records, dataset_info)
+
+    with pytest.raises(DatasetValidationError, match='metadata.include_think is false'):
+        read_llamafactory_sft_zip(tampered)
+    with pytest.raises(DatasetValidationError, match='metadata.include_think is false'):
+        validate_export_content('llamafactory_sft', tampered)
+
+
 def test_json_exports_retain_usage_declarations_and_review_provenance() -> None:
     usage_evidence = EvidenceRef(
         kind='document_chunk',
