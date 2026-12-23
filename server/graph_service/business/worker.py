@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from graph_service.business import jobs as jobs_module
 from graph_service.business.auth import get_business_user_store
+from graph_service.business.credential_validation import raise_for_fatal_placeholder_settings
 from graph_service.business.document_integrity import (
     DocumentIntegrityError,
     DocumentSourceSnapshotFormatError,
@@ -496,6 +497,7 @@ class BusinessJobWorker:
             raise
 
     async def run_forever(self) -> None:
+        raise_for_fatal_placeholder_settings(self.settings)
         await initialize_graphiti(self.settings)
         await asyncio.gather(*(self._run_slot(slot) for slot in range(self.concurrency)))
 

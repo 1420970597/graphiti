@@ -57,6 +57,12 @@ class HealthSettings:
         neo4j_user: str | None = 'neo4j',
         neo4j_password: str | None = 'synthetic-secret-password',
         worker_concurrency: int = 1,
+        openai_api_key: str | None = 'synthetic-llm-key',
+        openai_base_url: str | None = 'https://synthetic-llm.test/v1',
+        model_name: str | None = 'synthetic-model',
+        embedding_model_id: str | None = None,
+        embedding_api_key: str | None = None,
+        embedding_base_url: str | None = None,
     ) -> None:
         self.business_database_path = database_path
         self.business_worker_concurrency = worker_concurrency
@@ -64,6 +70,12 @@ class HealthSettings:
         self.neo4j_uri = neo4j_uri
         self.neo4j_user = neo4j_user
         self.neo4j_password = neo4j_password
+        self.openai_api_key = openai_api_key
+        self.openai_base_url = openai_base_url
+        self.model_name = model_name
+        self.embedding_model_id = embedding_model_id
+        self.embedding_api_key = embedding_api_key
+        self.embedding_base_url = embedding_base_url
 
 
 class FakeNeo4jResult:
@@ -373,7 +385,12 @@ async def test_readiness_skips_neo4j_when_backend_is_not_neo4j(tmp_path, monkeyp
     assert report.status_code == 200
     assert report.as_dict() == {
         'status': 'ready',
-        'checks': {'sqlite': CHECK_READY, 'neo4j': CHECK_NOT_CONFIGURED},
+        'checks': {
+            'sqlite': CHECK_READY,
+            'neo4j': CHECK_NOT_CONFIGURED,
+            'llm': CHECK_READY,
+            'embedding': CHECK_NOT_CONFIGURED,
+        },
     }
     assert drivers == []
 
@@ -410,7 +427,12 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         assert ready.status_code == 200
         assert ready.json() == {
             'status': 'ready',
-            'checks': {'sqlite': CHECK_READY, 'neo4j': CHECK_READY},
+            'checks': {
+                'sqlite': CHECK_READY,
+                'neo4j': CHECK_READY,
+                'llm': CHECK_READY,
+                'embedding': CHECK_NOT_CONFIGURED,
+            },
         }
 
         database_path.write_bytes(b'corrupt synthetic database' + b'\x00' * 128)
@@ -418,7 +440,12 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         assert sqlite_failed.status_code == 503
         assert sqlite_failed.json() == {
             'status': 'not_ready',
-            'checks': {'sqlite': CHECK_UNAVAILABLE, 'neo4j': CHECK_READY},
+            'checks': {
+                'sqlite': CHECK_UNAVAILABLE,
+                'neo4j': CHECK_READY,
+                'llm': CHECK_READY,
+                'embedding': CHECK_NOT_CONFIGURED,
+            },
         }
         assert 'synthetic-secret' not in sqlite_failed.text
         assert str(database_path) not in sqlite_failed.text
@@ -435,7 +462,12 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         assert neo4j_failed.status_code == 503
         assert neo4j_failed.json() == {
             'status': 'not_ready',
-            'checks': {'sqlite': CHECK_READY, 'neo4j': CHECK_UNAVAILABLE},
+            'checks': {
+                'sqlite': CHECK_READY,
+                'neo4j': CHECK_UNAVAILABLE,
+                'llm': CHECK_READY,
+                'embedding': CHECK_NOT_CONFIGURED,
+            },
         }
         assert 'synthetic-secret' not in neo4j_failed.text
         assert 'synthetic-error-detail' not in neo4j_failed.text
@@ -457,7 +489,12 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         assert config_failed.status_code == 503
         assert config_failed.json() == {
             'status': 'not_ready',
-            'checks': {'sqlite': CHECK_UNAVAILABLE, 'neo4j': CHECK_UNAVAILABLE},
+            'checks': {
+                'sqlite': CHECK_UNAVAILABLE,
+                'neo4j': CHECK_UNAVAILABLE,
+                'llm': CHECK_UNAVAILABLE,
+                'embedding': CHECK_UNAVAILABLE,
+            },
         }
         assert 'synthetic-secret' not in config_failed.text
         assert 'synthetic-settings-detail' not in config_failed.text
@@ -585,6 +622,8 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
                 'checks': {
                     'sqlite': CHECK_READY,
                     'neo4j': CHECK_READY,
+                    'llm': CHECK_READY,
+                    'embedding': CHECK_NOT_CONFIGURED,
                     'worker': CHECK_UNAVAILABLE,
                 },
             }
@@ -598,6 +637,8 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
                 'checks': {
                     'sqlite': CHECK_READY,
                     'neo4j': CHECK_READY,
+                    'llm': CHECK_READY,
+                    'embedding': CHECK_NOT_CONFIGURED,
                     'worker': CHECK_READY,
                 },
             }
@@ -611,6 +652,8 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
                 'checks': {
                     'sqlite': CHECK_READY,
                     'neo4j': CHECK_UNAVAILABLE,
+                    'llm': CHECK_READY,
+                    'embedding': CHECK_NOT_CONFIGURED,
                     'worker': CHECK_READY,
                 },
             }
@@ -626,6 +669,8 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
                 'checks': {
                     'sqlite': CHECK_UNAVAILABLE,
                     'neo4j': CHECK_READY,
+                    'llm': CHECK_READY,
+                    'embedding': CHECK_NOT_CONFIGURED,
                     'worker': CHECK_READY,
                 },
             }

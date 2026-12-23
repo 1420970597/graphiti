@@ -4,11 +4,12 @@ name: Business CI
 # intentionally read-only and self-contained: it uses synthetic config for
 # Compose validation, runs project tooling in containers built from the
 # checked-out repository, and never deploys services or calls external models.
+# It also gates business changes proposed directly against main.
 on:
   push:
     branches: [codex/business-container-guidance]
   pull_request:
-    branches: [codex/business-container-guidance]
+    branches: [codex/business-container-guidance, main]
 
 permissions:
   contents: read
@@ -65,6 +66,55 @@ jobs:
               report="$(mktemp)"
               /opt/venv/bin/python scripts/check_business_traceability.py --write "$report"
               diff -u spec/business_requirements_traceability.md "$report"
+            '
+
+  root-checks:
+    name: Root graphiti_core tests, Ruff and Pyright
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Build development test image
+        run: >-
+          docker build
+          --file Dockerfile.dev
+          --tag "graphiti-business-root-ci:${GITHUB_SHA}"
+          .
+      - name: Run root graphiti_core unit tests without databases
+        run: |
+          # No-DB subset copied from .github/workflows/unit_tests.yml. The
+          # container has no network, so uv must not try to sync dependencies.
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            "graphiti-business-root-ci:${GITHUB_SHA}" sh -ec '
+              cd /workspace
+              DISABLE_FALKORDB=1 DISABLE_NEO4J=1 DISABLE_NEPTUNE=1 PYTHONPATH=/workspace \
+                uv run --frozen --no-sync python -m pytest tests/ -m "not integration" \
+                  --ignore=tests/test_graphiti_mock.py \
+                  --ignore=tests/test_node_int.py \
+                  --ignore=tests/test_edge_int.py \
+                  --ignore=tests/driver/ \
+                  --ignore=tests/cross_encoder/test_bge_reranker_client_int.py \
+                  --ignore=tests/evals/
+            '
+      - name: Run Ruff lint and format check
+        run: |
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            "graphiti-business-root-ci:${GITHUB_SHA}" sh -ec '
+              cd /workspace
+              uv run --frozen --no-sync ruff check
+              uv run --frozen --no-sync ruff format --check
+            '
+      - name: Run Pyright for graphiti-core
+        run: |
+          docker run --rm --network none \
+            --env GRAPHITI_TELEMETRY_ENABLED=false \
+            "graphiti-business-root-ci:${GITHUB_SHA}" sh -ec '
+              cd /workspace
+              uv run --frozen --no-sync pyright
             '
 
   frontend-tests:
