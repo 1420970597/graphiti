@@ -1510,9 +1510,23 @@ def _read_docx_xml_member(
     return content
 
 
-def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Element:
-    if b'<!DOCTYPE' in xml_bytes.upper() or b'<!ENTITY' in xml_bytes.upper():
+def _reject_docx_xml_declarations(xml_bytes: bytes) -> None:
+    """Reject DTD and entity declarations before ElementTree can expand them.
+
+    The scan drops NUL bytes first: UTF-16 and UTF-32 payloads interleave ASCII
+    markup with NULs, so a raw byte comparison misses declarations that expat
+    still honors. NUL is not valid XML content, so dropping it cannot hide a
+    declaration in any encoding expat accepts, and ASCII-compatible encodings
+    are unaffected.
+    """
+
+    normalized = xml_bytes.replace(b'\x00', b'').upper()
+    if b'<!DOCTYPE' in normalized or b'<!ENTITY' in normalized:
         raise DocumentParseError('DOCX XML declarations are not accepted')
+
+
+def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Element:
+    _reject_docx_xml_declarations(xml_bytes)
     try:
         return ElementTree.fromstring(xml_bytes)
     except ElementTree.ParseError as error:
