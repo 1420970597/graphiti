@@ -29,7 +29,7 @@ from business_core.datasets import (
     validate_sample,
 )
 from business_core.documents import EvidenceRef
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from graph_service.business.auth import (
@@ -2018,6 +2018,7 @@ class SampleReturnRequest(BaseModel):
 async def return_sample_for_regeneration(
     sample_id: str,
     request: SampleReturnRequest,
+    http_request: Request,
     repository: DatasetSampleRepositoryDep,
     business_repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
@@ -2034,6 +2035,10 @@ async def return_sample_for_regeneration(
     the original task.
     """
     validate_idempotency_key_header(idempotency_key)
+    # One wire-format header value only: repeated If-Match fields are ambiguous
+    # even when each one is individually strong.
+    if len(http_request.headers.getlist('if-match')) > 1:
+        raise HTTPException(status_code=400, detail=SAMPLE_REVISION_INVALID_DETAIL)
     try:
         expected_revision = parse_if_match(if_match)
     except SampleRevisionRequired as error:
@@ -2048,6 +2053,11 @@ async def return_sample_for_regeneration(
     # Normal per-sample detail guard: hidden, out-of-scope or unverifiable
     # sources fail exactly like the detail read, before any return state leaks.
     _require_sample_scope(sample, principal, document_store, business_repository)
+    # The live graph is part of that detail guard. Verify it before a receipt,
+    # replay, return state or precondition can answer, so a parent whose
+    # referenced edge changed fails exactly like GET /samples/{sample_id} even
+    # when the SQLite rows and idempotency record are unchanged.
+    await _verify_graph_edges(sample, graphiti, business_repository)
 
     request_key = sample_return_request_key(idempotency_key) if idempotency_key else None
     request_sha256 = sample_return_request_sha256(
@@ -2069,8 +2079,6 @@ async def return_sample_for_regeneration(
         raise HTTPException(status_code=409, detail=SAMPLE_RETURN_STATUS_DETAIL)
     if current_revision != expected_revision:
         raise HTTPException(status_code=409, detail=SAMPLE_REVISION_STALE_DETAIL)
-
-    await _verify_graph_edges(sample, graphiti, business_repository)
 
     if 'stage_sources_version' not in sample.metadata or 'stage_sources' not in sample.metadata:
         raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)

@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import generation_router
+from graph_service.business import worker as worker_module
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.auth_router import router as auth_router
 from graph_service.business.documents_router import get_document_store
@@ -30,8 +31,9 @@ from graph_service.business.generation_router import (
     router,
 )
 from graph_service.business.identity import BusinessUserStore
-from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.jobs_router import get_job_queue
+from graph_service.business.model_admission import content_digest
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -41,6 +43,7 @@ from graph_service.business.models import (
     utc_now,
 )
 from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.provider_config import PROVIDER_CONFIG_FINGERPRINT_KEY
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.sample_returns import (
@@ -584,6 +587,20 @@ async def test_return_requires_the_displayed_strong_revision(client, business_en
         headers={**headers, 'If-Match': '*'},
     )
     etag = await detail_etag(client, sample.sample_id, headers)
+    bare = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers={**headers, 'If-Match': etag.strip('"')},
+    )
+    repeated = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers=[
+            ('Authorization', headers['Authorization']),
+            ('If-Match', etag),
+            ('If-Match', etag),
+        ],
+    )
     stale = await client.post(
         f'/api/v1/samples/{sample.sample_id}/return',
         json={'reason': 'synthetic return reason'},
@@ -595,6 +612,10 @@ async def test_return_requires_the_displayed_strong_revision(client, business_en
     assert malformed.status_code == 400
     assert malformed.json()['detail'] == SAMPLE_REVISION_INVALID_DETAIL
     assert wildcard.status_code == 400
+    assert bare.status_code == 400
+    assert bare.json()['detail'] == SAMPLE_REVISION_INVALID_DETAIL
+    assert repeated.status_code == 400
+    assert repeated.json()['detail'] == SAMPLE_REVISION_INVALID_DETAIL
     assert stale.status_code == 409
     assert stale.json()['detail'] == SAMPLE_REVISION_STALE_DETAIL
     assert etag != '"dsr1_' + '0' * 64 + '"'
@@ -1026,6 +1047,71 @@ async def test_return_policy_applies_on_a_second_sqlite_connection(client, busin
         second_repository.close()
 
 
+class _EmptyCursor:
+    def fetchone(self):
+        return None
+
+
+class _HideCommittedReturnGuard:
+    """Delegates to a real connection but hides one committed return from the guard read.
+
+    This reproduces the window between ``update_review``'s early existence check
+    and its UPDATE when another connection commits the return in between.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.hidden = False
+
+    def execute(self, sql: str, parameters=()):
+        if not self.hidden and sql.startswith(
+            'SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ?'
+        ):
+            self.hidden = True
+            return _EmptyCursor()
+        return self._connection.execute(sql, parameters)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+@pytest.mark.asyncio
+async def test_review_update_rechecks_return_inside_the_update_statement(client, business_env):
+    sample, _ = await seed_generated_sample(business_env)
+    headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, headers)
+    returned = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers={**headers, 'If-Match': etag},
+    )
+    assert returned.status_code == 200
+    row_after_return = stored_row(business_env.repository, sample.sample_id)
+
+    second_repository = BusinessRepository(business_env.repository.database_path)
+    try:
+        guard = _HideCommittedReturnGuard(second_repository._connection)
+        second_samples = DatasetSampleRepository(
+            SimpleNamespace(_connection=guard)  # type: ignore[arg-type]
+        )
+        current = stored_sample(second_repository, sample.sample_id)
+        updated_at = second_repository._connection.execute(
+            'SELECT updated_at FROM dataset_samples WHERE sample_id = ?',
+            (sample.sample_id,),
+        ).fetchone()['updated_at']
+        with pytest.raises(DatasetSampleConflictError, match=SAMPLE_RETURN_ALREADY_RETURNED_DETAIL):
+            second_samples.update_review(
+                current.model_copy(update={'status': DatasetStatus.APPROVED}),
+                expected_status=DatasetStatus.REJECTED,
+                expected_updated_at=updated_at,
+            )
+        assert guard.hidden is True
+    finally:
+        second_repository.close()
+
+    assert stored_row(business_env.repository, sample.sample_id) == row_after_return
+
+
 @pytest.mark.asyncio
 async def test_return_and_approval_are_serialized_by_revision(client, business_env, monkeypatch):
     sample, _ = await seed_generated_sample(business_env)
@@ -1131,6 +1217,213 @@ async def test_original_generation_request_still_replays_after_return(client, bu
     assert replay.json()['job_id'] == str(job.job_id)
 
 
+@pytest.mark.asyncio
+async def test_signed_in_generation_http_worker_then_other_reviewer_returns(
+    client, business_env, monkeypatch
+):
+    """The return accepts a generation job the signed-in enqueue actually produced.
+
+    The existing seed helper builds the queue payload by hand, so it never proves
+    that the signed-in ``actor_user_id`` persisted beside the request identity is
+    recognized by ownership verification. This test drives the real login and
+    generation HTTP routes, executes the real worker once with synthetic model and
+    verified graph doubles, reads the detail ETag, and lets a different authorized
+    reviewer return the sample.
+    """
+    repository = business_env.repository
+    task = business_env.task
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    preparer_headers = await sign_in(client, 'preparer-one', PREPARER_PASSWORD)
+    request = generation_request(business_env.snapshot)
+
+    accepted = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate',
+        json=request.model_dump(mode='json'),
+        headers={**preparer_headers, 'Idempotency-Key': 'signed-in-generation-key'},
+    )
+    assert accepted.status_code == 202, accepted.text
+    job_id = accepted.json()['job_id']
+    queued = business_env.queue.get(job_id)
+    assert queued is not None
+    actor_user_id = queued.payload['actor_user_id']
+    preparer = business_env.user_store.get_user(actor_user_id)
+    assert preparer is not None
+    assert preparer['username'] == 'preparer-one'
+    # The stable account id is execution authorization, not part of the hashed
+    # original request identity.
+    identity = {
+        key: value
+        for key, value in queued.payload.items()
+        if key not in {'actor_user_id', PROVIDER_CONFIG_FINGERPRINT_KEY}
+    }
+    identity_json = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    assert (
+        queued.request_hash
+        == hashlib.sha256(f'dataset_generation\n{identity_json}'.encode()).hexdigest()
+    )
+
+    model_prompts: list[str] = []
+
+    class SyntheticModel:
+        def __init__(self, **_kwargs):
+            self._outputs = iter(
+                ['["实体甲与实体乙是什么关系？"]', '依据公开书籍第 8 页。', '两者存在所述关系。']
+            )
+
+        async def __call__(self, prompt: str) -> str:
+            model_prompts.append(prompt)
+            return next(self._outputs)
+
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: graphiti
+    )
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', SyntheticModel)
+    worker = worker_module.BusinessJobWorker(
+        queue=business_env.queue,
+        business_repository=repository,
+        document_store=document_store,  # type: ignore[arg-type]
+        settings=FakeSettings(),
+        worker_id='signed-in-generation-worker',
+        user_store=business_env.user_store,
+    )
+
+    assert await worker.run_once() is True
+    completed = business_env.queue.get(job_id)
+    assert completed is not None
+    assert completed.status is JobStatus.SUCCEEDED
+    assert completed.result is not None
+    assert len(model_prompts) == 3
+    [sample] = business_env.samples.list(task_id=str(task.task_id))
+
+    reviewer_headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, reviewer_headers)
+
+    def unexpected_model_boundary(*_args, **_kwargs):
+        raise AssertionError('return must not construct a worker, graph or model client')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_model_boundary)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_model_boundary)
+    monkeypatch.setattr(generation_router, 'OpenAICompatibleGenerator', unexpected_model_boundary)
+    jobs_before = [
+        (job.job_id, job.status, job.attempt, job.result)
+        for job in business_env.queue.list_jobs(job_type='dataset_generation')
+    ]
+
+    returned = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': '  synthetic signed-in return reason  '},
+        headers={
+            **reviewer_headers,
+            'If-Match': etag,
+            'Idempotency-Key': 'signed-in-return-key',
+        },
+    )
+
+    assert returned.status_code == 200, returned.text
+    receipt = returned.json()
+    assert receipt['parent_sample_id'] == sample.sample_id
+    assert stored_sample(repository, sample.sample_id).status is DatasetStatus.REJECTED
+    [row] = return_rows(repository)
+    assert row['actor'] == 'reviewer-one'
+    assert row['generation_job_id'] == str(completed.job_id)
+    assert row['generation_request_hash'] == completed.request_hash
+    assert row['generation_result_sha256'] == content_digest(completed.result)
+    manifest = json.loads(row['input_manifest_json'])
+    assert manifest['generation'] == {
+        'job_id': str(completed.job_id),
+        'request_hash': completed.request_hash,
+        'result_sha256': content_digest(completed.result),
+    }
+    assert manifest['sample']['sample_id'] == sample.sample_id
+    jobs_after = [
+        (job.job_id, job.status, job.attempt, job.result)
+        for job in business_env.queue.list_jobs(job_type='dataset_generation')
+    ]
+    assert jobs_after == jobs_before
+    assert len(model_prompts) == 3
+
+    replay = await client.post(
+        f'/api/v1/tasks/{task.task_id}/generate',
+        json=request.model_dump(mode='json'),
+        headers={**preparer_headers, 'Idempotency-Key': 'signed-in-generation-key'},
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job_id'] == job_id
+
+
+@pytest.mark.parametrize('graph_state', ['removed', 'stale'])
+@pytest.mark.asyncio
+async def test_return_replay_after_live_edge_change_fails_like_detail_without_writes(
+    client, business_env, monkeypatch, graph_state
+):
+    sample, _ = await seed_generated_sample(business_env)
+    headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
+    etag = await detail_etag(client, sample.sample_id, headers)
+    request_headers = {
+        **headers,
+        'If-Match': etag,
+        'Idempotency-Key': 'return-graph-stability-key',
+    }
+
+    first = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers=request_headers,
+    )
+    assert first.status_code == 200, first.text
+    row_before = stored_row(business_env.repository, sample.sample_id)
+    returns_before = [dict(row) for row in return_rows(business_env.repository)]
+    audit_before = business_env.repository._connection.execute(
+        'SELECT COUNT(*) AS total FROM audit_events'
+    ).fetchone()['total']
+
+    if graph_state == 'removed':
+
+        async def missing_edges(_self, _uuids, _group_id):
+            return []
+
+        monkeypatch.setattr(FakeGraphiti, 'get_edges', missing_edges)
+    else:
+
+        async def stale_edges(self, uuids, group_id):
+            return [
+                SimpleNamespace(
+                    uuid=edge_uuid,
+                    group_id=group_id,
+                    fact='实体甲与实体乙的关系已被改写。',
+                    name=self.edge_name,
+                    source_node_uuid=self.source_node_uuid,
+                    target_node_uuid=self.target_node_uuid,
+                    episodes=[EPISODE_ID],
+                )
+                for edge_uuid in uuids
+                if edge_uuid == 'edge-1'
+            ]
+
+        monkeypatch.setattr(FakeGraphiti, 'get_edges', stale_edges)
+
+    detail = await client.get(f'/api/v1/samples/{sample.sample_id}', headers=headers)
+    replay = await client.post(
+        f'/api/v1/samples/{sample.sample_id}/return',
+        json={'reason': 'synthetic return reason'},
+        headers=request_headers,
+    )
+
+    assert detail.status_code == 403
+    assert replay.status_code == detail.status_code
+    assert replay.json()['detail'] == detail.json()['detail']
+    assert stored_row(business_env.repository, sample.sample_id) == row_before
+    assert [dict(row) for row in return_rows(business_env.repository)] == returns_before
+    assert (
+        business_env.repository._connection.execute(
+            'SELECT COUNT(*) AS total FROM audit_events'
+        ).fetchone()['total']
+        == audit_before
+    )
+
+
 def test_return_record_and_child_binding_are_immutable(business_env):
     repository = business_env.repository
     connection = repository._connection
@@ -1173,6 +1466,9 @@ def test_return_record_and_child_binding_are_immutable(business_env):
     child_id = child_sample_id_for_return('return-1')
     store.record_regenerated_child(return_id='return-1', child_sample_id=child_id)
     connection.commit()
+    # A deterministic same-child retry is a no-op rather than a UNIQUE failure.
+    store.record_regenerated_child(return_id='return-1', child_sample_id=child_id)
+    connection.commit()
     with pytest.raises(sqlite3.IntegrityError):
         connection.execute(
             'INSERT INTO dataset_sample_return_children '
@@ -1194,3 +1490,8 @@ def test_sample_revision_rejects_ambiguous_preconditions():
         parse_if_match('"a", "b"')
     with pytest.raises(ValueError, match=SAMPLE_REVISION_INVALID_DETAIL):
         parse_if_match('*')
+    with pytest.raises(ValueError, match=SAMPLE_REVISION_INVALID_DETAIL):
+        parse_if_match('dsr1_' + '0' * 64)
+    with pytest.raises(ValueError, match=SAMPLE_REVISION_INVALID_DETAIL):
+        parse_if_match('W/"dsr1_' + '0' * 64 + '"')
+    assert parse_if_match('"dsr1_' + '0' * 64 + '"') == 'dsr1_' + '0' * 64

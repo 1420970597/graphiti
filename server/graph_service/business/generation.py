@@ -1646,6 +1646,15 @@ class DatasetSampleRepository:
             # A row that no longer fits the remaining budget stays unread for
             # the next page, which starts from the last accepted keyset entry.
 
+    def _sample_was_returned(self, sample_id: str) -> bool:
+        return (
+            self.connection.execute(
+                'SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ? LIMIT 1',
+                (sample_id,),
+            ).fetchone()
+            is not None
+        )
+
     def update_review(
         self,
         sample: DatasetSample,
@@ -1658,15 +1667,15 @@ class DatasetSampleRepository:
         # change a sample goes through this CAS, so the policy is enforced on
         # the same connection and transaction as the write, and it survives
         # concurrent writers on other SQLite connections.
-        if (
-            self.connection.execute(
-                'SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ? LIMIT 1',
-                (sample.sample_id,),
-            ).fetchone()
-            is not None
-        ):
+        if self._sample_was_returned(sample.sample_id):
             raise DatasetSampleConflictError(SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
-        conditions = ['sample_id = ?']
+        conditions = [
+            'sample_id = ?',
+            # Re-check inside the write itself: the early read above and this
+            # UPDATE are not one atomic step for direct callers on another
+            # connection, so a return committed in between must still block.
+            'NOT EXISTS (SELECT 1 FROM dataset_sample_returns WHERE parent_sample_id = ?)',
+        ]
         payload = sample.model_dump_json()
         payload_bytes = len(payload.encode('utf-8'))
         if payload_bytes > MAX_STORED_SAMPLE_PAYLOAD_BYTES:
@@ -1697,6 +1706,7 @@ class DatasetSampleRepository:
             payload,
             utc_now().isoformat(),
             sample.sample_id,
+            sample.sample_id,
         ]
         if expected_status is not None:
             conditions.append('status = ?')
@@ -1710,6 +1720,10 @@ class DatasetSampleRepository:
             values,
         )
         if cursor.rowcount != 1:
+            # Keep the return policy's error ahead of the generic stale copy so
+            # a caller that raced a return sees the actionable reason.
+            if self._sample_was_returned(sample.sample_id):
+                raise DatasetSampleConflictError(SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
             if expected_status is not None or expected_updated_at is not None:
                 raise DatasetSampleConflictError('dataset sample changed during review or scoring')
             raise KeyError('dataset sample not found')

@@ -351,11 +351,19 @@ class SampleReturnStore:
     def record_regenerated_child(self, *, return_id: str, child_sample_id: str) -> None:
         """Bind the one child a later dedicated task committed for this return.
 
-        The unique ``return_id`` makes a retried job idempotent only when it
-        commits the same child; a second distinct child is rejected by SQLite.
+        A retry that deterministically derives the same child for the same
+        return is a no-op. The unique ``return_id`` still rejects a second
+        distinct child, and the primary key rejects one child bound to two
+        returns, so divergent lineage keeps failing.
         """
         if child_sample_id != child_sample_id_for_return(return_id):
             raise ValueError('child sample id does not belong to the return')
+        existing = self.connection.execute(
+            'SELECT child_sample_id FROM dataset_sample_return_children WHERE return_id = ?',
+            (return_id,),
+        ).fetchone()
+        if existing is not None and existing['child_sample_id'] == child_sample_id:
+            return
         self.connection.execute(
             'INSERT INTO dataset_sample_return_children '
             '(child_sample_id, return_id, created_at) VALUES (?, ?, ?)',

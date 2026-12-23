@@ -53,10 +53,11 @@ def sample_revision_etag(revision: str) -> str:
 
 
 def parse_if_match(value: str | None) -> str:
-    """Parse exactly one strong ``If-Match`` revision.
+    """Parse exactly one strong ``If-Match`` revision in wire format.
 
-    ``*`` and weak tags are rejected: a return decision needs the concrete row
-    the reviewer saw, never "whatever is current".
+    The value must be one quoted strong entity tag. Bare revisions, ``*``, weak
+    tags and comma-joined lists are rejected: a return decision needs the
+    concrete row the reviewer saw, never "whatever is current".
     """
     if value is None or not value.strip():
         raise SampleRevisionRequired(SAMPLE_REVISION_REQUIRED_DETAIL)
@@ -64,10 +65,9 @@ def parse_if_match(value: str | None) -> str:
     if len(candidates) != 1:
         raise SampleRevisionInvalid(SAMPLE_REVISION_INVALID_DETAIL)
     candidate = candidates[0]
-    if candidate.startswith('W/'):
+    if not (candidate.startswith('"') and candidate.endswith('"')) or len(candidate) < 2:
         raise SampleRevisionInvalid(SAMPLE_REVISION_INVALID_DETAIL)
-    if candidate.startswith('"') and candidate.endswith('"') and len(candidate) >= 2:
-        candidate = candidate[1:-1]
+    candidate = candidate[1:-1]
     if candidate == '*' or not _REVISION_PATTERN.fullmatch(candidate):
         raise SampleRevisionInvalid(SAMPLE_REVISION_INVALID_DETAIL)
     return candidate
