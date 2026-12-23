@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
+from typing import TypedDict
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, status
+from graphiti_core.errors import NodeNotFoundError
 
 from graph_service.dto import (
     GetMemoryRequest,
@@ -41,16 +43,36 @@ async def get_episodes(group_id: str, last_n: int, graphiti: ZepGraphitiDep):
     return episodes
 
 
+class _CenterSearchOptions(TypedDict, total=False):
+    center_node_uuid: str
+    reranker: str
+
+
 @router.post('/get-memory', status_code=status.HTTP_200_OK)
 async def get_memory(
     request: GetMemoryRequest,
     graphiti: ZepGraphitiDep,
 ):
     combined_query = compose_query_from_messages(request.messages)
+    search_options: _CenterSearchOptions = {}
+    center_node_uuid = request.center_node_uuid
+    if center_node_uuid is not None:
+        if not center_node_uuid.strip():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail='center node not found'
+            )
+        try:
+            await graphiti.nodes.entity.get_by_uuid(center_node_uuid, request.group_id)
+        except NodeNotFoundError as error:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail='center node not found'
+            ) from error
+        search_options = {'center_node_uuid': center_node_uuid, 'reranker': 'node_distance'}
     result = await graphiti.search(
         group_ids=[request.group_id],
         query=combined_query,
         limit=request.max_facts,
+        **search_options,
     )
     facts = [get_fact_result_from_edge(edge) for edge in result.edges]
     return GetMemoryResponse(facts=facts)
