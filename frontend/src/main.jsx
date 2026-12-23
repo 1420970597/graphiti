@@ -242,10 +242,12 @@ import {
   splitProbedPage,
 } from './pagination.js'
 import {
+  GENERATION_UNAVAILABLE_TEXT,
   buildCoverageIterationRequest,
   buildGenerationTaskRequest,
   describeGenerationAttemptCount,
   describeGenerationCandidateQuestionCount,
+  describeGenerationCoverageInventory,
   describeGenerationCoverageSummary,
   describeGenerationCoverageTableEmpty,
   describeGenerationFailureReason,
@@ -5324,6 +5326,7 @@ export function AppContent({ sessionEpoch }) {
           <div className="provenance-line">覆盖迭代策略：{describeGenerationIterationPolicy(generationResult)} · 问题生成调用 {describeGenerationMetric(generationResult.question_generation_call_count)} 次 · 候选尝试 {describeGenerationAttemptCount(generationResult)}</div>
           <div className="provenance-line">关系覆盖仅统计本次目标检索返回的关系；单元覆盖只来自已入库样本的答案证据，不代表人工已接受。</div>
           {Array.isArray(generationResult.uncovered_coverage_unit_ids) && !!generationResult.uncovered_coverage_unit_ids.length && <GenerationUncoveredUnits result={generationResult} />}
+          <GenerationCoverageInventories result={generationResult} />
           <DataTable headers={['覆盖目标', '命中', '检索证据', '生成问题', '近重复', '无证据', '入库样本', '单元覆盖', '轮次', '状态']}>
             {(Array.isArray(generationResult.coverage) ? generationResult.coverage : []).map((item) => <TableRow key={item.goal}>
               <TableCell><strong>{item.goal}</strong></TableCell>
@@ -6443,6 +6446,40 @@ export function GenerationUncoveredUnits({ result }) {
     <ul>{describeGenerationUncoveredCoverageUnits(result).map((unit) => (
       <li key={unit.unitId}>{unit.label ? <><span>{unit.label}</span><code>{unit.unitId}</code></> : <code>{unit.unitId}</code>}</li>
     ))}</ul>
+  </div>
+}
+
+export function GenerationCoverageInventories({ result }) {
+  const inventories = [
+    {
+      kind: 'relation',
+      title: '关系类型覆盖清单',
+      note: '仅统计配置目标检索返回的已验证候选关系类型，受候选上限约束且非穷尽。',
+    },
+    {
+      kind: 'source',
+      title: '来源覆盖清单',
+      note: '仅统计配置目标检索返回的已验证候选主来源（document_id），受候选上限约束且非穷尽。',
+    },
+  ]
+  return <div className="coverage-inventories">
+    {inventories.map(({ kind, title, note }) => {
+      const inventory = describeGenerationCoverageInventory(result, kind)
+      return <section className="coverage-inventory" key={kind} aria-label={title}>
+        <h3>{title}</h3>
+        <p className="secondary-text">{note}</p>
+        {!inventory.available
+          ? <p className="secondary-text">旧结果未记录该清单，不能视为零覆盖。</p>
+          : inventory.entries.length
+            ? <ul>{inventory.entries.map((entry, index) => <li key={`${entry.identity || 'missing'}:${index}`}>
+              <code>{entry.identityAvailable ? entry.identity : GENERATION_UNAVAILABLE_TEXT}</code>
+              <span>候选单元 {entry.candidateCount}</span>
+              <span>已覆盖 {entry.coveredCount}</span>
+              <span>未覆盖 {entry.uncoveredCount}</span>
+            </li>)}</ul>
+            : <p className="secondary-text">服务端未返回可归属的候选单元。</p>}
+      </section>
+    })}
   </div>
 }
 
