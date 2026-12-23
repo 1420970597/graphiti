@@ -542,6 +542,11 @@ async def _search_verified_relations(
         edge_offset = 0
         window_edges = min(max(limit - len(relations), 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
         while edge_offset < len(scoped_edges) and len(relations) < limit:
+            # Until the unfiltered search would have stopped, mirror its window
+            # progression and source disclosure exactly. Afterwards, backfill
+            # for filtered matches without observing further hidden sources.
+            baseline_active = baseline_unverified_source_count is None and authorized_seen < limit
+            authorized_before_window = authorized_seen
             window_size = min(
                 window_edges,
                 _EPISODE_LOOKUP_MAX_WINDOW_EDGES,
@@ -574,11 +579,10 @@ async def _search_verified_relations(
                     source = episode_cache.get(episode_id)
                     if source is None:
                         # A filtered search may scan past the point where an
-                        # unfiltered search would have stopped. Keep the
-                        # reported unverified count identical to that
-                        # unfiltered search so a filter cannot observe more
-                        # hidden sources.
-                        if authorized_seen < limit:
+                        # unfiltered search would have stopped. Count only what
+                        # that unfiltered window would have read so a filter
+                        # cannot observe more hidden sources.
+                        if baseline_active:
                             encountered_unverified_ids.add(episode_id)
                     else:
                         evidence.append(source)
@@ -670,7 +674,15 @@ async def _search_verified_relations(
             edge_offset += len(window)
             if len(relations) >= limit:
                 break
-            if len(relations) == relations_before_window:
+            baseline_stopped = baseline_active and authorized_seen >= limit
+            if baseline_active and not baseline_stopped:
+                # The unfiltered search sized its windows from the growing
+                # authorized result count, not from filtered matches.
+                if authorized_seen == authorized_before_window:
+                    window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+                else:
+                    window_edges = max(limit - authorized_seen, 1)
+            elif len(relations) == relations_before_window:
                 window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
             else:
                 window_edges = max(limit - len(relations), 1)

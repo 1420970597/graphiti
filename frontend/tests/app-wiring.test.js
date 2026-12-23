@@ -440,6 +440,43 @@ test('graph search applies exact filters, keeps the submitted snapshot across re
   harness.unmount()
 })
 
+test('a failed same-scope graph search clears stale filter choices but keeps the input draft', async (t) => {
+  const harness = await renderApp(t)
+  navigate(harness, '文档与图谱')
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  const entityFilter = () => findInPage(harness, (element) => element.props?.placeholder === '选择或输入可见实体 UUID')
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+  const catalogOption = (value) => findInPage(harness, (element) => (
+    element.type === 'option' && element.props?.value === value
+  ))
+
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  graphApi.search = async (scope, query) => graphSearchResult({
+    scope,
+    query,
+    entities: [{ uuid: 'entity-1', name: 'Alpha One', summary: '', labels: [] }],
+  })
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.ok(catalogOption('entity-1'))
+  assert.ok(catalogOption('SYNTHETIC_LINK'))
+
+  entityFilter().props.onChange({ target: { value: 'entity-1' } })
+  graphApi.search = async () => { throw new Error('graph search failed') }
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+
+  assert.ok(findInPage(harness, (element) => element.props?.title === '图谱检索失败'))
+  assert.equal(catalogOption('entity-1'), null)
+  assert.equal(catalogOption('SYNTHETIC_LINK'), null)
+  assert.equal(entityFilter().props.value, 'entity-1')
+  harness.unmount()
+})
+
 test('graph search validates input and reports empty relations, candidate limits, and unverified sources', async (t) => {
   const harness = await renderApp(t)
   navigate(harness, '文档与图谱')

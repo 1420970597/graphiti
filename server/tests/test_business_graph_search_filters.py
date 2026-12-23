@@ -723,3 +723,230 @@ async def test_missing_and_invisible_selectors_are_indistinguishable(client: Asy
         ):
             assert hidden_value not in serialized
         assert payload['relations'] == []
+
+
+def make_restricted_source(document_id: str, text: str) -> tuple[SimpleNamespace, SimpleNamespace]:
+    return make_source_fixture(document_id, text, corpus_id=RESTRICTED_CORPUS_ID)
+
+
+@pytest.mark.asyncio
+async def test_filter_matches_unfiltered_disclosure_after_partial_authorization_window(
+    client: AsyncClient,
+) -> None:
+    public_document, public_episode = make_source_fixture(
+        'document-window-public', 'Window public source'
+    )
+    hidden_document_one, hidden_episode_one = make_restricted_source(
+        'document-window-hidden-one', 'Window hidden one'
+    )
+    hidden_document_two, hidden_episode_two = make_restricted_source(
+        'document-window-hidden-two', 'Window hidden two'
+    )
+    entities = [make_entity('entity-a', 'Alpha'), make_entity('entity-b', 'Beta')]
+    edges = [
+        make_edge(
+            'edge-visible-a',
+            [public_episode.uuid],
+            source_node_uuid='entity-a',
+            target_node_uuid='entity-b',
+        ),
+        make_edge(
+            'edge-hidden-one',
+            [hidden_episode_one.uuid],
+            source_node_uuid='entity-hidden-1',
+            target_node_uuid='entity-hidden-2',
+        ),
+        make_edge(
+            'edge-visible-b',
+            [public_episode.uuid],
+            source_node_uuid='entity-b',
+            target_node_uuid='entity-a',
+        ),
+        make_edge(
+            'edge-hidden-two',
+            [hidden_episode_two.uuid],
+            source_node_uuid='entity-hidden-3',
+            target_node_uuid='entity-hidden-4',
+        ),
+    ]
+    configure_api(
+        edges=edges,
+        episodes=[public_episode, hidden_episode_one, hidden_episode_two],
+        documents=[public_document, hidden_document_one, hidden_document_two],
+        entities=entities,
+        roles={BusinessRole.READ_ONLY},
+    )
+
+    unfiltered = await search(client, limit=2)
+    assert [relation['uuid'] for relation in unfiltered['relations']] == [
+        'edge-visible-a',
+        'edge-visible-b',
+    ]
+    assert unfiltered['unverified_source_count'] == 1
+
+    filtered = await search(client, entity_uuid='entity-never-exists', limit=2)
+    assert filtered['relations'] == []
+    assert filtered['unverified_source_count'] == unfiltered['unverified_source_count']
+
+
+@pytest.mark.asyncio
+async def test_filter_backfills_after_baseline_stop_without_extra_disclosure(
+    client: AsyncClient,
+) -> None:
+    public_document, public_episode = make_source_fixture(
+        'document-backfill-public', 'Backfill public source'
+    )
+    hidden_document_one, hidden_episode_one = make_restricted_source(
+        'document-backfill-hidden-one', 'Backfill hidden one'
+    )
+    hidden_document_two, hidden_episode_two = make_restricted_source(
+        'document-backfill-hidden-two', 'Backfill hidden two'
+    )
+    entities = [
+        make_entity('entity-a', 'Alpha'),
+        make_entity('entity-b', 'Beta'),
+        make_entity('entity-match', 'Match'),
+        make_entity('entity-match-target', 'Match Target'),
+    ]
+    edges = [
+        make_edge(
+            'edge-visible-a',
+            [public_episode.uuid],
+            source_node_uuid='entity-a',
+            target_node_uuid='entity-b',
+        ),
+        make_edge(
+            'edge-hidden-one',
+            [hidden_episode_one.uuid],
+            source_node_uuid='entity-hidden-1',
+            target_node_uuid='entity-hidden-2',
+        ),
+        make_edge(
+            'edge-visible-b',
+            [public_episode.uuid],
+            source_node_uuid='entity-b',
+            target_node_uuid='entity-a',
+        ),
+        make_edge(
+            'edge-hidden-two',
+            [hidden_episode_two.uuid],
+            source_node_uuid='entity-hidden-3',
+            target_node_uuid='entity-hidden-4',
+        ),
+        make_edge(
+            'edge-matching',
+            [public_episode.uuid],
+            source_node_uuid='entity-match',
+            target_node_uuid='entity-match-target',
+        ),
+    ]
+    configure_api(
+        edges=edges,
+        episodes=[public_episode, hidden_episode_one, hidden_episode_two],
+        documents=[public_document, hidden_document_one, hidden_document_two],
+        entities=entities,
+        roles={BusinessRole.READ_ONLY},
+    )
+
+    unfiltered = await search(client, limit=2)
+    assert [relation['uuid'] for relation in unfiltered['relations']] == [
+        'edge-visible-a',
+        'edge-visible-b',
+    ]
+    assert unfiltered['unverified_source_count'] == 1
+
+    filtered = await search(client, entity_uuid='entity-match', limit=2)
+    assert [relation['uuid'] for relation in filtered['relations']] == ['edge-matching']
+    assert filtered['unverified_source_count'] == unfiltered['unverified_source_count']
+
+
+@pytest.mark.asyncio
+async def test_filter_holds_baseline_disclosure_across_candidate_rounds(
+    client: AsyncClient,
+) -> None:
+    public_document, public_episode = make_source_fixture(
+        'document-rounds-public', 'Rounds public source'
+    )
+    hidden_documents: list[SimpleNamespace] = []
+    hidden_episodes: list[SimpleNamespace] = []
+    for index in range(3):
+        document, episode = make_restricted_source(
+            f'document-rounds-hidden-{index}', f'Rounds hidden {index}'
+        )
+        hidden_documents.append(document)
+        hidden_episodes.append(episode)
+    entities = [
+        make_entity('entity-a', 'Alpha'),
+        make_entity('entity-b', 'Beta'),
+        make_entity('entity-n', 'Neutral'),
+        make_entity('entity-match', 'Match'),
+        make_entity('entity-match-target', 'Match Target'),
+    ]
+    edges = [
+        make_edge(
+            'edge-visible-a',
+            [public_episode.uuid],
+            source_node_uuid='entity-a',
+            target_node_uuid='entity-b',
+        ),
+        make_edge(
+            'edge-hidden-one',
+            [hidden_episodes[0].uuid],
+            source_node_uuid='entity-hidden-1',
+            target_node_uuid='entity-hidden-2',
+        ),
+        make_edge(
+            'edge-visible-b',
+            [public_episode.uuid],
+            source_node_uuid='entity-b',
+            target_node_uuid='entity-a',
+        ),
+        make_edge(
+            'edge-hidden-two',
+            [hidden_episodes[1].uuid],
+            source_node_uuid='entity-hidden-3',
+            target_node_uuid='entity-hidden-4',
+        ),
+        *[
+            make_edge(
+                f'edge-neutral-{index}',
+                [public_episode.uuid],
+                source_node_uuid='entity-n',
+                target_node_uuid='entity-a',
+            )
+            for index in range(4)
+        ],
+        make_edge(
+            'edge-hidden-three',
+            [hidden_episodes[2].uuid],
+            source_node_uuid='entity-hidden-5',
+            target_node_uuid='entity-hidden-6',
+        ),
+        make_edge(
+            'edge-matching',
+            [public_episode.uuid],
+            source_node_uuid='entity-match',
+            target_node_uuid='entity-match-target',
+        ),
+    ]
+    graphiti, _store = configure_api(
+        edges=edges,
+        episodes=[public_episode, *hidden_episodes],
+        documents=[public_document, *hidden_documents],
+        entities=entities,
+        roles={BusinessRole.READ_ONLY},
+    )
+
+    unfiltered = await search(client, limit=2)
+    assert [relation['uuid'] for relation in unfiltered['relations']] == [
+        'edge-visible-a',
+        'edge-visible-b',
+    ]
+    assert unfiltered['unverified_source_count'] == 1
+
+    filtered = await search(client, entity_uuid='entity-match', limit=2)
+    assert [relation['uuid'] for relation in filtered['relations']] == ['edge-matching']
+    assert filtered['unverified_source_count'] == unfiltered['unverified_source_count']
+    # The unfiltered search saturates in one round; the filtered backfill
+    # expands once more and must keep the first round's baseline disclosure.
+    assert [call['limit'] for call in graphiti.search_calls] == [8, 8, 16]

@@ -233,9 +233,12 @@ function shortGraphLabel(value) {
 
 export function normalizeGraphSearchFilters(input = {}) {
   const source = isRecord(input) ? input : {}
+  const relationType = source.relation_type ?? source.relationType
   return {
     entity_uuid: normalizeScope(source.entity_uuid ?? source.entityUuid),
-    relation_type: normalizeScope(source.relation_type ?? source.relationType),
+    // Relation names are exact backend identifiers: only blank values are
+    // dropped, never surrounding whitespace.
+    relation_type: typeof relationType === 'string' && relationType.trim() ? relationType : '',
   }
 }
 
@@ -304,8 +307,10 @@ export function graphFilterOptionsFromResult(result = {}) {
   for (const relation of Array.isArray(source.relations) ? source.relations : []) {
     addEntity(relation?.source_node_uuid, relation?.source_name)
     addEntity(relation?.target_node_uuid, relation?.target_name)
-    const name = normalizeScope(relation?.name)
-    if (!name) continue
+    // Relation names are exact backend identifiers: keep surrounding
+    // whitespace so distinct names never merge, and skip only blank values.
+    const name = typeof relation?.name === 'string' ? relation.name : ''
+    if (!name.trim()) continue
     relationTypes.set(name, (relationTypes.get(name) ?? 0) + 1)
   }
 

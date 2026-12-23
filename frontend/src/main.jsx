@@ -2291,6 +2291,9 @@ export function AppContent({ sessionEpoch }) {
     graphReviewRequest.current += 1
     setGraphSearchEpoch((current) => current + 1)
     setGraphResults(null)
+    // Filter choices only describe the cleared results; the input draft stays
+    // so a failed retry can still reuse or edit the submitted filters.
+    setGraphFilterCatalog({ entities: [], relationTypes: [] })
     setGraphState({ loading: false, error: '' })
     setSelectedGraphRelationId('')
     setGraphReviewDialog(null)

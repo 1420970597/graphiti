@@ -283,7 +283,12 @@ test('graph search filter snapshots are exact, optional and reopen into the form
   assert.deepEqual(normalizeGraphSearchFilters(), { entity_uuid: '', relation_type: '' })
   assert.deepEqual(
     normalizeGraphSearchFilters({ entityUuid: ' entity-1 ', relation_type: ' CONNECTED_TO ' }),
-    { entity_uuid: 'entity-1', relation_type: 'CONNECTED_TO' },
+    // Relation names are exact identifiers; only blank values are dropped.
+    { entity_uuid: 'entity-1', relation_type: ' CONNECTED_TO ' },
+  )
+  assert.deepEqual(
+    normalizeGraphSearchFilters({ relation_type: '   ' }),
+    { entity_uuid: '', relation_type: '' },
   )
   const filters = { entity_uuid: 'entity-1', relation_type: 'CONNECTED_TO' }
   const snapshot = graphSearchSnapshot({ graphScope: ' scope-a ', query: ' alpha ', filters })
@@ -353,6 +358,27 @@ test('filter choices come only from the returned visible graph objects', () => {
     ['实体 entity-1', '关系类型 mentions'],
   )
   assert.deepEqual(activeGraphFilterLabels({}), [])
+})
+
+test('filter catalog keeps exact relation names distinct and skips only blank values', () => {
+  const options = graphFilterOptionsFromResult({
+    relations: [
+      { name: ' CONNECTED_TO ', source_node_uuid: 'entity-1', target_node_uuid: 'entity-2' },
+      { name: 'CONNECTED_TO', source_node_uuid: 'entity-1', target_node_uuid: 'entity-2' },
+      { name: '   ', source_node_uuid: 'entity-1', target_node_uuid: 'entity-2' },
+      { name: 7, source_node_uuid: 'entity-1', target_node_uuid: 'entity-2' },
+      { name: 'MENTIONS', source_node_uuid: 'entity-1', target_node_uuid: 'entity-2' },
+      { name: 'MENTIONS', source_node_uuid: 'entity-2', target_node_uuid: 'entity-1' },
+    ],
+  })
+  const byValue = new Map(options.relationTypes.map((option) => [option.value, option]))
+  assert.deepEqual(
+    [...byValue.keys()].sort(),
+    [' CONNECTED_TO ', 'CONNECTED_TO', 'MENTIONS'],
+  )
+  assert.equal(byValue.get(' CONNECTED_TO ').label, ' CONNECTED_TO  · 1 条')
+  assert.equal(byValue.get('CONNECTED_TO').label, 'CONNECTED_TO · 1 条')
+  assert.equal(byValue.get('MENTIONS').label, 'MENTIONS · 2 条')
 })
 
 test('formats unavailable graph backend errors as concise Chinese without hiding other errors', () => {
