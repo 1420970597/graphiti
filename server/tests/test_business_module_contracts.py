@@ -54,6 +54,9 @@ PURE_BUSINESS_MODULES = (
     'model_admission',
     'retention',
     'source_deletion',
+    'sample_returns',
+    'sample_revision',
+    'sample_regeneration',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',

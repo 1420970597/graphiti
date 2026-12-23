@@ -75,8 +75,6 @@ from graph_service.business.generation import (
     SampleReview,
     ScoreCandidatesRequest,
     _evidence_digest,
-    _generation_job_identity_verifiable,
-    _generation_job_result_matches_samples,
     _source_key,
     document_sources_share_sqlite,
     generation_request_identity_payload,
@@ -136,6 +134,13 @@ from graph_service.business.provider_config import (
 )
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import BusinessRepositoryDep
+from graph_service.business.sample_regeneration import (
+    SampleRegenerationError,
+    create_regeneration_task,
+    plan_regeneration,
+    verified_generation_ownership,
+    verify_return_for_regeneration,
+)
 from graph_service.business.sample_returns import (
     SAMPLE_RETURN_ALREADY_RETURNED_DETAIL,
     SAMPLE_RETURN_KEY_REUSED_DETAIL,
@@ -144,6 +149,10 @@ from graph_service.business.sample_returns import (
     SAMPLE_RETURN_PROVENANCE_DETAIL,
     SAMPLE_RETURN_REASON_DETAIL,
     SAMPLE_RETURN_REASON_MAX_LENGTH,
+    SAMPLE_RETURN_REGENERATION_CHILD_EXISTS_DETAIL,
+    SAMPLE_RETURN_REGENERATION_JOB_CONFLICT_DETAIL,
+    SAMPLE_RETURN_REGENERATION_NOT_RETURNED_DETAIL,
+    SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
     SAMPLE_RETURN_STATUS_DETAIL,
     GenerationOwnership,
     SampleReturnReceipt,
@@ -152,6 +161,8 @@ from graph_service.business.sample_returns import (
     build_return_input_manifest,
     freeze_return_manifest,
     new_sample_return_id,
+    regeneration_idempotency_key,
+    regeneration_task_id,
     sample_return_request_key,
     sample_return_request_sha256,
 )
@@ -2337,6 +2348,151 @@ async def return_sample_for_regeneration(
             raise
 
 
+def _latest_regeneration_job(queue: SQLiteJobQueue, task_id: str):
+    jobs = queue.list_generation_jobs(task_id)
+    return jobs[-1] if jobs else None
+
+
+@router.post(
+    '/samples/{sample_id}/regenerate',
+    response_model=JobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+async def regenerate_returned_sample(
+    sample_id: str,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    queue: JobQueueDep,
+    settings: ZepEnvDep,
+    graphiti: ZepGraphitiDep,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
+) -> JobResponse:
+    """Queue the one bounded child regeneration for a returned sample.
+
+    The return record, not the caller, fixes the parent revision, templates,
+    model parameters and evidence. This endpoint authorizes the caller,
+    revalidates the frozen manifest and admits one dedicated task and job in a
+    single SQLite transaction; the worker performs the provider calls.
+    """
+    if not settings.model_name:
+        raise HTTPException(status_code=503, detail='LLM_MODEL_ID is required for generation')
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+    repository = DatasetSampleRepository(business_repository)
+    sample = repository.get(sample_id)
+    if sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    _require_sample_scope(sample, principal, document_store, business_repository)
+    await _verify_graph_edges(sample, graphiti, business_repository)
+    return_store = SampleReturnStore(business_repository._connection)
+    record = return_store.find_by_parent(sample_id)
+    if record is None:
+        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_REGENERATION_NOT_RETURNED_DETAIL)
+    task_id = regeneration_task_id(record.return_id)
+    existing_child = return_store.find_child(record.return_id)
+    if existing_child is not None:
+        existing_job = _latest_regeneration_job(queue, task_id)
+        if existing_job is None:
+            raise HTTPException(
+                status_code=409, detail=SAMPLE_RETURN_REGENERATION_CHILD_EXISTS_DETAIL
+            )
+        return job_response(existing_job, task_id=task_id)
+    allowed_corpus_ids = (
+        None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
+    )
+    try:
+        plan_regeneration(sample, expected_model_id=provider_config.model_id)
+        verify_return_for_regeneration(
+            business_repository=business_repository,
+            queue=queue,
+            document_store=document_store,
+            allowed_corpus_ids=allowed_corpus_ids,
+            return_id=record.return_id,
+            parent_sample_id=sample_id,
+        )
+    except SampleRegenerationError as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
+    request_fields = {
+        'task_id': task_id,
+        'return_id': record.return_id,
+        'parent_sample_id': sample_id,
+        'graph_scope': sample.metadata.get('graph_scope'),
+        'corpus_ids': sorted(principal.corpus_ids or [])
+        if not principal.can_access_all_scopes
+        else [],
+        'all_scopes': principal.can_access_all_scopes,
+        'actor': principal.subject,
+    }
+    payload = {**request_fields, **provider_config.payload_fields()}
+    if principal.user_id is not None:
+        payload['actor_user_id'] = principal.user_id
+    request_identity_payload = {
+        **request_fields,
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+    }
+
+    def admit_regeneration(connection: sqlite3.Connection, _request_hash: str) -> None:
+        """Revalidate and insert the dedicated task in the queue transaction.
+
+        The guard runs after admission limits but before the job row, and the
+        task insert is its last step. Any failure rolls the whole enqueue back,
+        so a denied request can never leave an orphan task.
+        """
+        verified = verify_return_for_regeneration(
+            business_repository=business_repository,
+            queue=queue,
+            document_store=document_store,
+            allowed_corpus_ids=allowed_corpus_ids,
+            return_id=record.return_id,
+            parent_sample_id=sample_id,
+        )
+        current = repository.get(sample_id)
+        if current is None or current.status is not DatasetStatus.REJECTED:
+            raise HTTPException(
+                status_code=409, detail=SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL
+            )
+        plan_regeneration(current, expected_model_id=provider_config.model_id)
+        current_store = SampleReturnStore(connection)
+        if current_store.find_child(record.return_id) is not None:
+            raise HTTPException(
+                status_code=409, detail=SAMPLE_RETURN_REGENERATION_CHILD_EXISTS_DETAIL
+            )
+        if queue.list_generation_jobs(task_id):
+            raise HTTPException(
+                status_code=409, detail=SAMPLE_RETURN_REGENERATION_JOB_CONFLICT_DETAIL
+            )
+        create_regeneration_task(connection, verified=verified)
+
+    try:
+        job = queue.enqueue(
+            'dataset_generation',
+            payload,
+            idempotency_key=idempotency_key or regeneration_idempotency_key(record.return_id),
+            quota_actor=principal.subject,
+            request_identity_payload=request_identity_payload,
+            pre_insert_guard=admit_regeneration,
+        )
+    except ActiveResourceConflictError as error:
+        raise HTTPException(
+            status_code=409, detail=SAMPLE_RETURN_REGENERATION_JOB_CONFLICT_DETAIL
+        ) from error
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except QueueCapacityExceededError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ActorQuotaExceededError as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
+    except SampleRegenerationError as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
+    return job_response(job, task_id=task_id)
+
+
 @router.post(
     '/datasets/export',
     dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
@@ -2743,24 +2899,10 @@ def _verified_generation_ownership(
     sample_ids: list[str],
 ) -> GenerationOwnership:
     """Require one verifiable generation request whose stored result owns samples."""
-    anchored = [
-        job
-        for job in queue.list_generation_jobs(task_id)
-        if _generation_job_result_matches_samples(job, task_id=task_id, sample_ids=sample_ids)
-    ]
-    if not anchored or any(not _generation_job_identity_verifiable(job) for job in anchored):
+    ownership = verified_generation_ownership(queue, task_id=task_id, sample_ids=sample_ids)
+    if ownership is None:
         raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    request_hashes = {job.request_hash for job in anchored}
-    if len(request_hashes) != 1:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    owner = anchored[0]
-    if owner.result is None:
-        raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-    return GenerationOwnership(
-        job_id=str(owner.job_id),
-        request_hash=owner.request_hash,
-        result_sha256=content_digest(owner.result),
-    )
+    return ownership
 
 
 def _require_sample_scope(

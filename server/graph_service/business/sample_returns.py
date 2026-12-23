@@ -42,6 +42,48 @@ SAMPLE_RETURN_REASON_DETAIL: Final = (
     f'return reason must contain 1 to {SAMPLE_RETURN_REASON_MAX_LENGTH} characters after trimming'
 )
 
+# The queued regeneration path reuses the return record as its only authority.
+# Task identities are derived from the return so a retry can never fork work,
+# and every denial is one of these fixed strings: stored values, source names
+# and provider text never reach a caller through an error.
+SAMPLE_RETURN_REGENERATION_TASK_TYPE: Final = 'sample_return_regeneration'
+SAMPLE_RETURN_REGENERATION_TASK_KEY_PREFIX: Final = 'sample-return-regeneration'
+SAMPLE_RETURN_REGENERATION_JOB_KEY_PREFIX: Final = 'sample-return-regeneration-job'
+SAMPLE_RETURN_REGENERATION_NOT_RETURNED_DETAIL: Final = (
+    'dataset sample has not been returned for regeneration'
+)
+SAMPLE_RETURN_REGENERATION_CHILD_EXISTS_DETAIL: Final = (
+    'dataset sample return already has a regenerated child'
+)
+SAMPLE_RETURN_REGENERATION_JOB_CONFLICT_DETAIL: Final = (
+    'dataset sample return already has a regeneration job'
+)
+SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL: Final = (
+    'dataset sample return provenance cannot be verified'
+)
+SAMPLE_RETURN_REGENERATION_CONFIGURATION_DETAIL: Final = (
+    'dataset sample return generation configuration cannot be reproduced'
+)
+SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL: Final = 'dataset sample return source cannot be verified'
+SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL: Final = (
+    'dataset sample return child conflicts with the deterministic regeneration'
+)
+
+
+def regeneration_task_id(return_id: str) -> str:
+    """Derive the one dedicated task a return may regenerate into."""
+    return str(uuid5(NAMESPACE_URL, f'{SAMPLE_RETURN_VERSION}:regeneration:{return_id}'))
+
+
+def regeneration_task_key(return_id: str) -> str:
+    """Derive the unique task marker that bounds one regeneration per return."""
+    return f'{SAMPLE_RETURN_REGENERATION_TASK_KEY_PREFIX}:{return_id}'
+
+
+def regeneration_idempotency_key(return_id: str) -> str:
+    """Derive the queue key that replays the one regeneration job for a return."""
+    return f'{SAMPLE_RETURN_REGENERATION_JOB_KEY_PREFIX}:{return_id}'
+
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(
@@ -309,6 +351,21 @@ class SampleReturnStore:
         ).fetchone()
         return self._record(row) if row is not None else None
 
+    def find_by_id(self, return_id: str) -> SampleReturnRecord | None:
+        row = self.connection.execute(
+            'SELECT * FROM dataset_sample_returns WHERE return_id = ?',
+            (return_id,),
+        ).fetchone()
+        return self._record(row) if row is not None else None
+
+    def find_child(self, return_id: str) -> str | None:
+        """Return the one committed child id for a return, if any."""
+        row = self.connection.execute(
+            'SELECT child_sample_id FROM dataset_sample_return_children WHERE return_id = ?',
+            (return_id,),
+        ).fetchone()
+        return row['child_sample_id'] if row is not None else None
+
     def find_for_child(self, child_sample_id: str) -> SampleReturnRecord | None:
         """Resolve lineage only through the fenced child table, never metadata."""
         row = self.connection.execute(
@@ -381,6 +438,9 @@ __all__ = [
     'child_sample_id_for_return',
     'freeze_return_manifest',
     'new_sample_return_id',
+    'regeneration_idempotency_key',
+    'regeneration_task_id',
+    'regeneration_task_key',
     'return_input_manifest_sha256',
     'sample_return_request_key',
     'sample_return_request_sha256',

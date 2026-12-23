@@ -90,6 +90,21 @@ from graph_service.business.public_errors import (
     public_job_error_message,
 )
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.sample_regeneration import (
+    ANSWER_STAGE,
+    THINK_STAGE,
+    build_regenerated_child,
+    plan_regeneration,
+    regeneration_result,
+    require_regeneration_task,
+    verify_return_for_regeneration,
+)
+from graph_service.business.sample_returns import (
+    SAMPLE_RETURN_LINEAGE_METADATA_KEY,
+    SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL,
+    SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
+    SampleReturnStore,
+)
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
@@ -763,6 +778,8 @@ class BusinessJobWorker:
         task = self.business_repository.get_task(task_id)
         if task is None or task.graph_scope != payload['graph_scope']:
             raise ValueError('job task or graph scope is invalid')
+        if 'return_id' in payload:
+            return await self._regenerate_returned_sample(job, cancelled, authorization, watch)
         request = GenerationRequest.model_validate(payload['request'])
         samples = DatasetSampleRepository(self.business_repository)
         existing_ids = samples.list_sample_ids(task_id=str(task_id))
@@ -860,6 +877,168 @@ class BusinessJobWorker:
             return result.model_dump(mode='json')
         finally:
             await graphiti.close()
+
+    async def _regenerate_returned_sample(
+        self,
+        job: Job,
+        cancelled: Event,
+        authorization: JobAuthorization,
+        watch: _JobProgressWatch,
+    ) -> dict[str, Any]:
+        """Regenerate think/answer for the one child of a return.
+
+        No graph client is created: the parent's evidence and the stage source
+        records are the frozen input, and the original templates, model and
+        parameters are recovered from the parent's persisted provenance. The
+        return manifest is revalidated before any provider call and again
+        inside the child's persistence transaction.
+        """
+
+        payload = job.payload
+        task_id = str(payload['task_id'])
+        return_id = payload.get('return_id')
+        parent_sample_id = payload.get('parent_sample_id')
+        if (
+            not isinstance(return_id, str)
+            or not return_id
+            or not isinstance(parent_sample_id, str)
+            or not parent_sample_id
+        ):
+            raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+        task = self.business_repository.get_task(UUID(task_id))
+        task = require_regeneration_task(task, return_id=return_id)
+        if task.graph_scope != payload.get('graph_scope'):
+            raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+        samples = DatasetSampleRepository(self.business_repository)
+        store = SampleReturnStore(self.business_repository._connection)
+        existing_child_id = store.find_child(return_id)
+        if existing_child_id is not None:
+            existing = samples.get(existing_child_id)
+            lineage = (
+                existing.metadata.get(SAMPLE_RETURN_LINEAGE_METADATA_KEY) if existing else None
+            )
+            marker_return_id = lineage.get('return_id') if isinstance(lineage, dict) else lineage
+            if existing is None or existing.task_id != task_id or marker_return_id != return_id:
+                raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+            return self._stored_regeneration_result(job, existing)
+        if task.status in {
+            TaskStatus.REVIEW,
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+        provider_config = validate_queued_provider_config(payload, self.settings)
+        verified = verify_return_for_regeneration(
+            business_repository=self.business_repository,
+            queue=self.queue,
+            document_store=self.document_store,
+            allowed_corpus_ids=authorization.corpus_ids,
+            return_id=return_id,
+            parent_sample_id=parent_sample_id,
+        )
+        if verified.task.graph_scope != authorization.graph_scope:
+            raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+        plan = plan_regeneration(verified.parent, expected_model_id=provider_config.model_id)
+
+        def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
+            self._update_progress(job, stage=stage, progress=value, detail=detail, watch=watch)
+
+        self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 10)
+        think: str | None = None
+        if plan.think is not None:
+            progress(THINK_STAGE, 30, {'stage': 'think'})
+            think_generator = OpenAICompatibleGenerator(
+                api_key=self.settings.openai_api_key,
+                base_url=provider_config.base_url,
+                model_id=provider_config.model_id,
+                parameters=plan.think.parameters,
+            )
+            think = (await think_generator(plan.think.prompt(verified.parent))).strip()
+            if not think:
+                raise ValueError('think-generation model returned empty content')
+            self._check_job(job, cancelled)
+        self.business_repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
+        progress(ANSWER_STAGE, 65, {'stage': 'answer'})
+        answer_generator = OpenAICompatibleGenerator(
+            api_key=self.settings.openai_api_key,
+            base_url=provider_config.base_url,
+            model_id=provider_config.model_id,
+            parameters=plan.answer.parameters,
+        )
+        answer = (await answer_generator(plan.answer.prompt(verified.parent, think=think))).strip()
+        if not answer:
+            raise ValueError('answer-generation model returned empty content')
+        self._check_job(job, cancelled)
+        child = build_regenerated_child(
+            verified.parent,
+            record=verified.record,
+            task_id=task_id,
+            think=think,
+            answer=answer,
+        )
+        result = regeneration_result(child, task_id=task_id)
+
+        def revalidate() -> None:
+            current = verify_return_for_regeneration(
+                business_repository=self.business_repository,
+                queue=self.queue,
+                document_store=self.document_store,
+                allowed_corpus_ids=authorization.corpus_ids,
+                return_id=return_id,
+                parent_sample_id=parent_sample_id,
+            )
+            if (
+                current.record.return_id != verified.record.return_id
+                or current.record.post_revision != verified.record.post_revision
+            ):
+                raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+            plan_regeneration(current.parent, expected_model_id=provider_config.model_id)
+            bound = SampleReturnStore(self.business_repository._connection).find_child(return_id)
+            if bound is not None and bound != child.sample_id:
+                raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
+
+        samples.persist_regenerated_child(
+            child,
+            return_id=return_id,
+            job_id=str(job.job_id),
+            lease_token=self._token(job),
+            result=result,
+            before_persist=revalidate,
+            audit=lambda item: self.business_repository.record_audit(
+                actor=str(payload.get('actor') or 'system'),
+                action='dataset_sample_regenerated',
+                object_ref=item.sample_id,
+                method='POST',
+                status_code=202,
+                commit=False,
+                details={
+                    'return_id': return_id,
+                    'parent_sample_id': parent_sample_id,
+                    'job_id': str(job.job_id),
+                },
+            ),
+        )
+        return result.model_dump(mode='json')
+
+    def _stored_regeneration_result(
+        self,
+        job: Job,
+        child: Any,
+    ) -> dict[str, Any]:
+        """Replay a committed child without calling the provider again."""
+
+        task_id = str(job.payload['task_id'])
+        if job.result is not None:
+            try:
+                return validate_stored_generation_result(
+                    job.result,
+                    task_id=task_id,
+                    sample_ids=[child.sample_id],
+                )
+            except ValueError:
+                pass
+        return regeneration_result(child, task_id=task_id).model_dump(mode='json')
 
     async def _ingest(self, job: Job, cancelled: Event, watch: _JobProgressWatch) -> dict[str, Any]:
         payload = job.payload
