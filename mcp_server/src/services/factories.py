@@ -413,7 +413,9 @@ class CrossEncoderFactory:
 
     A provider with a native reranker that is missing its required configuration raises
     instead of silently falling back to the local model, and an unknown provider name raises
-    instead of being mistaken for "no native reranker".
+    instead of being mistaken for "no native reranker". Both provider settings are validated
+    against their own role before any reranker is created, so a valid LLM reranker cannot hide
+    a mistyped embedder provider.
     """
 
     @staticmethod
@@ -422,6 +424,12 @@ class CrossEncoderFactory:
         import logging
 
         logger = logging.getLogger(__name__)
+
+        # Validate both provider names against their own role before creating any client.
+        # A name that is valid for one role is not necessarily valid for the other, and a
+        # valid LLM reranker must not hide a mistyped embedder provider.
+        CrossEncoderFactory._validate_provider('LLM', llm_config)
+        CrossEncoderFactory._validate_provider('embedder', embedder_config)
 
         # Try the LLM provider first, then the embedder, before falling back to a local model.
         for source, config in (('LLM', llm_config), ('embedder', embedder_config)):
@@ -450,11 +458,24 @@ class CrossEncoderFactory:
         return BGERerankerClient()
 
     @staticmethod
-    def _known_providers() -> frozenset[str]:
-        """Provider names declared by the LLM and embedder configuration schemas."""
-        return frozenset(LLMProvidersConfig.model_fields) | frozenset(
-            EmbedderProvidersConfig.model_fields
-        )
+    def _providers_for(config: LLMConfig | EmbedderConfig) -> frozenset[str]:
+        """Provider names declared by this role's configuration schema."""
+        if isinstance(config, LLMConfig):
+            return frozenset(LLMProvidersConfig.model_fields)
+        return frozenset(EmbedderProvidersConfig.model_fields)
+
+    @staticmethod
+    def _validate_provider(source: str, config: LLMConfig | EmbedderConfig) -> None:
+        """Raise when the provider name is not valid for this role's configuration."""
+        provider = config.provider.lower()
+        supported = CrossEncoderFactory._providers_for(config)
+        if provider not in supported:
+            supported_names = ', '.join(sorted(supported))
+            raise ValueError(
+                f"Unsupported cross-encoder provider: '{provider}' is not a valid {source} "
+                f'provider. Supported {source} providers: {supported_names}. Providers '
+                'without a native reranker fall back to the local BGE reranker.'
+            )
 
     @staticmethod
     def _reranker_for_provider(
@@ -463,18 +484,10 @@ class CrossEncoderFactory:
         """Return a reranker for this provider.
 
         Returns None when the provider is known but has no native reranker, so the caller can
-        try the next provider or the local BGE fallback. Raises for an unknown provider or a
-        native reranker whose required configuration is missing.
+        try the next provider or the local BGE fallback. Raises when a native reranker's
+        required configuration is missing.
         """
         provider = config.provider.lower()
-        known_providers = CrossEncoderFactory._known_providers()
-        if provider not in known_providers:
-            supported = ', '.join(sorted(known_providers))
-            raise ValueError(
-                f"Unsupported cross-encoder provider: '{provider}' (unknown {source} "
-                f'provider). Supported providers: {supported}. Providers without a native '
-                'reranker fall back to the local BGE reranker.'
-            )
 
         match provider:
             case 'openai':

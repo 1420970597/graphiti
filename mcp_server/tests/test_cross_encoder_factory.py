@@ -104,6 +104,38 @@ async def test_graphiti_service_does_not_swallow_reranker_configuration_error(mo
         await service.initialize()
 
 
+@pytest.mark.asyncio
+async def test_graphiti_service_initializes_with_valid_reranker_configuration(
+    monkeypatch, reranker_spies
+):
+    import graphiti_core.driver.neo4j_driver as neo4j_driver
+
+    fake_client = Mock()
+    fake_client.build_indices_and_constraints = AsyncMock()
+    monkeypatch.setattr(graphiti_mcp_server, 'Graphiti', Mock(return_value=fake_client))
+    monkeypatch.setattr(neo4j_driver, 'Neo4jDriver', Mock(return_value=Mock()))
+
+    service = graphiti_mcp_server.GraphitiService(
+        GraphitiConfig(
+            llm=LLMConfig(
+                provider='anthropic',
+                providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+            ),
+            embedder=EmbedderConfig(
+                provider='gemini',
+                providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+            ),
+            database=DatabaseConfig(provider='neo4j'),
+        )
+    )
+
+    await service.initialize()
+
+    assert service.client is fake_client
+    fake_client.build_indices_and_constraints.assert_awaited_once()
+    assert len(reranker_spies['gemini']) == 1
+
+
 @pytest.fixture
 def reranker_spies(monkeypatch):
     """Replace every reranker client with a recorder so nothing real is constructed."""
@@ -171,6 +203,44 @@ class TestCrossEncoderFactoryFailFast:
             CrossEncoderFactory.create(llm, embedder)
 
         assert reranker_spies['bge'] == []
+
+    def test_llm_only_provider_as_embedder_raises_instead_of_bge(self, reranker_spies):
+        # groq is a valid LLM provider, but it is not a valid embedder provider.
+        llm = LLMConfig(
+            provider='anthropic',
+            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(provider='groq')
+
+        with pytest.raises(ValueError, match="'groq'.*embedder"):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_embedder_only_provider_as_llm_raises_before_embedder_reranker(self, reranker_spies):
+        # voyage is a valid embedder provider, but it is not a valid LLM provider.
+        llm = LLMConfig(provider='voyage')
+        embedder = EmbedderConfig(
+            provider='gemini',
+            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+        )
+
+        with pytest.raises(ValueError, match="'voyage'.*LLM"):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_valid_llm_reranker_does_not_hide_unknown_embedder(self, reranker_spies):
+        llm = LLMConfig(
+            provider='openai',
+            providers=LLMProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(provider='voygae')
+
+        with pytest.raises(ValueError, match="'voygae'.*embedder"):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
 
     def test_missing_openai_key_raises_instead_of_bge(self, reranker_spies):
         llm = LLMConfig(
