@@ -924,6 +924,10 @@ _MARKDOWN_FOOTNOTE_DEFINITION = re.compile(r'^[ \t]{0,3}\[\^([^\[\]\n]+)\]:[ \t]
 # The HTML adapter never surfaces executable or non-rendered content; embedded
 # HTML in Markdown follows the same rule so script bodies cannot leak as text.
 _MARKDOWN_HTML_IGNORED_TAGS = frozenset({'script', 'style', 'noscript', 'template'})
+_MARKDOWN_HTML_IGNORED_END = {
+    tag: re.compile(rf'</{re.escape(tag)}[ \t]*>', re.IGNORECASE)
+    for tag in _MARKDOWN_HTML_IGNORED_TAGS
+}
 
 
 def _is_markdown_fence_closer(line: str, marker: str) -> bool:
@@ -1059,11 +1063,15 @@ def _markdown_html_tag_name(text: str, start: int) -> str | None:
 
 
 def _markdown_html_ignored_end(text: str, tag_name: str, start: int) -> int:
-    """Return the index just past a closing ignored tag, or the text end."""
-    closing = re.search(rf'</{re.escape(tag_name)}[ \t]*>', text[start:], re.IGNORECASE)
+    """Return the index just past a closing ignored tag, or the text end.
+
+    The compiled pattern searches the original string at ``start`` instead of
+    slicing the remaining suffix, so many adjacent ignored blocks stay linear.
+    """
+    closing = _MARKDOWN_HTML_IGNORED_END[tag_name].search(text, start)
     if closing is None:
         return len(text)
-    return start + closing.end()
+    return closing.end()
 
 
 def _markdown_link_destination_end(

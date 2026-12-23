@@ -2178,6 +2178,21 @@ Keep `<script/>literal()</script>` and <https://example.test>.
     ]
 
 
+def test_markdown_adjacent_ignored_html_blocks_keep_only_visible_text() -> None:
+    source = (
+        ''.join(f'<script>hidden{i}()</script>' for i in range(12))
+        + ''.join(f'<style>.hidden{i} {{ color: red }}</style>' for i in range(12))
+        + 'Visible text.'
+    )
+    parsed = parse_text_document('source.md', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Visible text.'),
+    ]
+    assert parsed.source_blocks[0].locator.char_start == 0
+    assert parsed.source_blocks[0].locator.char_end == len('Visible text.')
+
+
 def test_markdown_block_quotes_normalize_markers_and_keep_code_literal() -> None:
     parsed = parse_text_document(
         'source.md',
