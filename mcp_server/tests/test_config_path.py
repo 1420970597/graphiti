@@ -38,6 +38,17 @@ def _write_config(path: Path, port: int) -> Path:
     return path
 
 
+def _set_config_path(monkeypatch: pytest.MonkeyPatch, env_config: str | None) -> None:
+    """Set CONFIG_PATH so teardown also restores an initially absent value.
+
+    ``monkeypatch.delenv(..., raising=False)`` registers no undo when the variable
+    is already absent, so a later assignment would leak into subsequent tests.
+    """
+    monkeypatch.setenv('CONFIG_PATH', env_config or '')
+    if env_config is None:
+        monkeypatch.delenv('CONFIG_PATH')
+
+
 def _synthetic_config_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     cli_config = _write_config(tmp_path / 'cli.yaml', CLI_PORT)
     env_config = _write_config(tmp_path / 'env.yaml', ENV_PORT)
@@ -61,10 +72,7 @@ async def _initialize_server_with_configs(
     )
     monkeypatch.setattr(schema_module, 'DEFAULT_CONFIG_PATH', default_config, raising=False)
     monkeypatch.delenv('SERVER__PORT', raising=False)
-    if env_config is None:
-        monkeypatch.delenv('CONFIG_PATH', raising=False)
-    else:
-        monkeypatch.setenv('CONFIG_PATH', env_config)
+    _set_config_path(monkeypatch, env_config)
 
     argv = ['graphiti_mcp_server.py']
     if cli_config is not None:
@@ -131,10 +139,7 @@ def test_graphiti_config_fallback_is_module_relative_from_other_cwd(
     _, _, default_config = _synthetic_config_paths(tmp_path)
     monkeypatch.setattr(schema_module, 'DEFAULT_CONFIG_PATH', default_config, raising=False)
     monkeypatch.delenv('SERVER__PORT', raising=False)
-    if env_config is None:
-        monkeypatch.delenv('CONFIG_PATH', raising=False)
-    else:
-        monkeypatch.setenv('CONFIG_PATH', env_config)
+    _set_config_path(monkeypatch, env_config)
     other_cwd = tmp_path / 'other-cwd'
     other_cwd.mkdir()
     monkeypatch.chdir(other_cwd)
